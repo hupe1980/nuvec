@@ -27,7 +27,7 @@ Sections (`--sections`, default all):
 
 Tiers (`--tier`):
 
-- `smoke` (about 10 minutes, fine on a busy machine): a dense and a mixture-of-experts
+- `smoke` (about 10 minutes): a dense and a mixture-of-experts
   model (`SMOKE_MODELS`), decode and time to first token at 2,048 tokens; regressions
   below 0.95. The check before a release that touches kernels, the scheduler or models.
 - `quick` (default, about 45 minutes): one model per architecture (`QUICK_MODELS`), decode,
@@ -37,7 +37,7 @@ Tiers (`--tier`):
 
 Regressions: unless `--no-baseline`, the preceding release on the first-parent history
 runs as a third engine. A dirty working tree based on a tag may use that clean tag as its
-control. Override with `--baseline REF`. Engines alternate, and every cell also
+control. Override with `--baseline REF`. Warm loads run in every engine order. Each cell
 records HEAD against it (`vs_baseline`, best sample against best sample: interference
 only slows runs down). A cell below 0.97 is measured once more (every
 engine, a fresh pass); if it stays below, it is listed in `summary.regressions` and the run
@@ -63,6 +63,7 @@ import argparse
 import datetime as dt
 import fcntl
 import hashlib
+import itertools
 import json
 import os
 import platform
@@ -427,7 +428,7 @@ class Runner:
         """The engines of one comparison, in the order they alternate."""
         return ["nuvec", *(["base"] if self.base else []), "mlx"]
 
-    def cached(self, model: str, key: str, engines: list[str] | None = None) -> bool:
+    def cached(self, model: str, key: str, engines: list[str] | tuple[str, ...] | None = None) -> bool:
         """A resume or confirmation reuses a complete matched round in this session."""
         return (self.args.resume or self.extra > 0) and all(
             self.path(model, key, engine).exists() for engine in (engines or self.engines()))
@@ -455,6 +456,12 @@ class Runner:
 
 
 # ── Record pieces ───────────────────────────────────────────────────────────────────────
+
+def warm_load_orders(engines: list[str]) -> list[tuple[str, ...]]:
+    """Every engine occupies every position, including in the confirmation block."""
+    orders = list(itertools.permutations(engines))
+    return orders * ((LOAD_SAMPLES + len(orders) - 1) // len(orders))
+
 
 def metric(samples: list[float], unit: str) -> dict | None:
     if not samples:
@@ -674,35 +681,31 @@ def run_model(r: Runner, model: str, kind: str, extras: list[int], sections: lis
     if "load" in sections:
         first = prompts / "first-token.txt"
         res = {}
-        # Priming run (pages in the files), then warm samples.
-        r.job(model, "load-prime", "nuvec", [*text, "--phase", "load", "--first-token-ids",
-                                             str(first)])
-        r.job(model, "load-prime", "mlx", ["load", s, str(first)])
-        modes = [("warm", None)]
+        native = [*text, "--phase", "load", "--first-token-ids", str(first)]
+        commands = {"nuvec": native, "base": native, "mlx": ["load", s, str(first)]}
+        engines = r.engines()
+        for engine in engines:
+            r.job(model, "load-prime", engine, commands[engine])
+        warm = warm_load_orders(engines)
+        modes = [("warm", warm * (1 + r.extra), None)]
         if not r.args.no_cold:
-            modes.append(("cold", ["sudo", "-n", "/usr/sbin/purge"]))
-        for mode, prep in modes:
-            o, t = [], []
+            modes.append(("cold", [("nuvec", "mlx")] * LOAD_SAMPLES, ["sudo", "-n", "/usr/sbin/purge"]))
+        for mode, orders, prep in modes:
+            samples = {engine: [] for engine in engines}
             purge_failed = False
-            baseline_load = []
-            for i in range(LOAD_SAMPLES + (r.extra if mode == "warm" else 0)):
+            for i, order in enumerate(orders):
                 key = f"load-{mode}-{i}"
-                fresh = not r.cached(model, key, None if mode == "warm" else ["nuvec", "mlx"])
-                if r.base and mode == "warm":
-                    sample = r.job(model, key, "base",
-                                   [*text, "--phase", "load", "--first-token-ids", str(first)], fresh)
-                    if not sample["error"]:
-                        baseline_load.extend(sample["lines"])
-                for engine, cmd in (("nuvec", [*text, "--phase", "load", "--first-token-ids",
-                                               str(first)]),
-                                    ("mlx", ["load", s, str(first)])):
+                fresh = not r.cached(model, key, order)
+                for engine in order:
                     if prep and fresh and subprocess.run(prep, capture_output=True, check=False).returncode != 0:
                         purge_failed = True
                         break
-                    res_ = r.job(model, key, engine, cmd, fresh)
-                    if res_["error"]:
-                        problems.append(f"load {engine}: {res_['error']}")
-                    (o if engine == "nuvec" else t).extend(res_["lines"])
+                    sample = r.job(model, key, engine, commands[engine], fresh)
+                    if sample["error"]:
+                        if engine != "base":
+                            problems.append(f"load {engine}: {sample['error']}")
+                    else:
+                        samples[engine].extend(sample["lines"])
                 if purge_failed:
                     break
             if purge_failed:
@@ -710,13 +713,12 @@ def run_model(r: Runner, model: str, kind: str, extras: list[int], sections: lis
                 res[mode] = {"model_ready_s": pair(None, None, "s", False, reason=why),
                              "first_token_s": pair(None, None, "s", False, reason=why)}
             else:
-                res[mode] = {"model_ready_s": pair(side(o, "model_ready_s")[0],
-                                                   side(t, "model_ready_s")[0], "s", False),
-                             "first_token_s": pair(side(o, "first_token_s")[0],
-                                                   side(t, "first_token_s")[0], "s", False)}
-                if r.base and mode == "warm":
-                    for key, cell in res[mode].items():
-                        attach(cell, side(baseline_load, key)[0], False)
+                res[mode] = {}
+                for key in ("model_ready_s", "first_token_s"):
+                    cell = pair(side(samples["nuvec"], key)[0], side(samples["mlx"], key)[0], "s", False)
+                    if r.base and mode == "warm":
+                        attach(cell, side(samples["base"], key)[0], False)
+                    res[mode][key] = cell
         if r.args.no_cold:
             why = "not run (--no-cold)"
             res["cold"] = {"model_ready_s": pair(None, None, "s", False, reason=why),
@@ -1288,7 +1290,8 @@ def main() -> int:
         "extra_prompt_tokens": {m: e for m, _, e in ROSTER if e and m in models},
         "concurrency": {"levels": levels, "prompt_tokens": CONC_PROMPT,
                         "max_tokens": CONC_TOKENS, "eos": "ignored"},
-        "load": {"samples": LOAD_SAMPLES, "first_token_prompt_tokens": 16,
+        "load": {"samples": len(warm_load_orders(runner.engines())),
+                 "warm_orders": [list(order) for order in warm_load_orders(runner.engines())], "first_token_prompt_tokens": 16,
                  "cold_method": None if args.no_cold else "sudo -n purge"},
         "memory": {"method": "peak_with_mapped-vs-get_peak_memory+ru_maxrss",
                    "note": "nuvec counts mapped files whole; both engines copy unaligned "

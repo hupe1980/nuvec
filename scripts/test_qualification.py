@@ -6,6 +6,7 @@
 
 import copy
 import io
+import itertools
 import json
 import shutil
 import subprocess
@@ -18,7 +19,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from bench_parity import BENCH_DIR, QUICK_MODELS, REPEATS, ROOT, Runner, markdown, run_model, summary
+from bench_parity import BENCH_DIR, QUICK_MODELS, REPEATS, ROOT, Runner, markdown, run_model, summary, warm_load_orders
 from confirm_warm_load import measured_peers
 from release_evidence import digest, previous_release, release_commit, replay_driver
 from validate_parity import (
@@ -131,6 +132,10 @@ class QualificationTests(unittest.TestCase):
                 self.assertEqual(run_model(runner, *model), again)
                 self.assertEqual(child.call_count, 7)
 
+    def test_warm_load_without_control_balances_both_positions(self):
+        self.assertEqual(warm_load_orders(["nuvec", "mlx"]),
+                         [("nuvec", "mlx"), ("mlx", "nuvec")] * 2)
+
     def test_load_confirmation_only_launches_new_or_incomplete_rounds(self):
         args = SimpleNamespace(resume=False, quiet=True, budget=None, passes=1,
                                no_max_context=True, no_cold=False)
@@ -143,13 +148,23 @@ class QualificationTests(unittest.TestCase):
             with patch("bench_parity.snapshot", return_value=root), patch.object(
                     runner, "child", return_value=result) as child, patch(
                     "bench_parity.subprocess.run", return_value=SimpleNamespace(returncode=0)) as purge:
-                run_model(runner, *model)
+                with patch.object(runner, "job", wraps=runner.job) as jobs:
+                    initial = run_model(runner, *model)
+                schedule = {}
+                for call in jobs.call_args_list:
+                    _, key, engine, *_ = call.args
+                    if key.startswith("load-warm-"):
+                        schedule.setdefault(key, []).append(engine)
+                orders = [tuple(engines) for engines in schedule.values()]
+                self.assertCountEqual(orders, itertools.permutations(runner.engines()))
+                self.assertEqual(len(initial["load"]["warm"]["first_token_s"]["nuvec"]["samples"]), 6)
                 self.assertGreater(purge.call_count, 0)
                 child.reset_mock()
                 purge.reset_mock()
                 runner.extra = 1
-                run_model(runner, *model)
-                self.assertEqual(child.call_count, 3)
+                repeated = run_model(runner, *model)
+                self.assertEqual(len(repeated["load"]["warm"]["first_token_s"]["nuvec"]["samples"]), 12)
+                self.assertEqual(child.call_count, 18)
                 purge.assert_not_called()
                 runner.path(model[0], "load-warm-1", "base").unlink()
                 child.reset_mock()

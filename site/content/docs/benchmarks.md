@@ -16,7 +16,7 @@ just bench-parity --tier quick --out target/quick.json
 just bench-validate target/quick.json
 ```
 
-The runner uses identical prompt token IDs and alternates engines. Decode measures output tokens per second after prefill. Time to first token includes prefill. Warm load starts with cached files and ends at the first generated token. Each record identifies the model, builds, hardware and samples. [Benchmark archive](/nuvec/benchmarks/index.json)
+The runner uses identical prompt token IDs for every engine. Warm-load comparisons run all six orders of nuvec, the previous release and MLX. Decode measures output tokens per second after prefill. Time to first token includes prefill. Warm load starts with cached files and ends at the first generated token. Each record identifies the model, builds, hardware and samples. [Benchmark archive](/nuvec/benchmarks/index.json)
 
 ## Read the results
 

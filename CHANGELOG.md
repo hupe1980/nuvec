@@ -16,6 +16,7 @@ All notable changes to nuvec are documented here. The format follows
 
 ### Fixed
 
+- Warm-load benchmarks measure every engine order so startup comparisons account for run-order effects.
 - Grouped expert gradients avoid per-route weight copies. Four 512-token rows fit within an 18 GiB training budget on the measured four-bit Qwen3-30B-A3B adapter workload.
 - Evaluation includes partial minibatches, excludes padding targets and disables dropout during scoring. The adapter-quality recipe forwards subcommands and output paths.
 - Fully masked attention rows return zero. Half-precision backward preserves small FP16 gradients and large BF16 scores. The more accurate arithmetic costs time on some workloads: on M4 Pro, unrestricted FP16 at 2,048 tokens took 56.32 ms versus 47.53 ms on v0.16.0.
