@@ -14,6 +14,9 @@
 
 using namespace metal;
 
+constant bool had_in_place [[function_constant(452)]];
+constant bool had_has_input = !is_function_constant_defined(had_in_place) || !had_in_place;
+
 typedef bfloat bfloat16_t;
 
 #define HADAMARD_UNROLL _Pragma("clang loop unroll(full)")
@@ -131,11 +134,12 @@ METAL_FUNC void hadamard_radix_m<28>(thread float* x) {
 // `stride` apart.
 template <typename TI, typename TO, int N, int max_radix, int read_width>
 [[kernel]] void hadamard_n(
-    const device TI* in [[buffer(0)]],
+    const device TI* in [[buffer(0), function_constant(had_has_input)]],
     device TO* out [[buffer(1)]],
     constant const float& scale [[buffer(2)]],
     constant const int& stride [[buffer(3)]],
     uint3 elem [[thread_position_in_grid]]) {
+  if (is_function_constant_defined(had_in_place) && had_in_place) in = reinterpret_cast<const device TI*>(out);
   constexpr short num_threads = N / max_radix;
   constexpr short logN = __builtin_ctz(N);
   constexpr short logR = __builtin_ctz(max_radix);
@@ -226,12 +230,13 @@ template <typename TI, typename TO, int N, int max_radix, int read_width>
 // codelet over elements n apart.
 template <typename TI, typename TO, int M, int read_width>
 [[kernel]] void hadamard_m(
-    const device TI* in [[buffer(0)]],
+    const device TI* in [[buffer(0), function_constant(had_has_input)]],
     device TO* out [[buffer(1)]],
     constant const float& scale [[buffer(2)]],
     constant const int& n [[buffer(3)]],
     uint3 elem [[thread_position_in_grid]],
     uint3 grid [[threads_per_grid]]) {
+  if (is_function_constant_defined(had_in_place) && had_in_place) in = reinterpret_cast<const device TI*>(out);
   size_t index = size_t(elem.x) * grid.y + elem.y;
   int i = index % (n / read_width);
   size_t batch_idx = index / (n / read_width) * M * n;

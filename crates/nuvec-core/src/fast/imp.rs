@@ -1315,12 +1315,15 @@ impl FastOp {
                             row_exact: crate::row_exact(),
                         };
                         let columns = product.quantized_columns(w, &inputs[2..], *quant)?;
-                        // Affine kernels take transposed weights (`x · wᵀ`) and the scales'
-                        // dtype; the floating-point modes uint8 scales either way, and a
+                        // Affine kernels take the scales' dtype. Floating-point modes take
+                        // uint8 scales in either orientation, and a
                         // float32 global scale per weight batch for nvfp4.
                         let kernel = match quant.mode {
                             crate::QuantMode::Affine => {
-                                !global_scale && inputs[2].dtype() == x.dtype() && *transpose
+                                !global_scale
+                                    && inputs[2].dtype() == x.dtype()
+                                    && (*transpose
+                                        || (offsets.is_some() && quant.grouped_affine_nn()))
                             }
                             mode => {
                                 let ops = crate::quantized::GatherOperands::split(
@@ -1351,7 +1354,7 @@ impl FastOp {
                         let experts: usize = w.dims()[..w.ndim() - 2].iter().product();
                         x.ndim() == 3
                             && m == 1
-                            && rhs.ndim() == 1
+                            && rhs.dims() == [x.dims()[0]]
                             && o.dtype() == DType::I32
                             && o.dims() == [experts]
                     }
@@ -1678,17 +1681,10 @@ impl FastOp {
                 let pool = crate::indexing::put_along_axis(pool, &at, &new, 0)?;
                 vec![out.pop().expect("two outputs"), pool]
             }
-            Self::GatherMm => {
-                let rows = |a: &Array, indices: &Array| -> Result<Array> {
-                    let nd = a.ndim();
-                    let shape = [-1, a.dims()[nd - 2] as isize, a.dims()[nd - 1] as isize];
-                    crate::indexing::take(&reshape(a, &shape)?, indices, Some(0))
-                };
-                vec![crate::ops::imp::matmul(
-                    &rows(x, &inputs[2])?,
-                    &rows(&inputs[1], &inputs[3])?,
-                )?]
-            }
+            Self::GatherMm => vec![crate::ops::imp::matmul(
+                &crate::quantized::gather_matrices(x, &inputs[2])?,
+                &crate::quantized::gather_matrices(&inputs[1], &inputs[3])?,
+            )?],
             Self::GatherQmm {
                 quant,
                 transpose,
@@ -1807,6 +1803,55 @@ impl FastOp {
                     g.clone(),
                 ];
                 Ok(vec![Some(one(Self::CrossEntropyVjp, all)?), None])
+            }
+            Self::GatherMm if inputs.len() == 5 && outputs[0].size() != 0 => {
+                let (x, w, starts) = (&inputs[0], &inputs[1], &inputs[4]);
+                let mut gradients = vec![None; inputs.len()];
+                if wanted[0] {
+                    // The forward already put one row per route in expert order.
+                    let mut operands = inputs.to_vec();
+                    operands[0] = g.clone();
+                    operands[1] = w.swapaxes(-1, -2);
+                    gradients[0] = Some(one(Self::GatherMm, operands)?);
+                }
+                if wanted[1] {
+                    // dW[e] = X[e].T @ G[e] over each expert's contiguous run of rows.
+                    // The next expert's start is the exclusive end, including for empty runs.
+                    let tail = slice(starts, &[SliceArg::new(Some(1), None, 1)])?;
+                    let last = Array::from_slice(&[x.shape()[0]], [1]);
+                    let ends = crate::indexing::concatenate(&[tail, last], 0)?;
+                    let segments = stack(&[starts.clone(), ends], 1)?;
+                    let xt = ops::transpose(&squeeze(x, &[1])?, &[1, 0])?;
+                    let dw = crate::products::segmented_mm(&xt, &squeeze(g, &[1])?, &segments)?;
+                    gradients[1] = Some(ops::reshape_to(&dw, w.dims().into())?);
+                }
+                Ok(gradients)
+            }
+            // The grouped forward already arranged one activation row per routed pair.
+            // Reverse its product through the same packed experts and offsets. An earlier
+            // take/broadcast in the model still accumulates duplicate token contributions.
+            // Router indices and their derived offsets can depend on the activations.
+            // As in fallback_vjp, those integer inputs receive no cotangent.
+            Self::GatherQmm {
+                quant,
+                transpose,
+                global_scale: false,
+            } if quant.grouped_affine_nn()
+                && inputs.len() == 7
+                && wanted[0]
+                && !wanted[2]
+                && !wanted[3] =>
+            {
+                let mut operands = inputs.to_vec();
+                operands[0] = g.clone();
+                let adjoint = Self::GatherQmm {
+                    quant: *quant,
+                    transpose: !transpose,
+                    global_scale: false,
+                };
+                let mut gradients = vec![None; inputs.len()];
+                gradients[0] = Some(one(adjoint, operands)?);
+                Ok(gradients)
             }
             Self::AddRmsNorm { .. }
             | Self::ResidualRmsNorm { .. }
@@ -3444,12 +3489,21 @@ fn attention_config(op: &FastOp, inputs: &[Array]) -> bool {
 /// Query and key rows per tile of the attention backward (MLX's `sdpa_vjp_blocks`).
 pub(crate) const VJP_BLOCK: usize = 1024;
 
+/// Precision of dS and its two derivative products; unscaled scores always use float32.
+pub(crate) fn attention_grad_dtype(dtype: DType) -> DType {
+    match dtype {
+        DType::F16 => DType::F32,
+        other => other,
+    }
+}
+
 /// MLX's attention backward (`ScaledDotProductAttentionVJP`, `sdpa_vjp_blocked`) from the
 /// forward's output `o` and log-sum-exp `lse`: per query × key tile, `S = Q·Kᵀ` and
-/// `dP = dO·Vᵀ` in the inputs' dtype, `P = exp(scale·S − lse)` and `dS = P ⊙ (dP − δ) ·
+/// `dP = dO·Vᵀ`, `P = exp(scale·S − lse)` and `dS = P ⊙ (dP − δ) ·
 /// scale` from float32 (`δ = rowsum(O ⊙ dO)`), then `dQ += dS·K`, `dK += dSᵀ·Q` and `dV +=
 /// Pᵀ·dO` accumulated in float32, the query heads of a key head summed. Causal tiles wholly
-/// above the diagonal are skipped. Returns `(dq, dk, dv)` in the inputs' dtype.
+/// above the diagonal are skipped. For float16 inputs, S, dS, and the dQ/dK products
+/// stay in float32 until the final cast. Returns `(dq, dk, dv)` in the inputs' dtype.
 fn attention_vjp_graph(
     inputs: &[Array],
     o: &Array,
@@ -3465,6 +3519,9 @@ fn attention_vjp_graph(
     let rep = hq / hkv;
     let i = |n: usize| n as isize;
     let f32 = |a: &Array| astype(a, DType::F32);
+    let grad_dtype = attention_grad_dtype(dtype);
+    let q = &astype(q, grad_dtype)?;
+    let k = &astype(k, grad_dtype)?;
     let delta = sum(&multiply(&f32(o)?, &f32(dout)?)?, &[-1], true)?;
     // A key head's grouped queries as one block of rows (`[B, Hkv, rep·L, ·]`): no
     // broadcast of the keys, and dK = dSᵀ·Q sums the group in its contraction.
@@ -3515,7 +3572,7 @@ fn attention_vjp_graph(
                 continue;
             }
             let (kj, vj) = (keys(k, j0, j1)?, keys(v, j0, j1)?);
-            let s = crate::ops::imp::matmul(&qi, &swap(&kj)?)?;
+            let s = crate::ops::imp::matmul(&f32(&qi)?, &swap(&f32(&kj)?)?)?;
             let dp = crate::ops::imp::matmul(&doi, &swap(&vj)?)?;
             // P and dS over the tile (`[B·Hkv, rep·n, keys]`).
             let g = b * hkv;
@@ -3535,7 +3592,7 @@ fn attention_vjp_graph(
             )?;
             let shape = [i(b), i(hkv), i(rep * n), i(j1 - j0)];
             let p = reshape(&out.pop().expect("p"), &shape)?;
-            let ds = reshape(&out.pop().expect("ds"), &shape)?;
+            let ds = astype(&reshape(&out.pop().expect("ds"), &shape)?, grad_dtype)?;
             let dq_t = f32(&crate::ops::imp::matmul(&ds, &kj)?)?;
             dq_i = Some(match dq_i {
                 Some(acc) => add(&acc, &dq_t)?,
@@ -3581,9 +3638,9 @@ fn attention_vjp_graph(
     ])
 }
 
-/// One tile of the attention backward (MLX's `sdpa_vjp_ds`) as a graph: `(ds, p)` in
-/// `s`'s dtype from `(s, dp, lse, delta)`, with `s` and `dp` `[G, R, C]` (row `r·n + l` is
-/// query `l` of group member `r`) and `lse` and `delta` float32 `[G, R, 1]`. Under `causal`,
+/// One tile of the attention backward (MLX's `sdpa_vjp_ds`) as a graph: `ds` in
+/// `s`'s dtype and `p` in `dp`'s dtype. `s` and `dp` have shape `[G, R, C]` (row `r·n + l`
+/// is query `l` of group member `r`), and `lse` and `delta` are float32 `[G, R, 1]`. Under `causal`,
 /// key `kpos0 + c` is hidden from query position `qpos0 + l` when it is later.
 fn attention_ds_graph(
     inputs: &[Array],
@@ -3621,7 +3678,7 @@ fn attention_ds_graph(
         &multiply(&p, &subtract(&f32(dp)?, delta)?)?,
         f64::from(scale),
     )?;
-    Ok(vec![astype(&ds, dtype)?, astype(&p, dtype)?])
+    Ok(vec![astype(&ds, dtype)?, astype(&p, dp.dtype())?])
 }
 
 /// Each query row's log-sum-exp of its scaled (and, under `causal`, masked) scores,
@@ -3737,12 +3794,31 @@ fn attention_graph(
     } else {
         None
     };
+    let mut live_rows = None;
     if let Some(m) = mask {
+        // For explicit masks an empty row has no probability mass. Substituting
+        // finite logits before the softmax also keeps its backward well-defined.
+        if has_mask && !has_sinks {
+            let visible = if m.dtype() == DType::Bool {
+                m.clone()
+            } else {
+                ops::not_equal(&m, f64::NEG_INFINITY)?
+            };
+            live_rows = Some(ops::any(&visible, &[-1], true)?);
+        }
         scores = if m.dtype() == DType::Bool {
-            where_(&m, &scores, lowest)?
+            let hidden = if live_rows.is_some() {
+                f64::NEG_INFINITY
+            } else {
+                lowest
+            };
+            where_(&m, &scores, hidden)?
         } else {
             add(&scores, &m)?
         };
+        if let Some(live) = &live_rows {
+            scores = where_(live, &scores, 0.0)?;
+        }
     }
     let probs = if has_sinks {
         // softmax over [sink, scores...], without the sink's column.
@@ -3768,6 +3844,10 @@ fn attention_graph(
         crate::ops::imp::softmax(&scores, &[-1], true)?
     } else {
         softmax_graph(&scores, true)?
+    };
+    let probs = match live_rows {
+        Some(live) => where_(&live, &probs, 0.0)?,
+        None => probs,
     };
     let out = crate::ops::imp::matmul(&probs, &v)?;
     if rep > 1 {

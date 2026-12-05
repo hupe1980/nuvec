@@ -40,9 +40,10 @@ fn main() -> Result<()> {
     if !std::env::args().any(|a| a == "--bench") {
         return Ok(());
     }
+    let raw = std::env::args().any(|a| a == "--raw");
     let selected: Vec<_> = std::env::args()
         .skip(1)
-        .filter(|s| s != "--bench")
+        .filter(|s| s != "--bench" && s != "--raw")
         .collect();
     for name in &selected {
         if !SHAPES.iter().any(|s| s.0 == name) {
@@ -57,6 +58,9 @@ fn main() -> Result<()> {
         (DType::F16, "float16"),
         (DType::BF16, "bfloat16"),
     ] {
+        if raw && dtype == DType::F32 {
+            continue;
+        }
         for &(name, batch, m, k, n, bt) in SHAPES {
             if !selected.is_empty() && !selected.iter().any(|s| s == name) {
                 continue;
@@ -72,6 +76,7 @@ fn main() -> Result<()> {
             } else {
                 vec![rows, cols]
             };
+            random::seed(1707);
             let a = random::uniform(-1.0, 1.0, &a_shape[..], DType::F32, None).astype(dtype);
             let b = random::uniform(-1.0, 1.0, &b_shape[..], DType::F32, None).astype(dtype);
             nuvec_core::eval(&[a.clone(), b.clone()])?;
@@ -92,10 +97,27 @@ fn main() -> Result<()> {
                 }
                 Ok(t.elapsed().as_secs_f64() / count as f64)
             };
-            burst(reps)?; // warm-up: GPU clocks ramp up
-            let best = (0..3).map(|_| burst(reps)).collect::<Result<Vec<_>>>()?;
-            let best = best.into_iter().fold(f64::INFINITY, f64::min);
-            println!("{name}\t{label}\t{:.2}", best * 1e6);
+            #[cfg(target_os = "macos")]
+            if nuvec_gpu::profile::enabled() {
+                nuvec_gpu::profile::reset();
+            }
+            let warmup = burst(reps)? * 1e6;
+            let times = [burst(reps)? * 1e6, burst(reps)? * 1e6, burst(reps)? * 1e6];
+            if raw {
+                println!(
+                    "{name}\t{label}\t{warmup}\t{}\t{}\t{}",
+                    times[0], times[1], times[2]
+                );
+            } else {
+                let best = times.into_iter().fold(f64::INFINITY, f64::min);
+                println!("{name}\t{label}\t{best:.2}");
+            }
+            #[cfg(target_os = "macos")]
+            if nuvec_gpu::profile::enabled() {
+                for (kernel, count, seconds) in nuvec_gpu::profile::report() {
+                    eprintln!("{name}\t{label}\t{kernel}\t{count}\t{seconds}");
+                }
+            }
         }
     }
     Ok(())

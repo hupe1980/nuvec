@@ -1,0 +1,455 @@
+{
+  "schema": "nuvec-attention-release-kernel-profile-v1",
+  "machine": "Apple M4 Pro",
+  "shape": "b4-h16-kv8-l2048-d64-full",
+  "precision": [
+    "float16",
+    "bfloat16"
+  ],
+  "source": {
+    "tag": "v0.16.0",
+    "commit": "84868caebcd2678149647016bc20ca76e832d365",
+    "candidate_sources_sha256": "4195eeb41558f4a1ba290697846a2c95badc10f3988903227b9ee116d4e28443"
+  },
+  "profile_mode": "NUVEC_PROFILE=shapes",
+  "method": "Each native executable ran in its own process with one warmup, allocator and profiler reset for each dtype, then five forward-plus-backward calls. Each GPU dispatch runs separately with Metal command-buffer timestamps. Serialization changes wall time and clock behavior. Totals and shares below describe isolated kernel work. Kernel times were rounded by the harness to whole microseconds over the five calls.",
+  "cases": [
+    {
+      "engine": "tag",
+      "binary_sha256": "27277415fd54b30cae66d56943040e7b040e0c121e1203ff7f7494f76d4f1b3f",
+      "dtype": "float16",
+      "process_started_utc": "2026-12-04T18:26:45+00:00",
+      "process_ended_utc": "2026-12-04T18:26:46+00:00",
+      "profiled_best_step_us": 55657.2,
+      "peak_bytes": 630194688,
+      "dispatches": 230,
+      "total_gpu_us": 238601,
+      "kernels": [
+        {
+          "kernel_grid": "nuvec_steel_attention_float16_bq32_bk32_bd64_bv64_wm4_wn1_maskfloat16#210=1#211=1#310=0#311=0#312=0#313=1#314=0 [2048, 64, 4]",
+          "dispatches": 5,
+          "gpu_us": 50073
+        },
+        {
+          "kernel_grid": "nuvec_gemm_nt_float16_bm64_bn64_bk16_wm2_wn2#10=1#100=0#110=0#200=1#201=1#202=1 [512, 32, 128]",
+          "dispatches": 40,
+          "gpu_us": 49750
+        },
+        {
+          "kernel_grid": "nuvec_gemm_tn_float16_bm64_bn64_bk16_wm2_wn2#10=1#100=0#110=0#200=1#201=1#202=1 [32, 32, 128]",
+          "dispatches": 40,
+          "gpu_us": 47620
+        },
+        {
+          "kernel_grid": "nuvec_sdpa_vjp_ds_float16 [1024, 1024, 64]",
+          "dispatches": 20,
+          "gpu_us": 46074
+        },
+        {
+          "kernel_grid": "nuvec_gemm_nn_float16_bm64_bn64_bk16_wm2_wn2#10=1#100=0#110=0#200=1#201=1#202=1 [32, 32, 128]",
+          "dispatches": 20,
+          "gpu_us": 23983
+        },
+        {
+          "kernel_grid": "nuvec_binary_mul_float32_cn [4194304, 1, 1]",
+          "dispatches": 10,
+          "gpu_us": 3363
+        },
+        {
+          "kernel_grid": "nuvec_cast_float16_float32_g [8388608, 1, 1]",
+          "dispatches": 5,
+          "gpu_us": 2745
+        },
+        {
+          "kernel_grid": "nuvec_copy_16_g [8388608, 1, 1]",
+          "dispatches": 5,
+          "gpu_us": 2728
+        },
+        {
+          "kernel_grid": "nuvec_sdpa_vjp_reduce_add_float16 [64, 1024, 32]",
+          "dispatches": 20,
+          "gpu_us": 2402
+        },
+        {
+          "kernel_grid": "nuvec_sdpa_vjp_reduce_set_float16 [64, 1024, 32]",
+          "dispatches": 20,
+          "gpu_us": 1968
+        },
+        {
+          "kernel_grid": "nuvec_sdpa_vjp_odo_float16 [32, 2048, 64]",
+          "dispatches": 5,
+          "gpu_us": 1907
+        },
+        {
+          "kernel_grid": "nuvec_sdpa_vjp_reduce_add_float16 [64, 1024, 64]",
+          "dispatches": 10,
+          "gpu_us": 1782
+        },
+        {
+          "kernel_grid": "nuvec_sdpa_vjp_reduce_set_float16 [64, 1024, 64]",
+          "dispatches": 10,
+          "gpu_us": 1515
+        },
+        {
+          "kernel_grid": "nuvec_cast_float32_float16_cn [4194304, 1, 1]",
+          "dispatches": 5,
+          "gpu_us": 1017
+        },
+        {
+          "kernel_grid": "nuvec_cast_float16_float32_cn [2097152, 1, 1]",
+          "dispatches": 5,
+          "gpu_us": 955
+        },
+        {
+          "kernel_grid": "nuvec_all_reduce_sum_float32 [1024, 128, 1]",
+          "dispatches": 5,
+          "gpu_us": 703
+        },
+        {
+          "kernel_grid": "nuvec_all_reduce_sum_float32 [32, 1, 1]",
+          "dispatches": 5,
+          "gpu_us": 16
+        }
+      ]
+    },
+    {
+      "engine": "tag",
+      "binary_sha256": "27277415fd54b30cae66d56943040e7b040e0c121e1203ff7f7494f76d4f1b3f",
+      "dtype": "bfloat16",
+      "process_started_utc": "2026-12-04T18:26:45+00:00",
+      "process_ended_utc": "2026-12-04T18:26:46+00:00",
+      "profiled_best_step_us": 55493.2,
+      "peak_bytes": 630194688,
+      "dispatches": 230,
+      "total_gpu_us": 239236,
+      "kernels": [
+        {
+          "kernel_grid": "nuvec_steel_attention_bfloat16_bq32_bk32_bd64_bv64_wm4_wn1_maskbfloat16#210=1#211=1#310=0#311=0#312=0#313=1#314=0 [2048, 64, 4]",
+          "dispatches": 5,
+          "gpu_us": 50102
+        },
+        {
+          "kernel_grid": "nuvec_gemm_nt_bfloat16_bm64_bn64_bk16_wm2_wn2#10=1#100=0#110=0#200=1#201=1#202=1 [512, 32, 128]",
+          "dispatches": 40,
+          "gpu_us": 49747
+        },
+        {
+          "kernel_grid": "nuvec_gemm_tn_bfloat16_bm64_bn64_bk16_wm2_wn2#10=1#100=0#110=0#200=1#201=1#202=1 [32, 32, 128]",
+          "dispatches": 40,
+          "gpu_us": 47636
+        },
+        {
+          "kernel_grid": "nuvec_sdpa_vjp_ds_bfloat16 [1024, 1024, 64]",
+          "dispatches": 20,
+          "gpu_us": 46623
+        },
+        {
+          "kernel_grid": "nuvec_gemm_nn_bfloat16_bm64_bn64_bk16_wm2_wn2#10=1#100=0#110=0#200=1#201=1#202=1 [32, 32, 128]",
+          "dispatches": 20,
+          "gpu_us": 24045
+        },
+        {
+          "kernel_grid": "nuvec_binary_mul_float32_cn [4194304, 1, 1]",
+          "dispatches": 10,
+          "gpu_us": 3359
+        },
+        {
+          "kernel_grid": "nuvec_cast_bfloat16_float32_g [8388608, 1, 1]",
+          "dispatches": 5,
+          "gpu_us": 2746
+        },
+        {
+          "kernel_grid": "nuvec_copy_16_g [8388608, 1, 1]",
+          "dispatches": 5,
+          "gpu_us": 2728
+        },
+        {
+          "kernel_grid": "nuvec_sdpa_vjp_reduce_add_bfloat16 [64, 1024, 32]",
+          "dispatches": 20,
+          "gpu_us": 2399
+        },
+        {
+          "kernel_grid": "nuvec_sdpa_vjp_reduce_set_bfloat16 [64, 1024, 32]",
+          "dispatches": 20,
+          "gpu_us": 1961
+        },
+        {
+          "kernel_grid": "nuvec_sdpa_vjp_odo_bfloat16 [32, 2048, 64]",
+          "dispatches": 5,
+          "gpu_us": 1905
+        },
+        {
+          "kernel_grid": "nuvec_sdpa_vjp_reduce_add_bfloat16 [64, 1024, 64]",
+          "dispatches": 10,
+          "gpu_us": 1784
+        },
+        {
+          "kernel_grid": "nuvec_sdpa_vjp_reduce_set_bfloat16 [64, 1024, 64]",
+          "dispatches": 10,
+          "gpu_us": 1516
+        },
+        {
+          "kernel_grid": "nuvec_cast_float32_bfloat16_cn [4194304, 1, 1]",
+          "dispatches": 5,
+          "gpu_us": 1016
+        },
+        {
+          "kernel_grid": "nuvec_cast_bfloat16_float32_cn [2097152, 1, 1]",
+          "dispatches": 5,
+          "gpu_us": 943
+        },
+        {
+          "kernel_grid": "nuvec_all_reduce_sum_float32 [1024, 128, 1]",
+          "dispatches": 5,
+          "gpu_us": 710
+        },
+        {
+          "kernel_grid": "nuvec_all_reduce_sum_float32 [32, 1, 1]",
+          "dispatches": 5,
+          "gpu_us": 16
+        }
+      ]
+    },
+    {
+      "engine": "candidate",
+      "binary_sha256": "73f7429f9739e113c81cccfc693c8d395cd087fa8083f9345dac3458f0df325a",
+      "dtype": "float16",
+      "process_started_utc": "2026-12-04T18:26:46+00:00",
+      "process_ended_utc": "2026-12-04T18:26:47+00:00",
+      "profiled_best_step_us": 64920.2,
+      "peak_bytes": 697303552,
+      "dispatches": 240,
+      "total_gpu_us": 282300,
+      "kernels": [
+        {
+          "kernel_grid": "nuvec_sdpa_vjp_ds_float16 [1024, 1024, 64]",
+          "dispatches": 20,
+          "gpu_us": 64557
+        },
+        {
+          "kernel_grid": "nuvec_steel_attention_float16_bq32_bk32_bd64_bv64_wm4_wn1_maskfloat16#210=1#211=1#310=0#311=0#312=0#313=1#314=0 [2048, 64, 4]",
+          "dispatches": 5,
+          "gpu_us": 50067
+        },
+        {
+          "kernel_grid": "nuvec_gemm_nt_float32_bm64_bn64_bk16_wm2_wn2#10=1#100=0#110=0#200=1#201=1#202=1 [512, 32, 128]",
+          "dispatches": 20,
+          "gpu_us": 35650
+        },
+        {
+          "kernel_grid": "nuvec_gemm_nn_float32_bm64_bn64_bk16_wm2_wn2#10=1#100=0#110=0#200=1#201=1#202=1 [32, 32, 128]",
+          "dispatches": 20,
+          "gpu_us": 31674
+        },
+        {
+          "kernel_grid": "nuvec_gemm_tn_float32_bm64_bn64_bk16_wm2_wn2#10=1#100=0#110=0#200=1#201=1#202=1 [32, 32, 128]",
+          "dispatches": 20,
+          "gpu_us": 28049
+        },
+        {
+          "kernel_grid": "nuvec_gemm_nt_float16_bm64_bn64_bk16_wm2_wn2#10=1#100=0#110=0#200=1#201=1#202=1 [512, 32, 128]",
+          "dispatches": 20,
+          "gpu_us": 24892
+        },
+        {
+          "kernel_grid": "nuvec_gemm_tn_float16_bm64_bn64_bk16_wm2_wn2#10=1#100=0#110=0#200=1#201=1#202=1 [32, 32, 128]",
+          "dispatches": 20,
+          "gpu_us": 23828
+        },
+        {
+          "kernel_grid": "nuvec_cast_float16_float32_g [8388608, 1, 1]",
+          "dispatches": 5,
+          "gpu_us": 2744
+        },
+        {
+          "kernel_grid": "nuvec_copy_16_g [8388608, 1, 1]",
+          "dispatches": 5,
+          "gpu_us": 2721
+        },
+        {
+          "kernel_grid": "nuvec_sdpa_vjp_reduce_add_f32_float16 [64, 1024, 64]",
+          "dispatches": 10,
+          "gpu_us": 2215
+        },
+        {
+          "kernel_grid": "nuvec_binary_mul_float32_cn#450=i0 [4194304, 1, 1]",
+          "dispatches": 5,
+          "gpu_us": 1969
+        },
+        {
+          "kernel_grid": "nuvec_cast_float16_float32_cn [2097152, 1, 1]",
+          "dispatches": 10,
+          "gpu_us": 1915
+        },
+        {
+          "kernel_grid": "nuvec_sdpa_vjp_odo_float16 [32, 2048, 64]",
+          "dispatches": 5,
+          "gpu_us": 1910
+        },
+        {
+          "kernel_grid": "nuvec_sdpa_vjp_reduce_set_f32_float16 [64, 1024, 64]",
+          "dispatches": 10,
+          "gpu_us": 1720
+        },
+        {
+          "kernel_grid": "nuvec_sdpa_vjp_reduce_add_f32_float16 [64, 1024, 32]",
+          "dispatches": 10,
+          "gpu_us": 1526
+        },
+        {
+          "kernel_grid": "nuvec_binary_mul_float32_cn [4194304, 1, 1]",
+          "dispatches": 5,
+          "gpu_us": 1398
+        },
+        {
+          "kernel_grid": "nuvec_sdpa_vjp_reduce_set_f32_float16 [64, 1024, 32]",
+          "dispatches": 10,
+          "gpu_us": 1210
+        },
+        {
+          "kernel_grid": "nuvec_sdpa_vjp_reduce_add_float16 [64, 1024, 32]",
+          "dispatches": 10,
+          "gpu_us": 1150
+        },
+        {
+          "kernel_grid": "nuvec_cast_float32_float16_cn [4194304, 1, 1]",
+          "dispatches": 5,
+          "gpu_us": 1014
+        },
+        {
+          "kernel_grid": "nuvec_sdpa_vjp_reduce_set_float16 [64, 1024, 32]",
+          "dispatches": 10,
+          "gpu_us": 947
+        },
+        {
+          "kernel_grid": "nuvec_all_reduce_sum_float32 [1024, 128, 1]",
+          "dispatches": 5,
+          "gpu_us": 701
+        },
+        {
+          "kernel_grid": "nuvec_cast_float16_float32_cn [1048576, 1, 1]",
+          "dispatches": 5,
+          "gpu_us": 428
+        },
+        {
+          "kernel_grid": "nuvec_all_reduce_sum_float32 [32, 1, 1]",
+          "dispatches": 5,
+          "gpu_us": 15
+        }
+      ]
+    },
+    {
+      "engine": "candidate",
+      "binary_sha256": "73f7429f9739e113c81cccfc693c8d395cd087fa8083f9345dac3458f0df325a",
+      "dtype": "bfloat16",
+      "process_started_utc": "2026-12-04T18:26:46+00:00",
+      "process_ended_utc": "2026-12-04T18:26:47+00:00",
+      "profiled_best_step_us": 67007.4,
+      "peak_bytes": 537920000,
+      "dispatches": 420,
+      "total_gpu_us": 267180,
+      "kernels": [
+        {
+          "kernel_grid": "nuvec_sdpa_vjp_ds_bfloat16 [512, 1024, 64]",
+          "dispatches": 40,
+          "gpu_us": 56997
+        },
+        {
+          "kernel_grid": "nuvec_steel_attention_bfloat16_bq32_bk32_bd64_bv64_wm4_wn1_maskbfloat16#210=1#211=1#310=0#311=0#312=0#313=1#314=0 [2048, 64, 4]",
+          "dispatches": 5,
+          "gpu_us": 50090
+        },
+        {
+          "kernel_grid": "nuvec_gemm_tn_bfloat16_bm64_bn64_bk16_wm2_wn2#10=1#100=0#110=0#200=1#201=1#202=1 [32, 16, 128]",
+          "dispatches": 80,
+          "gpu_us": 48799
+        },
+        {
+          "kernel_grid": "nuvec_gemm_nt_float32_bm64_bn64_bk16_wm2_wn2#10=1#100=0#110=0#200=1#201=1#202=1 [256, 32, 128]",
+          "dispatches": 40,
+          "gpu_us": 35164
+        },
+        {
+          "kernel_grid": "nuvec_gemm_nt_bfloat16_bm64_bn64_bk16_wm2_wn2#10=1#100=0#110=0#200=1#201=1#202=1 [256, 32, 128]",
+          "dispatches": 40,
+          "gpu_us": 25217
+        },
+        {
+          "kernel_grid": "nuvec_gemm_nn_bfloat16_bm64_bn64_bk16_wm2_wn2#10=1#100=0#110=0#200=1#201=1#202=1 [32, 32, 128]",
+          "dispatches": 40,
+          "gpu_us": 24531
+        },
+        {
+          "kernel_grid": "nuvec_sdpa_vjp_reduce_add_bfloat16 [64, 1024, 64]",
+          "dispatches": 30,
+          "gpu_us": 5329
+        },
+        {
+          "kernel_grid": "nuvec_cast_bfloat16_float32_g [8388608, 1, 1]",
+          "dispatches": 5,
+          "gpu_us": 2744
+        },
+        {
+          "kernel_grid": "nuvec_copy_16_g [8388608, 1, 1]",
+          "dispatches": 5,
+          "gpu_us": 2721
+        },
+        {
+          "kernel_grid": "nuvec_sdpa_vjp_reduce_add_bfloat16 [64, 512, 32]",
+          "dispatches": 40,
+          "gpu_us": 2486
+        },
+        {
+          "kernel_grid": "nuvec_sdpa_vjp_reduce_set_bfloat16 [64, 512, 32]",
+          "dispatches": 40,
+          "gpu_us": 2132
+        },
+        {
+          "kernel_grid": "nuvec_binary_mul_float32_cn#450=i0 [4194304, 1, 1]",
+          "dispatches": 5,
+          "gpu_us": 1979
+        },
+        {
+          "kernel_grid": "nuvec_cast_bfloat16_float32_cn [2097152, 1, 1]",
+          "dispatches": 10,
+          "gpu_us": 1969
+        },
+        {
+          "kernel_grid": "nuvec_sdpa_vjp_odo_bfloat16 [32, 2048, 64]",
+          "dispatches": 5,
+          "gpu_us": 1937
+        },
+        {
+          "kernel_grid": "nuvec_sdpa_vjp_reduce_set_bfloat16 [64, 1024, 64]",
+          "dispatches": 10,
+          "gpu_us": 1481
+        },
+        {
+          "kernel_grid": "nuvec_binary_mul_float32_cn [4194304, 1, 1]",
+          "dispatches": 5,
+          "gpu_us": 1410
+        },
+        {
+          "kernel_grid": "nuvec_cast_float32_bfloat16_cn [4194304, 1, 1]",
+          "dispatches": 5,
+          "gpu_us": 1022
+        },
+        {
+          "kernel_grid": "nuvec_all_reduce_sum_float32 [1024, 128, 1]",
+          "dispatches": 5,
+          "gpu_us": 723
+        },
+        {
+          "kernel_grid": "nuvec_cast_bfloat16_float32_cn [1048576, 1, 1]",
+          "dispatches": 5,
+          "gpu_us": 434
+        },
+        {
+          "kernel_grid": "nuvec_all_reduce_sum_float32 [32, 1, 1]",
+          "dispatches": 5,
+          "gpu_us": 15
+        }
+      ]
+    }
+  ]
+}

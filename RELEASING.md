@@ -1,29 +1,19 @@
 # Releasing
 
-1. Write the release's entries under `## [Unreleased]` in `CHANGELOG.md` and commit.
-2. If the release touches kernels, the scheduler or models: `just bench-parity --tier smoke`
-   (about 10 minutes, two models against mlx-lm and the previous release; fine on a busy
-   machine). It exits 4 on a confirmed regression: fix it or explain it in the changelog.
-3. `just release X.Y.Z`: bumps the versions, dates the changelog section, runs `just ci`,
-   `cargo publish --workspace --dry-run` and `just api-check`, then commits `release: X.Y.Z`
-   and tags `vX.Y.Z`.
-4. `git push origin main vX.Y.Z`. The release workflow checks the tag, the version and the
-   changelog, re-runs the API check, publishes to crates.io (secret `CARGO_REGISTRY_TOKEN`)
-   and creates the GitHub release from the changelog section.
+1. Commit the release changes and concise user-facing notes under `## [Unreleased]` in `CHANGELOG.md`.
+2. For kernel, scheduler or model changes, run `just bench-parity --tier smoke --baseline "$previous"` on the reference Mac. A confirmed regression exits with status 4. Fix it or obtain a release-owner exception and describe the cost in the changelog.
+3. Run `just release X.Y.Z`. It updates workspace versions and the changelog, runs CI, verifies all packages with a publish dry run, checks the public API, and creates the release commit and local tag.
+4. Push `main` and `vX.Y.Z` to `origin`. The release workflow checks the tagged commit’s CI, publishes the workspace to crates.io, and creates the GitHub release. Verify the workflow and package versions before announcing the release.
 
-## Measurements
+## Reference measurements
 
-Not part of a release; run them when the machine is free and commit the records under
-`site/static/benchmarks/` (`--release` writes them there and needs a committed tree):
+Run one physical timing campaign at a time. For a tagged comparison, set `release` and `previous` to distinct version tags and use the pinned local checkpoints.
 
-- `just bench-parity --release` (quick tier, about 45 minutes) and
-  `just bench-parity --release --tier full` (hours; `--budget SECONDS` stops between
-  measurements, `--resume` continues). Then `just bench-validate` and update the
-  [benchmarks page](site/content/docs/benchmarks.md) and the headline numbers in the README
-  and on the landing page.
-- `just soak 1` (an hour of server-like work) and `just test-large` (arrays of 2^32 elements
-  and more, about 14 GB of GPU memory) after changes to memory, the allocator or indexing.
+```sh
+just qualify-mlx --nuvec-ref "$release"
+just bench-parity --tier quick --nuvec-ref "$release" --baseline "$previous" --out target/qualification/quick.json
+just bench-validate --release-tag "$release" --require-quick "$previous" \
+  --numerics target/qualification/report.json target/qualification/quick.json
+```
 
-## Checking the MLX reference
-
-Run `just qualify-mlx` on the reference Mac with the dense and hybrid Qwen snapshots. It uses the project's current pins (MLX 0.32.5 and mlx-lm 0.32.2). For a numerical check without model weights, use `just qualify-mlx --fixture-only`. When updating the pin, regenerate the fixtures and run this same check. Use `just bench-parity` for release performance. [Measurements and commands](https://hupe1980.github.io/nuvec/docs/benchmarks/#m4-pro-qualification-results)
+Add `--publish` to the validator to archive a verified pair locally. Use `--fixture-only` with `qualify-mlx` for numerical checks without model weights. For allocator or indexing changes, run `just soak 1` and `just test-large` on a Mac with enough memory. [Benchmark guide](https://hupe1980.github.io/nuvec/docs/benchmarks/)

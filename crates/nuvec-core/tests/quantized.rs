@@ -501,6 +501,47 @@ mod gpu {
     }
 }
 
+#[test]
+fn gathered_affine_products_with_an_empty_axis() {
+    let check = || {
+        for (n, k, m, rows) in [
+            (0, 64, 1, 80),
+            (32, 0, 1, 80),
+            (32, 64, 0, 80),
+            (32, 64, 1, 0),
+        ] {
+            let weights = Quantized::affine(
+                ops::zeros([2, n, k / 8], DType::U32),
+                ops::zeros([2, n, k / 64], DType::F32),
+                ops::zeros([2, n, k / 64], DType::F32),
+                64,
+                4,
+            );
+            let ids = ops::zeros([rows], DType::U32);
+            let x = ops::zeros([rows, m, k], DType::F32);
+            let dy = ops::full([rows, m, n], 1f32);
+            let f = |ps: &[Array]| {
+                Ok(vec![ps[0].gather_qmm(
+                    &weights,
+                    None,
+                    Some(&ids),
+                    GatherQmm::default().sorted_indices(true),
+                )])
+            };
+            let (y, dx) = vjp_flat(f, std::slice::from_ref(&x), std::slice::from_ref(&dy)).unwrap();
+            assert_eq!(y[0].shape(), dy.shape());
+            assert_eq!(dx[0].shape(), x.shape());
+            for a in [&y[0], &dx[0]] {
+                assert!(a.to_vec::<f32>().unwrap().iter().all(|v| *v == 0.));
+            }
+        }
+    };
+    with_stream(Device::cpu(), check);
+    if cfg!(target_os = "macos") && common::require_gpu().is_some() {
+        with_stream(Device::gpu(0), check);
+    }
+}
+
 /// `gather_qmm` against per-batch `quantized_matmul` of the selected batches (CPU), with
 /// explicit and default indices, broadcasting, and gradients and batching for `x`.
 #[test]
@@ -659,6 +700,225 @@ mod gather_gpu {
 
     fn on<R>(device: Device, f: impl FnOnce() -> R) -> R {
         with_stream(device, f)
+    }
+
+    #[test]
+    fn grouped_floating_gradients_reduce_each_expert_run() {
+        if common::require_gpu().is_none() {
+            return;
+        }
+        let mut rng = Rng::new(0x136);
+        let (rows, k, n) = (75, 13, 9);
+        // Uneven runs, including empty leading, interior and trailing experts.
+        let ids: Vec<u32> = (0..rows).map(|i| if i < 17 { 1 } else { 4 }).collect();
+        let rhs = Array::from_slice(&ids, [rows]);
+        for (dtype, tol) in [(DType::F32, 2e-5), (DType::F16, 2e-3), (DType::BF16, 1e-2)] {
+            let x = random(&mut rng, &[rows, 1, k + 1], dtype).i((.., .., 1..));
+            let w = random(&mut rng, &[2, 3, n, k], dtype).swapaxes(-1, -2);
+            let g = random(&mut rng, &[rows, 1, n + 2], dtype).i((.., .., 1..n + 1));
+            let actual = on(Device::gpu(0), || {
+                vjp_flat(
+                    |p| Ok(vec![p[0].gather_mm(&p[1], None, Some(&rhs), true)]),
+                    &[x.clone(), w.clone()],
+                    std::slice::from_ref(&g),
+                )
+                .unwrap()
+                .1
+            });
+            assert!(matches!(
+                graph::primitive(&actual[0]),
+                Some(graph::Primitive::Fast(fast::FastOp::GatherMm))
+            ));
+            let reshaped = graph::inputs(&actual[1]);
+            assert!(matches!(
+                graph::primitive(&reshaped[0]),
+                Some(graph::Primitive::Fast(fast::FastOp::SegmentedMm))
+            ));
+            let expected = on(Device::cpu(), || {
+                vjp_flat(
+                    |p| Ok(vec![p[0].matmul(&p[1].reshape([6, k, n]).take(&rhs, 0))]),
+                    &[x.astype(DType::F32), w.astype(DType::F32)],
+                    &[g.astype(DType::F32)],
+                )
+                .unwrap()
+                .1
+            });
+            for (grad, reference) in actual.iter().zip(&expected) {
+                assert_eq!(grad.dtype(), dtype);
+                assert_close("sorted gather derivative", grad, reference, tol);
+            }
+            if dtype == DType::F32 {
+                let mixed = on(Device::gpu(0), || {
+                    vjp_flat(
+                        |gs| {
+                            vjp_flat(
+                                |ws| Ok(vec![x.gather_mm(&ws[0], None, Some(&rhs), true)]),
+                                std::slice::from_ref(&w),
+                                gs,
+                            )
+                            .map(|(_, dw)| dw)
+                        },
+                        std::slice::from_ref(&g),
+                        std::slice::from_ref(&w),
+                    )
+                    .unwrap()
+                    .1
+                });
+                let forward = on(Device::cpu(), || {
+                    x.matmul(&w.reshape([6, k, n]).take(&rhs, 0))
+                });
+                assert_close("adjoint of the expert gradient", &mixed[0], &forward, tol);
+            }
+        }
+    }
+
+    #[test]
+    fn grouped_affine_input_gradient_uses_the_packed_experts() {
+        if common::require_gpu().is_none() {
+            return;
+        }
+        let mut rng = Rng::new(0x133);
+        // Uneven groups, an unused expert, partial row tiles and a partial contraction tile.
+        let (rows, n, k) = (73, 37, 128);
+        // The real router computes integer selectors from the input being differentiated.
+        let route = |x: &Array| (x.i((.., 0, 0)).greater(0.05).astype(DType::U32) * 2u32).sort(0);
+        for dtype in [DType::F32, DType::F16, DType::BF16] {
+            let q = on(Device::cpu(), || {
+                aq(&random(&mut rng, &[3, n, k], dtype), 64, 4)
+            });
+            let x = random(&mut rng, &[rows, 1, k], dtype);
+            let rhs = route(&x);
+            let wide = random(&mut rng, &[rows, 1, n + 2], dtype);
+            let cotangent = wide.i((.., .., 1..n + 1));
+            let forward = |xs: &[Array]| {
+                Ok(vec![xs[0].gather_qmm(
+                    &q,
+                    None,
+                    Some(&route(&xs[0])),
+                    GatherQmm::default().sorted_indices(true),
+                )])
+            };
+            let pullback =
+                |gs: &[Array]| vjp_flat(forward, std::slice::from_ref(&x), gs).map(|(_, dx)| dx);
+            let (dx, dg) = on(Device::gpu(0), || {
+                vjp_flat(
+                    pullback,
+                    std::slice::from_ref(&cotangent),
+                    std::slice::from_ref(&x),
+                )
+                .unwrap()
+            });
+            assert!(matches!(
+                graph::primitive(&dx[0]),
+                Some(graph::Primitive::Fast(fast::FastOp::GatherQmm {
+                    transpose: false,
+                    ..
+                }))
+            ));
+            let (reference_dx, reference_dg) = on(Device::cpu(), || {
+                let w = q.dequantize(DType::F32).take(&rhs, 0);
+                (
+                    cotangent.astype(DType::F32).matmul(&w),
+                    x.astype(DType::F32).matmul(&w.transpose([0, 2, 1])),
+                )
+            });
+            let tol = match dtype {
+                DType::F32 => 2e-5,
+                DType::F16 => 2e-3,
+                _ => 1.5e-2,
+            };
+            assert_eq!(dx[0].dtype(), dtype);
+            assert_close("packed input gradient", &dx[0], &reference_dx, tol);
+            assert_close(
+                "adjoint of the packed input gradient",
+                &dg[0],
+                &reference_dg,
+                tol,
+            );
+
+            if dtype == DType::F32 {
+                // Asking for trainable affine parameters takes the differentiable graph.
+                let f = |ps: &[Array]| {
+                    let weights = qw(&q.weight, &ps[1], &ps[2], 64, 4);
+                    Ok(vec![ps[0].gather_qmm(
+                        &weights,
+                        None,
+                        Some(&rhs),
+                        GatherQmm::default().sorted_indices(true),
+                    )])
+                };
+                let primals = [x.clone(), q.scales.clone(), q.biases.clone().unwrap()];
+                let run = || {
+                    vjp_flat(f, &primals, std::slice::from_ref(&cotangent))
+                        .unwrap()
+                        .1
+                };
+                let actual = on(Device::gpu(0), run);
+                let reference = on(Device::cpu(), run);
+                for (gradient, expected) in actual.iter().zip(&reference) {
+                    assert_close("mixed affine derivatives", gradient, expected, 2e-5);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sorted_experts_with_a_broadcast_or_repeated_input_accumulate_each_route() {
+        if common::require_gpu().is_none() {
+            return;
+        }
+        let mut rng = Rng::new(0x134);
+        let (rows, k, n) = (80, 64, 32);
+        let rhs_ids: Vec<u32> = (0..rows).map(|i| (i / 40) as u32).collect();
+        let lhs_ids: Vec<u32> = (0..rows).map(|i| (i % 3) as u32).collect();
+        let rhs = Array::from_slice(&rhs_ids, [rows]);
+        let lhs = Array::from_slice(&lhs_ids, [rows]);
+        let w = random(&mut rng, &[2, n, k], DType::F32);
+        let q = on(Device::cpu(), || aq(&w, 64, 4));
+        let wt = w.transpose([0, 2, 1]);
+        let g = random(&mut rng, &[rows, 1, n], DType::F32);
+        for (lhs, batches) in [(None, 1), (Some(&lhs), 3)] {
+            let x = random(&mut rng, &[batches, 1, k], DType::F32);
+            for quantized in [false, true] {
+                let f = |xs: &[Array]| {
+                    let y = if quantized {
+                        xs[0].gather_qmm(
+                            &q,
+                            lhs,
+                            Some(&rhs),
+                            GatherQmm::default().sorted_indices(true),
+                        )
+                    } else {
+                        xs[0].gather_mm(&wt, lhs, Some(&rhs), true)
+                    };
+                    Ok(vec![y])
+                };
+                let run =
+                    || vjp_flat(f, std::slice::from_ref(&x), std::slice::from_ref(&g)).unwrap();
+                let (y, dx) = on(Device::gpu(0), run);
+                let (cpu_y, cpu_dx) = on(Device::cpu(), run);
+                assert_close("sorted gather with repeated input", &y[0], &cpu_y[0], 2e-5);
+                assert_close("accumulated gradient", &dx[0], &cpu_dx[0], 2e-5);
+            }
+        }
+
+        // A two-dimensional route grid implicitly broadcasts each of the two left rows.
+        let x = random(&mut rng, &[2, 1, 1, k], DType::F32);
+        let rhs = rhs.reshape([2, rows / 2]);
+        let g = g.reshape([2, rows / 2, 1, n]);
+        let f = |ps: &[Array]| {
+            Ok(vec![ps[0].gather_qmm(
+                &q,
+                None,
+                Some(&rhs),
+                GatherQmm::default().sorted_indices(true),
+            )])
+        };
+        let run = || vjp_flat(f, std::slice::from_ref(&x), std::slice::from_ref(&g)).unwrap();
+        let (y, dx) = on(Device::gpu(0), run);
+        let (cpu_y, cpu_dx) = on(Device::cpu(), run);
+        assert_close("two-dimensional routes", &y[0], &cpu_y[0], 2e-5);
+        assert_close("two-dimensional input gradient", &dx[0], &cpu_dx[0], 2e-5);
     }
 
     /// Every gather kernel (matrix-vector, tiled, grouped over sorted rows) against the CPU.

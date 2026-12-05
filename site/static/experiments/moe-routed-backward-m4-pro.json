@@ -1,0 +1,1700 @@
+{
+  "schema": "nuvec-routed-backward-v1",
+  "archive_sha256": "e9b4b52c29da51cb4181919e77183795c35e1f313ff1e06d66840153a3023eff",
+  "collector_sha256": "01525401a10718a37543587824b565d2c682e03531cc7c9ae73c29611f1b18b0",
+  "recipe": {
+    "snapshot": "d388dead1515f5e085ef7a0431dd8fadf0886c57",
+    "config_sha256": "5a5fdac36fffb64ead4a539e0cd4ca865105a01298d62f3346e407c25e6ff3e6",
+    "shards": {
+      "model-00001-of-00004.safetensors": "18e9a14cae093ba31a9033f065a9815d048dd46ee5b3550a4804f0c11edc5d40",
+      "model-00002-of-00004.safetensors": "b4d2137faf0903ab2bdaeebda18e8ce201af08c6a07bc732ed2d437cf327e321",
+      "model-00003-of-00004.safetensors": "345483f1cd9ba445a764330cccf3f5545c59bbc02f4ec38eac842f200e445ddc",
+      "model-00004-of-00004.safetensors": "2d41885ffa0a1f4edd67def6208573d92afdbbf6f49eee39a13a16fb89bad956"
+    },
+    "adapter_sha256": "b7c5ecd2c3c37067b8e3a7b951d4d5f80f737fa42dc2628362e42138844258e6",
+    "batch_size": 4,
+    "rank": 8,
+    "last_layers": 1,
+    "optimizer": "Adam",
+    "learning_rate": 1e-05,
+    "adapter_scale": 20,
+    "seed": 0,
+    "adapter_dropout": 0.0,
+    "mask": "all next tokens",
+    "warmup_updates": 1,
+    "timed_updates": 5,
+    "corpus": {
+      "sha256": "23cdc2dfd49ea09b15717c9d9c3f2ab531f85d23d6b4dd6ffb1951b0478bdb07",
+      "tokenizer_sha256": "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4",
+      "windows": "first four consecutive windows, no added special tokens",
+      "tokens": 2628
+    },
+    "routed_b": {
+      "model.layers.47.mlp.switch_mlp.down_proj.lora_b": [
+        128,
+        2048,
+        8
+      ],
+      "model.layers.47.mlp.switch_mlp.gate_proj.lora_b": [
+        128,
+        768,
+        8
+      ],
+      "model.layers.47.mlp.switch_mlp.up_proj.lora_b": [
+        128,
+        768,
+        8
+      ]
+    }
+  },
+  "host": {
+    "chip": "Apple M4 Pro",
+    "memory_bytes": 51539607552,
+    "macos": "27.2.1",
+    "mlx": "0.32.5",
+    "mlx_lm": "0.32.2"
+  },
+  "workers": {
+    "baseline": "545b22c963b7294870fa5b18df591a1fa77017692fc8dcc85ed8ac7b54321560",
+    "candidate": "634011d2bc45fd96d63c905acbdeb429eeef5a7fe91a125955843e8ca13b933a",
+    "mlx": "1a9d1378d6f129e4b847e912357882b779eb4c65ef009e23e3f491b77af89668"
+  },
+  "sessions": [
+    {
+      "checkpoint": false,
+      "trials": [
+        {
+          "engine": "nuvec",
+          "workload": "68f403b0d9a271299ae60dd17f115621b749ee9b2dc574d13e95e9954b6caa38",
+          "run": "97bbfbb805c122d274f04493383cfe567afe3e2f9dde029ef5c1680880642c58",
+          "number": 1,
+          "updated_expert_rows": {
+            "model.layers.47.mlp.switch_mlp.down_proj.lora_b": 107,
+            "model.layers.47.mlp.switch_mlp.gate_proj.lora_b": 107,
+            "model.layers.47.mlp.switch_mlp.up_proj.lora_b": 107
+          },
+          "status": "complete",
+          "peak_bytes": 25287269376,
+          "rss_bytes": 10302324736,
+          "losses": [
+            2.5665145,
+            2.5373454,
+            2.4751978,
+            2.4060512,
+            2.3331077,
+            2.254454
+          ],
+          "tokens_per_step": [
+            508,
+            508,
+            508,
+            508,
+            508,
+            508
+          ],
+          "seconds": [
+            6.138587167,
+            0.958272458,
+            1.4452262919999999,
+            0.9975015420000001,
+            1.000921708,
+            0.9883719169999999
+          ],
+          "peer": "baseline"
+        },
+        {
+          "engine": "nuvec",
+          "workload": "68f403b0d9a271299ae60dd17f115621b749ee9b2dc574d13e95e9954b6caa38",
+          "run": "4e887f577da6455e37b2d256416c119081942172f14286b995574b2e0ad7840b",
+          "number": 1,
+          "updated_expert_rows": {
+            "model.layers.47.mlp.switch_mlp.down_proj.lora_b": 107,
+            "model.layers.47.mlp.switch_mlp.gate_proj.lora_b": 107,
+            "model.layers.47.mlp.switch_mlp.up_proj.lora_b": 107
+          },
+          "status": "complete",
+          "peak_bytes": 18587725568,
+          "rss_bytes": 11783831552,
+          "losses": [
+            2.5665145,
+            2.5349317,
+            2.4750564,
+            2.4072344,
+            2.3332992,
+            2.2538323
+          ],
+          "tokens_per_step": [
+            508,
+            508,
+            508,
+            508,
+            508,
+            508
+          ],
+          "seconds": [
+            1.124769792,
+            0.799351083,
+            0.7486771670000001,
+            0.752562042,
+            0.751475792,
+            0.743411209
+          ],
+          "peer": "candidate"
+        },
+        {
+          "engine": "mlx",
+          "workload": "68f403b0d9a271299ae60dd17f115621b749ee9b2dc574d13e95e9954b6caa38",
+          "run": "184261bc75f952b8d0d108023e1b39c592fd276f3fb004de753461305dfc023c",
+          "number": 1,
+          "updated_expert_rows": {
+            "model.layers.47.mlp.switch_mlp.down_proj.lora_b": 106,
+            "model.layers.47.mlp.switch_mlp.gate_proj.lora_b": 106,
+            "model.layers.47.mlp.switch_mlp.up_proj.lora_b": 106
+          },
+          "status": "complete",
+          "peak_bytes": 18298630624,
+          "rss_bytes": 15561621504,
+          "losses": [
+            2.571190118789673,
+            2.537245273590088,
+            2.4767446517944336,
+            2.409918785095215,
+            2.3337485790252686,
+            2.2555606365203857
+          ],
+          "tokens_per_step": [
+            508,
+            508,
+            508,
+            508,
+            508,
+            508
+          ],
+          "seconds": [
+            4.782593415933661,
+            0.7542370830196887,
+            0.7252329579787329,
+            0.7268218339886516,
+            0.7251525409519672,
+            0.7299014580203221
+          ],
+          "peer": "mlx"
+        }
+      ]
+    },
+    {
+      "checkpoint": true,
+      "trials": [
+        {
+          "engine": "nuvec",
+          "workload": "315432f8890297798d42a49efe180a235230d0c4c833b14d4a22fed420f8df58",
+          "run": "8dfad60787e91edcaf2afa15d0afdc299f4cddcaec7e4f52ff8076f132fa8019",
+          "number": 1,
+          "updated_expert_rows": {
+            "model.layers.47.mlp.switch_mlp.down_proj.lora_b": 107,
+            "model.layers.47.mlp.switch_mlp.gate_proj.lora_b": 107,
+            "model.layers.47.mlp.switch_mlp.up_proj.lora_b": 107
+          },
+          "status": "complete",
+          "peak_bytes": 25291471104,
+          "rss_bytes": 12073811968,
+          "losses": [
+            2.5665145,
+            2.537468,
+            2.4761267,
+            2.405733,
+            2.3325994,
+            2.255552
+          ],
+          "tokens_per_step": [
+            508,
+            508,
+            508,
+            508,
+            508,
+            508
+          ],
+          "seconds": [
+            1.264964875,
+            0.9927130419999999,
+            0.945124542,
+            0.944566083,
+            0.946738375,
+            0.94760025
+          ],
+          "peer": "baseline"
+        },
+        {
+          "engine": "nuvec",
+          "workload": "315432f8890297798d42a49efe180a235230d0c4c833b14d4a22fed420f8df58",
+          "run": "fee890d9ca4ad61cf772707fc6c9c6bde01b84c4b501f04fb8ea52e82e6dc010",
+          "number": 1,
+          "updated_expert_rows": {
+            "model.layers.47.mlp.switch_mlp.down_proj.lora_b": 107,
+            "model.layers.47.mlp.switch_mlp.gate_proj.lora_b": 107,
+            "model.layers.47.mlp.switch_mlp.up_proj.lora_b": 107
+          },
+          "status": "complete",
+          "peak_bytes": 18587896832,
+          "rss_bytes": 12105334784,
+          "losses": [
+            2.5665145,
+            2.5359912,
+            2.4750419,
+            2.4069383,
+            2.3327782,
+            2.254347
+          ],
+          "tokens_per_step": [
+            508,
+            508,
+            508,
+            508,
+            508,
+            508
+          ],
+          "seconds": [
+            0.9918873329999999,
+            0.748872125,
+            0.748001708,
+            0.745962708,
+            0.750093375,
+            0.748894916
+          ],
+          "peer": "candidate"
+        },
+        {
+          "engine": "mlx",
+          "workload": "315432f8890297798d42a49efe180a235230d0c4c833b14d4a22fed420f8df58",
+          "run": "b069183d39cadef0fa6430a5becbba354afc19f03b83211dd1ec34f3ce41487c",
+          "number": 1,
+          "updated_expert_rows": {
+            "model.layers.47.mlp.switch_mlp.down_proj.lora_b": 106,
+            "model.layers.47.mlp.switch_mlp.gate_proj.lora_b": 106,
+            "model.layers.47.mlp.switch_mlp.up_proj.lora_b": 106
+          },
+          "status": "complete",
+          "peak_bytes": 18221559920,
+          "rss_bytes": 17240866816,
+          "losses": [
+            2.571190118789673,
+            2.5367355346679688,
+            2.477341890335083,
+            2.4087064266204834,
+            2.333545207977295,
+            2.255582571029663
+          ],
+          "tokens_per_step": [
+            508,
+            508,
+            508,
+            508,
+            508,
+            508
+          ],
+          "seconds": [
+            1.0483287500683218,
+            0.7526067500002682,
+            0.7423260830109939,
+            0.7418831250397488,
+            0.7551950839115307,
+            0.777089542010799
+          ],
+          "peer": "mlx"
+        }
+      ]
+    },
+    {
+      "checkpoint": true,
+      "trials": [
+        {
+          "engine": "nuvec",
+          "workload": "315432f8890297798d42a49efe180a235230d0c4c833b14d4a22fed420f8df58",
+          "run": "8dfad60787e91edcaf2afa15d0afdc299f4cddcaec7e4f52ff8076f132fa8019",
+          "number": 2,
+          "updated_expert_rows": {
+            "model.layers.47.mlp.switch_mlp.down_proj.lora_b": 107,
+            "model.layers.47.mlp.switch_mlp.gate_proj.lora_b": 107,
+            "model.layers.47.mlp.switch_mlp.up_proj.lora_b": 107
+          },
+          "status": "complete",
+          "peak_bytes": 25291471104,
+          "rss_bytes": 12076711936,
+          "losses": [
+            2.5665145,
+            2.5372906,
+            2.4768255,
+            2.4058583,
+            2.3337166,
+            2.2553363
+          ],
+          "tokens_per_step": [
+            508,
+            508,
+            508,
+            508,
+            508,
+            508
+          ],
+          "seconds": [
+            1.289024125,
+            0.9513073339999999,
+            0.945999958,
+            0.9389877079999999,
+            0.9553372920000001,
+            0.945331625
+          ],
+          "peer": "baseline"
+        },
+        {
+          "engine": "mlx",
+          "workload": "315432f8890297798d42a49efe180a235230d0c4c833b14d4a22fed420f8df58",
+          "run": "b069183d39cadef0fa6430a5becbba354afc19f03b83211dd1ec34f3ce41487c",
+          "number": 2,
+          "updated_expert_rows": {
+            "model.layers.47.mlp.switch_mlp.down_proj.lora_b": 106,
+            "model.layers.47.mlp.switch_mlp.gate_proj.lora_b": 106,
+            "model.layers.47.mlp.switch_mlp.up_proj.lora_b": 106
+          },
+          "status": "complete",
+          "peak_bytes": 18221559916,
+          "rss_bytes": 17356816384,
+          "losses": [
+            2.571190118789673,
+            2.538170337677002,
+            2.477177619934082,
+            2.4087047576904297,
+            2.3329784870147705,
+            2.2572386264801025
+          ],
+          "tokens_per_step": [
+            508,
+            508,
+            508,
+            508,
+            508,
+            508
+          ],
+          "seconds": [
+            0.8502456669230013,
+            0.7566679579904303,
+            0.7404166249325499,
+            0.7404280420159921,
+            0.7397609170293435,
+            0.7446059579961002
+          ],
+          "peer": "mlx"
+        },
+        {
+          "engine": "nuvec",
+          "workload": "315432f8890297798d42a49efe180a235230d0c4c833b14d4a22fed420f8df58",
+          "run": "fee890d9ca4ad61cf772707fc6c9c6bde01b84c4b501f04fb8ea52e82e6dc010",
+          "number": 2,
+          "updated_expert_rows": {
+            "model.layers.47.mlp.switch_mlp.down_proj.lora_b": 107,
+            "model.layers.47.mlp.switch_mlp.gate_proj.lora_b": 107,
+            "model.layers.47.mlp.switch_mlp.up_proj.lora_b": 107
+          },
+          "status": "complete",
+          "peak_bytes": 18588815360,
+          "rss_bytes": 12105252864,
+          "losses": [
+            2.5665145,
+            2.5352762,
+            2.4753351,
+            2.4063995,
+            2.3314602,
+            2.253099
+          ],
+          "tokens_per_step": [
+            508,
+            508,
+            508,
+            508,
+            508,
+            508
+          ],
+          "seconds": [
+            0.986332417,
+            0.747493125,
+            0.76186425,
+            0.780507125,
+            0.7692907079999999,
+            0.755054208
+          ],
+          "peer": "candidate"
+        }
+      ]
+    },
+    {
+      "checkpoint": false,
+      "trials": [
+        {
+          "engine": "nuvec",
+          "workload": "68f403b0d9a271299ae60dd17f115621b749ee9b2dc574d13e95e9954b6caa38",
+          "run": "97bbfbb805c122d274f04493383cfe567afe3e2f9dde029ef5c1680880642c58",
+          "number": 2,
+          "updated_expert_rows": {
+            "model.layers.47.mlp.switch_mlp.down_proj.lora_b": 107,
+            "model.layers.47.mlp.switch_mlp.gate_proj.lora_b": 107,
+            "model.layers.47.mlp.switch_mlp.up_proj.lora_b": 107
+          },
+          "status": "complete",
+          "peak_bytes": 25287269376,
+          "rss_bytes": 12079759360,
+          "losses": [
+            2.5665145,
+            2.5373578,
+            2.475334,
+            2.4061217,
+            2.3323133,
+            2.2544646
+          ],
+          "tokens_per_step": [
+            508,
+            508,
+            508,
+            508,
+            508,
+            508
+          ],
+          "seconds": [
+            1.361875125,
+            0.9510070830000001,
+            0.933287125,
+            0.929481708,
+            0.923942084,
+            0.9241835
+          ],
+          "peer": "baseline"
+        },
+        {
+          "engine": "mlx",
+          "workload": "68f403b0d9a271299ae60dd17f115621b749ee9b2dc574d13e95e9954b6caa38",
+          "run": "184261bc75f952b8d0d108023e1b39c592fd276f3fb004de753461305dfc023c",
+          "number": 2,
+          "updated_expert_rows": {
+            "model.layers.47.mlp.switch_mlp.down_proj.lora_b": 106,
+            "model.layers.47.mlp.switch_mlp.gate_proj.lora_b": 106,
+            "model.layers.47.mlp.switch_mlp.up_proj.lora_b": 106
+          },
+          "status": "complete",
+          "peak_bytes": 18298630624,
+          "rss_bytes": 16806133760,
+          "losses": [
+            2.571190118789673,
+            2.538189649581909,
+            2.4782791137695312,
+            2.4077892303466797,
+            2.333441734313965,
+            2.25654673576355
+          ],
+          "tokens_per_step": [
+            508,
+            508,
+            508,
+            508,
+            508,
+            508
+          ],
+          "seconds": [
+            0.8653035409515724,
+            0.7363889999687672,
+            0.7288328750291839,
+            0.7260637499857694,
+            0.7194902079645544,
+            0.7262061251094565
+          ],
+          "peer": "mlx"
+        },
+        {
+          "engine": "nuvec",
+          "workload": "68f403b0d9a271299ae60dd17f115621b749ee9b2dc574d13e95e9954b6caa38",
+          "run": "4e887f577da6455e37b2d256416c119081942172f14286b995574b2e0ad7840b",
+          "number": 2,
+          "updated_expert_rows": {
+            "model.layers.47.mlp.switch_mlp.down_proj.lora_b": 107,
+            "model.layers.47.mlp.switch_mlp.gate_proj.lora_b": 107,
+            "model.layers.47.mlp.switch_mlp.up_proj.lora_b": 107
+          },
+          "status": "complete",
+          "peak_bytes": 18587725568,
+          "rss_bytes": 12100190208,
+          "losses": [
+            2.5665145,
+            2.5351667,
+            2.4765108,
+            2.408054,
+            2.3321624,
+            2.2543747
+          ],
+          "tokens_per_step": [
+            508,
+            508,
+            508,
+            508,
+            508,
+            508
+          ],
+          "seconds": [
+            0.9834663750000001,
+            0.7699272500000001,
+            0.767941875,
+            0.7656333339999999,
+            0.7399595409999999,
+            0.73553425
+          ],
+          "peer": "candidate"
+        }
+      ]
+    },
+    {
+      "checkpoint": false,
+      "trials": [
+        {
+          "engine": "nuvec",
+          "workload": "68f403b0d9a271299ae60dd17f115621b749ee9b2dc574d13e95e9954b6caa38",
+          "run": "4e887f577da6455e37b2d256416c119081942172f14286b995574b2e0ad7840b",
+          "number": 3,
+          "updated_expert_rows": {
+            "model.layers.47.mlp.switch_mlp.down_proj.lora_b": 107,
+            "model.layers.47.mlp.switch_mlp.gate_proj.lora_b": 107,
+            "model.layers.47.mlp.switch_mlp.up_proj.lora_b": 107
+          },
+          "status": "complete",
+          "peak_bytes": 18588773120,
+          "rss_bytes": 12070486016,
+          "losses": [
+            2.5665145,
+            2.534529,
+            2.4765463,
+            2.4056616,
+            2.3328934,
+            2.254274
+          ],
+          "tokens_per_step": [
+            508,
+            508,
+            508,
+            508,
+            508,
+            508
+          ],
+          "seconds": [
+            0.89434275,
+            0.7400766250000002,
+            0.746199917,
+            0.737915042,
+            0.73845525,
+            0.739244583
+          ],
+          "peer": "candidate"
+        },
+        {
+          "engine": "nuvec",
+          "workload": "68f403b0d9a271299ae60dd17f115621b749ee9b2dc574d13e95e9954b6caa38",
+          "run": "97bbfbb805c122d274f04493383cfe567afe3e2f9dde029ef5c1680880642c58",
+          "number": 3,
+          "updated_expert_rows": {
+            "model.layers.47.mlp.switch_mlp.down_proj.lora_b": 107,
+            "model.layers.47.mlp.switch_mlp.gate_proj.lora_b": 107,
+            "model.layers.47.mlp.switch_mlp.up_proj.lora_b": 107
+          },
+          "status": "complete",
+          "peak_bytes": 25291299840,
+          "rss_bytes": 12076924928,
+          "losses": [
+            2.5665145,
+            2.537675,
+            2.4768093,
+            2.40716,
+            2.3323777,
+            2.2542298
+          ],
+          "tokens_per_step": [
+            508,
+            508,
+            508,
+            508,
+            508,
+            508
+          ],
+          "seconds": [
+            2.317561291,
+            0.9360175,
+            0.947079042,
+            0.9594520000000001,
+            0.935030166,
+            0.937357958
+          ],
+          "peer": "baseline"
+        },
+        {
+          "engine": "mlx",
+          "workload": "68f403b0d9a271299ae60dd17f115621b749ee9b2dc574d13e95e9954b6caa38",
+          "run": "184261bc75f952b8d0d108023e1b39c592fd276f3fb004de753461305dfc023c",
+          "number": 3,
+          "updated_expert_rows": {
+            "model.layers.47.mlp.switch_mlp.down_proj.lora_b": 106,
+            "model.layers.47.mlp.switch_mlp.gate_proj.lora_b": 106,
+            "model.layers.47.mlp.switch_mlp.up_proj.lora_b": 106
+          },
+          "status": "complete",
+          "peak_bytes": 18298630624,
+          "rss_bytes": 15602728960,
+          "losses": [
+            2.571190118789673,
+            2.538337230682373,
+            2.4758622646331787,
+            2.410214900970459,
+            2.3310465812683105,
+            2.256047010421753
+          ],
+          "tokens_per_step": [
+            508,
+            508,
+            508,
+            508,
+            508,
+            508
+          ],
+          "seconds": [
+            0.9759657910326497,
+            0.7881618749815971,
+            0.8332281250040978,
+            0.8840863329824061,
+            0.8590979590080678,
+            0.8652642919914797
+          ],
+          "peer": "mlx"
+        }
+      ]
+    },
+    {
+      "checkpoint": true,
+      "trials": [
+        {
+          "engine": "nuvec",
+          "workload": "315432f8890297798d42a49efe180a235230d0c4c833b14d4a22fed420f8df58",
+          "run": "fee890d9ca4ad61cf772707fc6c9c6bde01b84c4b501f04fb8ea52e82e6dc010",
+          "number": 3,
+          "updated_expert_rows": {
+            "model.layers.47.mlp.switch_mlp.down_proj.lora_b": 107,
+            "model.layers.47.mlp.switch_mlp.gate_proj.lora_b": 107,
+            "model.layers.47.mlp.switch_mlp.up_proj.lora_b": 107
+          },
+          "status": "complete",
+          "peak_bytes": 18588815360,
+          "rss_bytes": 12106661888,
+          "losses": [
+            2.5665145,
+            2.5355697,
+            2.4748406,
+            2.4070306,
+            2.3321629,
+            2.2546074
+          ],
+          "tokens_per_step": [
+            508,
+            508,
+            508,
+            508,
+            508,
+            508
+          ],
+          "seconds": [
+            1.037865792,
+            0.786867583,
+            0.747681708,
+            0.748602334,
+            0.795331917,
+            0.8115899160000001
+          ],
+          "peer": "candidate"
+        },
+        {
+          "engine": "nuvec",
+          "workload": "315432f8890297798d42a49efe180a235230d0c4c833b14d4a22fed420f8df58",
+          "run": "8dfad60787e91edcaf2afa15d0afdc299f4cddcaec7e4f52ff8076f132fa8019",
+          "number": 3,
+          "updated_expert_rows": {
+            "model.layers.47.mlp.switch_mlp.down_proj.lora_b": 107,
+            "model.layers.47.mlp.switch_mlp.gate_proj.lora_b": 107,
+            "model.layers.47.mlp.switch_mlp.up_proj.lora_b": 107
+          },
+          "status": "complete",
+          "peak_bytes": 25291471104,
+          "rss_bytes": 12080873472,
+          "losses": [
+            2.5665145,
+            2.53708,
+            2.4769037,
+            2.4078383,
+            2.332262,
+            2.2535574
+          ],
+          "tokens_per_step": [
+            508,
+            508,
+            508,
+            508,
+            508,
+            508
+          ],
+          "seconds": [
+            1.399929541,
+            0.9499727079999999,
+            0.9369587920000001,
+            0.951327541,
+            0.9768471250000001,
+            0.979293666
+          ],
+          "peer": "baseline"
+        },
+        {
+          "engine": "mlx",
+          "workload": "315432f8890297798d42a49efe180a235230d0c4c833b14d4a22fed420f8df58",
+          "run": "b069183d39cadef0fa6430a5becbba354afc19f03b83211dd1ec34f3ce41487c",
+          "number": 3,
+          "updated_expert_rows": {
+            "model.layers.47.mlp.switch_mlp.down_proj.lora_b": 106,
+            "model.layers.47.mlp.switch_mlp.gate_proj.lora_b": 106,
+            "model.layers.47.mlp.switch_mlp.up_proj.lora_b": 106
+          },
+          "status": "complete",
+          "peak_bytes": 18212507812,
+          "rss_bytes": 16572563456,
+          "losses": [
+            2.571190118789673,
+            2.537919044494629,
+            2.4771595001220703,
+            2.4097304344177246,
+            2.3346636295318604,
+            2.2565951347351074
+          ],
+          "tokens_per_step": [
+            508,
+            508,
+            508,
+            508,
+            508,
+            508
+          ],
+          "seconds": [
+            0.8860114170238376,
+            0.8047074159840121,
+            0.7577504160581157,
+            0.7421577079221607,
+            0.7478491249494255,
+            0.7413207079516724
+          ],
+          "peer": "mlx"
+        }
+      ]
+    },
+    {
+      "checkpoint": true,
+      "trials": [
+        {
+          "engine": "nuvec",
+          "workload": "315432f8890297798d42a49efe180a235230d0c4c833b14d4a22fed420f8df58",
+          "run": "fee890d9ca4ad61cf772707fc6c9c6bde01b84c4b501f04fb8ea52e82e6dc010",
+          "number": 4,
+          "updated_expert_rows": {
+            "model.layers.47.mlp.switch_mlp.down_proj.lora_b": 107,
+            "model.layers.47.mlp.switch_mlp.gate_proj.lora_b": 107,
+            "model.layers.47.mlp.switch_mlp.up_proj.lora_b": 107
+          },
+          "status": "complete",
+          "peak_bytes": 18588815360,
+          "rss_bytes": 12104663040,
+          "losses": [
+            2.5665145,
+            2.5347517,
+            2.4747667,
+            2.4067292,
+            2.3327098,
+            2.2542105
+          ],
+          "tokens_per_step": [
+            508,
+            508,
+            508,
+            508,
+            508,
+            508
+          ],
+          "seconds": [
+            0.9897820000000002,
+            0.752357042,
+            0.750012791,
+            0.774095291,
+            0.752712125,
+            0.745288208
+          ],
+          "peer": "candidate"
+        },
+        {
+          "engine": "mlx",
+          "workload": "315432f8890297798d42a49efe180a235230d0c4c833b14d4a22fed420f8df58",
+          "run": "b069183d39cadef0fa6430a5becbba354afc19f03b83211dd1ec34f3ce41487c",
+          "number": 4,
+          "updated_expert_rows": {
+            "model.layers.47.mlp.switch_mlp.down_proj.lora_b": 106,
+            "model.layers.47.mlp.switch_mlp.gate_proj.lora_b": 106,
+            "model.layers.47.mlp.switch_mlp.up_proj.lora_b": 106
+          },
+          "status": "complete",
+          "peak_bytes": 18221559916,
+          "rss_bytes": 14851129344,
+          "losses": [
+            2.571190118789673,
+            2.538059711456299,
+            2.476850748062134,
+            2.410621404647827,
+            2.333111047744751,
+            2.2555949687957764
+          ],
+          "tokens_per_step": [
+            508,
+            508,
+            508,
+            508,
+            508,
+            508
+          ],
+          "seconds": [
+            1.0171244579833,
+            0.7499688330572098,
+            0.7316224999958649,
+            0.7398892920464277,
+            0.7491699999663979,
+            0.7398078329861164
+          ],
+          "peer": "mlx"
+        },
+        {
+          "engine": "nuvec",
+          "workload": "315432f8890297798d42a49efe180a235230d0c4c833b14d4a22fed420f8df58",
+          "run": "8dfad60787e91edcaf2afa15d0afdc299f4cddcaec7e4f52ff8076f132fa8019",
+          "number": 4,
+          "updated_expert_rows": {
+            "model.layers.47.mlp.switch_mlp.down_proj.lora_b": 107,
+            "model.layers.47.mlp.switch_mlp.gate_proj.lora_b": 107,
+            "model.layers.47.mlp.switch_mlp.up_proj.lora_b": 107
+          },
+          "status": "complete",
+          "peak_bytes": 25291471104,
+          "rss_bytes": 11756814336,
+          "losses": [
+            2.5665145,
+            2.5379543,
+            2.4767017,
+            2.4065192,
+            2.3332424,
+            2.25473
+          ],
+          "tokens_per_step": [
+            508,
+            508,
+            508,
+            508,
+            508,
+            508
+          ],
+          "seconds": [
+            1.84206475,
+            0.954356375,
+            0.9654605,
+            0.9571104170000001,
+            0.990686917,
+            1.053293
+          ],
+          "peer": "baseline"
+        }
+      ]
+    },
+    {
+      "checkpoint": false,
+      "trials": [
+        {
+          "engine": "nuvec",
+          "workload": "68f403b0d9a271299ae60dd17f115621b749ee9b2dc574d13e95e9954b6caa38",
+          "run": "4e887f577da6455e37b2d256416c119081942172f14286b995574b2e0ad7840b",
+          "number": 4,
+          "updated_expert_rows": {
+            "model.layers.47.mlp.switch_mlp.down_proj.lora_b": 107,
+            "model.layers.47.mlp.switch_mlp.gate_proj.lora_b": 107,
+            "model.layers.47.mlp.switch_mlp.up_proj.lora_b": 107
+          },
+          "status": "complete",
+          "peak_bytes": 18587725568,
+          "rss_bytes": 12099878912,
+          "losses": [
+            2.5665145,
+            2.535814,
+            2.4754038,
+            2.4070435,
+            2.3319774,
+            2.2551062
+          ],
+          "tokens_per_step": [
+            508,
+            508,
+            508,
+            508,
+            508,
+            508
+          ],
+          "seconds": [
+            1.143881083,
+            0.9910558330000001,
+            1.113134875,
+            1.06781775,
+            1.085360083,
+            1.049771917
+          ],
+          "peer": "candidate"
+        },
+        {
+          "engine": "mlx",
+          "workload": "68f403b0d9a271299ae60dd17f115621b749ee9b2dc574d13e95e9954b6caa38",
+          "run": "184261bc75f952b8d0d108023e1b39c592fd276f3fb004de753461305dfc023c",
+          "number": 4,
+          "updated_expert_rows": {
+            "model.layers.47.mlp.switch_mlp.down_proj.lora_b": 106,
+            "model.layers.47.mlp.switch_mlp.gate_proj.lora_b": 106,
+            "model.layers.47.mlp.switch_mlp.up_proj.lora_b": 106
+          },
+          "status": "complete",
+          "peak_bytes": 18298630624,
+          "rss_bytes": 15119302656,
+          "losses": [
+            2.571190118789673,
+            2.5392158031463623,
+            2.477830410003662,
+            2.4099903106689453,
+            2.332561731338501,
+            2.257641315460205
+          ],
+          "tokens_per_step": [
+            508,
+            508,
+            508,
+            508,
+            508,
+            508
+          ],
+          "seconds": [
+            0.9188152500428259,
+            0.7565579999936745,
+            0.7639929580036552,
+            0.7493307499680668,
+            0.7615183329908177,
+            0.7726699160411954
+          ],
+          "peer": "mlx"
+        },
+        {
+          "engine": "nuvec",
+          "workload": "68f403b0d9a271299ae60dd17f115621b749ee9b2dc574d13e95e9954b6caa38",
+          "run": "97bbfbb805c122d274f04493383cfe567afe3e2f9dde029ef5c1680880642c58",
+          "number": 4,
+          "updated_expert_rows": {
+            "model.layers.47.mlp.switch_mlp.down_proj.lora_b": 107,
+            "model.layers.47.mlp.switch_mlp.gate_proj.lora_b": 107,
+            "model.layers.47.mlp.switch_mlp.up_proj.lora_b": 107
+          },
+          "status": "complete",
+          "peak_bytes": 25291299840,
+          "rss_bytes": 11828756480,
+          "losses": [
+            2.5665145,
+            2.5373046,
+            2.4762008,
+            2.4055805,
+            2.3319607,
+            2.2522368
+          ],
+          "tokens_per_step": [
+            508,
+            508,
+            508,
+            508,
+            508,
+            508
+          ],
+          "seconds": [
+            2.117847083,
+            0.967973291,
+            1.024514459,
+            1.048089375,
+            1.05717975,
+            1.081413417
+          ],
+          "peer": "baseline"
+        }
+      ]
+    },
+    {
+      "checkpoint": false,
+      "trials": [
+        {
+          "engine": "mlx",
+          "workload": "68f403b0d9a271299ae60dd17f115621b749ee9b2dc574d13e95e9954b6caa38",
+          "run": "184261bc75f952b8d0d108023e1b39c592fd276f3fb004de753461305dfc023c",
+          "number": 5,
+          "updated_expert_rows": {
+            "model.layers.47.mlp.switch_mlp.down_proj.lora_b": 106,
+            "model.layers.47.mlp.switch_mlp.gate_proj.lora_b": 106,
+            "model.layers.47.mlp.switch_mlp.up_proj.lora_b": 106
+          },
+          "status": "complete",
+          "peak_bytes": 18298631128,
+          "rss_bytes": 14288912384,
+          "losses": [
+            2.571190118789673,
+            2.5383241176605225,
+            2.4768195152282715,
+            2.4102532863616943,
+            2.332825183868408,
+            2.2586560249328613
+          ],
+          "tokens_per_step": [
+            508,
+            508,
+            508,
+            508,
+            508,
+            508
+          ],
+          "seconds": [
+            2.60933833301533,
+            1.1443882080493495,
+            1.3368252089712769,
+            1.1337863749358803,
+            1.0950132920406759,
+            1.0564651669701561
+          ],
+          "peer": "mlx"
+        },
+        {
+          "engine": "nuvec",
+          "workload": "68f403b0d9a271299ae60dd17f115621b749ee9b2dc574d13e95e9954b6caa38",
+          "run": "97bbfbb805c122d274f04493383cfe567afe3e2f9dde029ef5c1680880642c58",
+          "number": 5,
+          "updated_expert_rows": {
+            "model.layers.47.mlp.switch_mlp.down_proj.lora_b": 107,
+            "model.layers.47.mlp.switch_mlp.gate_proj.lora_b": 107,
+            "model.layers.47.mlp.switch_mlp.up_proj.lora_b": 107
+          },
+          "status": "complete",
+          "peak_bytes": 25287269376,
+          "rss_bytes": 11611766784,
+          "losses": [
+            2.5665145,
+            2.537316,
+            2.476553,
+            2.4060268,
+            2.3334212,
+            2.2530773
+          ],
+          "tokens_per_step": [
+            508,
+            508,
+            508,
+            508,
+            508,
+            508
+          ],
+          "seconds": [
+            3.490753292,
+            1.16702,
+            11.363293708,
+            1.194706042,
+            1.544910458,
+            1.469920833
+          ],
+          "peer": "baseline"
+        },
+        {
+          "engine": "nuvec",
+          "workload": "68f403b0d9a271299ae60dd17f115621b749ee9b2dc574d13e95e9954b6caa38",
+          "run": "4e887f577da6455e37b2d256416c119081942172f14286b995574b2e0ad7840b",
+          "number": 5,
+          "updated_expert_rows": {
+            "model.layers.47.mlp.switch_mlp.down_proj.lora_b": 107,
+            "model.layers.47.mlp.switch_mlp.gate_proj.lora_b": 107,
+            "model.layers.47.mlp.switch_mlp.up_proj.lora_b": 107
+          },
+          "status": "complete",
+          "peak_bytes": 18587725568,
+          "rss_bytes": 11828183040,
+          "losses": [
+            2.5665145,
+            2.5352132,
+            2.4757898,
+            2.4075832,
+            2.3310685,
+            2.254474
+          ],
+          "tokens_per_step": [
+            508,
+            508,
+            508,
+            508,
+            508,
+            508
+          ],
+          "seconds": [
+            1.5097112080000001,
+            1.104154875,
+            1.23865625,
+            1.184314458,
+            1.140551375,
+            1.103644334
+          ],
+          "peer": "candidate"
+        }
+      ]
+    },
+    {
+      "checkpoint": true,
+      "trials": [
+        {
+          "engine": "mlx",
+          "workload": "315432f8890297798d42a49efe180a235230d0c4c833b14d4a22fed420f8df58",
+          "run": "b069183d39cadef0fa6430a5becbba354afc19f03b83211dd1ec34f3ce41487c",
+          "number": 5,
+          "updated_expert_rows": {
+            "model.layers.47.mlp.switch_mlp.down_proj.lora_b": 106,
+            "model.layers.47.mlp.switch_mlp.gate_proj.lora_b": 106,
+            "model.layers.47.mlp.switch_mlp.up_proj.lora_b": 106
+          },
+          "status": "complete",
+          "peak_bytes": 18209362084,
+          "rss_bytes": 12300910592,
+          "losses": [
+            2.571190118789673,
+            2.5386762619018555,
+            2.4763758182525635,
+            2.411041498184204,
+            2.332672119140625,
+            2.2571377754211426
+          ],
+          "tokens_per_step": [
+            508,
+            508,
+            508,
+            508,
+            508,
+            508
+          ],
+          "seconds": [
+            1.9328578339191154,
+            0.8260838749120012,
+            0.830586416996084,
+            0.8227615419309586,
+            0.7961961659602821,
+            0.775329582975246
+          ],
+          "peer": "mlx"
+        },
+        {
+          "engine": "nuvec",
+          "workload": "315432f8890297798d42a49efe180a235230d0c4c833b14d4a22fed420f8df58",
+          "run": "8dfad60787e91edcaf2afa15d0afdc299f4cddcaec7e4f52ff8076f132fa8019",
+          "number": 5,
+          "updated_expert_rows": {
+            "model.layers.47.mlp.switch_mlp.down_proj.lora_b": 107,
+            "model.layers.47.mlp.switch_mlp.gate_proj.lora_b": 107,
+            "model.layers.47.mlp.switch_mlp.up_proj.lora_b": 107
+          },
+          "status": "complete",
+          "peak_bytes": 25291471104,
+          "rss_bytes": 12079251456,
+          "losses": [
+            2.5665145,
+            2.5374382,
+            2.4750152,
+            2.4064677,
+            2.3330953,
+            2.2544506
+          ],
+          "tokens_per_step": [
+            508,
+            508,
+            508,
+            508,
+            508,
+            508
+          ],
+          "seconds": [
+            1.210955459,
+            0.9527836660000001,
+            0.936564958,
+            0.9433818329999999,
+            0.9511987910000002,
+            0.954664292
+          ],
+          "peer": "baseline"
+        },
+        {
+          "engine": "nuvec",
+          "workload": "315432f8890297798d42a49efe180a235230d0c4c833b14d4a22fed420f8df58",
+          "run": "fee890d9ca4ad61cf772707fc6c9c6bde01b84c4b501f04fb8ea52e82e6dc010",
+          "number": 5,
+          "updated_expert_rows": {
+            "model.layers.47.mlp.switch_mlp.down_proj.lora_b": 107,
+            "model.layers.47.mlp.switch_mlp.gate_proj.lora_b": 107,
+            "model.layers.47.mlp.switch_mlp.up_proj.lora_b": 107
+          },
+          "status": "complete",
+          "peak_bytes": 18587896832,
+          "rss_bytes": 12106678272,
+          "losses": [
+            2.5665145,
+            2.5358546,
+            2.4769406,
+            2.4050763,
+            2.333142,
+            2.2539518
+          ],
+          "tokens_per_step": [
+            508,
+            508,
+            508,
+            508,
+            508,
+            508
+          ],
+          "seconds": [
+            1.002511084,
+            0.764052125,
+            0.756851833,
+            0.76590375,
+            0.75323,
+            0.777216292
+          ],
+          "peer": "candidate"
+        }
+      ]
+    },
+    {
+      "checkpoint": true,
+      "trials": [
+        {
+          "engine": "mlx",
+          "workload": "315432f8890297798d42a49efe180a235230d0c4c833b14d4a22fed420f8df58",
+          "run": "b069183d39cadef0fa6430a5becbba354afc19f03b83211dd1ec34f3ce41487c",
+          "number": 6,
+          "updated_expert_rows": {
+            "model.layers.47.mlp.switch_mlp.down_proj.lora_b": 106,
+            "model.layers.47.mlp.switch_mlp.gate_proj.lora_b": 106,
+            "model.layers.47.mlp.switch_mlp.up_proj.lora_b": 106
+          },
+          "status": "complete",
+          "peak_bytes": 18209362084,
+          "rss_bytes": 15758704640,
+          "losses": [
+            2.571190118789673,
+            2.5389578342437744,
+            2.476534605026245,
+            2.4102749824523926,
+            2.3321101665496826,
+            2.256162643432617
+          ],
+          "tokens_per_step": [
+            508,
+            508,
+            508,
+            508,
+            508,
+            508
+          ],
+          "seconds": [
+            0.9221367080463098,
+            0.781587249948643,
+            0.7822677919175475,
+            0.7730711670592427,
+            0.7495114170014858,
+            0.7606178330024704
+          ],
+          "peer": "mlx"
+        },
+        {
+          "engine": "nuvec",
+          "workload": "315432f8890297798d42a49efe180a235230d0c4c833b14d4a22fed420f8df58",
+          "run": "fee890d9ca4ad61cf772707fc6c9c6bde01b84c4b501f04fb8ea52e82e6dc010",
+          "number": 6,
+          "updated_expert_rows": {
+            "model.layers.47.mlp.switch_mlp.down_proj.lora_b": 107,
+            "model.layers.47.mlp.switch_mlp.gate_proj.lora_b": 107,
+            "model.layers.47.mlp.switch_mlp.up_proj.lora_b": 107
+          },
+          "status": "complete",
+          "peak_bytes": 18588815360,
+          "rss_bytes": 12104613888,
+          "losses": [
+            2.5665145,
+            2.535371,
+            2.476394,
+            2.4067507,
+            2.3318746,
+            2.2537198
+          ],
+          "tokens_per_step": [
+            508,
+            508,
+            508,
+            508,
+            508,
+            508
+          ],
+          "seconds": [
+            0.867772208,
+            0.777511834,
+            0.782327125,
+            0.7911337919999999,
+            0.789771291,
+            0.852113042
+          ],
+          "peer": "candidate"
+        },
+        {
+          "engine": "nuvec",
+          "workload": "315432f8890297798d42a49efe180a235230d0c4c833b14d4a22fed420f8df58",
+          "run": "8dfad60787e91edcaf2afa15d0afdc299f4cddcaec7e4f52ff8076f132fa8019",
+          "number": 6,
+          "updated_expert_rows": {
+            "model.layers.47.mlp.switch_mlp.down_proj.lora_b": 107,
+            "model.layers.47.mlp.switch_mlp.gate_proj.lora_b": 107,
+            "model.layers.47.mlp.switch_mlp.up_proj.lora_b": 107
+          },
+          "status": "complete",
+          "peak_bytes": 25291471104,
+          "rss_bytes": 12083150848,
+          "losses": [
+            2.5665145,
+            2.5365036,
+            2.475982,
+            2.4054935,
+            2.333204,
+            2.2541006
+          ],
+          "tokens_per_step": [
+            508,
+            508,
+            508,
+            508,
+            508,
+            508
+          ],
+          "seconds": [
+            1.472844166,
+            0.9400258329999999,
+            0.958324208,
+            0.9505406670000001,
+            0.980718667,
+            0.98449775
+          ],
+          "peer": "baseline"
+        }
+      ]
+    },
+    {
+      "checkpoint": false,
+      "trials": [
+        {
+          "engine": "mlx",
+          "workload": "68f403b0d9a271299ae60dd17f115621b749ee9b2dc574d13e95e9954b6caa38",
+          "run": "184261bc75f952b8d0d108023e1b39c592fd276f3fb004de753461305dfc023c",
+          "number": 6,
+          "updated_expert_rows": {
+            "model.layers.47.mlp.switch_mlp.down_proj.lora_b": 106,
+            "model.layers.47.mlp.switch_mlp.gate_proj.lora_b": 106,
+            "model.layers.47.mlp.switch_mlp.up_proj.lora_b": 106
+          },
+          "status": "complete",
+          "peak_bytes": 18298630624,
+          "rss_bytes": 16555802624,
+          "losses": [
+            2.571190118789673,
+            2.538238763809204,
+            2.477163791656494,
+            2.40985107421875,
+            2.3342881202697754,
+            2.2560408115386963
+          ],
+          "tokens_per_step": [
+            508,
+            508,
+            508,
+            508,
+            508,
+            508
+          ],
+          "seconds": [
+            0.9278451669961214,
+            0.8036864999448879,
+            0.7331401249393821,
+            0.749598375055939,
+            0.7704881660174578,
+            0.7507344160694629
+          ],
+          "peer": "mlx"
+        },
+        {
+          "engine": "nuvec",
+          "workload": "68f403b0d9a271299ae60dd17f115621b749ee9b2dc574d13e95e9954b6caa38",
+          "run": "4e887f577da6455e37b2d256416c119081942172f14286b995574b2e0ad7840b",
+          "number": 6,
+          "updated_expert_rows": {
+            "model.layers.47.mlp.switch_mlp.down_proj.lora_b": 107,
+            "model.layers.47.mlp.switch_mlp.gate_proj.lora_b": 107,
+            "model.layers.47.mlp.switch_mlp.up_proj.lora_b": 107
+          },
+          "status": "complete",
+          "peak_bytes": 18588773120,
+          "rss_bytes": 12100861952,
+          "losses": [
+            2.5665145,
+            2.5350707,
+            2.4776976,
+            2.4056828,
+            2.3318484,
+            2.2536077
+          ],
+          "tokens_per_step": [
+            508,
+            508,
+            508,
+            508,
+            508,
+            508
+          ],
+          "seconds": [
+            1.002438958,
+            0.750426417,
+            0.748573916,
+            0.745749792,
+            0.7629642919999999,
+            0.770905208
+          ],
+          "peer": "candidate"
+        },
+        {
+          "engine": "nuvec",
+          "workload": "68f403b0d9a271299ae60dd17f115621b749ee9b2dc574d13e95e9954b6caa38",
+          "run": "97bbfbb805c122d274f04493383cfe567afe3e2f9dde029ef5c1680880642c58",
+          "number": 6,
+          "updated_expert_rows": {
+            "model.layers.47.mlp.switch_mlp.down_proj.lora_b": 107,
+            "model.layers.47.mlp.switch_mlp.gate_proj.lora_b": 107,
+            "model.layers.47.mlp.switch_mlp.up_proj.lora_b": 107
+          },
+          "status": "complete",
+          "peak_bytes": 25287269376,
+          "rss_bytes": 12078186496,
+          "losses": [
+            2.5665145,
+            2.536897,
+            2.4767518,
+            2.407291,
+            2.3336127,
+            2.2543678
+          ],
+          "tokens_per_step": [
+            508,
+            508,
+            508,
+            508,
+            508,
+            508
+          ],
+          "seconds": [
+            1.303198875,
+            0.9307661660000001,
+            0.938195083,
+            0.9433169170000001,
+            0.959270416,
+            0.967333083
+          ],
+          "peer": "baseline"
+        }
+      ]
+    }
+  ],
+  "confirmations": [
+    {
+      "engine": "nuvec",
+      "workload": "68f403b0d9a271299ae60dd17f115621b749ee9b2dc574d13e95e9954b6caa38",
+      "run": "4e887f577da6455e37b2d256416c119081942172f14286b995574b2e0ad7840b",
+      "number": 7,
+      "updated_expert_rows": {
+        "model.layers.47.mlp.switch_mlp.down_proj.lora_b": 107,
+        "model.layers.47.mlp.switch_mlp.gate_proj.lora_b": 107,
+        "model.layers.47.mlp.switch_mlp.up_proj.lora_b": 107
+      },
+      "status": "complete",
+      "peak_bytes": 18587725568,
+      "rss_bytes": 12099190784,
+      "losses": [
+        2.5665145,
+        2.534799,
+        2.4759912,
+        2.407508,
+        2.3332012,
+        2.2539935
+      ],
+      "tokens_per_step": [
+        508,
+        508,
+        508,
+        508,
+        508,
+        508
+      ],
+      "seconds": [
+        0.8354963330000001,
+        0.735162375,
+        0.736648333,
+        0.735185875,
+        0.750916667,
+        0.758531291
+      ],
+      "peer": "candidate",
+      "checkpoint": false
+    },
+    {
+      "engine": "nuvec",
+      "workload": "315432f8890297798d42a49efe180a235230d0c4c833b14d4a22fed420f8df58",
+      "run": "fee890d9ca4ad61cf772707fc6c9c6bde01b84c4b501f04fb8ea52e82e6dc010",
+      "number": 7,
+      "updated_expert_rows": {
+        "model.layers.47.mlp.switch_mlp.down_proj.lora_b": 107,
+        "model.layers.47.mlp.switch_mlp.gate_proj.lora_b": 107,
+        "model.layers.47.mlp.switch_mlp.up_proj.lora_b": 107
+      },
+      "status": "complete",
+      "peak_bytes": 18588815360,
+      "rss_bytes": 12104957952,
+      "losses": [
+        2.5665145,
+        2.5355759,
+        2.4757478,
+        2.406509,
+        2.3321288,
+        2.2528856
+      ],
+      "tokens_per_step": [
+        508,
+        508,
+        508,
+        508,
+        508,
+        508
+      ],
+      "seconds": [
+        0.8469355420000001,
+        0.754604291,
+        0.767617167,
+        0.7763157499999999,
+        0.7895797079999999,
+        0.807854333
+      ],
+      "peer": "candidate",
+      "checkpoint": true
+    }
+  ],
+  "summary": [
+    {
+      "checkpoint": false,
+      "trained_tokens_per_second": {
+        "baseline": 513.2087414373472,
+        "candidate": 670.6768492887063,
+        "mlx": 667.3922273391606
+      },
+      "peak_bytes": {
+        "baseline": 25291299840,
+        "candidate": 18588773120,
+        "mlx": 18298631128
+      },
+      "bytes_saved": 6702526720,
+      "relative_rate": 1.3068305255486046,
+      "max_relative_loss": {
+        "baseline": 0.0024699311764512636,
+        "candidate": 0.0018891680441546713
+      },
+      "mean_relative_loss": {
+        "baseline": 0.0009586357997617976,
+        "candidate": 0.0010814451745640467
+      },
+      "confirmation_peak": 18587725568,
+      "qualified": true
+    },
+    {
+      "checkpoint": true,
+      "trained_tokens_per_second": {
+        "baseline": 530.7639594425891,
+        "candidate": 665.6653555979948,
+        "mlx": 671.7084124075561
+      },
+      "peak_bytes": {
+        "baseline": 25291471104,
+        "candidate": 18588815360,
+        "mlx": 18221559920
+      },
+      "bytes_saved": 6702655744,
+      "relative_rate": 1.2541645749592338,
+      "max_relative_loss": {
+        "baseline": 0.001983791263321993,
+        "candidate": 0.002474116761862633
+      },
+      "mean_relative_loss": {
+        "baseline": 0.0008575764556623012,
+        "candidate": 0.0010580652242359904
+      },
+      "confirmation_peak": 18588815360,
+      "qualified": true
+    }
+  ],
+  "campaign_notes": {
+    "power_at_start": "unrecorded",
+    "observed_local_time": "2026-12-04T18:08:01+01:00",
+    "power": "Battery Power",
+    "charge_percent": 87,
+    "powermode": 0,
+    "swap_used_mib": 41395.44,
+    "order_at_observation": 6,
+    "external_cpu": "An unrelated Rust compile/link was observed around 18:06:55\u201318:07:00 CET, during order 5. All observations are retained. The Nuvec team ran one GPU worker at a time."
+  },
+  "build_context": {
+    "base_commit": "84868caebcd2678149647016bc20ca76e832d365",
+    "cargo_build": "cargo build --locked --release -p nuvec-lm --example lora",
+    "control_reverse_patch": "moe-routed-backward-control.patch",
+    "patch_sha256": "bfdcdda45a8c6838b7ffe999a96089bcecac7371b9a08a2f2da96e0e13e9c9dd",
+    "sources": {
+      "baseline": {
+        "files": {
+          "crates/nuvec-core/src/fast/imp.rs": "923ff2da8604b97fcfffa3e6d0786f062ec7637d704ce63b446d87f2090bcec5",
+          "crates/nuvec-core/src/gpu.rs": "4e159842aca026508f61847c888bf2723463f97be7a31b7c07bc22acf43cf17c",
+          "crates/nuvec-core/src/quantized.rs": "5c761d9624686fd73f37f3f332414b45f6aeee120f7deb4318aeddd1b2c2cddf",
+          "crates/nuvec-kernels/src/metal/quantized.metal": "455847326a26e8f35991c8582918a3fe930dba3e2f4855513f65b790f0133c24",
+          "crates/nuvec-lm/src/tuner.rs": "4857d51117800b2a3f0adf80d8e52890f1e921aa056b435df9e071f083c77d4e"
+        },
+        "embedded_standard_metal_library_sha256": "3bbe5f4bffbf4d362aa785a9275875c5cb9bb8f389c522c9df02fe5395f7dc4f"
+      },
+      "candidate": {
+        "files": {
+          "crates/nuvec-core/src/fast/imp.rs": "819bfd5a183e0175af5d9633cbd21e5e19f8c32f8972192077181a3a03824ae7",
+          "crates/nuvec-core/src/gpu.rs": "cb689384373412cdbf4ccfdb63e3bccb2291cceec6c9056347c2d0b972654692",
+          "crates/nuvec-core/src/quantized.rs": "58beef497593dfcc40509f924696b9ebcf512427ccce9c164518ddae3c139302",
+          "crates/nuvec-kernels/src/metal/quantized.metal": "05a0f10b3d3cbd90f45d7cec4a3fe827c266abb0d0f8391cc7ff0e1a630c22ff",
+          "crates/nuvec-lm/src/tuner.rs": "825c6ee3f8de39db99b941fa72252717fe3437e963030ec5e7bb6820bbeae292"
+        },
+        "embedded_standard_metal_library_sha256": "db5f1ac2801f5cbc4c2544ff8b2bbddcdd52f9c236c30d916e3a2945f69b5b4d"
+      }
+    }
+  }
+}

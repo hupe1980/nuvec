@@ -2,12 +2,31 @@
  "schema": "nuvec-parity-index",
  "releases": [
   {
+   "version": "0.16.0",
+   "records": [
+    {
+     "kind": "performance-only",
+     "tier": "quick",
+     "machine": "m4-pro-48gb",
+     "path": "0.16.0/087cd59fb9634ed7bda8563f8c90b57b3de9f46350061c0461a0f4d59abe70c1.json",
+     "sha256": "087cd59fb9634ed7bda8563f8c90b57b3de9f46350061c0461a0f4d59abe70c1"
+    }
+   ]
+  },
+  {
    "version": "unreleased",
    "records": [
     {
      "machine": "m4-pro-48gb",
      "path": "qualification/m4-pro-mlx-0.32.5-quick.json",
      "kind": "qualification-quick"
+    },
+    {
+     "kind": "performance-only",
+     "tier": "quick",
+     "machine": "m4-pro-48gb",
+     "path": "unreleased/2901daa7b4874773d4317c799e8cc3f04a39cf77507cd7f541ba075805eb07e7.json",
+     "sha256": "2901daa7b4874773d4317c799e8cc3f04a39cf77507cd7f541ba075805eb07e7"
     }
    ]
   },

@@ -36,6 +36,8 @@ The `fast` module exposes MLX's fused operations and a few of nuvec's own. Each 
 
 The Gated DeltaNet kernels pick mlx-lm's packed kernel where it applies: key head size 128, value head size a multiple of 8, float32 gates and state. `MLX_GDN_PACKED=0` keeps every shape on the generic kernel, as in mlx-lm, so the two paths can be compared in one build.
 
+With finite inputs and no attention sinks, fully masked rows return zeros on CPU and Metal for both Boolean and additive masks. Tiled attention backward reconstructs FP16 and BF16 scores in FP32. It also retains FP16 score derivatives in FP32 through the query and key reductions. [Attention timings and memory](@/docs/benchmarks.md#attention-gradients)
+
 Attention picks MLX's kernel for the shape: vector kernels for short queries (decode), a two-pass split-K kernel for long contexts, and the tiled flash-style kernel or the composition for prefill (head sizes 192 and 256 compose, as in MLX, except long causal self-attention, and wherever the scores would exceed 8 GiB); at head size 512, long causal prefill in half precision runs MLX's blocked path (256 queries at a time over only the keys they see). A sliding window skips the keys outside it in every kernel. `plan_attention` reports the choice, and the scratch memory it holds, from the shapes alone; `max_score_bytes` bounds every score-sized intermediate (the tiled kernel, or the composition in blocks of queries). With 2 to 8 causal queries (speculative verification), each row gives the bits of the same row decoded alone. `softmax` and `logsumexp` over the last axis use fused kernels too.
 
 ```rust

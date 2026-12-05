@@ -1691,7 +1691,9 @@ mod metal {
                 }
                 (Primitive::Dequantize { .. }, _) => outputs[0].size > 0,
                 (Primitive::RandomBits { .. }, _) => outputs[0].size > 0,
-                (Primitive::QuantizedMatmul { .. }, Some(d)) => is_float(d) && outputs[0].size > 0,
+                (Primitive::QuantizedMatmul { .. }, Some(d)) => {
+                    is_float(d) && operands[0].0.size > 0 && outputs[0].size > 0
+                }
                 _ => false,
             }
         }
@@ -1852,7 +1854,7 @@ mod metal {
         }
 
         /// Element-wise `primitive` written into the donated buffer of its input whose
-        /// data is `None` (bound to the output's slot too: each element is read before it
+        /// data is `None` (read through the output pointer: each element is read before it
         /// is written, at the same position).
         pub(crate) fn elementwise_in_place(
             &mut self,
@@ -1878,6 +1880,9 @@ mod metal {
             out: &Output,
             buffer: &mut Buffer,
         ) -> Result<()> {
+            if out.size == 0 {
+                return Ok(());
+            }
             let modes: Vec<Mode> = metas.iter().map(|m| mode(m, &out.shape)).collect();
             let general = modes.iter().any(|m| matches!(m, Mode::Strided));
             let mut consts: Vec<Vec<u8>> = datas
@@ -1944,7 +1949,16 @@ mod metal {
             } else {
                 name
             };
-            let output_slot = datas.len();
+            let pipeline = if let Some(slot) = datas.iter().position(Option::is_none) {
+                let device = self
+                    .device()
+                    .ok_or(Error::UnsupportedDevice(Device::gpu(0)))?;
+                device
+                    .pipeline_with_constants(&name, &[(450, nuvec_gpu::Constant::Int(slot as i32))])
+                    .map_err(backend)?
+            } else {
+                self.pipeline(&name)?
+            };
             // The flat kernels index with 32 bits: 2^32 elements and more run in chunks of
             // 2^31, the output (and an in-place operand) bound at the chunk's first element
             // and every other flat operand offset to it (MLX's `_v2` kernels, without them).
@@ -1968,15 +1982,16 @@ mod metal {
                     .iter()
                     .map(|d| match d {
                         Some(d) => Arg::read(d.buffer.metal().expect("checked")),
-                        None => Arg::Same(output_slot, at),
+                        None => Arg::Unused,
                     })
                     .collect();
                 args.push(Arg::Write(buffer.metal_mut().expect("device storage"), at));
                 args.extend(consts.iter().map(|c| Arg::bytes(c)));
                 match grid {
-                    Some(grid) => self.dispatch_grid(&name, &args, grid)?,
-                    None => self.dispatch(&name, &args, n.div_ceil(per_thread))?,
+                    Some(grid) => self.encode_threads(&pipeline, &args, grid, block_dims(grid))?,
+                    None => self.encode_dispatch(&pipeline, &args, n.div_ceil(per_thread))?,
                 }
+                self.counted()?;
                 start += n;
             }
             Ok(())
@@ -3736,28 +3751,19 @@ mod metal {
                         pow2 as i32,
                     )
                 };
-                let pipeline = self.pipeline(&name)?;
+                let pipeline = self.pipeline_with(&name, &[(452, s != 0)])?;
                 let (sc, arg) = (
                     bytemuck::bytes_of(&sc).to_vec(),
                     bytemuck::bytes_of(&arg).to_vec(),
                 );
                 // The first pass from the input, the others in place (each threadgroup
                 // owns its elements).
-                let args = if s == 0 {
-                    vec![
-                        x.arg(),
-                        Arg::write(out.metal_mut().expect("device storage")),
-                        Arg::bytes(&sc),
-                        Arg::bytes(&arg),
-                    ]
-                } else {
-                    vec![
-                        Arg::write(out.metal_mut().expect("device storage")),
-                        Arg::Same(0, 0),
-                        Arg::bytes(&sc),
-                        Arg::bytes(&arg),
-                    ]
-                };
+                let args = [
+                    if s == 0 { x.arg() } else { Arg::Unused },
+                    Arg::write(out.metal_mut().expect("device storage")),
+                    Arg::bytes(&sc),
+                    Arg::bytes(&arg),
+                ];
                 self.encode_threads(&pipeline, &args, grid, group)?;
                 self.counted()?;
             }
@@ -4508,12 +4514,21 @@ mod metal {
             {
                 let (group_size, bits) = quant.checked("gather_qmm")?;
                 let mut out = alloc(&outputs[0])?;
+                if outputs[0].size == 0 {
+                    return Ok(vec![Data::new(out)]);
+                }
                 if quant.mode != crate::QuantMode::Affine {
                     let options = (quant, transpose, global_scale);
                     self.fp_gather_qmm(operands, &outputs[0], options, &mut out)?;
                     return Ok(vec![Data::new(out)]);
                 }
-                self.gather_qmm(operands, &outputs[0], (group_size, bits as u8), &mut out)?;
+                self.gather_qmm(
+                    operands,
+                    &outputs[0],
+                    (group_size, bits as u8),
+                    transpose,
+                    &mut out,
+                )?;
                 return Ok(vec![Data::new(out)]);
             }
             if *op == FastOp::GatherMm {
@@ -5068,11 +5083,12 @@ mod metal {
             };
             // One block per row while the row fits the pipeline's threadgroup limit (which
             // depends on the GPU), else the looped kernel.
-            let mut pipeline = self.pipeline(&name(axis > 4096))?;
+            let constants: &[(usize, bool)] = if input.is_none() { &[(451, true)] } else { &[] };
+            let mut pipeline = self.pipeline_with(&name(axis > 4096), constants)?;
             let mut looped = axis > 4096;
             if !looped && row_threads(axis, 4) > pipeline.max_threads_per_threadgroup() {
                 looped = true;
-                pipeline = self.pipeline(&name(true))?;
+                pipeline = self.pipeline_with(&name(true), constants)?;
             }
             let group = if looped {
                 pipeline.max_threads_per_threadgroup()
@@ -5082,7 +5098,7 @@ mod metal {
             let n = (axis as i32).to_le_bytes();
             let tile = (causal.unwrap_or(1) as i32).to_le_bytes();
             let args = [
-                input.unwrap_or(Arg::Same(1, 0)),
+                input.unwrap_or(Arg::Unused),
                 Arg::write(out.metal_mut().expect("device storage")),
                 Arg::bytes(&n),
                 Arg::bytes(&tile),
@@ -5808,7 +5824,11 @@ mod metal {
                 let body = match mode {
                     DeltaMode::Final => base.to_owned(),
                     DeltaMode::Steps => every_step(base, store, state_ptr),
-                    DeltaMode::Slots => at_slots(base),
+                    DeltaMode::Slots => at_slots(base).replace("state_in +", "state_out +"),
+                };
+                let state_param = match mode {
+                    DeltaMode::Slots => String::new(),
+                    _ => format!("const device {}* state_in [[buffer(5)]],", types[5]),
                 };
                 let slots_param = match mode {
                     DeltaMode::Slots => "const device int* slots [[buffer(9)]],\n",
@@ -5819,7 +5839,7 @@ mod metal {
                      [[kernel]] void {name}(\n\
                      const device {in_t}* q [[buffer(0)]], const device {in_t}* k [[buffer(1)]],\n\
                      const device {in_t}* v [[buffer(2)]], const device {g_t}* g [[buffer(3)]],\n\
-                     const device {b_t}* beta [[buffer(4)]], const device {st_t}* state_in [[buffer(5)]],\n\
+                     const device {b_t}* beta [[buffer(4)]], {state_param}\n\
                      device {in_t}* y [[buffer(6)]], device {st_t}* state_out [[buffer(7)]],\n\
                      constant int& T [[buffer(8)]],\n{slots_param}\
                      uint3 thread_position_in_grid [[thread_position_in_grid]],\n\
@@ -5842,7 +5862,7 @@ mod metal {
             // The state input: its own buffer, or (slots) the pool written in place.
             args.push(match state {
                 Some(state) => state.arg(),
-                None => Arg::Same(7, 0),
+                None => Arg::Unused,
             });
             args.extend([
                 Arg::write(y.metal_mut().expect("device storage")),
@@ -6053,9 +6073,17 @@ mod metal {
                 }
                 name.push_str(w);
                 let consts = constants(Some(blocks as i32));
-                let pipeline = device
+                let mut pipeline = device
                     .pipeline_with_constants(&name, &consts)
                     .map_err(backend)?;
+                if gqa_kernel && !pipeline.static_threadgroup_memory_fits() {
+                    // The instrumented GQA reduction can exceed the device's shared memory.
+                    // The regular first pass has the same arguments and partial-output layout.
+                    let name = format!("nuvec_sdpa_vector_2pass_1_{dtn}_{d}_{dv}");
+                    pipeline = device
+                        .pipeline_with_constants(&name, &consts)
+                        .map_err(backend)?;
+                }
                 let rows = b * hq * lq;
                 let mut partial = Buffer::try_alloc_gpu(rows * blocks * dv * qm.dtype.size())?;
                 let mut sums = Buffer::try_alloc_gpu(rows * blocks * 4)?;
@@ -6199,8 +6227,19 @@ mod metal {
                 }
                 args.push(Arg::bytes(&wb));
             }
-            let _ = out;
-            self.encode_groups(&pipeline, &args, [nq, hq, b], [32, wm, wn])?;
+            if pipeline.static_threadgroup_memory_fits() {
+                self.encode_groups(&pipeline, &args, [nq, hq, b], [32, wm, wn])?;
+            } else {
+                // One SIMD-group streams each row, keeping the planned zero score workspace.
+                let name = format!("nuvec_attention_row_{dtn}_mask{mask_name}");
+                let pipeline = self.pipeline_with(&name, &constants)?;
+                let width = i32b(dv);
+                while args.len() < 10 {
+                    args.push(Arg::bytes(&unused));
+                }
+                args.push(Arg::bytes(&width));
+                self.encode_groups(&pipeline, &args, [lq, hq, b], [32, 1, 1])?;
+            }
             self.counted()
         }
 
@@ -6218,10 +6257,18 @@ mod metal {
             scale: f32,
             causal: bool,
         ) -> Result<Vec<Data>> {
-            // MLX's `ensure_row_contiguous`.
+            let (q, k, v) = (operands[0].0, operands[1].0, operands[2].0);
+            let dtype = q.dtype;
+            // Score reconstruction uses float32 to preserve large logits. Float16
+            // also needs float32 dS and dQ/dK products to preserve tiny cotangents.
+            let grad_dtype = crate::fast::imp::attention_grad_dtype(dtype);
             let mut data = Vec::with_capacity(operands.len());
-            for &(meta, d) in operands {
-                if meta.flags.row_contiguous && d.offset >= 0 && d.buffer.metal().is_some() {
+            for (index, &(meta, d)) in operands.iter().enumerate() {
+                if index < 2 && grad_dtype != dtype {
+                    let out =
+                        Output::new(grad_dtype, meta.shape.clone(), None, Default::default())?;
+                    data.extend(self.run(&Primitive::AsType(grad_dtype), &[(meta, d)], &[out])?);
+                } else if meta.flags.row_contiguous && d.offset >= 0 && d.buffer.metal().is_some() {
                     data.push(d.clone());
                 } else {
                     let mut copy = Buffer::try_alloc_gpu(meta.size * meta.dtype.size())?;
@@ -6229,14 +6276,43 @@ mod metal {
                     data.push(Data::new(copy));
                 }
             }
-            let (q, k, v) = (operands[0].0, operands[1].0, operands[2].0);
-            let dtype = q.dtype;
+            // BF16 uses its original Q/K for derivative products and wide Q/K
+            // for the score GEMM. Float16 already widened them above.
+            let score_inputs = if dtype == DType::BF16 {
+                let mut wide = |operand: Operand<'_>| -> Result<Data> {
+                    let out = Output::new(
+                        DType::F32,
+                        operand.0.shape.clone(),
+                        None,
+                        Default::default(),
+                    )?;
+                    Ok(self
+                        .run(&Primitive::AsType(DType::F32), &[operand], &[out])?
+                        .remove(0))
+                };
+                Some((wide(operands[0])?, wide(operands[1])?))
+            } else {
+                None
+            };
             let (b, h, ql, d) = (q.shape[0], q.shape[1], q.shape[2], q.shape[3]);
             let (hk, kl, dv) = (k.shape[1], k.shape[2], v.shape[3]);
             let (g, bh, bhk) = (h / hk, b * h, b * hk);
             let diag_off = kl as i32 - ql as i32;
-            let block = crate::fast::imp::VJP_BLOCK;
-            let (bq, bk) = (ql.min(block), kl.min(block));
+            // Smaller causal tiles skip more work above the diagonal and bound
+            // the widened half-precision workspace. Unrestricted attention uses every tile.
+            let block = if causal && dtype != DType::F32 {
+                256
+            } else {
+                crate::fast::imp::VJP_BLOCK
+            };
+            // BF16 needs a distinct probability tile because its scores are wider.
+            // Halve the key workspace and keep a full tile of query rows.
+            let k_block = if !causal && dtype == DType::BF16 {
+                block / 2
+            } else {
+                block
+            };
+            let (bq, bk) = (ql.min(block), kl.min(k_block));
             let alloc = |n: usize, dt: DType| Buffer::try_alloc_gpu(n * dt.size());
             let mut grads = [
                 alloc(outputs[0].size, dtype)?,
@@ -6267,14 +6343,17 @@ mod metal {
                 self.counted()?;
             }
 
-            let tile = |n: usize| -> Result<Arc<Buffer>> { Ok(Arc::new(alloc(n, dtype)?)) };
-            let (mut s_buf, mut dp_buf, mut p_buf) = (
-                tile(bh * bq * bk)?,
-                tile(bh * bq * bk)?,
-                tile(bh * bq * bk)?,
+            let tile = |n, dt| -> Result<Arc<Buffer>> { Ok(Arc::new(alloc(n, dt)?)) };
+            let mut s_buf = tile(bh * bq * bk, DType::F32)?;
+            let mut dp_buf = tile(bh * bq * bk, dtype)?;
+            let mut separate_p = (dtype == DType::BF16)
+                .then(|| tile(bh * bq * bk, dtype))
+                .transpose()?;
+            let (mut dq_tile, mut dk_tile, mut dv_tile) = (
+                tile(bh * bq * d, grad_dtype)?,
+                tile(bh * bk * d, grad_dtype)?,
+                tile(bh * bk * dv, dtype)?,
             );
-            let (mut dq_tile, mut dk_tile, mut dv_tile) =
-                (tile(bh * bq * d)?, tile(bh * bk * d)?, tile(bh * bk * dv)?);
             let mut accs = [
                 alloc(b * h * ql * d, DType::F32)?,
                 alloc(b * hk * kl * d, DType::F32)?,
@@ -6286,8 +6365,8 @@ mod metal {
 
             // Views: `{B, Hk, G}` batches of row slices (element strides and offsets).
             let i = |n: usize| n as isize;
-            let view = |shape: [usize; 5], strides: [isize; 5]| {
-                crate::kernels::strided(dtype, &shape, &strides)
+            let view = |dt, shape: [usize; 5], strides: [isize; 5]| {
+                crate::kernels::strided(dt, &shape, &strides)
             };
             let slice = |x: &Data, off: usize| Data {
                 buffer: x.buffer.clone(),
@@ -6297,28 +6376,36 @@ mod metal {
                 buffer: x.clone(),
                 offset: 0,
             };
-            let rows = |len: usize, w: usize, t: usize| {
+            let rows = |dt, len: usize, w: usize, t: usize| {
                 view(
+                    dt,
                     [b, hk, g, len, w],
                     [i(h * t * w), i(g * t * w), i(t * w), i(w), 1],
                 )
             };
-            let keys = |len: usize, w: usize, transposed: bool| {
+            let keys = |dt, len: usize, w: usize, transposed: bool| {
                 let (shape, inner) = match transposed {
                     true => ([b, hk, g, w, len], [1, i(w)]),
                     false => ([b, hk, g, len, w], [i(w), 1]),
                 };
-                view(shape, [i(hk * kl * w), i(kl * w), 0, inner[0], inner[1]])
+                view(
+                    dt,
+                    shape,
+                    [i(hk * kl * w), i(kl * w), 0, inner[0], inner[1]],
+                )
             };
-            let scores = |r: usize, c: usize, transposed: bool| {
+            let scores = |dt, r: usize, c: usize, transposed: bool| {
                 let ss = i(r * c);
                 let (shape, inner) = match transposed {
                     true => ([b, hk, g, c, r], [1, i(c)]),
                     false => ([b, hk, g, r, c], [i(c), 1]),
                 };
-                view(shape, [i(hk * g) * ss, i(g) * ss, ss, inner[0], inner[1]])
+                view(
+                    dt,
+                    shape,
+                    [i(hk * g) * ss, i(g) * ss, ss, inner[0], inner[1]],
+                )
             };
-            let product = |r: usize, c: usize| scores(r, c, false);
 
             #[repr(C)]
             #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -6337,8 +6424,17 @@ mod metal {
                 self.pipeline(&name("reduce_set"))?,
                 self.pipeline(&name("reduce_add"))?,
             ];
+            let grad_reduce = if grad_dtype != dtype {
+                [
+                    self.pipeline(&name("reduce_set_f32"))?,
+                    self.pipeline(&name("reduce_add_f32"))?,
+                ]
+            } else {
+                reduce.clone()
+            };
             let (lse, lse_off) = at(4);
             let (qd, kd, vd, dod) = (&data[0], &data[1], &data[2], &data[5]);
+            let (score_q, score_k) = score_inputs.as_ref().map_or((qd, kd), |(q, k)| (q, k));
             for j0 in (0..kl).step_by(bk) {
                 let bk_len = bk.min(kl - j0);
                 let mut kv_accum = false;
@@ -6350,12 +6446,20 @@ mod metal {
                     let (qs, ks) = (slice(qd, i0 * d), slice(kd, j0 * d));
                     let (os, vs) = (slice(dod, i0 * dv), slice(vd, j0 * dv));
                     // S = Q·Kᵀ, dP = dO·Vᵀ
-                    let (sm, dpm) = (product(bq_len, bk_len), product(bq_len, bk_len));
-                    let (qm, ktm) = (rows(bq_len, d, ql), keys(bk_len, d, true));
-                    self.gemm((&qm, &qs), (&ktm, &ks), None, &sm, unshared(&mut s_buf))?;
-                    let (om, vtm) = (rows(bq_len, dv, ql), keys(bk_len, dv, true));
+                    let sm = scores(DType::F32, bq_len, bk_len, false);
+                    let dpm = scores(dtype, bq_len, bk_len, false);
+                    let qm = rows(DType::F32, bq_len, d, ql);
+                    let ktm = keys(DType::F32, bk_len, d, true);
+                    self.gemm(
+                        (&qm, &slice(score_q, i0 * d)),
+                        (&ktm, &slice(score_k, j0 * d)),
+                        None,
+                        &sm,
+                        unshared(&mut s_buf),
+                    )?;
+                    let (om, vtm) = (rows(dtype, bq_len, dv, ql), keys(dtype, bk_len, dv, true));
                     self.gemm((&om, &os), (&vtm, &vs), None, &dpm, unshared(&mut dp_buf))?;
-                    // P = exp(scale·S − lse), dS = P ⊙ (dP − δ) · scale (over S)
+                    // P = exp(scale·S − lse), dS = P ⊙ (dP − δ) · scale
                     let params = bytes(&TileParams {
                         bq: bq_len as i32,
                         bk: bk_len as i32,
@@ -6367,29 +6471,47 @@ mod metal {
                         causal: i32::from(causal),
                     });
                     {
+                        // Each lane reads its element and overwrites it through the same
+                        // Metal argument. BF16 dS occupies dP and uses a separate P.
+                        let scores = if separate_p.is_some() {
+                            Arg::read(s_buf.metal().expect("device storage"))
+                        } else {
+                            Arg::write(unshared(&mut s_buf).metal_mut().expect("device storage"))
+                        };
                         let args = [
-                            Arg::Same(4, 0),
-                            Arg::read(dp_buf.metal().expect("device storage")),
+                            scores,
+                            Arg::write(unshared(&mut dp_buf).metal_mut().expect("device storage")),
                             Arg::Read(lse.buffer.metal().expect("checked"), lse_off),
                             Arg::read(odo.metal().expect("device storage")),
-                            Arg::write(unshared(&mut s_buf).metal_mut().expect("device storage")),
-                            Arg::write(unshared(&mut p_buf).metal_mut().expect("device storage")),
                             Arg::bytes(&params),
+                            match &mut separate_p {
+                                Some(p) => {
+                                    Arg::write(unshared(p).metal_mut().expect("device storage"))
+                                }
+                                None => Arg::bytes(&[0u8; 4]), // unused shader argument
+                            },
                         ];
                         self.encode_threads(&ds_pipeline, &args, [bk_len, bq_len, bh], [32, 8, 1])?;
                         self.counted()?;
                     }
                     // dQ = dS·K, dK = dSᵀ·Q, dV = Pᵀ·dO
-                    let (ds, p) = (own(&s_buf), own(&p_buf));
-                    let km = keys(bk_len, d, false);
-                    let dqm = product(bq_len, d);
-                    let dsm = scores(bq_len, bk_len, false);
+                    let ds = own(if dtype == DType::BF16 {
+                        &dp_buf
+                    } else {
+                        &s_buf
+                    });
+                    let p = own(separate_p.as_ref().unwrap_or(&dp_buf));
+                    let qm = rows(grad_dtype, bq_len, d, ql);
+                    let km = keys(grad_dtype, bk_len, d, false);
+                    let dqm = scores(grad_dtype, bq_len, d, false);
+                    let dsm = scores(grad_dtype, bq_len, bk_len, false);
                     self.gemm((&dsm, &ds), (&km, &ks), None, &dqm, unshared(&mut dq_tile))?;
-                    let dstm = scores(bq_len, bk_len, true);
-                    let dkm = product(bk_len, d);
+                    let dstm = scores(grad_dtype, bq_len, bk_len, true);
+                    let dkm = scores(grad_dtype, bk_len, d, false);
                     self.gemm((&dstm, &ds), (&qm, &qs), None, &dkm, unshared(&mut dk_tile))?;
-                    let dvm = product(bk_len, dv);
-                    self.gemm((&dstm, &p), (&om, &os), None, &dvm, unshared(&mut dv_tile))?;
+                    let dvm = scores(dtype, bk_len, dv, false);
+                    let ptm = scores(dtype, bq_len, bk_len, true);
+                    self.gemm((&ptm, &p), (&om, &os), None, &dvm, unshared(&mut dv_tile))?;
                     drop((ds, p));
                     // dQ[i0] (+)= dQ_tile, dK[j0] (+)= Σ_G dK_tile, dV[j0] (+)= Σ_G dV_tile
                     let [dq, dk, dvg] = &mut grads;
@@ -6399,7 +6521,11 @@ mod metal {
                         (&dk_tile, dk_acc, dk, bk_len, d, g, kl, j0, bhk, kv_accum),
                         (&dv_tile, dv_acc, dvg, bk_len, dv, g, kl, j0, bhk, kv_accum),
                     ];
-                    for (src, acc, out, r, dim, group, acc_rows, row_off, nbh, accum) in jobs {
+                    for (
+                        (src, acc, out, r, dim, group, acc_rows, row_off, nbh, accum),
+                        pipelines,
+                    ) in jobs.into_iter().zip([&grad_reduce, &grad_reduce, &reduce])
+                    {
                         let consts = [r, dim, group, acc_rows, row_off].map(|x| bytes(&(x as i32)));
                         let mut args = vec![
                             Arg::read(src.metal().expect("device storage")),
@@ -6407,7 +6533,7 @@ mod metal {
                             Arg::write(out.metal_mut().expect("device storage")),
                         ];
                         args.extend(consts.iter().map(|c| Arg::bytes(c)));
-                        let pipeline = &reduce[usize::from(accum)];
+                        let pipeline = &pipelines[usize::from(accum)];
                         self.encode_threads(pipeline, &args, [dim, r, nbh], [dim.min(32), 8, 1])?;
                         self.counted()?;
                     }
@@ -7350,6 +7476,7 @@ mod metal {
             operands: &[Operand<'_>],
             out: &Output,
             (group_size, bits): (usize, u8),
+            transpose: bool,
             buffer: &mut Buffer,
         ) -> Result<()> {
             // The sorted kernels index rows and experts densely: dense operands for them
@@ -7386,7 +7513,8 @@ mod metal {
                 ];
                 // On the matrix units (NAX) when active: 64 × 64 tiles within each
                 // expert's rows, for the bit widths whose 32 values fill whole words.
-                if batch >= 64
+                if transpose
+                    && batch >= 64
                     && n >= 64
                     && k.is_multiple_of(64)
                     && matches!(bits, 2 | 4 | 8)
@@ -7402,7 +7530,8 @@ mod metal {
                         return self.counted();
                     }
                 }
-                let name = format!("nuvec_affine_gather_qmm_rhs_{base}_nt");
+                let orientation = if transpose { "nt" } else { "nn" };
+                let name = format!("nuvec_affine_gather_qmm_rhs_{base}_{orientation}");
                 let constants = [(201, n.is_multiple_of(32)), (202, k.is_multiple_of(32))];
                 let pipeline = self.pipeline_with(&name, &constants)?;
                 // Every expert adds at most one partial row tile.

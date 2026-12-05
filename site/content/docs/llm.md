@@ -1,6 +1,6 @@
 +++
 title = "LLM runtime"
-description = "nuvec-lm runs Llama, Mistral, Qwen 2/3/3.5, gpt-oss, Gemma 4, Granite 4 and LFM2 models from mlx-community or Hugging Face checkpoints on Apple Silicon, matching mlx-lm's outputs and speed, with samplers, stops, speculative decoding, batched serving, and pipeline or tensor parallelism across Macs."
+description = "nuvec-lm runs Llama, Mistral, Qwen 2/3/3.5, gpt-oss, Gemma 4, Granite 4 and LFM2 text models on Apple Silicon. Load a local checkpoint, compare frozen token outputs, train routed adapters, and measure speculative decoding on your workload."
 weight = 90
 [extra]
 group = "Libraries"
@@ -31,6 +31,12 @@ group = "Libraries"
 - **Aligned cache:** with `NUVEC_ALIGNED_CACHE=<dir>`, a misaligned checkpoint is copied once into `<dir>` with every tensor at a 256-byte boundary (`nuvec::io::align_safetensors`). Every later load maps that copy without a copy, at the cost of a second copy on disk. The copy is rebuilt when the source's size or modification time changes, and nuvec does not evict copies.
 - Loading runs nothing through the model; `Model::warm_up` builds its kernels ahead of a first request.
 
+### Mixture-of-experts checkpoints
+
+Nuvec routes each token to the selected experts and uses their packed weights directly when the checkpoint is quantized. Size the checkpoint budget for all expert weights. On an M4 Pro with 48 GB, the archived quick qualification measured 95.62 tokens/s for Qwen3-30B-A3B-4bit after a 25-token prompt and 75.32 tokens/s for gpt-oss-20b-MXFP4-Q8 after 24 tokens. The pinned mlx-lm runs measured 94.38 and 74.04 tokens/s respectively. These are decode measurements for those snapshots and prompt lengths. [Machine record](/benchmarks/qualification/m4-pro-mlx-0.32.5-quick.json)
+
+LoRA on a routed expert learns one pair of factors per expert and keeps the original weights frozen. Default LoRA targets include the last selected blocks’ attention, router and expert projections where present. To adapt only Qwen3 MoE’s routed gate, set `lora_parameters.keys` to `["mlp.switch_mlp.gate_proj"]` in the training config. The independent training fixtures cover full-precision and affine four-bit experts. For attention-only DoRA, select ordinary attention projections explicitly. Expert DoRA and tensor-parallel sharding of attached routed adapters are unsupported. [mlx-lm adapter layout](https://github.com/ml-explore/mlx-lm/blob/v0.32.2/mlx_lm/tuner/lora.py)
+
 ## Generating
 
 ```rust,no_run
@@ -59,6 +65,18 @@ for id in generate(&model, &prompt, options)? {
 - **Samplers:** greedy (temperature 0, the default), temperature, top-p, min-p and top-k, with mlx-lm's filters chained in mlx-lm's order. Settings are checked when generation starts (`Sampler::validate`). With `GenerateOptions::seed`, sampled tokens are reproducible, also when batched with other requests.
 - **Tokenizer:** BPE read from `tokenizer.json`, special tokens included: byte-level (GPT-2, Llama 3, Qwen 2/3/3.5 and o200k's gpt-oss split patterns), Tekken's (Mistral NeMo, Ministral, Mistral Small 3), and SentencePiece-style with byte fallback (Gemma, Llama 2, Mistral v0.1–v0.3); `encode` adds the tokens the tokenizer's post-processor adds (Llama's `<|begin_of_text|>`), as mlx-lm does; `encode_text` does not. `StreamDecoder` turns token ids into text without splitting multi-byte characters.
 - **Cache:** `Generation::cache()` exposes the KV cache (and Gated DeltaNet state) for inspection.
+
+### Generate with a saved adapter
+
+Point `--adapter-path` at a directory containing `adapter_config.json` and `adapters.safetensors`. The generator loads the base checkpoint, attaches the saved factors and uses inference mode. To pipe exact output to a file, use `--raw-output`. It preserves trailing whitespace and sends one `GENERATE` JSON record to stderr.
+
+```sh
+cargo run --quiet --release -p nuvec-lm --example generate -- \
+  --model "$model" --adapter-path "$adapter" --prompt "Return a Rust integer expression for 2 GiB." \
+  --max-tokens 64 --raw-output > answer.txt
+```
+
+The record includes prompt and generated token counts, generation time in seconds and peak allocator bytes when available. Generation time includes decoding and writing the response. Model loading and tokenization precede that timer. The allocator peak excludes mapped weights. Omit `--adapter-path` for the base model. [Retain a scored adapter](@/docs/neural-networks.md#compare-an-adapter-with-its-base)
 
 ## Chat templates
 
@@ -286,7 +304,7 @@ Two ranks over Ethernet are slower than one Mac (an all-reduce per layer per tok
 
 ## Fine-tuning
 
-`nuvec_lm::tuner` is mlx-lm's training loop: its JSONL datasets, sorted padded batches, the masked next-token loss, a compiled step over the model and any optimizer (gradient accumulation included), validation, and the trained weights saved in mlx-lm's layout (`mlx_lm.generate --adapter-path` loads them).
+`nuvec_lm::tuner` supports mlx-lm's JSONL datasets, sorted padded batches, the masked next-token loss, a compiled step over the model and any optimizer (gradient accumulation included), validation, and the trained weights saved in mlx-lm's layout (`mlx_lm.generate --adapter-path` loads them).
 
 ```sh
 cargo run --release -p nuvec-lm --example lora -- \
@@ -309,6 +327,8 @@ The `lora` example takes `mlx_lm.lora`'s options and defaults, and its YAML file
 With `--mask-prompt`, the loss counts only the last message of a chat row, or the completion. The keys can be renamed (`text_feature`, `chat_feature`, `prompt_feature`, `completion_feature` in the `--config` file). Rows, offsets and the batches' order (numpy's permutation from `--seed`) equal mlx-lm's (`Dataset::from_rows`, `Dataset::rows`). On chat rows with `--mask-prompt` (Qwen3-0.6B-4bit), the losses agree with `mlx_lm.lora`'s within 2.2e-3.
 
 The loss is computed over row chunks of the output head (`Model::token_losses`), so the `[tokens, vocab]` logits never exist, and each LoRA layer keeps only its input for the backward pass. Against `mlx_lm.lora` on an M4 Pro (batch 4): Qwen3-0.6B-4bit trains at 1.13× its speed at 0.42× its peak memory, Llama-3.2-3B-Instruct-4bit at 1.02× and 0.60×, and with rows of about 2,000 tokens and `--grad-checkpoint` in both, Qwen3-0.6B at 1.03× and 0.28× (`scripts/bench_lora.py`).
+
+A row of N real tokens supplies at most N−1 next-token targets. Padding and prompt-masked targets do not contribute to the loss. A batch that loses all supervised targets through masking or truncation fails before training. The [training capacity guide](@/docs/neural-networks.md#find-a-training-workload-that-fits) gives commands for measuring actual sequence-length and memory limits.
 
 From your own code: `lora::apply(&mut model, &AdapterConfig::new(16, params).fine_tune_type(..))`, then `tuner::train(&mut model, &mut optimizer, ..)`; `tuner::build_optimizer` and `tuner::build_schedule` take mlx-lm's names, and the loop reports the loss, speed and peak memory as `Event`s.
 
@@ -334,6 +354,10 @@ fn attend(hidden: &Array) -> Result<Array> {
 The session retains one compressed latent, a positional key and an index key per position. At checkpoint dimensions these occupy 1,408 logical bytes per position per layer in bfloat16. `append_with_selection` exposes the selected absolute positions for an oracle comparison. The full checkpoint's experts and language-model head are outside this layer's API.
 
 Run `just bench-sparse-mla` to compare one layer on 1K, 4K and 16K prefixes with one or 64 appended queries. [Paired timings and peak memory](/nuvec/experiments/sparse-mla-m4-pro.json)
+
+## DeepSeek-V4.1 layer porting
+
+`nuvec_lm::deepseek_v41` exposes four-stream residual mixing (mHC) and Engram address and read operations for layer tests. Keep a separate `EngramHistory` for each request. End-to-end V4.1 generation is unsupported. Run the CPU and Metal reference tests with `cargo test -p nuvec-lm --test v41_layers`. [Checkpoint reference](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/tree/314113f8a7dadb388215396ba5fbee2c610a04d6/inference)
 
 ## Command line
 

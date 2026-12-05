@@ -47,6 +47,19 @@ Verification routes products as MLX's, so greedy output can differ from plain gr
 - **SuffixDecoding** (arXiv 2411.04975) matches the longest suffix of the context in the prompt and a bounded store of earlier sequences, and drafts the most frequent continuation. Pass `&mut SuffixDecoding` and call `remember` after each request to keep its store across requests.
 - Write your own by implementing `Drafter::draft` (and `observe`, to follow the context; `needs_hidden`, to receive the model's hidden states; `candidates`, to draft trees).
 
+## Native Qwen draft depth
+
+On Qwen3.6-35B-A3B 4-bit, three recurrent proposals from its single MTP layer gave the fastest median decode on a short coding prompt. One proposal was fastest after a 4,734-token prompt built from repeated prose. All 18 runs generated the same 64 IDs as serial greedy decoding on their respective prompt. The 64 code IDs also matched mlx-lm 0.32.2 on the same checkpoint and input IDs.
+
+| Prompt | Serial tok/s | Depth 1 tok/s | Depth 3 tok/s | Accepted / drafted at depth 1 | Accepted / drafted at depth 3 |
+|---|---:|---:|---:|---:|---:|
+| Code, 20 input tokens | 89.80 | 108.75 | **119.14** | 93 / 99 | 132 / 177 |
+| Repeated prose, 4,734 input tokens | 85.69 | **95.52** | 90.24 | 84 / 108 | 123 / 198 |
+
+These are medians of three order-rotated runs on a 48 GiB M4 Pro with row-exact verification. Acceptance counts sum the three runs. Decode timing starts after the first token. The code prompt's median peak rose from 18.26 GiB at depth zero to 18.87 GiB at depth three. The long prompt peaked at 19.93 GiB serially and 20.38 GiB with either draft depth. A fixed depth of three applies the same Qwen head recurrently. [Raw timings, token IDs and verified rounds](/nuvec/experiments/native-mtp-depth-m4-pro.json)
+
+During Qwen3.5/3.6 verification, Nuvec evaluates the draft block once and restores the gated-delta state at the accepted prefix.
+
 ## Draft trees
 
 A **draft tree** (DDTree, arXiv 2604.12989) verifies the most likely prefixes of a DFlash drafter's per-position candidates in one pass instead of a single chain: each node attends to the context and its ancestors, and the cache keeps the accepted path. Its size each step maximises the expected tokens per measured verification time (EVICT, arXiv 2605.00342).

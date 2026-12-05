@@ -1,0 +1,217 @@
+{
+ "protocol": "warm-load-all-six-orders-v1",
+ "quick_sha256": "087cd59fb9634ed7bda8563f8c90b57b3de9f46350061c0461a0f4d59abe70c1",
+ "benchmark_driver_sha256": "9254e923a24f3aede8a147bb22252af9fcf3e7504ebfb8cf2f4fbe30ab50b356",
+ "confirmation_driver_sha256": "d568390ec759a82795dc4b407989e4bcc8e476cb73c3166a5320593ac458db5b",
+ "environment": {
+  "machine": "Mac16,7",
+  "chip": "Apple M4 Pro",
+  "cpu_cores": {
+   "performance": 10,
+   "efficiency": 4
+  },
+  "gpu_cores": 20,
+  "memory_bytes": 51539607552,
+  "macos": {
+   "version": "27.2.1",
+   "build": "26B131"
+  },
+  "power": {
+   "source": "ac",
+   "low_power_mode": false
+  },
+  "load_average_at_start": [
+   11.79345703125,
+   26.3310546875,
+   22.74365234375
+  ],
+  "sdk": "27.2",
+  "swap_used_bytes_at_start": 31411729858,
+  "nuvec": {
+   "version": "0.16.0",
+   "commit": "84868caebcd2678149647016bc20ca76e832d365",
+   "dirty": false
+  },
+  "rust": "rustc 1.99.0 (b940084d7 2026-09-28)",
+  "mlx": "0.32.5",
+  "mlx_lm": "0.32.2",
+  "python": "3.13.12"
+ },
+ "candidate": {
+  "version": "0.16.0",
+  "commit": "84868caebcd2678149647016bc20ca76e832d365",
+  "dirty": false,
+  "binary_sha256": "94a69d9aba5faef9cb5484ff45b3806c61e38e9df854c146ef1755beed13cf56",
+  "build": "cargo-release-default"
+ },
+ "baseline": {
+  "ref": "v0.15.0",
+  "commit": "f4aa0d1041b3689f79bbcd3370ad6006a4dad996",
+  "binary_sha256": "17329d7c8ae2e18b2a487931a63f0c96ba5dbac3533535293bf93ee703d7b463",
+  "rust": "rustc 1.99.0 (b940084d7 2026-09-28)",
+  "threshold": 0.97
+ },
+ "models": [
+  {
+   "model": "mlx-community/Qwen3-30B-A3B-4bit",
+   "snapshot": "d388dead1515f5e085ef7a0431dd8fadf0886c57",
+   "first_token_prompt_ids": [
+    785,
+    326,
+    57909,
+    53416,
+    44419,
+    279,
+    41097,
+    31149,
+    1449,
+    11458,
+    11,
+    25009,
+    279,
+    7354,
+    323,
+    14289
+   ],
+   "priming_order": [
+    "candidate",
+    "baseline",
+    "mlx_lm"
+   ],
+   "trials": [
+    [
+     {
+      "engine": "candidate",
+      "model_ready_s": 1.5565,
+      "first_token_s": 3.0438
+     },
+     {
+      "engine": "baseline",
+      "model_ready_s": 2.1028,
+      "first_token_s": 3.0537
+     },
+     {
+      "engine": "mlx_lm",
+      "model_ready_s": 3.4099316670326516,
+      "first_token_s": 6.278957832953893
+     }
+    ],
+    [
+     {
+      "engine": "baseline",
+      "model_ready_s": 1.4576,
+      "first_token_s": 2.955
+     },
+     {
+      "engine": "mlx_lm",
+      "model_ready_s": 2.092558417003602,
+      "first_token_s": 3.771881000022404
+     },
+     {
+      "engine": "candidate",
+      "model_ready_s": 1.3947,
+      "first_token_s": 2.1397
+     }
+    ],
+    [
+     {
+      "engine": "mlx_lm",
+      "model_ready_s": 2.214138292009011,
+      "first_token_s": 4.279818334034644
+     },
+     {
+      "engine": "candidate",
+      "model_ready_s": 1.4435,
+      "first_token_s": 2.953
+     },
+     {
+      "engine": "baseline",
+      "model_ready_s": 1.6785,
+      "first_token_s": 2.1923
+     }
+    ],
+    [
+     {
+      "engine": "mlx_lm",
+      "model_ready_s": 2.6826993750873953,
+      "first_token_s": 4.970929041039199
+     },
+     {
+      "engine": "baseline",
+      "model_ready_s": 1.6661,
+      "first_token_s": 2.8687
+     },
+     {
+      "engine": "candidate",
+      "model_ready_s": 2.0059,
+      "first_token_s": 2.7505
+     }
+    ],
+    [
+     {
+      "engine": "baseline",
+      "model_ready_s": 1.8926,
+      "first_token_s": 2.0547
+     },
+     {
+      "engine": "candidate",
+      "model_ready_s": 1.4517,
+      "first_token_s": 1.759
+     },
+     {
+      "engine": "mlx_lm",
+      "model_ready_s": 2.057346750050783,
+      "first_token_s": 3.5403257090365514
+     }
+    ],
+    [
+     {
+      "engine": "candidate",
+      "model_ready_s": 1.3803,
+      "first_token_s": 2.6175
+     },
+     {
+      "engine": "mlx_lm",
+      "model_ready_s": 1.9426560829160735,
+      "first_token_s": 3.990001165890135
+     },
+     {
+      "engine": "baseline",
+      "model_ready_s": 1.4501,
+      "first_token_s": 3.1186
+     }
+    ]
+   ],
+   "summary": {
+    "model_ready_s": {
+     "median_s": {
+      "candidate": 1.4476,
+      "baseline": 1.6723,
+      "mlx_lm": 2.1533483545063064
+     },
+     "best_s": {
+      "candidate": 1.3803,
+      "baseline": 1.4501,
+      "mlx_lm": 1.9426560829160735
+     },
+     "baseline_over_candidate_best": 1.0505687169455915,
+     "baseline_over_candidate_median": 1.1552224371373307
+    },
+    "first_token_s": {
+     "median_s": {
+      "candidate": 2.684,
+      "baseline": 2.9118500000000003,
+      "mlx_lm": 4.1349097499623895
+     },
+     "best_s": {
+      "candidate": 1.759,
+      "baseline": 2.0547,
+      "mlx_lm": 3.5403257090365514
+     },
+     "baseline_over_candidate_best": 1.1681068789084708,
+     "baseline_over_candidate_median": 1.0848919523099851
+    }
+   }
+  }
+ ]
+}

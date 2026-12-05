@@ -35,8 +35,9 @@ Tiers (`--tier`):
 - `full`: every roster model, 32K tokens and each model's longer extras, cold loads and 1, 4
   and 8 requests: hours; run it in pieces with `--budget` and `--resume`.
 
-Regressions: unless `--no-baseline`, the previous release (`--baseline REF`, default the
-latest `v*` tag) runs as a third engine, alternating with the others, and every cell also
+Regressions: unless `--no-baseline`, the preceding release on the first-parent history
+runs as a third engine. A dirty working tree based on a tag may use that clean tag as its
+control. Override with `--baseline REF`. Engines alternate, and every cell also
 records HEAD against it (`vs_baseline`, best sample against best sample: interference
 only slows runs down). A cell below 0.97 is measured once more (every
 engine, a fresh pass); if it stays below, it is listed in `summary.regressions` and the run
@@ -60,6 +61,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import fcntl
 import hashlib
 import json
 import os
@@ -72,6 +74,8 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+
+from release_evidence import checkout, commit, digest, previous_release
 
 ROOT = Path(__file__).resolve().parent.parent
 BENCH_DIR = ROOT / "site/static/benchmarks"
@@ -226,7 +230,7 @@ def environment(nuvec_ref: str | None) -> dict:
     batt = sh("pmset", "-g", "batt")
     low_power = re.search(r"lowpowermode\s+(\d)", sh("pmset", "-g"))
     if nuvec_ref:
-        commit, dirty = git("rev-parse", nuvec_ref), False
+        commit, dirty = git("rev-parse", "--verify", "--end-of-options", nuvec_ref + "^{commit}"), False
         ver = re.search(r'^version = "([^"]+)"', git("show", f"{nuvec_ref}:Cargo.toml"),
                         re.MULTILINE).group(1)
     else:
@@ -298,7 +302,7 @@ def mlx_worker(mode: str, snap: str, rest: list[str]) -> None:
         if any(len(prompt) != CONC_PROMPT for prompt in concurrent):
             raise ValueError(f"expected {CONC_PROMPT} tokens per concurrency prompt")
         write("concurrency.txt", concurrent)
-        print(json.dumps({"limit": limit}))
+        print(json.dumps({"limit": limit, "decode_ids": [tokenizer.encode(TEXT * r) for r in REPEATS]}))
         return
 
     load_start = time.perf_counter()
@@ -423,11 +427,10 @@ class Runner:
         """The engines of one comparison, in the order they alternate."""
         return ["nuvec", *(["base"] if self.base else []), "mlx"]
 
-    def cached(self, model: str, key: str) -> bool:
-        """Whether `--resume` may reuse a comparison: every engine's run of it is cached, so
-        all of them come from the same session (a partial set is measured again whole)."""
-        return self.args.resume and all(self.path(model, key, e).exists()
-                                        for e in self.engines())
+    def cached(self, model: str, key: str, engines: list[str] | None = None) -> bool:
+        """A resume or confirmation reuses a complete matched round in this session."""
+        return (self.args.resume or self.extra > 0) and all(
+            self.path(model, key, engine).exists() for engine in (engines or self.engines()))
 
     def job(self, model: str, key: str, engine: str, cmd: list[str],
             fresh: bool = False) -> dict:
@@ -435,7 +438,7 @@ class Runner:
         tag = {"nuvec": self.ref_tag, "base": self.base_tag}.get(engine, "")
         name = "nuvec" if engine == "base" else engine
         path = self.path(model, key, engine)
-        if self.args.resume and not fresh and path.exists():
+        if (self.args.resume or self.extra > 0) and not fresh and path.exists():
             return json.loads(path.read_text())
         if self.deadline and time.monotonic() > self.deadline:
             raise OutOfBudget
@@ -564,20 +567,31 @@ def run_model(r: Runner, model: str, kind: str, extras: list[int], sections: lis
             ours += a["lines"]
             theirs += b["lines"]
         decode, legacy = [], []
-        for rep in REPEATS:
+        hashes = {"mlx_lm": [token_digest(row) for row in ids["lines"][0]["decode_ids"]]}
+        for name, probe in (("nuvec", "bench_prompt_ids"), ("baseline", "base_prompt_ids")):
+            if (r.work / probe).exists():
+                try:
+                    hashes[name] = prompt_hashes(r.work / probe, snap)
+                except (OSError, ValueError, subprocess.CalledProcessError) as error:
+                    entry.setdefault("prompt_identity_errors", {})[name] = str(error)
+        for i, rep in enumerate(REPEATS):
             o = [x for x in ours if x.get("repeats") == rep]
             t = [x for x in theirs if x.get("repeats") == rep]
             on, owhy = side(o, "decode", decode_check)
             tn, twhy = side(t, "decode", decode_check)
             why = "; ".join(f"{e}: {w}" for e, w in (("nuvec", owhy), ("mlx-lm", twhy)) if w)
             tokens = {k: v[0]["prompt_tokens"] for k, v in (("nuvec", o), ("mlx_lm", t)) if v}
-            decode.append({"repeats": rep, "prompt_tokens": tokens,
+            workload = {"prompt_sha256": {name: values[i] for name, values in hashes.items()},
+                        "repeats": rep, "prompt_tokens": tokens}
+            decode.append({**workload,
                            "tok_s": pair(on, tn, "tok/s", True, reason=why or None)})
-            legacy.append({"repeats": rep, "prompt_tokens": tokens,
+            legacy.append({**workload,
                            "prefill_tok_s": pair(side(o, "prefill")[0], side(t, "prefill")[0],
                                                  "tok/s", True)})
             if r.base:
                 bl = [x for x in base_lines("decode") if x.get("repeats") == rep]
+                if bl:
+                    tokens["baseline"] = bl[0]["prompt_tokens"]
                 attach(decode[-1]["tok_s"], side(bl, "decode", decode_check)[0], True)
                 attach(legacy[-1]["prefill_tok_s"], side(bl, "prefill")[0], True)
         entry["decode"] = decode
@@ -672,18 +686,20 @@ def run_model(r: Runner, model: str, kind: str, extras: list[int], sections: lis
             purge_failed = False
             baseline_load = []
             for i in range(LOAD_SAMPLES + (r.extra if mode == "warm" else 0)):
+                key = f"load-{mode}-{i}"
+                fresh = not r.cached(model, key, None if mode == "warm" else ["nuvec", "mlx"])
                 if r.base and mode == "warm":
-                    sample = r.job(model, f"load-{mode}-{i}", "base",
-                                   [*text, "--phase", "load", "--first-token-ids", str(first)])
+                    sample = r.job(model, key, "base",
+                                   [*text, "--phase", "load", "--first-token-ids", str(first)], fresh)
                     if not sample["error"]:
                         baseline_load.extend(sample["lines"])
                 for engine, cmd in (("nuvec", [*text, "--phase", "load", "--first-token-ids",
                                                str(first)]),
                                     ("mlx", ["load", s, str(first)])):
-                    if prep and subprocess.run(prep, capture_output=True, check=False).returncode != 0:
+                    if prep and fresh and subprocess.run(prep, capture_output=True, check=False).returncode != 0:
                         purge_failed = True
                         break
-                    res_ = r.job(model, f"load-{mode}-{i}", engine, cmd)
+                    res_ = r.job(model, key, engine, cmd, fresh)
                     if res_["error"]:
                         problems.append(f"load {engine}: {res_['error']}")
                     (o if engine == "nuvec" else t).extend(res_["lines"])
@@ -909,10 +925,14 @@ def gigabytes(pair: dict, engine: str) -> str:
 
 def markdown(record: dict) -> str:
     env = record["environment"]
+    build = env["nuvec"]
+    status = "working tree" if build["dirty"] else "commit"
+    candidate = f"nuvec {build['version']} ({status} {build['commit'][:12]})"
+    tier = record["settings"].get("tier", "unspecified")
     out = [(f"{env['chip']}, {env['memory_bytes'] // GIB} GB, macOS {env['macos']['version']}; "
-           f"nuvec {env['nuvec']['version']}, mlx {env['mlx']}, mlx-lm {env['mlx_lm']}; "
-           f"{record['created'][:10]}. Ratios above 1.00 favour nuvec; ⚠ marks a cell below "
-           f"{GATE}×."), ""]
+           f"{candidate}, mlx {env['mlx']}, mlx-lm {env['mlx_lm']}; "
+           f"{record['created'][:10]}, {tier} tier, {len(record['models'])} checkpoints. "
+           f"Ratios above 1.00 favour nuvec; ⚠ marks an MLX cell below {GATE}×."), ""]
     rows = [m for m in record["models"] if "decode" in m]
     if rows:
         out += [("| model | kind | prompt | prefill nuvec / mlx-lm (tok/s) | ratio "
@@ -985,7 +1005,7 @@ def markdown(record: dict) -> str:
         cells = [(m, c, p) for m in record["models"] for _, c, p in baseline_cells(m)
                  if p.get("vs_baseline") is not None]
         if cells:
-            out += ["", f"| model | cell | nuvec HEAD / {base['ref']} | ratio |",
+            out += ["", f"| model | cell | candidate / {base['ref']} | ratio |",
                     "|---|---|---:|---:|"]
             for m, c, p in cells:
                 ours, previous = (
@@ -1016,44 +1036,97 @@ def tree_changes() -> list[str]:
             if "site/static/benchmarks/" not in line]
 
 
-def add_to_index(version: str, machine: str, path: str, kind: str) -> None:
-    index_path = BENCH_DIR / "index.json"
-    index = json.loads(index_path.read_text()) if index_path.exists() else \
-        {"schema": "nuvec-parity-index", "releases": []}
-    release = next((r for r in index["releases"] if r["version"] == version), None)
-    if release is None:
-        release = {"version": version, "records": []}
-        index["releases"].insert(0, release)
-    release["records"] = [r for r in release["records"] if r["path"] != path]
-    release["records"].append({"machine": machine, "path": path, "kind": kind})
-    write_atomic(index_path, index)
+def archive_report(data: dict, directory: Path) -> tuple[Path, str]:
+    """The full content digest names an immutable record, including failed experiments."""
+    encoded = (json.dumps(data, indent=1) + "\n").encode()
+    sha = hashlib.sha256(encoded).hexdigest()
+    path = directory / f"{sha}.json"
+    if path.exists():
+        if digest(path) != sha:
+            raise ValueError(f"{path}: existing report does not match its content digest")
+    else:
+        write_atomic(path, data)
+    return path, sha
+
+
+def add_to_index(version: str, entry: dict, directory: Path = BENCH_DIR) -> None:
+    index_path = directory / "index.json"
+    # Lock a permanent sibling, since the index inode changes at each atomic replacement.
+    # Place the lock in the build cache so it cannot become a public site artifact.
+    lock_dir = ROOT / "target/bench-parity"
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    with (lock_dir / "index.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        index = (json.loads(index_path.read_bytes()) if index_path.exists() else
+                 {"schema": "nuvec-parity-index", "releases": []})
+        release = next((r for r in index["releases"] if r["version"] == version), None)
+        if release is None:
+            release = {"version": version, "records": []}
+            index["releases"].insert(0, release)
+        if entry not in release["records"]:
+            release["records"].append(entry)
+            write_atomic(index_path, index)
 
 
 # ── Main ──────────────────────────────────────────────────────────────────────────────
 
+def build_flags() -> dict:
+    public = ("MACOSX_DEPLOYMENT_TARGET", "NUVEC_METALLIB", "NUVEC_NAX", "NUVEC_PROFILE",
+              "NUVEC_ATTENTION_CAPPED_KERNEL", "NUVEC_CONV_WINOGRAD")
+    flags = {key: os.environ.get(key, "") for key in public}
+    # Keep compiler paths and definitions private while identifying build overrides.
+    keys = {"RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "RUSTC", "RUSTC_WRAPPER", "CARGO_BUILD_TARGET",
+            "CARGO_BUILD_RUSTFLAGS", "SDKROOT", "DEVELOPER_DIR"}
+    overrides = {k: v for k, v in os.environ.items()
+                 if k in keys or k.startswith("CARGO_PROFILE_RELEASE_")
+                 or (k.startswith("CARGO_TARGET_") and k.endswith(("_RUSTFLAGS", "_LINKER")))}
+    flags["cargo_overrides_sha256"] = hashlib.sha256(json.dumps(overrides, sort_keys=True).encode()).hexdigest()
+    return flags
+
+
 def build(ref: str | None, skip: bool = False) -> tuple[Path, str]:
-    if not ref and skip:
-        return ROOT / "target/release/examples/bench", ""
+    probe = "bench_prompt_ids"
+    src = Path(f"crates/nuvec-lm/examples/{probe}.rs")
+    sha = commit(ref or "HEAD")
+    target = WORK / "builds" / sha if ref else ROOT / "target"
+    directory = target / "release/examples"
+    bench = directory / "bench"
+    if skip and not ref:
+        return bench, ""
+    args = ["cargo", "build", "--locked", "--release", "-q", "-p", "nuvec-lm",
+            "--example", "bench", "--example", probe, "--target-dir", target]
     if not ref:
-        subprocess.run(["cargo", "build", "-q", "--release", "-p", "nuvec-lm", "--example",
-                        "bench"], cwd=ROOT, check=True)
-        return ROOT / "target/release/examples/bench", ""
-    sha = git("rev-parse", ref)
-    tree = WORK / f"ref-{sha[:12]}"
-    binary = WORK / f"bench-{sha[:12]}"
-    if not binary.exists():
-        if tree.exists():
-            subprocess.run(["git", "-C", str(ROOT), "worktree", "remove", "--force", str(tree)], check=True)
-        subprocess.run(["git", "-C", str(ROOT), "worktree", "add", "--detach", str(tree), sha],
-                       check=True, capture_output=True)
+        subprocess.run(args, cwd=ROOT, check=True)
+        return bench, ""
+    target.mkdir(parents=True, exist_ok=True)
+    metadata = target / "measurement-build.json"
+    with (target / "build.lock").open("a") as lock, checkout(sha) as tree:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        rust = subprocess.check_output(["rustc", "-Vv"], cwd=tree, text=True)
+        inputs = {"commit": sha, "rust": rust, "sdk": sh("xcrun", "--show-sdk-build-version"),
+                  "flags": build_flags(), "probe": digest(ROOT / src)}
         try:
-            subprocess.run(["cargo", "build", "-q", "--release", "-p", "nuvec-lm", "--example",
-                            "bench", "--target-dir", str(WORK / "ref-target")], cwd=tree,
-                           check=True)
-            shutil.copy2(WORK / "ref-target/release/examples/bench", binary)
-        finally:
-            subprocess.run(["git", "-C", str(ROOT), "worktree", "remove", "--force", str(tree)], check=True)
-    return binary, f"@{sha[:12]}"
+            cached = json.loads(metadata.read_bytes())
+            ready = (cached["inputs"] == inputs and cached["bench"] == digest(bench)
+                     and cached["probe"] == digest(directory / probe))
+        except (OSError, ValueError, KeyError, TypeError):
+            ready = False
+        if not ready:
+            # The probe calls the tagged tokenizer. The timed benchmark source is untouched.
+            shutil.copyfile(ROOT / src, tree / src)
+            subprocess.run(args, cwd=tree, check=True)
+            write_atomic(metadata, {"inputs": inputs, "bench": digest(bench), "probe": digest(directory / probe)})
+    return bench, f"@{sha[:12]}"
+
+
+def prompt_hashes(probe: Path, snap: Path) -> list[str]:
+    result = subprocess.run([probe, snap / "tokenizer.json",
+                             TEXT, *map(str, REPEATS)], check=True, text=True, capture_output=True)
+    return [token_digest(json.loads(line)) for line in result.stdout.splitlines()]
+
+
+def token_digest(ids: list[int]) -> str:
+    return hashlib.sha256(json.dumps(ids, separators=(",", ":")).encode()).hexdigest()
 
 
 def main() -> int:
@@ -1089,20 +1162,34 @@ def main() -> int:
         args.regression_threshold = tier.get("regression", REGRESSION)
     if unknown := set(sections) - set(SECTIONS):
         ap.error(f"unknown sections {sorted(unknown)}")
-    if args.nuvec_ref:
+    if args.nuvec_ref and not args.baseline:
+        # Keep the older tagged decode-only diagnostic as the default for this invocation.
         sections = [s for s in sections if s == "decode"]
-    if args.release and not args.allow_dirty and tree_changes():
+    elif args.nuvec_ref and args.tier == "quick" and not args.sections:
+        sections = [s for s in sections if s != "speculative"]
+    if args.release and not args.nuvec_ref and not args.allow_dirty and tree_changes():
         ap.error("--release needs a clean working tree (or --allow-dirty)")
     quick = args.tier != "full"
     if quick:
         args.no_cold = True
-    bench, tag = build(args.nuvec_ref, args.no_build)
+    candidate_sha = commit(args.nuvec_ref or "HEAD")
     baseline = None
-    if not (args.no_baseline or args.nuvec_ref):
-        baseline = args.baseline or git("describe", "--tags", "--abbrev=0", "--match", "v*",
-                                        "HEAD")
-        if not baseline:
-            ap.error("no release tag to compare against: pass --baseline REF or --no-baseline")
+    if args.no_baseline and args.baseline:
+        ap.error("choose either --no-baseline or --baseline")
+    if not args.no_baseline and (not args.nuvec_ref or args.baseline):
+        try:
+            dirty = not args.nuvec_ref and bool(tree_changes())
+            if args.baseline:
+                baseline = args.baseline
+            elif dirty and git("tag", "--points-at", candidate_sha, "--list", "v*"):
+                baseline = git("describe", "--tags", "--abbrev=0", "--match", "v*", candidate_sha)
+            else:
+                baseline = previous_release(candidate_sha)
+            if commit(baseline) == candidate_sha and not dirty:
+                ap.error("candidate and regression baseline resolve to the same clean commit")
+        except ValueError as error:
+            ap.error(str(error))
+    bench, tag = build(args.nuvec_ref, args.no_build)
     base, base_tag = build(baseline) if baseline else (None, "")
     runner = Runner(args, bench, tag, base, base_tag)
     env = environment(args.nuvec_ref)
@@ -1115,14 +1202,31 @@ def main() -> int:
                      if n]
     levels = [int(n) for n in (args.concurrency or tier["concurrency"]).split(",") if n]
     session_path = WORK / "session.json"
-    with bench.open("rb") as binary:
-        env["nuvec"]["binary_sha256"] = hashlib.file_digest(binary, "sha256").hexdigest()
+    env["nuvec"]["binary_sha256"] = digest(bench)
+    env["nuvec"]["build"] = "unverified" if args.no_build and not args.nuvec_ref else "cargo-release-default"
+    env["driver_sha256"] = digest(Path(__file__))
+    env["probe_sha256"] = digest(ROOT / "crates/nuvec-lm/examples/bench_prompt_ids.rs")
+    env["build_flags"] = build_flags()
+    if args.nuvec_ref:
+        built = json.loads((WORK / "builds" / candidate_sha / "measurement-build.json").read_bytes())
+        env["rust"] = built["inputs"]["rust"].splitlines()[0]
+    control = None
+    if base:
+        control_sha = commit(baseline)
+        built = json.loads((WORK / "builds" / control_sha / "measurement-build.json").read_bytes())
+        control = {"ref": baseline, "commit": control_sha, "binary_sha256": digest(base),
+                   "rust": built["inputs"]["rust"].splitlines()[0], "threshold": args.regression_threshold}
     identity = {
-        "harness_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
-        "build": env["nuvec"], "baseline": base_tag, "oracle": [env["mlx"], env["mlx_lm"]],
-        "machine": [env["chip"], env["macos"]], "runs": args.runs, "passes": args.passes,
+        "harness_sha256": env["driver_sha256"], "probe_sha256": env["probe_sha256"],
+        "build": env["nuvec"], "build_flags": env["build_flags"], "baseline": control, "oracle": [env["mlx"], env["mlx_lm"]],
+        "machine": {key: env[key] for key in ("machine", "chip", "cpu_cores", "gpu_cores", "memory_bytes",
+                                              "macos", "sdk", "power", "python", "rust")},
+        "runs": args.runs, "passes": args.passes,
         "tier": args.tier, "sections": sections, "lengths": prompt_tokens, "levels": levels,
         "cold": not args.no_cold, "max_context": not args.no_max_context,
+        "probes": {name: digest(binary.with_name("bench_prompt_ids"))
+                   for name, binary in (("bench", bench), ("base", base))
+                   if binary and binary.with_name("bench_prompt_ids").exists()},
         "snapshots": {model: snap.name if (snap := snapshot(model)) else None for model in models},
     }
     WORK.mkdir(parents=True, exist_ok=True)
@@ -1136,16 +1240,30 @@ def main() -> int:
     else:
         runner.work = Path(tempfile.mkdtemp(prefix="session-", dir=WORK))
         shutil.copy2(bench, runner.work / "bench")
+        for binary, name in ((bench, "bench_prompt_ids"), (base, "base_prompt_ids")):
+            if binary and binary.with_name("bench_prompt_ids").exists():
+                shutil.copy2(binary.with_name("bench_prompt_ids"), runner.work / name)
+        if base:
+            shutil.copy2(base, runner.work / "base")
         write_atomic(session_path, {"identity": identity, "folder": runner.work.name})
     runner.bench = runner.work / "bench"
+    if digest(runner.bench) != env["nuvec"]["binary_sha256"]:
+        ap.error("cached candidate binary differs from session identity")
+    if base:
+        runner.base = runner.work / "base"
+        if digest(runner.base) != control["binary_sha256"]:
+            ap.error("cached control binary differs from session identity")
+    for name, expected in identity["probes"].items():
+        if digest(runner.work / f"{name}_prompt_ids") != expected:
+            ap.error(f"cached {name} tokenizer probe differs from session identity")
     results = []
     try:
         for model in models:
             kind, extras = roster.get(model, ("dense", []))
             extras = [] if quick else extras
             entry = run_model(runner, model, kind, extras, sections, prompt_tokens, levels)
-            # A suspected regression is measured once more (every engine, a fresh pass)
-            # before it counts: one disturbed pass must not fail the run.
+            # Keep the initial samples and append one fresh matched pass for each
+            # suspected section. All samples that triggered a confirmation remain visible.
             if again := suspects(entry, args.regression_threshold):
                 print(f"  {slug(model)}: re-measuring {', '.join(sorted(again))}",
                       file=sys.stderr, flush=True)
@@ -1164,7 +1282,7 @@ def main() -> int:
               "--resume", file=sys.stderr)
         return 3
     settings = {
-        "tier": args.tier,
+        "tier": args.tier, "decode_eos": "ignored",
         "passes": args.passes, "runs_per_pass": args.runs, "max_tokens": MAX_TOKENS,
         "prompt_tokens": prompt_tokens, "legacy_repeats": REPEATS,
         "extra_prompt_tokens": {m: e for m, _, e in ROSTER if e and m in models},
@@ -1180,27 +1298,31 @@ def main() -> int:
     if args.nuvec_ref:
         settings["baseline"] = {"ref": args.nuvec_ref, "commit": env["nuvec"]["commit"]}
     if baseline:
-        settings["regression_baseline"] = {"ref": baseline, "commit": git("rev-parse", baseline),
-                                           "threshold": args.regression_threshold}
+        settings["regression_baseline"] = control
     record = {
         "schema": "nuvec-parity-record", "schema_version": 1,
         "created": dt.datetime.now(dt.UTC).isoformat(timespec="seconds"),
         "environment": env, "settings": settings, "sections": sections,
         "models": results, "summary": summary(results, args.regression_threshold),
     }
+    if digest(Path(__file__)) != env["driver_sha256"]:
+        ap.error("benchmark driver changed during measurements; start a fresh run")
     validate(record, "parity-record-v1.schema.json")
     out = args.out
     if args.release:
-        if (unexpected := tree_changes()) and not args.allow_dirty:
+        if not args.nuvec_ref and (unexpected := tree_changes()) and not args.allow_dirty:
             print(f"unexpected changes during the run: {unexpected}", file=sys.stderr)
             return 1
-        suffix = "" if args.tier == "full" else f"-{args.tier}"
-        out = BENCH_DIR / env["nuvec"]["version"] / f"{machine_slug(env)}{suffix}.json"
-    write_atomic(out, record)
-    if args.release:
-        add_to_index(env["nuvec"]["version"], machine_slug(env),
-                     str(out.relative_to(BENCH_DIR)),
-                     "parity" if args.tier == "full" else f"parity-{args.tier}")
+        version = env["nuvec"]["version"]
+        tagged = (not env["nuvec"]["dirty"] and env["nuvec"]["build"] != "unverified" and
+                  git("rev-parse", "--verify", f"refs/tags/v{version}^{{commit}}") == candidate_sha)
+        cohort = version if tagged else "unreleased"
+        out, sha = archive_report(record, BENCH_DIR / cohort)
+        add_to_index(cohort, {"kind": "performance-only", "tier": args.tier,
+                              "machine": machine_slug(env), "path": str(out.relative_to(BENCH_DIR)),
+                              "sha256": sha})
+    else:
+        write_atomic(out, record)
     print(markdown(record))
     print(f"\nrecord: {out}")
     return 4 if record["summary"].get("regressions") else 0

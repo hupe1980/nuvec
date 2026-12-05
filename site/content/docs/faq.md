@@ -24,7 +24,7 @@ nuvec follows MLX, JAX and NumPy, where gradients come from transforming functio
 
 ## How fast is it?
 
-Across four checkpoints on a 48 GB M4 Pro, nuvec-lm averaged 1.01× the decode throughput of mlx-lm 0.32.2. Warm load to first token was 1.44× faster. [Benchmarks](@/docs/benchmarks.md)
+Throughput depends on the checkpoint, prompt length and batch size. The benchmark archive includes matched MLX and Nuvec runs with exact hardware and model revisions. [Measurements and reproduction](@/docs/benchmarks.md)
 
 ## Which Macs are supported?
 

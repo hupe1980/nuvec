@@ -45,7 +45,7 @@ Operations are methods that chain (`x.multiply(x).sum(..)`); MLX's free function
 Three things happened:
 
 1. **Laziness.** `(&x * 2.0 + 1.0) * &x` built three graph nodes and returned immediately. Reading the result with `to_vec` evaluated exactly those nodes.
-2. **The GPU by default.** Arrays are evaluated on the Apple GPU unless you choose the CPU (see below). CPU and GPU share memory, so reading the result copies nothing.
+2. **The GPU by default.** On an Apple Silicon Mac with Metal available, array operations use the GPU by default. The CPU can read the shared buffer. Calling `to_vec` synchronizes and copies the values into an owned Rust vector. Keep intermediate values as arrays to avoid that readback.
 3. **Weak scalars.** `2.0` is a Rust float, but `x` stays `float32`: scalars adopt the array's type, as in MLX.
 
 ## Choosing a device

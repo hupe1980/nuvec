@@ -619,7 +619,10 @@ pub fn plan_attention(
 ///
 /// `k` and `v` may have fewer heads than `q` (grouped-query attention; `Hq` a multiple of
 /// `Hkv`), and `v` its own head size. Sinks (`[Hq]`) add one logit per head that takes part
-/// in the softmax but attends to nothing.
+/// in the softmax but attends to nothing. With finite inputs and no sinks, an explicit
+/// all-false mask row or a row of negative-infinite additive penalties returns zeros.
+/// The tiled backward reconstructs probabilities from float32 scores for float16 and
+/// bfloat16. Float16 also keeps score derivatives in float32 to preserve small gradients.
 ///
 /// ```
 /// use nuvec_core::{DType, fast::{self, AttentionOptions}, ops};
@@ -667,9 +670,10 @@ pub fn plan_attention(
 /// dispatch (plus the gathered queries and outputs with several dispatches); tiled 0;
 /// composition `n·s` (the scores, masked and normalised in place) plus the larger of the
 /// scaled queries (`B·Hq·r·D·s`) and, with sinks below float32, the float32 softmax copy
-/// (`n·4`; three of them in blocks under 16 MiB), plus `r·L` bytes of causal mask; blocked
-/// (capped or head-512), one block's composition plus the output's bytes (the blocks
-/// before concatenation).
+/// (`n·4`; three of them in blocks under 16 MiB), plus `r·L` bytes of causal mask.
+/// Explicit masks without sinks use one visibility byte per query row and an additional
+/// `n` bytes for additive-mask comparisons. Blocked attention adds the bytes of the
+/// output blocks awaiting concatenation to the scratch for one block.
 #[track_caller]
 pub fn scaled_dot_product_attention(
     q: &Array,

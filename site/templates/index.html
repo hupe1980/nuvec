@@ -35,7 +35,7 @@
         {
           "@type": "Question",
           "name": "How fast is nuvec compared to MLX?",
-          "acceptedAnswer": { "@type": "Answer", "text": "Across four checkpoints on a 48 GB M4 Pro, nuvec-lm averaged 1.01× the decode throughput of mlx-lm 0.32.2. Warm load to first token was 1.44× faster." }
+          "acceptedAnswer": { "@type": "Answer", "text": "Throughput depends on the model, prompt length and batch size. The benchmark archive includes matched runs on Apple Silicon." }
         },
         {
           "@type": "Question",
@@ -80,15 +80,6 @@ grad(f)(&amp;x)?.to_vec::&lt;f32&gt;()?;     <span class="c">// [2, 4, 6]</span>
   </div>
 </section>
 
-<section class="stats" aria-label="Key numbers">
-  <div class="wrap stats-grid">
-    <div><strong>1.01×</strong><span>mlx-lm decode speed<br>(four checkpoints, M4 Pro)</span></div>
-    <div><strong>256K</strong><span>prompt tokens prefilled on 48 GB<br>(Qwen3.6-35B-A3B)</span></div>
-    <div><strong>1.44×</strong><span>faster warm load to first token<br>vs mlx-lm, four checkpoints</span></div>
-    <div><strong>0</strong><span>MLX bindings<br>required to build</span></div>
-  </div>
-</section>
-
 <section class="section">
   <div class="wrap">
     <h2 class="section-title">Arrays, training and inference</h2>
@@ -111,8 +102,8 @@ grad(f)(&amp;x)?.to_vec::&lt;f32&gt;()?;     <span class="c">// [2, 4, 6]</span>
       </article>
       <article class="card">
         <div class="icon" aria-hidden="true">🤖</div>
-        <h3>An LLM runtime included</h3>
-        <p>Stream tokens from Hugging Face checkpoints, batch requests or use a drafter for speculative decoding. Split large models across Macs.</p>
+        <h3>Run and adapt language models</h3>
+        <p>Stream tokens, batch requests and train adapters on quantized experts. <a href="{{ get_url(path='@/docs/neural-networks.md') }}#calibrate-a-routed-adapter-on-your-own-text">Look up the measured memory for a 30B MoE training run.</a></p>
       </article>
       <article class="card">
         <div class="icon" aria-hidden="true">💾</div>
@@ -182,23 +173,7 @@ println!(<span class="s">"{:?}"</span>, p.to_vec::&lt;f32&gt;()?);  <span class=
   </div>
 </section>
 
-<section class="section">
-  <div class="wrap two-col">
-    <div>
-      <h2 class="section-title">Decode throughput on Apple M4 Pro</h2>
-      <p>Both engines decode the same token IDs in alternating runs. Each bar compares median output tokens per second.</p>
-      <p class="muted small">48 GB · mlx-lm 0.32.2 · 27 Nov 2026 · greedy decode after 961 prompt tokens (921 for gpt-oss).</p>
-      <a class="link-arrow" href="{{ get_url(path='@/docs/benchmarks.md') }}">Full tables and method</a>
-    </div>
-    <div class="bars" role="table" aria-label="Decode speed relative to mlx-lm">
-      <div class="bar-row" role="row"><span role="cell">Qwen3-8B</span><span class="bar" role="cell" style="--v:1.00"><b>1.00×</b></span></div>
-      <div class="bar-row" role="row"><span role="cell">Qwen3.5-9B</span><span class="bar" role="cell" style="--v:1.00"><b>1.00×</b></span></div>
-      <div class="bar-row" role="row"><span role="cell">Qwen3-30B-A3B</span><span class="bar" role="cell" style="--v:1.02"><b>1.02×</b></span></div>
-      <div class="bar-row" role="row"><span role="cell">gpt-oss-20b</span><span class="bar" role="cell" style="--v:1.02"><b>1.02×</b></span></div>
-      <div class="bar-axis" aria-hidden="true"><span>mlx-lm = 1.00×</span></div>
-    </div>
-  </div>
-</section>
+
 
 <section class="section alt">
   <div class="wrap">
@@ -232,7 +207,7 @@ println!(<span class="s">"{:?}"</span>, p.to_vec::&lt;f32&gt;()?);  <span class=
   <div class="wrap faq-short">
     <h2 class="section-title">Questions</h2>
     <details><summary>Is nuvec a binding to MLX?</summary><p>nuvec implements lazy arrays and transforms in Rust and compiles its own Metal kernels, including kernels ported from MLX.</p></details>
-    <details><summary>How fast is it compared to MLX?</summary><p>Across four checkpoints on a 48 GB M4 Pro, nuvec-lm averaged 1.01× the decode throughput of mlx-lm 0.32.2. Warm load to first token was 1.44× faster. See <a href="{{ get_url(path='@/docs/benchmarks.md') }}">benchmarks</a>.</p></details>
+    <details><summary>How fast is it compared to MLX?</summary><p>Throughput depends on the model, prompt length and batch size. The benchmark archive includes matched runs on Apple Silicon. See <a href="{{ get_url(path='@/docs/benchmarks.md') }}">benchmarks</a>.</p></details>
     <details><summary>Which hardware does it support?</summary><p>Macs with Apple Silicon (M1 or later) on macOS 15 or newer. The core and CPU crates also build and run on Linux.</p></details>
     <a class="link-arrow" href="{{ get_url(path='@/docs/faq.md') }}">All questions</a>
   </div>

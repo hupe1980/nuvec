@@ -24,7 +24,7 @@ use nuvec::io::json::{self, Json};
 use nuvec::{Array, Error, Param, Result};
 use nuvec_nn::{Linear, LoraBase, LoraLinear, Module};
 
-use crate::model::{Model, Projection, SwitchProjection};
+use crate::model::{Model, Projection, RoutedLora, SwitchProjection};
 
 /// A LoRA layer's rank, scale and dropout (mlx-lm's `lora_parameters`).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -136,17 +136,16 @@ fn in_block(path: &str) -> Option<(usize, &str)> {
 /// quantized bases work, and each base is frozen. A key equal to a top-level path
 /// (`lm_head`) adapts that projection too. Returns how many projections were adapted.
 ///
-/// The new layers take the model's train/eval mode. Mixture-of-experts expert layers have
-/// no LoRA layer: without `keys` they are left as they are, and naming one in `keys` is an
-/// error naming it. A layer that is LoRA already is an error too. On an error nothing
-/// changes.
+/// The new layers take the model's train/eval mode. Routed experts use one pair of
+/// factors per expert. Unmatched explicit keys and already adapted layers are errors.
+/// On an error nothing changes.
 pub fn linear_to_lora_layers(
     model: &mut Model,
     num_layers: usize,
     keys: Option<&[&str]>,
     params: LoraParams,
 ) -> Result<usize> {
-    to_adapters(model, num_layers, keys, params, false)
+    to_adapters(model, num_layers, keys, params, FineTuneType::Lora, true)
 }
 
 /// [`linear_to_lora_layers`] with DoRA layers ([`LoraLinear::dora`], mlx-lm's
@@ -157,7 +156,7 @@ pub fn linear_to_dora_layers(
     keys: Option<&[&str]>,
     params: LoraParams,
 ) -> Result<usize> {
-    to_adapters(model, num_layers, keys, params, true)
+    to_adapters(model, num_layers, keys, params, FineTuneType::Dora, true)
 }
 
 /// Prepares `model` for training as `config` says (mlx-lm's `train_model`): freezes it, then
@@ -165,6 +164,10 @@ pub fn linear_to_dora_layers(
 /// `num_layers` blocks, which must be full precision. Returns how many projections were
 /// adapted (full: parameters unfrozen).
 pub fn apply(model: &mut Model, config: &AdapterConfig) -> Result<usize> {
+    apply_config(model, config, true)
+}
+
+fn apply_config(model: &mut Model, config: &AdapterConfig, include_experts: bool) -> Result<usize> {
     let keys: Option<Vec<&str>> = config
         .keys
         .as_ref()
@@ -172,12 +175,14 @@ pub fn apply(model: &mut Model, config: &AdapterConfig) -> Result<usize> {
     let mut m = model.clone();
     m.freeze(|_| true)?;
     let n = match config.fine_tune_type {
-        FineTuneType::Lora => {
-            linear_to_lora_layers(&mut m, config.num_layers, keys.as_deref(), config.params)?
-        }
-        FineTuneType::Dora => {
-            linear_to_dora_layers(&mut m, config.num_layers, keys.as_deref(), config.params)?
-        }
+        kind @ (FineTuneType::Lora | FineTuneType::Dora) => install_adapters(
+            &mut m,
+            config.num_layers,
+            keys.as_deref(),
+            config.params,
+            kind,
+            include_experts,
+        )?,
         FineTuneType::Full => {
             let first = m.config.num_hidden_layers.saturating_sub(config.num_layers);
             let quantized: Vec<String> = m
@@ -206,46 +211,83 @@ fn to_adapters(
     num_layers: usize,
     keys: Option<&[&str]>,
     params: LoraParams,
-    dora: bool,
+    kind: FineTuneType,
+    include_experts: bool,
 ) -> Result<usize> {
-    let layers = model.config.num_hidden_layers;
-    let first = layers.saturating_sub(num_layers);
+    let mut candidate = model.clone();
+    let n = install_adapters(
+        &mut candidate,
+        num_layers,
+        keys,
+        params,
+        kind,
+        include_experts,
+    )?;
+    *model = candidate;
+    Ok(n)
+}
+
+fn install_adapters(
+    model: &mut Model,
+    num_layers: usize,
+    keys: Option<&[&str]>,
+    params: LoraParams,
+    kind: FineTuneType,
+    include_experts: bool,
+) -> Result<usize> {
+    if params.rank <= 0 || !params.scale.is_finite() || !(0.0..1.0).contains(&params.dropout) {
+        return Err(Error::InvalidArgument(
+            "LoRA requires a positive rank, finite scale and dropout in [0, 1)".into(),
+        ));
+    }
+    let first = model.config.num_hidden_layers.saturating_sub(num_layers);
     let keys: Option<HashSet<&str>> = keys.map(|k| k.iter().copied().collect());
     let selected = |path: &str| match in_block(path) {
         Some((i, rel)) => i >= first && keys.as_ref().is_none_or(|k| k.contains(rel)),
         None => keys.as_ref().is_some_and(|k| k.contains(path)),
     };
-    // Checked before changing anything: experts named explicitly, and layers that are LoRA
-    // already.
-    let mut experts = Vec::new();
-    if keys.is_some() {
-        model.map_modules(selected, |path, _: &mut SwitchProjection| {
-            experts.push(path.to_owned());
-            Ok(())
-        })?;
-    }
-    if !experts.is_empty() {
-        return Err(Error::InvalidArgument(format!(
-            "linear_to_lora_layers: LoRA on mixture-of-experts layers (SwitchProjection) is not \
-             supported: {}",
-            experts.join(", ")
-        )));
-    }
-    let mut lora = Vec::new();
+    let mut matched = HashSet::new();
+    let mut record = |path: &str| {
+        if keys.is_some() {
+            matched.insert(in_block(path).map_or(path, |(_, rel)| rel).to_owned());
+        }
+    };
     model.map_modules(selected, |path, proj: &mut Projection| {
+        record(path);
         if matches!(proj, Projection::Lora(_)) {
-            lora.push(path.to_owned());
+            return Err(Error::InvalidArgument(format!("{path}: already adapted")));
         }
         Ok(())
     })?;
-    if !lora.is_empty() {
-        return Err(Error::InvalidArgument(format!(
-            "linear_to_lora_layers: LoRA layers already: {}",
-            lora.join(", ")
-        )));
+    if include_experts {
+        model.map_modules(selected, |path, proj: &mut SwitchProjection| {
+            record(path);
+            if kind == FineTuneType::Dora {
+                return Err(Error::InvalidArgument(format!(
+                    "{path}: expert DoRA is unsupported"
+                )));
+            }
+            if matches!(proj, SwitchProjection::Lora(_)) {
+                return Err(Error::InvalidArgument(format!("{path}: already adapted")));
+            }
+            Ok(())
+        })?;
+    }
+    if let Some(keys) = &keys {
+        let mut missing: Vec<_> = keys
+            .iter()
+            .copied()
+            .filter(|k| !matched.contains(*k))
+            .collect();
+        missing.sort_unstable();
+        if !missing.is_empty() || keys.is_empty() {
+            return Err(Error::InvalidArgument(format!(
+                "no matching adapter targets for keys {missing:?} in selected blocks"
+            )));
+        }
     }
     let training = model.training();
-    model.map_modules(selected, |path, proj: &mut Projection| {
+    let ordinary = model.map_modules(selected, |path, proj: &mut Projection| {
         let placeholder = Projection::Dense(Linear {
             weight: Param::default(),
             bias: None,
@@ -258,13 +300,27 @@ fn to_adapters(
         let mut lora = LoraLinear::from_base(base, params.rank)
             .scale(params.scale)
             .dropout(params.dropout);
-        if dora {
+        if kind == FineTuneType::Dora {
             lora = lora.dora();
         }
         lora.train(training);
         *proj = Projection::Lora(Box::new(lora));
         Ok(())
-    })
+    })?;
+    let experts = if include_experts {
+        model.map_modules(selected, |path, proj: &mut SwitchProjection| {
+            let SwitchProjection::Base(base) = proj else {
+                unreachable!("checked above: {path}");
+            };
+            let mut lora = RoutedLora::new(base.clone(), params)?;
+            lora.train(training);
+            *proj = SwitchProjection::Lora(Box::new(lora));
+            Ok(())
+        })?
+    } else {
+        0
+    };
+    Ok(ordinary + experts)
 }
 
 /// Writes `model`'s trainable parameters (the adapters; for full fine-tuning, the trained
@@ -321,7 +377,59 @@ pub fn load_weights(path: impl AsRef<Path>, model: &mut Model) -> Result<()> {
         .map(|(p, a)| (p, a.shape().to_vec()))
         .collect();
     check_tensors(path, &weights, |name| shapes.get(name).cloned())?;
+    model.map_modules(
+        |_| true,
+        |name, proj: &mut SwitchProjection| {
+            if matches!(proj, SwitchProjection::Lora(_)) {
+                check_expert_pair(path, name, &weights, false)?;
+            }
+            Ok(())
+        },
+    )?;
     model.load_weights_partial(weights)
+}
+
+/// A stored expert update consists of two real floating-point factors. A bare resume
+/// file may omit a whole pair. Neither form can overwrite the frozen expert base.
+fn check_expert_pair(
+    file: &Path,
+    path: &str,
+    weights: &std::collections::BTreeMap<String, Array>,
+    required: bool,
+) -> Result<()> {
+    let a = format!("{path}.lora_a");
+    let b = format!("{path}.lora_b");
+    let prefix = format!("{path}.");
+    let mut found = false;
+    for (name, tensor) in weights
+        .range(prefix.clone()..)
+        .take_while(|(k, _)| k.starts_with(&prefix))
+    {
+        if name != &a && name != &b {
+            return Err(Error::InvalidArgument(format!(
+                "{}: {name} is not a routed adapter factor",
+                file.display()
+            )));
+        }
+        if tensor.dtype().category() != nuvec::Category::Float {
+            return Err(Error::InvalidArgument(format!(
+                "{}: {name} must be a real floating-point factor",
+                file.display()
+            )));
+        }
+        found = true;
+    }
+    if required || found {
+        for name in [a, b] {
+            if !weights.contains_key(&name) {
+                return Err(Error::InvalidArgument(format!(
+                    "{}: missing routed adapter factor {name}",
+                    file.display()
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Every tensor of `weights` names an allowed parameter with its shape; else one error
@@ -369,9 +477,10 @@ fn quote(s: &str) -> String {
 }
 
 /// Loads an adapter directory in mlx-lm's layout onto `model` (mlx-lm's `load_adapters`):
-/// reads `adapter_config.json` (`fine_tune_type` must be `"lora"`), applies
-/// [`linear_to_lora_layers`] and loads `adapters.safetensors`, whose tensors must be adapter
-/// weights of the model with their shapes (every problem is reported). Returns the
+/// reads `adapter_config.json`, applies the recorded fine-tuning mode and loads
+/// `adapters.safetensors`, whose tensors must name trainable parameters with matching
+/// shapes. Older implicit MoE adapters containing only ordinary factors preserve that
+/// selection. Returns the
 /// configuration. For inference, switch the model to evaluation mode
 /// (`model.train(false)`), as `mlx_lm.load` does.
 pub fn load_adapters(dir: impl AsRef<Path>, model: &mut Model) -> Result<AdapterConfig> {
@@ -417,7 +526,7 @@ pub fn load_adapters(dir: impl AsRef<Path>, model: &mut Model) -> Result<Adapter
             FineTuneType::Full => LoraParams::default().scale,
             _ => number("scale")? as f32,
         },
-        dropout: lp.get("dropout").and_then(Json::as_f64).unwrap_or(0.0) as f32,
+        dropout: lp.get("dropout").map_or(Ok(0.0), |_| number("dropout"))? as f32,
     };
     let keys: Option<Vec<String>> = match lp.get("keys") {
         None | Some(Json::Null) => None,
@@ -442,14 +551,62 @@ pub fn load_adapters(dir: impl AsRef<Path>, model: &mut Model) -> Result<Adapter
     let file = dir.join("adapters.safetensors");
     let weights = nuvec::io::load_safetensors(&file)?.tensors;
     let mut adapted = model.clone();
-    apply(&mut adapted, &config)?;
-    let allowed: std::collections::HashMap<String, Vec<i32>> = adapted
+    let mut experts = Vec::new();
+    if kind != FineTuneType::Full {
+        adapted.map_modules(
+            |_| true,
+            |path, _: &mut SwitchProjection| {
+                experts.push(path.to_owned());
+                Ok(())
+            },
+        )?;
+    }
+    let has_expert_weights = experts.iter().any(|path| {
+        ["lora_a", "lora_b"]
+            .iter()
+            .any(|leaf| weights.contains_key(&format!("{path}.{leaf}")))
+    });
+    let include_experts = config.keys.is_some() || has_expert_weights;
+    apply_config(&mut adapted, &config, include_experts)?;
+    let allowed: std::collections::BTreeMap<String, Vec<i32>> = adapted
         .trainable_parameters()
         .into_iter()
         .map(|(p, a)| (p, a.shape().to_vec()))
         .collect();
     check_tensors(&file, &weights, |name| allowed.get(name).cloned())
         .map_err(|e| Error::InvalidArgument(format!("load_adapters: {e}")))?;
+    for path in experts {
+        if allowed.contains_key(&format!("{path}.lora_a")) {
+            check_expert_pair(&file, &path, &weights, true)?;
+        }
+    }
+    let invalid_weights =
+        |why: String| Error::InvalidArgument(format!("{}: {why}", file.display()));
+    if weights.is_empty() {
+        return Err(invalid_weights("adapter weights contain no tensors".into()));
+    }
+    let supplied_groups: std::collections::HashSet<_> = weights
+        .keys()
+        .filter_map(|name| name.rsplit_once('.').map(|(group, _)| group))
+        .collect();
+    // Older implicit ordinary-only adapters can omit entire projections. A stored
+    // projection must still have every factor, including DoRA's magnitude.
+    let complete = kind == FineTuneType::Full || config.keys.is_some() || has_expert_weights;
+    for name in allowed.keys() {
+        let group = name.rsplit_once('.').map_or("", |(group, _)| group);
+        if (complete || supplied_groups.contains(group)) && !weights.contains_key(name) {
+            return Err(invalid_weights(format!("missing adapter weight {name}")));
+        }
+    }
+    if kind != FineTuneType::Full
+        && let Some((name, _)) = weights
+            .iter()
+            .find(|(_, w)| w.dtype().category() != nuvec::Category::Float)
+    {
+        return Err(invalid_weights(format!(
+            "adapter factor {name} needs a floating-point dtype"
+        )));
+    }
     adapted.load_weights_partial(weights)?;
     *model = adapted;
     Ok(config)

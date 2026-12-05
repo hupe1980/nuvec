@@ -409,40 +409,36 @@ impl Device {
         let key = key.to_owned();
         self.cached(key.clone(), || {
             let ns_name = NSString::from_str(name);
-            let function = if constants.is_empty() {
-                library
-                    .newFunctionWithName(&ns_name)
-                    .ok_or_else(|| GpuError::MissingKernel(name.to_owned()))?
-            } else {
-                let values = MTLFunctionConstantValues::new();
-                for &(index, value) in constants {
-                    match value {
-                        // SAFETY: `b` is a live local, which Metal copies during the call;
-                        // `bool` matches `MTLDataType::Bool` (one byte).
-                        Constant::Bool(b) => unsafe {
-                            values.setConstantValue_type_atIndex(
-                                NonNull::from(&b).cast(),
-                                MTLDataType::Bool,
-                                index,
-                            );
-                        },
-                        // SAFETY: as above; `i32` matches `MTLDataType::Int`.
-                        Constant::Int(n) => unsafe {
-                            values.setConstantValue_type_atIndex(
-                                NonNull::from(&n).cast(),
-                                MTLDataType::Int,
-                                index,
-                            );
-                        },
-                    }
+            // Even the default variant must be specialized when a kernel declares
+            // optional inputs. An empty set selects its ordinary, out-of-place form.
+            let values = MTLFunctionConstantValues::new();
+            for &(index, value) in constants {
+                match value {
+                    // SAFETY: `b` is a live local, which Metal copies during the call;
+                    // `bool` matches `MTLDataType::Bool` (one byte).
+                    Constant::Bool(b) => unsafe {
+                        values.setConstantValue_type_atIndex(
+                            NonNull::from(&b).cast(),
+                            MTLDataType::Bool,
+                            index,
+                        );
+                    },
+                    // SAFETY: as above; `i32` matches `MTLDataType::Int`.
+                    Constant::Int(n) => unsafe {
+                        values.setConstantValue_type_atIndex(
+                            NonNull::from(&n).cast(),
+                            MTLDataType::Int,
+                            index,
+                        );
+                    },
                 }
-                library
-                    .newFunctionWithName_constantValues_error(&ns_name, &values)
-                    .map_err(|e| GpuError::Pipeline {
-                        name: key.clone(),
-                        message: e.localizedDescription().to_string(),
-                    })?
-            };
+            }
+            let function = library
+                .newFunctionWithName_constantValues_error(&ns_name, &values)
+                .map_err(|e| GpuError::Pipeline {
+                    name: key.clone(),
+                    message: e.localizedDescription().to_string(),
+                })?;
             let state = self
                 .inner
                 .device
@@ -451,10 +447,7 @@ impl Device {
                     name: key.clone(),
                     message: e.localizedDescription().to_string(),
                 })?;
-            Ok(Pipeline {
-                state,
-                name: key.as_str().into(),
-            })
+            Ok(Pipeline::new(state, &key))
         })
     }
 
@@ -499,10 +492,7 @@ impl Device {
                 .device
                 .newComputePipelineStateWithFunction_error(&function)
                 .map_err(|e| failed(e.localizedDescription().to_string()))?;
-            Ok(Pipeline {
-                state,
-                name: name.into(),
-            })
+            Ok(Pipeline::new(state, name))
         })
     }
 
@@ -737,9 +727,25 @@ fn inline_into<'a>(
 pub struct Pipeline {
     state: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     name: Arc<str>,
+    static_memory_fits: bool,
 }
 
 impl Pipeline {
+    fn new(state: Retained<ProtocolObject<dyn MTLComputePipelineState>>, name: &str) -> Self {
+        let static_memory_fits =
+            state.staticThreadgroupMemoryLength() <= state.device().maxThreadgroupMemoryLength();
+        Self {
+            state,
+            name: name.into(),
+            static_memory_fits,
+        }
+    }
+
+    /// Whether this compiled kernel's static threadgroup memory fits on its device.
+    pub fn static_threadgroup_memory_fits(&self) -> bool {
+        self.static_memory_fits
+    }
+
     /// The kernel's name.
     pub fn name(&self) -> &str {
         &self.name

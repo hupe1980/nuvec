@@ -5,9 +5,49 @@ name: site
 on:
   push:
     branches: [main]
-    paths: ["site/**", "scripts/validate_parity.py", "scripts/bench_parity.py", "scripts/qualify_mlx.py", "scripts/test_qualification.py", "scripts/bench_exact_verify.py", "scripts/test_bench_exact_verify.py", ".github/workflows/site.yml"]
+    paths: &site_paths
+      - ".github/workflows/site.yml"
+      - "justfile"
+      - "rust-toolchain.toml"
+      - "crates/nuvec-lm/examples/generate.rs"
+      - "crates/nuvec-lm/examples/lora.rs"
+      - "crates/nuvec-lm/examples/greedy_parity.rs"
+      - "scripts/bench_attention_vjp.py"
+      - "scripts/bench_exact_verify.py"
+      - "scripts/bench_lora.py"
+      - "scripts/bench_parity.py"
+      - "scripts/bench_routed_backward.py"
+      - "scripts/confirm_decode.py"
+      - "scripts/confirm_warm_load.py"
+      - "scripts/fixtures/qualification/**"
+      - "scripts/first_prefix_cost.py"
+      - "scripts/first_token_stages.py"
+      - "scripts/heldout_adapter.py"
+      - "scripts/attention_product_cost.py"
+      - "scripts/test_attention_product_cost.py"
+      - "scripts/rust_completion_quality.py"
+      - "scripts/test_rust_completion_quality.py"
+      - "scripts/test_first_prefix_cost.py"
+      - "scripts/test_first_token_stages.py"
+      - "scripts/test_heldout_adapter.py"
+      - "scripts/gemm_trial.py"
+      - "scripts/greedy_reference.py"
+      - "scripts/qualify_mlx.py"
+      - "scripts/release_evidence.py"
+      - "scripts/test_attention_workspace.py"
+      - "scripts/test_bench_exact_verify.py"
+      - "scripts/test_confirm_decode.py"
+      - "scripts/test_decode_layers.py"
+      - "scripts/test_gemm_trial.py"
+      - "scripts/test_qualification.py"
+      - "scripts/test_routed_backward.py"
+      - "scripts/test_training_capacity.py"
+      - "scripts/trace_decode_layers.py"
+      - "scripts/training_capacity.py"
+      - "scripts/validate_parity.py"
+      - "site/**"
   pull_request:
-    paths: ["site/**", "scripts/validate_parity.py", "scripts/bench_parity.py", "scripts/qualify_mlx.py", "scripts/test_qualification.py", "scripts/bench_exact_verify.py", "scripts/test_bench_exact_verify.py", ".github/workflows/site.yml"]
+    paths: *site_paths
   workflow_dispatch:
 
 permissions:
@@ -30,10 +70,27 @@ jobs:
           curl -sSfL "https://github.com/getzola/zola/releases/download/v${ZOLA_VERSION}/zola-v${ZOLA_VERSION}-x86_64-unknown-linux-gnu.tar.gz" \
             | sudo tar -xz -C /usr/local/bin zola
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+      - uses: taiki-e/install-action@a4d3f3f761dcd95cce1b72cb61cb6d1963438177 # v2.87.30
+        with:
+          tool: just
+      - run: rustup target add wasm32-unknown-unknown
       - name: Test qualification gates
         run: |
           uv run scripts/test_qualification.py
+          python3 scripts/test_attention_workspace.py
+          python3 scripts/test_routed_backward.py
+          python3 scripts/test_confirm_decode.py
+          python3 scripts/test_decode_layers.py
+          python3 scripts/test_first_token_stages.py
+          python3 scripts/test_first_prefix_cost.py
+          python3 scripts/test_heldout_adapter.py
+          python3 scripts/test_attention_product_cost.py
+          python3 scripts/test_rust_completion_quality.py
+          just rust-completions check --rescore
+          python3 -S scripts/fixtures/qualification/completions/mlx_oracle.py site/static/experiments/moe-rust-completions-mlx-m4-pro.json --rescore
           python3 scripts/test_bench_exact_verify.py
+          python3 scripts/test_gemm_trial.py
+          uv run --python 3.13 --with numpy==2.5.5 --with safetensors==0.8.0 scripts/test_training_capacity.py
       - name: Validate the benchmark records
         run: uv run scripts/validate_parity.py
       - name: Build

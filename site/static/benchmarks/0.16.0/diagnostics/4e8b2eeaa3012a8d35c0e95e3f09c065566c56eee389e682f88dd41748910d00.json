@@ -1,0 +1,199 @@
+{
+ "schema": "nuvec-parity-record",
+ "schema_version": 1,
+ "created": "2026-12-04T12:35:17+00:00",
+ "environment": {
+  "machine": "Mac16,7",
+  "chip": "Apple M4 Pro",
+  "cpu_cores": {
+   "performance": 10,
+   "efficiency": 4
+  },
+  "gpu_cores": 20,
+  "memory_bytes": 51539607552,
+  "macos": {
+   "version": "27.2.1",
+   "build": "26B131"
+  },
+  "power": {
+   "source": "ac",
+   "low_power_mode": false
+  },
+  "load_average_at_start": [
+   24.1220703125,
+   31.15673828125,
+   24.06787109375
+  ],
+  "sdk": "27.2",
+  "swap_used_bytes_at_start": 31483819458,
+  "nuvec": {
+   "version": "0.16.0",
+   "commit": "84868caebcd2678149647016bc20ca76e832d365",
+   "dirty": false,
+   "binary_sha256": "94a69d9aba5faef9cb5484ff45b3806c61e38e9df854c146ef1755beed13cf56",
+   "build": "cargo-release-default"
+  },
+  "rust": "rustc 1.99.0 (b940084d7 2026-09-28)",
+  "mlx": "0.32.5",
+  "mlx_lm": "0.32.2",
+  "python": "3.13.12",
+  "driver_sha256": "9254e923a24f3aede8a147bb22252af9fcf3e7504ebfb8cf2f4fbe30ab50b356",
+  "probe_sha256": "fbccb0bd40989f8654bcd833eb0a0616155d2a22c7944cf1531a91543e88de70",
+  "build_flags": {
+   "MACOSX_DEPLOYMENT_TARGET": "",
+   "NUVEC_METALLIB": "",
+   "NUVEC_NAX": "",
+   "NUVEC_PROFILE": "",
+   "NUVEC_ATTENTION_CAPPED_KERNEL": "",
+   "NUVEC_CONV_WINOGRAD": "",
+   "cargo_overrides_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
+  }
+ },
+ "settings": {
+  "tier": "quick",
+  "decode_eos": "ignored",
+  "passes": 2,
+  "runs_per_pass": 2,
+  "max_tokens": 128,
+  "prompt_tokens": [
+   2048
+  ],
+  "legacy_repeats": [
+   1,
+   40,
+   160
+  ],
+  "extra_prompt_tokens": {},
+  "concurrency": {
+   "levels": [
+    4
+   ],
+   "prompt_tokens": 512,
+   "max_tokens": 128,
+   "eos": "ignored"
+  },
+  "load": {
+   "samples": 3,
+   "first_token_prompt_tokens": 16,
+   "cold_method": null
+  },
+  "memory": {
+   "method": "peak_with_mapped-vs-get_peak_memory+ru_maxrss",
+   "note": "nuvec counts mapped files whole; both engines copy unaligned (mlx-community) checkpoints once"
+  },
+  "gates": {
+   "gate": 0.98,
+   "goal": 1.0
+  },
+  "baseline": {
+   "ref": "v0.16.0",
+   "commit": "84868caebcd2678149647016bc20ca76e832d365"
+  },
+  "regression_baseline": {
+   "ref": "v0.15.0",
+   "commit": "f4aa0d1041b3689f79bbcd3370ad6006a4dad996",
+   "binary_sha256": "17329d7c8ae2e18b2a487931a63f0c96ba5dbac3533535293bf93ee703d7b463",
+   "rust": "rustc 1.99.0 (b940084d7 2026-09-28)",
+   "threshold": 0.97
+  }
+ },
+ "sections": [
+  "concurrency"
+ ],
+ "models": [
+  {
+   "id": "mlx-community/gpt-oss-20b-MXFP4-Q8",
+   "kind": "moe",
+   "snapshot": "773a7da77e569019bb0fd17a554b263738d669a3",
+   "concurrency": [
+    {
+     "level": 4,
+     "total_tokens": 512,
+     "wall_s": {
+      "nuvec": {
+       "median": 5.9921,
+       "samples": [
+        5.9921
+       ],
+       "unit": "s"
+      },
+      "mlx_lm": {
+       "median": 6.483073582989164,
+       "samples": [
+        6.483073582989164
+       ],
+       "unit": "s"
+      },
+      "ratio": 1.0819,
+      "gate_pass": true,
+      "goal_pass": true
+     },
+     "aggregate_tok_s": {
+      "nuvec": {
+       "median": 85.44583701874134,
+       "samples": [
+        85.44583701874134
+       ],
+       "unit": "tok/s"
+      },
+      "mlx_lm": {
+       "median": 78.97488644019542,
+       "samples": [
+        78.97488644019542
+       ],
+       "unit": "tok/s"
+      },
+      "ratio": 1.0819,
+      "gate_pass": true,
+      "goal_pass": true,
+      "baseline": {
+       "median": 86.72821207758109,
+       "samples": [
+        86.72821207758109
+       ],
+       "unit": "tok/s"
+      },
+      "vs_baseline": 0.9852
+     },
+     "decode_aggregate_tok_s": {
+      "nuvec": {
+       "median": 134.3133625931997,
+       "samples": [
+        134.3133625931997
+       ],
+       "unit": "tok/s"
+      },
+      "mlx_lm": {
+       "median": 118.85018410789287,
+       "samples": [
+        118.85018410789287
+       ],
+       "unit": "tok/s"
+      },
+      "ratio": 1.1301,
+      "gate_pass": true,
+      "goal_pass": true
+     },
+     "nuvec_matches_solo": false
+    }
+   ],
+   "status": "ok"
+  }
+ ],
+ "summary": {
+  "below_gate": {},
+  "below_goal": {},
+  "correctness_flags": [],
+  "baseline_geomean": {
+   "value": 0.9852,
+   "n": 1
+  },
+  "regressions": [],
+  "concurrency_geomean": {
+   "4": {
+    "value": 1.0819,
+    "n": 1
+   }
+  }
+ }
+}

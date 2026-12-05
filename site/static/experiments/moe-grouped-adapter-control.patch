@@ -1,0 +1,32 @@
+--- a/crates/nuvec-core/src/fast/imp.rs
++++ b/crates/nuvec-core/src/fast/imp.rs
+@@ -1804,6 +1804,29 @@
+                 ];
+                 Ok(vec![Some(one(Self::CrossEntropyVjp, all)?), None])
+             }
++            Self::GatherMm if inputs.len() == 5 && outputs[0].size() != 0 => {
++                let (x, w, starts) = (&inputs[0], &inputs[1], &inputs[4]);
++                let mut gradients = vec![None; inputs.len()];
++                if wanted[0] {
++                    // The forward already put one row per route in expert order.
++                    let mut operands = inputs.to_vec();
++                    operands[0] = g.clone();
++                    operands[1] = w.swapaxes(-1, -2);
++                    gradients[0] = Some(one(Self::GatherMm, operands)?);
++                }
++                if wanted[1] {
++                    // dW[e] = X[e].T @ G[e] over each expert's contiguous run of rows.
++                    // The next expert's start is the exclusive end, including for empty runs.
++                    let tail = slice(starts, &[SliceArg::new(Some(1), None, 1)])?;
++                    let last = Array::from_slice(&[x.shape()[0]], [1]);
++                    let ends = crate::indexing::concatenate(&[tail, last], 0)?;
++                    let segments = stack(&[starts.clone(), ends], 1)?;
++                    let xt = ops::transpose(&squeeze(x, &[1])?, &[1, 0])?;
++                    let dw = crate::products::segmented_mm(&xt, &squeeze(g, &[1])?, &segments)?;
++                    gradients[1] = Some(ops::reshape_to(&dw, w.dims().into())?);
++                }
++                Ok(gradients)
++            }
+             // The grouped forward already arranged one activation row per routed pair.
+             // Reverse its product through the same packed experts and offsets. An earlier
+             // take/broadcast in the model still accumulates duplicate token contributions.

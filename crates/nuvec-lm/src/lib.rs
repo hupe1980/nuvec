@@ -71,6 +71,7 @@ pub mod batch;
 #[cfg(feature = "chat")]
 pub mod chat;
 pub mod config;
+pub mod deepseek_v41;
 pub mod dflash;
 pub mod generate;
 pub mod lora;

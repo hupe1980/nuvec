@@ -22,6 +22,8 @@ pub(crate) mod paged_quant;
 mod prompt_cache;
 pub use prompt_cache::{load_prompt_cache, save_prompt_cache};
 mod mtp;
+#[cfg(test)]
+mod routed_lora_tests;
 mod shard;
 
 /// A stand-in of `shape` and `dtype` for a weight not loaded yet (no memory): a failed
@@ -201,11 +203,11 @@ impl Builder<'_> {
         bias: bool,
     ) -> Result<SwitchProjection> {
         let bias = bias.then(|| param(&[experts, output], DType::F32));
-        Ok(match self.quant(path) {
+        Ok(SwitchProjection::Base(match self.quant(path) {
             Some((quant, global)) => {
                 let (weight, scales, biases) =
                     quantized_placeholders(path, &[experts], output, input, quant)?;
-                SwitchProjection::Quantized {
+                SwitchBase::Quantized {
                     weight,
                     scales,
                     biases,
@@ -214,11 +216,11 @@ impl Builder<'_> {
                     bias,
                 }
             }
-            None => SwitchProjection::Dense {
+            None => SwitchBase::Dense {
                 weight: param(&[experts, output, input], DType::F32),
                 bias,
             },
-        })
+        }))
     }
 
     fn embedding(&self, path: &str, count: usize, dims: usize) -> Result<TokenEmbedding> {
@@ -2121,6 +2123,13 @@ impl Mlp {
 /// expert (mlx-lm's `SwitchLinear` and `QuantizedSwitchLinear`).
 #[derive(Debug, Clone, Module)]
 pub(crate) enum SwitchProjection {
+    Base(SwitchBase),
+    Lora(Box<RoutedLora>),
+}
+
+/// Frozen expert projection under an adapter, or the original unwrapped expert.
+#[derive(Debug, Clone, Module)]
+pub(crate) enum SwitchBase {
     /// Full precision: [`Array::gather_mm`]; a bias per expert (`[E, out]`, gpt-oss).
     Dense { weight: Param, bias: Option<Param> },
     /// Quantized experts: [`Array::gather_qmm`]; the packed weights are buffers.
@@ -2147,7 +2156,7 @@ impl SwitchProjection {
     /// pairs on (`SwitchGlu::forward`) and the grouped gather (quantized experts; dense
     /// ones are not batched).
     fn batches_like_items(&self, b: usize, pairs: usize) -> bool {
-        let Self::Quantized { weight, .. } = self else {
+        let Self::Base(SwitchBase::Quantized { weight, .. }) = self else {
             return false;
         };
         let experts = weight.shape().first().copied().unwrap_or(1).max(1) as usize;
@@ -2155,6 +2164,62 @@ impl SwitchProjection {
         path(pairs) == path(b * pairs)
     }
 
+    #[track_caller]
+    fn forward(&self, x: &Array, indices: &Array, sorted: bool) -> Array {
+        match self {
+            Self::Base(base) => base.forward(x, indices, sorted),
+            Self::Lora(lora) => lora.forward(x, indices, sorted),
+        }
+    }
+}
+
+/// mlx-lm's LoRASwitchLinear. The same indices choose both low-rank factors and the base.
+#[derive(Debug, Clone, Module)]
+pub(crate) struct RoutedLora {
+    linear: SwitchBase,
+    lora_a: Param,
+    lora_b: Param,
+    dropout: nuvec_nn::Dropout,
+    #[tree(skip)]
+    scale: f32,
+}
+
+impl RoutedLora {
+    pub(crate) fn new(mut linear: SwitchBase, params: crate::lora::LoraParams) -> Result<Self> {
+        let [experts, output, input] = match &linear {
+            SwitchBase::Dense { weight, .. } => weight.value().shape_n::<3>()?,
+            SwitchBase::Quantized { scales, quant, .. } => {
+                let [e, o, groups] = scales.shape_n::<3>()?;
+                [e, o, groups * quant.group_size]
+            }
+        };
+        let limit = (1.0 / f64::from(input)).sqrt();
+        let draw = |shape: &[i32]| nuvec::random::uniform(-limit, limit, shape, DType::F32, None);
+        // from_base creates and then replaces a temporary SwitchLinear in mlx-lm.
+        let _ = draw(&[experts, output, input]);
+        linear.freeze(|_| true)?;
+        Ok(Self {
+            linear,
+            lora_a: Param::new(draw(&[experts, params.rank, input]).check()?),
+            lora_b: Param::new(ops::zeros([experts, output, params.rank], DType::F32).check()?),
+            dropout: nuvec_nn::Dropout::new(params.dropout),
+            scale: params.scale,
+        })
+    }
+
+    fn forward(&self, x: &Array, indices: &Array, sorted: bool) -> Array {
+        let project = |input: &Array, factor: &Param| {
+            input.gather_mm(&factor.transpose([0, 2, 1]), None, Some(indices), sorted)
+        };
+        let low = project(&self.dropout.forward(x), &self.lora_a);
+        let update = project(&low, &self.lora_b)
+            .multiply(f64::from(self.scale))
+            .astype(x.dtype());
+        self.linear.forward(x, indices, sorted).add(update)
+    }
+}
+
+impl SwitchBase {
     /// `x` (`[..., 1, in]`) through expert `indices` (broadcast with `x`'s batch); rows
     /// sorted by expert if `sorted`.
     #[track_caller]
@@ -2226,9 +2291,9 @@ impl SwitchGlu {
         if b > 1
             && l > 1
             && nuvec::row_exact()
-            && !self
-                .gate_proj
-                .batches_like_items(b as usize, (l * k) as usize)
+            && ![&self.gate_proj, &self.up_proj, &self.down_proj]
+                .iter()
+                .all(|p| p.batches_like_items(b as usize, (l * k) as usize))
         {
             let items: Vec<Array> = (0..b)
                 .map(|i| self.forward(&x.i(i..i + 1), &indices.i(i..i + 1)))

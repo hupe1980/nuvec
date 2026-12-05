@@ -1,0 +1,720 @@
+{
+  "schema": "nuvec-training-capacity-v2",
+  "projection": {
+    "source": "moe-grouped-adapter-backward-m4-pro.json",
+    "sha256": "3bf083e3a896e98a85cf5a9685ec200bfa5903641094985dfa949f37191f8356",
+    "orders": [
+      1,
+      4,
+      5
+    ],
+    "selection": "Three preselected rotations. Each engine occupies every position once per mode."
+  },
+  "host": {
+    "chip": "Apple M4 Pro",
+    "memory_bytes": 51539607552,
+    "macos": "27.2.1",
+    "mlx": "0.32.5",
+    "mlx_lm": "0.32.2",
+    "nuvec_base_commit": "unreported (prebuilt executable)",
+    "binary_sha256": "6f8bd3c5acaeaf61f6088f3cf896c3521d84ed9d3b7d5521258bff5bc42d102c",
+    "driver_sha256": "4142a15243cb580e424e641510dd1b030085cf71adeeb1a405ef80d21a73ceac"
+  },
+  "recipe": {
+    "snapshot": "d388dead1515f5e085ef7a0431dd8fadf0886c57",
+    "config_sha256": "5a5fdac36fffb64ead4a539e0cd4ca865105a01298d62f3346e407c25e6ff3e6",
+    "shards": {
+      "model-00001-of-00004.safetensors": "18e9a14cae093ba31a9033f065a9815d048dd46ee5b3550a4804f0c11edc5d40",
+      "model-00002-of-00004.safetensors": "b4d2137faf0903ab2bdaeebda18e8ce201af08c6a07bc732ed2d437cf327e321",
+      "model-00003-of-00004.safetensors": "345483f1cd9ba445a764330cccf3f5545c59bbc02f4ec38eac842f200e445ddc",
+      "model-00004-of-00004.safetensors": "2d41885ffa0a1f4edd67def6208573d92afdbbf6f49eee39a13a16fb89bad956"
+    },
+    "adapter_sha256": "b7c5ecd2c3c37067b8e3a7b951d4d5f80f737fa42dc2628362e42138844258e6",
+    "batch_size": 4,
+    "rank": 8,
+    "last_layers": 1,
+    "optimizer": "Adam",
+    "learning_rate": 1e-05,
+    "adapter_scale": 20,
+    "seed": 0,
+    "adapter_dropout": 0.0,
+    "mask": "all next tokens",
+    "warmup_updates": 1,
+    "timed_updates": 5,
+    "corpus": {
+      "sha256": "23cdc2dfd49ea09b15717c9d9c3f2ab531f85d23d6b4dd6ffb1951b0478bdb07",
+      "tokenizer_sha256": "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4",
+      "windows": "first four consecutive windows, no added special tokens",
+      "tokens": 2628
+    },
+    "routed_b": {
+      "model.layers.47.mlp.switch_mlp.down_proj.lora_b": [
+        128,
+        2048,
+        8
+      ],
+      "model.layers.47.mlp.switch_mlp.gate_proj.lora_b": [
+        128,
+        768,
+        8
+      ],
+      "model.layers.47.mlp.switch_mlp.up_proj.lora_b": [
+        128,
+        768,
+        8
+      ]
+    }
+  },
+  "lengths": [
+    256
+  ],
+  "budget_bytes": 19327352832,
+  "cells": [
+    {
+      "length": 256,
+      "checkpoint": false,
+      "engine": "nuvec",
+      "workload": "3b3ce86dc5c498876c1920c901ca1cb0e237e394c308e49ba4201332f0e46367",
+      "run": "0cd6374c08139f5cf0da12768d27452cb41e092dc28805b169fd6dd19d63ca1a",
+      "tokens_sha256": "941ec8531ca850021ccb4745b490f0e8b9caa3136f2a1bc283132ad9bab625f8",
+      "routed_b": {
+        "model.layers.47.mlp.switch_mlp.down_proj.lora_b": [
+          128,
+          2048,
+          8
+        ],
+        "model.layers.47.mlp.switch_mlp.gate_proj.lora_b": [
+          128,
+          768,
+          8
+        ],
+        "model.layers.47.mlp.switch_mlp.up_proj.lora_b": [
+          128,
+          768,
+          8
+        ]
+      },
+      "trials": [
+        {
+          "engine": "nuvec",
+          "workload": "3b3ce86dc5c498876c1920c901ca1cb0e237e394c308e49ba4201332f0e46367",
+          "run": "0cd6374c08139f5cf0da12768d27452cb41e092dc28805b169fd6dd19d63ca1a",
+          "number": 1,
+          "updated_expert_rows": {
+            "model.layers.47.mlp.switch_mlp.down_proj.lora_b": 111,
+            "model.layers.47.mlp.switch_mlp.gate_proj.lora_b": 111,
+            "model.layers.47.mlp.switch_mlp.up_proj.lora_b": 111
+          },
+          "status": "complete",
+          "peak_bytes": 17838028032,
+          "rss_bytes": 8973795328,
+          "losses": [
+            2.298935,
+            2.2763867,
+            2.2306175,
+            2.1804693,
+            2.1300142,
+            2.071261
+          ],
+          "tokens_per_step": [
+            1020,
+            1020,
+            1020,
+            1020,
+            1020,
+            1020
+          ],
+          "seconds": [
+            2.621554792,
+            1.311466167,
+            1.313414417,
+            1.332797667,
+            1.307122542,
+            1.298677458
+          ],
+          "source_number": 1
+        },
+        {
+          "engine": "nuvec",
+          "workload": "3b3ce86dc5c498876c1920c901ca1cb0e237e394c308e49ba4201332f0e46367",
+          "run": "0cd6374c08139f5cf0da12768d27452cb41e092dc28805b169fd6dd19d63ca1a",
+          "number": 2,
+          "updated_expert_rows": {
+            "model.layers.47.mlp.switch_mlp.down_proj.lora_b": 111,
+            "model.layers.47.mlp.switch_mlp.gate_proj.lora_b": 111,
+            "model.layers.47.mlp.switch_mlp.up_proj.lora_b": 111
+          },
+          "status": "complete",
+          "peak_bytes": 17838028032,
+          "rss_bytes": 9222324224,
+          "losses": [
+            2.298935,
+            2.2766492,
+            2.2321777,
+            2.1814976,
+            2.12861,
+            2.0714447
+          ],
+          "tokens_per_step": [
+            1020,
+            1020,
+            1020,
+            1020,
+            1020,
+            1020
+          ],
+          "seconds": [
+            2.676586667,
+            1.364543167,
+            1.5640000830000003,
+            1.681695792,
+            1.587306375,
+            1.622965875
+          ],
+          "source_number": 4
+        },
+        {
+          "engine": "nuvec",
+          "workload": "3b3ce86dc5c498876c1920c901ca1cb0e237e394c308e49ba4201332f0e46367",
+          "run": "0cd6374c08139f5cf0da12768d27452cb41e092dc28805b169fd6dd19d63ca1a",
+          "number": 3,
+          "updated_expert_rows": {
+            "model.layers.47.mlp.switch_mlp.down_proj.lora_b": 111,
+            "model.layers.47.mlp.switch_mlp.gate_proj.lora_b": 111,
+            "model.layers.47.mlp.switch_mlp.up_proj.lora_b": 111
+          },
+          "status": "complete",
+          "peak_bytes": 17838028032,
+          "rss_bytes": 9253535744,
+          "losses": [
+            2.298935,
+            2.2766492,
+            2.2321777,
+            2.1813703,
+            2.1292644,
+            2.071378
+          ],
+          "tokens_per_step": [
+            1020,
+            1020,
+            1020,
+            1020,
+            1020,
+            1020
+          ],
+          "seconds": [
+            2.664866625,
+            1.307507958,
+            1.304442042,
+            1.3024432080000001,
+            1.305463667,
+            1.330953667
+          ],
+          "source_number": 5
+        }
+      ],
+      "matched_loss": {
+        "max_relative": 0.0012770375276036526,
+        "mean_relative": 0.00074778517893986,
+        "passed": true
+      }
+    },
+    {
+      "length": 256,
+      "checkpoint": false,
+      "engine": "mlx",
+      "workload": "3b3ce86dc5c498876c1920c901ca1cb0e237e394c308e49ba4201332f0e46367",
+      "run": "0cd6374c08139f5cf0da12768d27452cb41e092dc28805b169fd6dd19d63ca1a",
+      "tokens_sha256": "941ec8531ca850021ccb4745b490f0e8b9caa3136f2a1bc283132ad9bab625f8",
+      "routed_b": {
+        "model.layers.47.mlp.switch_mlp.down_proj.lora_b": [
+          128,
+          2048,
+          8
+        ],
+        "model.layers.47.mlp.switch_mlp.gate_proj.lora_b": [
+          128,
+          768,
+          8
+        ],
+        "model.layers.47.mlp.switch_mlp.up_proj.lora_b": [
+          128,
+          768,
+          8
+        ]
+      },
+      "trials": [
+        {
+          "engine": "mlx",
+          "workload": "3b3ce86dc5c498876c1920c901ca1cb0e237e394c308e49ba4201332f0e46367",
+          "run": "0cd6374c08139f5cf0da12768d27452cb41e092dc28805b169fd6dd19d63ca1a",
+          "number": 1,
+          "updated_expert_rows": {
+            "model.layers.47.mlp.switch_mlp.down_proj.lora_b": 112,
+            "model.layers.47.mlp.switch_mlp.gate_proj.lora_b": 112,
+            "model.layers.47.mlp.switch_mlp.up_proj.lora_b": 112
+          },
+          "status": "complete",
+          "peak_bytes": 18897471176,
+          "rss_bytes": 11163041792,
+          "losses": [
+            2.3011698722839355,
+            2.278331756591797,
+            2.2334697246551514,
+            2.1827797889709473,
+            2.1283652782440186,
+            2.0724246501922607
+          ],
+          "tokens_per_step": [
+            1020,
+            1020,
+            1020,
+            1020,
+            1020,
+            1020
+          ],
+          "seconds": [
+            4.475967540987767,
+            1.492320540943183,
+            1.4557709590299057,
+            1.4466832920443267,
+            1.4560695419786498,
+            1.4529523340752348
+          ],
+          "source_number": 1
+        },
+        {
+          "engine": "mlx",
+          "workload": "3b3ce86dc5c498876c1920c901ca1cb0e237e394c308e49ba4201332f0e46367",
+          "run": "0cd6374c08139f5cf0da12768d27452cb41e092dc28805b169fd6dd19d63ca1a",
+          "number": 2,
+          "updated_expert_rows": {
+            "model.layers.47.mlp.switch_mlp.down_proj.lora_b": 112,
+            "model.layers.47.mlp.switch_mlp.gate_proj.lora_b": 112,
+            "model.layers.47.mlp.switch_mlp.up_proj.lora_b": 112
+          },
+          "status": "complete",
+          "peak_bytes": 18943976256,
+          "rss_bytes": 12102189056,
+          "losses": [
+            2.3011698722839355,
+            2.278393030166626,
+            2.2333598136901855,
+            2.183566093444824,
+            2.1280033588409424,
+            2.071563243865967
+          ],
+          "tokens_per_step": [
+            1020,
+            1020,
+            1020,
+            1020,
+            1020,
+            1020
+          ],
+          "seconds": [
+            2.6346224999288097,
+            1.4584157499484718,
+            1.5267459159949794,
+            1.605250708060339,
+            1.7466580000473186,
+            1.6985767920268697
+          ],
+          "source_number": 4
+        },
+        {
+          "engine": "mlx",
+          "workload": "3b3ce86dc5c498876c1920c901ca1cb0e237e394c308e49ba4201332f0e46367",
+          "run": "0cd6374c08139f5cf0da12768d27452cb41e092dc28805b169fd6dd19d63ca1a",
+          "number": 3,
+          "updated_expert_rows": {
+            "model.layers.47.mlp.switch_mlp.down_proj.lora_b": 112,
+            "model.layers.47.mlp.switch_mlp.gate_proj.lora_b": 112,
+            "model.layers.47.mlp.switch_mlp.up_proj.lora_b": 112
+          },
+          "status": "complete",
+          "peak_bytes": 18895844652,
+          "rss_bytes": 12479168512,
+          "losses": [
+            2.3011698722839355,
+            2.2784788608551025,
+            2.2335824966430664,
+            2.1830639839172363,
+            2.1281638145446777,
+            2.0728535652160645
+          ],
+          "tokens_per_step": [
+            1020,
+            1020,
+            1020,
+            1020,
+            1020,
+            1020
+          ],
+          "seconds": [
+            2.75567670899909,
+            1.8307251249207181,
+            1.791719458065927,
+            1.728000583010726,
+            1.7413257909938693,
+            1.7347310829209164
+          ],
+          "source_number": 5
+        }
+      ]
+    },
+    {
+      "length": 256,
+      "checkpoint": true,
+      "engine": "nuvec",
+      "workload": "5e663cf28e86e3300ac78f01d3473901e43787f6434a0e54811e162eaef611c2",
+      "run": "0cd6374c08139f5cf0da12768d27452cb41e092dc28805b169fd6dd19d63ca1a",
+      "tokens_sha256": "941ec8531ca850021ccb4745b490f0e8b9caa3136f2a1bc283132ad9bab625f8",
+      "routed_b": {
+        "model.layers.47.mlp.switch_mlp.down_proj.lora_b": [
+          128,
+          2048,
+          8
+        ],
+        "model.layers.47.mlp.switch_mlp.gate_proj.lora_b": [
+          128,
+          768,
+          8
+        ],
+        "model.layers.47.mlp.switch_mlp.up_proj.lora_b": [
+          128,
+          768,
+          8
+        ]
+      },
+      "trials": [
+        {
+          "engine": "nuvec",
+          "workload": "5e663cf28e86e3300ac78f01d3473901e43787f6434a0e54811e162eaef611c2",
+          "run": "0cd6374c08139f5cf0da12768d27452cb41e092dc28805b169fd6dd19d63ca1a",
+          "number": 1,
+          "updated_expert_rows": {
+            "model.layers.47.mlp.switch_mlp.down_proj.lora_b": 111,
+            "model.layers.47.mlp.switch_mlp.gate_proj.lora_b": 111,
+            "model.layers.47.mlp.switch_mlp.up_proj.lora_b": 111
+          },
+          "status": "complete",
+          "peak_bytes": 17867612672,
+          "rss_bytes": 10969579520,
+          "losses": [
+            2.298935,
+            2.276154,
+            2.2311397,
+            2.1817875,
+            2.1305165,
+            2.0724754
+          ],
+          "tokens_per_step": [
+            1020,
+            1020,
+            1020,
+            1020,
+            1020,
+            1020
+          ],
+          "seconds": [
+            3.0077281670000002,
+            1.3269705410000001,
+            1.327269666,
+            1.356712292,
+            1.398237209,
+            1.3945361250000001
+          ],
+          "source_number": 1
+        },
+        {
+          "engine": "nuvec",
+          "workload": "5e663cf28e86e3300ac78f01d3473901e43787f6434a0e54811e162eaef611c2",
+          "run": "0cd6374c08139f5cf0da12768d27452cb41e092dc28805b169fd6dd19d63ca1a",
+          "number": 2,
+          "updated_expert_rows": {
+            "model.layers.47.mlp.switch_mlp.down_proj.lora_b": 111,
+            "model.layers.47.mlp.switch_mlp.gate_proj.lora_b": 111,
+            "model.layers.47.mlp.switch_mlp.up_proj.lora_b": 111
+          },
+          "status": "complete",
+          "peak_bytes": 17867612672,
+          "rss_bytes": 11743248384,
+          "losses": [
+            2.298935,
+            2.276729,
+            2.23222,
+            2.1806376,
+            2.1297321,
+            2.0713873
+          ],
+          "tokens_per_step": [
+            1020,
+            1020,
+            1020,
+            1020,
+            1020,
+            1020
+          ],
+          "seconds": [
+            3.645354375,
+            1.632736792,
+            1.7347934170000001,
+            1.7139947499999997,
+            1.603614292,
+            1.649093083
+          ],
+          "source_number": 4
+        },
+        {
+          "engine": "nuvec",
+          "workload": "5e663cf28e86e3300ac78f01d3473901e43787f6434a0e54811e162eaef611c2",
+          "run": "0cd6374c08139f5cf0da12768d27452cb41e092dc28805b169fd6dd19d63ca1a",
+          "number": 3,
+          "updated_expert_rows": {
+            "model.layers.47.mlp.switch_mlp.down_proj.lora_b": 111,
+            "model.layers.47.mlp.switch_mlp.gate_proj.lora_b": 111,
+            "model.layers.47.mlp.switch_mlp.up_proj.lora_b": 111
+          },
+          "status": "complete",
+          "peak_bytes": 17867612672,
+          "rss_bytes": 10630512640,
+          "losses": [
+            2.298935,
+            2.276231,
+            2.2312748,
+            2.1797996,
+            2.1290207,
+            2.0710604
+          ],
+          "tokens_per_step": [
+            1020,
+            1020,
+            1020,
+            1020,
+            1020,
+            1020
+          ],
+          "seconds": [
+            2.268473708,
+            1.327616375,
+            1.3280456250000001,
+            1.328669625,
+            1.33254475,
+            1.330667292
+          ],
+          "source_number": 5
+        }
+      ],
+      "matched_loss": {
+        "max_relative": 0.0019311118211019105,
+        "mean_relative": 0.0008151431169562946,
+        "passed": true
+      }
+    },
+    {
+      "length": 256,
+      "checkpoint": true,
+      "engine": "mlx",
+      "workload": "5e663cf28e86e3300ac78f01d3473901e43787f6434a0e54811e162eaef611c2",
+      "run": "0cd6374c08139f5cf0da12768d27452cb41e092dc28805b169fd6dd19d63ca1a",
+      "tokens_sha256": "941ec8531ca850021ccb4745b490f0e8b9caa3136f2a1bc283132ad9bab625f8",
+      "routed_b": {
+        "model.layers.47.mlp.switch_mlp.down_proj.lora_b": [
+          128,
+          2048,
+          8
+        ],
+        "model.layers.47.mlp.switch_mlp.gate_proj.lora_b": [
+          128,
+          768,
+          8
+        ],
+        "model.layers.47.mlp.switch_mlp.up_proj.lora_b": [
+          128,
+          768,
+          8
+        ]
+      },
+      "trials": [
+        {
+          "engine": "mlx",
+          "workload": "5e663cf28e86e3300ac78f01d3473901e43787f6434a0e54811e162eaef611c2",
+          "run": "0cd6374c08139f5cf0da12768d27452cb41e092dc28805b169fd6dd19d63ca1a",
+          "number": 1,
+          "updated_expert_rows": {
+            "model.layers.47.mlp.switch_mlp.down_proj.lora_b": 112,
+            "model.layers.47.mlp.switch_mlp.gate_proj.lora_b": 112,
+            "model.layers.47.mlp.switch_mlp.up_proj.lora_b": 112
+          },
+          "status": "complete",
+          "peak_bytes": 18632060668,
+          "rss_bytes": 12224380928,
+          "losses": [
+            2.3011698722839355,
+            2.2787086963653564,
+            2.2336113452911377,
+            2.1826088428497314,
+            2.128460645675659,
+            2.073002815246582
+          ],
+          "tokens_per_step": [
+            1020,
+            1020,
+            1020,
+            1020,
+            1020,
+            1020
+          ],
+          "seconds": [
+            3.0488883750513196,
+            1.7345309170195833,
+            1.7024692499544472,
+            1.6475519579835236,
+            1.6240902090212328,
+            1.6429051250452174
+          ],
+          "source_number": 1
+        },
+        {
+          "engine": "mlx",
+          "workload": "5e663cf28e86e3300ac78f01d3473901e43787f6434a0e54811e162eaef611c2",
+          "run": "0cd6374c08139f5cf0da12768d27452cb41e092dc28805b169fd6dd19d63ca1a",
+          "number": 2,
+          "updated_expert_rows": {
+            "model.layers.47.mlp.switch_mlp.down_proj.lora_b": 112,
+            "model.layers.47.mlp.switch_mlp.gate_proj.lora_b": 112,
+            "model.layers.47.mlp.switch_mlp.up_proj.lora_b": 112
+          },
+          "status": "complete",
+          "peak_bytes": 18632060820,
+          "rss_bytes": 9934012416,
+          "losses": [
+            2.3011698722839355,
+            2.2783443927764893,
+            2.233381748199463,
+            2.182255268096924,
+            2.128455400466919,
+            2.0724399089813232
+          ],
+          "tokens_per_step": [
+            1020,
+            1020,
+            1020,
+            1020,
+            1020,
+            1020
+          ],
+          "seconds": [
+            3.6986547920387243,
+            1.657081250101328,
+            1.8146257499465719,
+            1.869481874979101,
+            1.8465477500576528,
+            1.9105612080311403
+          ],
+          "source_number": 4
+        },
+        {
+          "engine": "mlx",
+          "workload": "5e663cf28e86e3300ac78f01d3473901e43787f6434a0e54811e162eaef611c2",
+          "run": "0cd6374c08139f5cf0da12768d27452cb41e092dc28805b169fd6dd19d63ca1a",
+          "number": 3,
+          "updated_expert_rows": {
+            "model.layers.47.mlp.switch_mlp.down_proj.lora_b": 112,
+            "model.layers.47.mlp.switch_mlp.gate_proj.lora_b": 112,
+            "model.layers.47.mlp.switch_mlp.up_proj.lora_b": 112
+          },
+          "status": "complete",
+          "peak_bytes": 18632060672,
+          "rss_bytes": 11769741312,
+          "losses": [
+            2.3011698722839355,
+            2.2781009674072266,
+            2.2334814071655273,
+            2.1840171813964844,
+            2.1283159255981445,
+            2.072688341140747
+          ],
+          "tokens_per_step": [
+            1020,
+            1020,
+            1020,
+            1020,
+            1020,
+            1020
+          ],
+          "seconds": [
+            2.668330999906175,
+            1.4808408339740708,
+            1.4737607080023736,
+            1.473889208980836,
+            1.4859255000483245,
+            1.480208458029665
+          ],
+          "source_number": 5
+        }
+      ]
+    }
+  ],
+  "selection": {
+    "nuvec": {
+      "length": 256,
+      "checkpoint": false,
+      "peak_bytes": 17838028032,
+      "trained_tokens_per_second": 777.02702819545
+    },
+    "mlx": {
+      "length": 256,
+      "checkpoint": false,
+      "peak_bytes": 18943976256,
+      "trained_tokens_per_second": 634.6719678695396
+    }
+  },
+  "comparison": {
+    "matched_pairs": 2,
+    "qualified": true
+  },
+  "confirmation": {
+    "engine": "nuvec",
+    "workload": "3b3ce86dc5c498876c1920c901ca1cb0e237e394c308e49ba4201332f0e46367",
+    "run": "0cd6374c08139f5cf0da12768d27452cb41e092dc28805b169fd6dd19d63ca1a",
+    "number": 4,
+    "updated_expert_rows": {
+      "model.layers.47.mlp.switch_mlp.down_proj.lora_b": 111,
+      "model.layers.47.mlp.switch_mlp.gate_proj.lora_b": 111,
+      "model.layers.47.mlp.switch_mlp.up_proj.lora_b": 111
+    },
+    "status": "complete",
+    "peak_bytes": 17838028032,
+    "rss_bytes": 10388504576,
+    "losses": [
+      2.298935,
+      2.2766492,
+      2.2321777,
+      2.1820862,
+      2.1287594,
+      2.0719273
+    ],
+    "tokens_per_step": [
+      1020,
+      1020,
+      1020,
+      1020,
+      1020,
+      1020
+    ],
+    "seconds": [
+      3.6228306670000006,
+      1.334427083,
+      1.474967583,
+      1.5176176250000002,
+      1.452307459,
+      1.4695469170000002
+    ],
+    "source_number": 7,
+    "length": 256,
+    "checkpoint": false,
+    "fits": true
+  }
+}

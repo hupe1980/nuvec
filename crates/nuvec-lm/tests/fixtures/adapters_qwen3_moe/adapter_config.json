@@ -1,0 +1,12 @@
+{
+  "fine_tune_type": "lora",
+  "num_layers": 1,
+  "lora_parameters": {
+    "rank": 2,
+    "scale": 3.0,
+    "dropout": 0.1,
+    "keys": [
+      "mlp.switch_mlp.gate_proj"
+    ]
+  }
+}

@@ -383,9 +383,20 @@ pub fn iterate_batches(
         dataset,
         batch_size,
         max_seq_length,
-        repeat,
+        if repeat {
+            BatchMode::Repeat
+        } else {
+            BatchMode::Once
+        },
         Rc::new(RefCell::new(NumpyRandom::new(seed))),
     )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BatchMode {
+    Once,
+    Repeat,
+    Evaluation,
 }
 
 /// [`iterate_batches`] drawing from a shared generator: mlx-lm's training and validation
@@ -394,21 +405,48 @@ fn batches(
     dataset: &Dataset,
     batch_size: usize,
     max_seq_length: usize,
-    repeat: bool,
+    mode: BatchMode,
     rng: Rc<RefCell<NumpyRandom>>,
 ) -> Result<impl Iterator<Item = Batch> + '_> {
-    if batch_size == 0 || dataset.len() < batch_size {
+    if !(1..=i32::MAX as usize).contains(&batch_size) {
+        return Err(Error::InvalidArgument(
+            "batch_size must fit a positive array dimension".into(),
+        ));
+    }
+    if dataset.is_empty() {
+        return Err(Error::InvalidArgument(
+            "the dataset contains no examples".into(),
+        ));
+    }
+    if mode != BatchMode::Evaluation && dataset.len() < batch_size {
         return Err(Error::InvalidArgument(format!(
             "the dataset must have at least batch_size={batch_size} examples but only has {}",
             dataset.len()
         )));
     }
+    if !(2..=i32::MAX as usize).contains(&max_seq_length) {
+        return Err(Error::InvalidArgument(
+            "max_seq_length must fit a positive array dimension and include a target token".into(),
+        ));
+    }
     let mut order: Vec<usize> = (0..dataset.len()).collect();
     order.sort_by_key(|&i| dataset.rows[i].sort_key);
     let batches: Vec<Vec<usize>> = order
-        .chunks_exact(batch_size)
+        .chunks(batch_size)
+        .filter(|chunk| mode == BatchMode::Evaluation || chunk.len() == batch_size)
         .map(<[usize]>::to_vec)
         .collect();
+    for batch in &batches {
+        let has_target = batch.iter().any(|&i| {
+            let row = &dataset.rows[i];
+            row.offset.max(1) < row.tokens.len().min(max_seq_length)
+        });
+        if !has_target {
+            return Err(Error::InvalidArgument(
+                "batch has no supervised target after truncation".into(),
+            ));
+        }
+    }
     let mut pass: Vec<usize> = Vec::new();
     let mut done = false;
     Ok(std::iter::from_fn(move || {
@@ -422,7 +460,7 @@ fn batches(
             // Visited front to back, as mlx-lm; popped from the end.
             pass = rng.borrow_mut().permutation(batches.len());
             pass.reverse();
-            done = !repeat;
+            done = mode != BatchMode::Repeat;
         }
     }))
 }
@@ -455,10 +493,16 @@ fn make_batch(dataset: &Dataset, rows: &[usize], max_seq_length: usize) -> Batch
     }
 }
 
-/// mlx-lm's `default_loss`: the next-token cross-entropy over `tokens[:, 1:]`, counted
-/// where `offset ≤ step ≤ length` (steps from 1), summed in float32 and divided by the
+/// Next-token cross-entropy over `tokens[:, 1:]`, counted
+/// where `offset ≤ step < length` (steps from 1), summed in float32 and divided by the
 /// counted tokens. Returns the loss and the token count (both 0-D).
 pub fn default_loss(model: &Model, tokens: &Array, lengths: &Array) -> (Array, Array) {
+    let (sum, mask) = masked_nll(model, tokens, lengths);
+    let count = mask.sum(..);
+    (sum / &count, count)
+}
+
+fn masked_nll(model: &Model, tokens: &Array, lengths: &Array) -> (Array, Array) {
     let width = tokens.shape().get(1).copied().unwrap_or(1);
     let inputs = tokens.i((.., 0..width - 1));
     let targets = tokens.i((.., 1..width));
@@ -468,10 +512,9 @@ pub fn default_loss(model: &Model, tokens: &Array, lengths: &Array) -> (Array, A
     let mask = steps
         .greater_equal(lengths.i((.., 0..1)))
         .astype(DType::F32)
-        .multiply(steps.less_equal(lengths.i((.., 1..2))).astype(DType::F32));
+        .multiply(steps.less(lengths.i((.., 1..2))).astype(DType::F32));
     let ce = &losses * mask.astype(losses.dtype());
-    let ntoks = mask.sum(..);
-    (ce.astype(DType::F32).sum(..) / &ntoks, ntoks)
+    (ce.astype(DType::F32).sum(..), mask)
 }
 
 /// mlx-lm's `TrainingArgs` (its `mlx_lm.lora` defaults).
@@ -530,7 +573,7 @@ pub enum Event {
         iteration: usize,
         /// The mean training loss since the last report.
         loss: f32,
-        /// Steps per second since the last report.
+        /// Completed batches per second since the last report, including gradient or optimizer work.
         iterations_per_second: f64,
         /// Counted tokens per second since the last report.
         tokens_per_second: f64,
@@ -555,11 +598,25 @@ pub enum Event {
     },
 }
 
-/// The mean loss over `num_batches` batches of `dataset` (all with `None`), weighted by
-/// tokens, as mlx-lm's `evaluate`.
-///
-/// The batch order is numpy's after `np.random.seed(0)`, as mlx-lm's `--test` without
-/// `--train`.
+/// Negative log-likelihood summed across all supervised next-token targets.
+#[derive(Debug, Clone, Copy)]
+pub struct Evaluation {
+    /// Sum of per-batch FP32 loss sums, accumulated in FP64 on the host.
+    pub sum_nll: f64,
+    /// Number of shifted, unmasked targets, excluding padding.
+    pub targets: u64,
+}
+
+impl Evaluation {
+    /// Mean negative log-likelihood per supervised token, in nats.
+    pub fn mean_nll(&self) -> f64 {
+        self.sum_nll / self.targets as f64
+    }
+}
+
+/// The token-weighted mean over `num_batches` evaluation batches, including a partial
+/// last batch. With `None` every row is evaluated. Longer rows are capped at
+/// `max_seq_length`. Uses the same seed as mlx-lm's standalone test evaluation.
 pub fn evaluate(
     model: &Model,
     dataset: &Dataset,
@@ -567,6 +624,19 @@ pub fn evaluate(
     num_batches: Option<usize>,
     max_seq_length: usize,
 ) -> Result<f32> {
+    Ok(evaluate_nll(model, dataset, batch_size, num_batches, max_seq_length)?.mean_nll() as f32)
+}
+
+/// The total loss and exact target count underlying [`evaluate`]. Combine independent
+/// datasets by summing their loss and target totals before computing the mean.
+/// Runs in evaluation mode and preserves the caller's training mode.
+pub fn evaluate_nll(
+    model: &Model,
+    dataset: &Dataset,
+    batch_size: usize,
+    num_batches: Option<usize>,
+    max_seq_length: usize,
+) -> Result<Evaluation> {
     let rng = Rc::new(RefCell::new(NumpyRandom::new(0)));
     evaluate_with(model, dataset, batch_size, num_batches, max_seq_length, rng)
 }
@@ -578,16 +648,46 @@ fn evaluate_with(
     num_batches: Option<usize>,
     max_seq_length: usize,
     rng: Rc<RefCell<NumpyRandom>>,
-) -> Result<f32> {
-    let (mut sum, mut count) = (0.0f64, 0.0f64);
-    let batches = batches(dataset, batch_size, max_seq_length, false, rng)?;
-    for batch in batches.take(num_batches.unwrap_or(usize::MAX)) {
-        let (loss, ntoks) = default_loss(model, &batch.tokens, &batch.lengths);
-        let n = f64::from(ntoks.item::<f32>()?);
-        sum += f64::from(loss.item::<f32>()?) * n;
-        count += n;
+) -> Result<Evaluation> {
+    if num_batches == Some(0) {
+        return Err(Error::InvalidArgument(
+            "evaluation needs at least one batch".into(),
+        ));
     }
-    Ok((sum / count.max(1.0)) as f32)
+    let batches = batches(
+        dataset,
+        batch_size,
+        max_seq_length,
+        BatchMode::Evaluation,
+        rng,
+    )?;
+    // Validation during training must leave the optimizer's model in training mode.
+    // Tensor storage is shared by the clone.
+    let mut inference;
+    let model = if model.training() {
+        inference = model.clone();
+        inference.train(false);
+        &inference
+    } else {
+        model
+    };
+    let mut result = Evaluation {
+        sum_nll: 0.0,
+        targets: 0,
+    };
+    for batch in batches.take(num_batches.unwrap_or(usize::MAX)) {
+        let (sum, _) = masked_nll(model, &batch.tokens, &batch.lengths);
+        result.sum_nll += f64::from(sum.item::<f32>()?);
+        for &[start, end] in batch.lengths.to_vec::<i32>()?.as_chunks::<2>().0 {
+            result.targets += (end - start.max(1)).max(0) as u64;
+        }
+    }
+    if !result.sum_nll.is_finite() {
+        return Err(Error::InvalidArgument(
+            "evaluation produced non-finite loss".into(),
+        ));
+    }
+    Ok(result)
 }
 
 /// mlx-lm's `train`: `args.iters` steps over `train_set`, each one compiled forward,
@@ -608,6 +708,11 @@ pub fn train<O>(
 where
     O: Optimizer + Tree + Clone,
 {
+    if args.steps_per_report == 0 || args.steps_per_save == 0 || args.steps_per_eval == 0 {
+        return Err(Error::InvalidArgument(
+            "report, save and evaluation intervals must be positive".into(),
+        ));
+    }
     let k = args.grad_accumulation_steps;
     if k == 0 {
         return Err(Error::InvalidArgument(
@@ -633,9 +738,9 @@ where
         .enumerate()
         .map(|(i, p)| (p, i))
         .collect();
-    let selected = |grads: &Model| -> Vec<Array> {
+    let selected = |tree: &Model| -> Vec<Array> {
         let mut out = vec![Array::from(0.0f32); index.len()];
-        grads.for_each(|p, a| {
+        tree.for_each(|p, a| {
             if let Some(&i) = index.get(p) {
                 out[i] = a.clone();
             }
@@ -683,7 +788,7 @@ where
         train_set,
         args.batch_size,
         args.max_seq_length,
-        true,
+        BatchMode::Repeat,
         rng.clone(),
     )?;
     for (it, batch) in (1..=args.iters).zip(batches) {
@@ -698,7 +803,8 @@ where
                 args.val_batches,
                 args.max_seq_length,
                 rng.clone(),
-            )?;
+            )?
+            .mean_nll() as f32;
             on_event(&Event::Validation {
                 iteration: it,
                 loss,
@@ -711,14 +817,17 @@ where
             std::mem::take(&mut accumulated),
         );
         let (loss, ntoks) = if it % k == 0 {
-            update(&mut state, &input)?
+            let (loss, ntoks) = update(&mut state, &input)?;
+            // A compiled update returns lazy weights and optimizer slots. Finish the
+            // step before sampling time and memory or reporting it to the caller.
+            nuvec::eval(&(&loss, &ntoks, selected(&state.0), &state.1))?;
+            (loss, ntoks)
         } else {
             let (loss, ntoks, sum) = accumulate(&mut state, &input)?;
-            nuvec::eval(&sum)?;
+            nuvec::eval(&(&loss, &ntoks, &sum))?;
             accumulated = sum;
             (loss, ntoks)
         };
-        nuvec::eval(&[&loss, &ntoks])?;
         seconds += start.elapsed().as_secs_f64();
         losses += f64::from(loss.item::<f32>()?);
         let n = ntoks.item::<f32>()? as f64;
@@ -842,6 +951,16 @@ mod tests {
         assert_eq!(NumpyRandom::new(0).next_u32(), 2_357_136_044);
     }
 
+    #[test]
+    fn rejects_a_batch_without_a_supervised_target() {
+        let short = Dataset::from_tokens(vec![vec![3]]);
+        assert!(iterate_batches(&short, 1, 16, false, 0).is_err());
+        let mut set = Dataset::from_tokens(vec![vec![3, 5, 7]]);
+        set.rows[0].offset = 2;
+        assert!(iterate_batches(&set, 1, 2, false, 0).is_err());
+        assert!(iterate_batches(&set, 1, 3, false, 0).is_ok());
+    }
+
     fn rows(lengths: &[usize]) -> Dataset {
         Dataset::from_tokens(lengths.iter().map(|&n| (1..=n as u32).collect()).collect())
     }
@@ -917,7 +1036,7 @@ mod tests {
         let (mut sum, mut n) = (0.0f64, 0.0f64);
         for (r, (offset, length)) in [(0usize, 5usize), (2, 4)].into_iter().enumerate() {
             for s in 1..=5usize {
-                if s < offset || s > length {
+                if s < offset || s >= length {
                     continue;
                 }
                 let row = &l[(r * 5 + s - 1) * v..(r * 5 + s) * v];
@@ -936,6 +1055,47 @@ mod tests {
         let want = sum / n;
         let got = f64::from(loss.item::<f32>().unwrap());
         assert!((got - want).abs() <= 1e-4 * want.abs(), "{got} vs {want}");
+    }
+
+    #[test]
+    fn exact_evaluation_counts_partial_and_padded_batches() {
+        nuvec::with_stream(nuvec::Device::cpu(), || {
+            let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/qwen3_f32");
+            let model = crate::load_model(fixture).unwrap();
+            let mut data =
+                Dataset::from_tokens(vec![vec![3, 5, 7], vec![5, 2, 8, 6, 3], vec![8, 6]]);
+            data.rows[1].offset = 2;
+            let mut want = 0.0;
+            let mut targets = 0;
+            for (ids, offset) in data.rows() {
+                let input = Array::from_slice(ids, [1, ids.len() as i32]).astype(DType::I32);
+                let logits = model.forward_uncached(&input).astype(DType::F32);
+                let vocab = logits.shape()[2] as usize;
+                let values = logits.to_vec::<f32>().unwrap();
+                for (step, &id) in ids.iter().enumerate().skip(offset.max(1)) {
+                    let row = &values[(step - 1) * vocab..step * vocab];
+                    let max = f64::from(row.iter().copied().fold(f32::NEG_INFINITY, f32::max));
+                    let log_z = max
+                        + row
+                            .iter()
+                            .map(|&v| (f64::from(v) - max).exp())
+                            .sum::<f64>()
+                            .ln();
+                    want += log_z - f64::from(row[id as usize]);
+                    targets += 1;
+                }
+            }
+            assert_eq!(targets, 6);
+            for size in [1, 2, 4] {
+                let got = evaluate_nll(&model, &data, size, None, 32).unwrap();
+                assert_eq!(got.targets, targets);
+                assert!((got.sum_nll - want).abs() < 1e-4);
+                let mean = evaluate(&model, &data, size, None, 32).unwrap();
+                assert!((f64::from(mean) - want / targets as f64).abs() < 1e-5);
+            }
+            assert!(evaluate_nll(&model, &data, 2, Some(0), 32).is_err());
+            assert!(evaluate_nll(&model, &Dataset::default(), 2, None, 32).is_err());
+        });
     }
 
     /// A LoRA parameter's gradient matches central differences of the loss.
@@ -1118,6 +1278,9 @@ mod tests {
                 ..TrainingArgs::default()
             };
             train(&mut m, &mut opt, &data, None, &args, &config, |_| {}).unwrap();
+            // Constant-rate SGD does not read its incremented step when saving
+            // adapters. Only completion of the optimizer state materializes it.
+            assert!(opt.leaves().iter().all(Array::is_evaluated));
             m.trainable_parameters()
                 .into_iter()
                 .map(|(_, a)| a.reshape([-1]).to_vec::<f32>().unwrap())

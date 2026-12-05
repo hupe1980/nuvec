@@ -1,0 +1,245 @@
+--- a/crates/nuvec-lm/examples/lora.rs
++++ b/crates/nuvec-lm/examples/lora.rs
+@@ -62,16 +62,57 @@
+         }
+     }
+ 
+-    fn number<T: std::str::FromStr>(&self, name: &str, default: T) -> T {
+-        self.text(name).map_or(default, |v| {
+-            v.parse()
+-                .unwrap_or_else(|_| panic!("--{name}: {v:?} is not a number"))
++    fn number<T: std::str::FromStr>(&self, name: &str, default: T) -> nuvec::Result<T> {
++        self.text(name).map_or(Ok(default), |v| {
++            v.parse().map_err(|_| {
++                invalid(format!(
++                    "--{} expects a number, got {v:?}",
++                    name.replace('_', "-")
++                ))
++            })
+         })
+     }
++}
++
++fn invalid(message: impl Into<String>) -> nuvec::Error {
++    nuvec::Error::InvalidArgument(message.into())
++}
++
++/// Replay a single immutable batch of unpadded token rows.
++fn token_batch(path: &str, vocab: usize) -> nuvec::Result<Dataset> {
++    let bytes = std::fs::read(path).map_err(|e| nuvec::Error::Io(format!("{path}: {e}")))?;
++    let value = nuvec::io::json::parse(&bytes)?;
++    let rows = value
++        .as_array()
++        .ok_or_else(|| invalid("token batch must contain an array of rows"))?;
++    let tokens = rows
++        .iter()
++        .map(|row| {
++            let ids = row
++                .as_array()
++                .filter(|r| r.len() >= 2)
++                .ok_or_else(|| invalid("each token row needs at least two IDs"))?;
++            ids.iter()
++                .map(|id| {
++                    id.as_i64()
++                        .and_then(|n| u32::try_from(n).ok())
++                        .filter(|&n| (n as usize) < vocab)
++                        .ok_or_else(|| invalid("token ID outside the model vocabulary"))
++                })
++                .collect::<nuvec::Result<Vec<_>>>()
++        })
++        .collect::<nuvec::Result<Vec<_>>>()?;
++    Ok(Dataset::from_tokens(tokens))
+ }
+ 
+ fn main() -> nuvec::Result<()> {
+     let args: Vec<String> = std::env::args().skip(1).collect();
++    if args.iter().any(|a| a == "--help" || a == "-h") {
++        println!("Train a local adapter: lora --model DIR --data DIR --train [--adapter-path DIR]
++Replay frozen token rows with --token-batch FILE in place of --data.
++Use --grad-checkpoint to recompute activations, --max-seq-length N to bound context, or --config FILE for training options.");
++        return Ok(());
++    }
+     let mut o = Options {
+         args,
+         config: Json::Null,
+@@ -80,53 +121,89 @@
+         println!("Loading configuration file {path}");
+         o.config = tuner::read_config(path)?;
+     }
+-    let model_dir = PathBuf::from(o.text("model").expect("--model DIR"));
+-    let data = PathBuf::from(o.text("data").expect("--data DIR"));
++    let model_dir = PathBuf::from(
++        o.text("model")
++            .ok_or_else(|| invalid("--model DIR is required"))?,
++    );
++    let data = o.text("data").map(PathBuf::from);
++    let frozen = o.text("token_batch");
++    if data.is_some() == frozen.is_some()
++        || (frozen.is_some() && (!o.flag("train") || o.flag("test")))
++    {
++        return Err(invalid("choose --data DIR or --train --token-batch FILE"));
++    }
++    if frozen.is_some() && o.flag("mask_prompt") {
++        return Err(invalid(
++            "--token-batch trains all next tokens and has no prompt offsets",
++        ));
++    }
+     let d = TrainingArgs::default();
+     let train_args = TrainingArgs {
+-        batch_size: o.number("batch_size", d.batch_size),
+-        iters: o.number("iters", d.iters),
+-        val_batches: match o.number::<i64>("val_batches", 25) {
++        batch_size: o.number("batch_size", d.batch_size)?,
++        iters: o.number("iters", d.iters)?,
++        val_batches: match o.number::<i64>("val_batches", 25)? {
+             n if n < 0 => None,
+             n => Some(n as usize),
+         },
+-        steps_per_report: o.number("steps_per_report", d.steps_per_report),
+-        steps_per_eval: o.number("steps_per_eval", d.steps_per_eval),
+-        steps_per_save: o.number("save_every", d.steps_per_save),
+-        max_seq_length: o.number("max_seq_length", d.max_seq_length),
++        steps_per_report: o.number("steps_per_report", d.steps_per_report)?,
++        steps_per_eval: o.number("steps_per_eval", d.steps_per_eval)?,
++        steps_per_save: o.number("save_every", d.steps_per_save)?,
++        max_seq_length: o.number("max_seq_length", d.max_seq_length)?,
+         adapter_path: o.text("adapter_path").map_or(d.adapter_path, PathBuf::from),
+-        grad_accumulation_steps: o.number("grad_accumulation_steps", 1),
+-        seed: o.number("seed", 0),
++        grad_accumulation_steps: o.number("grad_accumulation_steps", 1)?,
++        seed: o.number("seed", 0)?,
+         grad_checkpoint: o.flag("grad_checkpoint"),
+     };
+     let kind = FineTuneType::from_name(&o.text("fine_tune_type").unwrap_or_else(|| "lora".into()))?;
+     let lp = o.config.get("lora_parameters");
+     let lora_number = |key: &str, default: f64| {
+-        lp.and_then(|l| l.get(key))
+-            .and_then(Json::as_f64)
+-            .unwrap_or(default)
++        lp.and_then(|l| l.get(key)).map_or(Ok(default), |v| {
++            v.as_f64()
++                .ok_or_else(|| invalid(format!("lora_parameters.{key} must be a number")))
++        })
+     };
+     let d = LoraParams::default();
++    let rank = lora_number("rank", f64::from(d.rank))?;
++    if rank.fract() != 0.0 || !(1.0..=f64::from(i32::MAX)).contains(&rank) {
++        return Err(invalid("lora_parameters.rank must be a positive integer"));
++    }
+     let params = LoraParams {
+-        rank: lora_number("rank", f64::from(d.rank)) as i32,
+-        scale: lora_number("scale", f64::from(d.scale)) as f32,
+-        dropout: lora_number("dropout", f64::from(d.dropout)) as f32,
+-    };
+-    let mut config = AdapterConfig::new(o.number("num_layers", 16), params).fine_tune_type(kind);
+-    if let Some(keys) = lp.and_then(|l| l.get("keys")).and_then(Json::as_array) {
+-        config = config.keys(keys.iter().filter_map(Json::as_str));
++        rank: rank as i32,
++        scale: lora_number("scale", f64::from(d.scale))? as f32,
++        dropout: lora_number("dropout", f64::from(d.dropout))? as f32,
++    };
++    let mut config = AdapterConfig::new(o.number("num_layers", 16)?, params).fine_tune_type(kind);
++    if let Some(keys) = lp
++        .and_then(|l| l.get("keys"))
++        .filter(|v| !matches!(v, Json::Null))
++    {
++        let keys = keys
++            .as_array()
++            .ok_or_else(|| invalid("lora_parameters.keys must be a list of strings"))?;
++        config = config.keys(
++            keys.iter()
++                .map(|k| {
++                    k.as_str()
++                        .ok_or_else(|| invalid("lora_parameters.keys must contain strings"))
++                })
++                .collect::<nuvec::Result<Vec<_>>>()?,
++        );
+     }
+ 
+     set_default_stream(Stream::default_for(Device::gpu(0)));
+     let mut model = load_model(&model_dir)?;
+-    let tokenizer = Tokenizer::from_file(model_dir.join("tokenizer.json"))?;
+-    let eos = tuner::eos_token_id(
+-        &tokenizer,
+-        &TokenizerConfig::from_dir(&model_dir)?,
+-        &model.config,
+-    )
+-    .ok_or_else(|| nuvec::Error::InvalidArgument("the checkpoint names no EOS token".into()))?;
+-    let template = ChatTemplate::from_dir(&model_dir).ok();
++    let text_data = if let Some(dir) = data {
++        let tokenizer = Tokenizer::from_file(model_dir.join("tokenizer.json"))?;
++        let eos = tuner::eos_token_id(
++            &tokenizer,
++            &TokenizerConfig::from_dir(&model_dir)?,
++            &model.config,
++        )
++        .ok_or_else(|| invalid("the checkpoint names no EOS token"))?;
++        Some((dir, tokenizer, ChatTemplate::from_dir(&model_dir).ok(), eos))
++    } else {
++        None
++    };
+     let d = DataOptions::default();
+     let data_options = DataOptions {
+         mask_prompt: o.flag("mask_prompt"),
+@@ -136,10 +213,19 @@
+         completion_feature: o.text("completion_feature").unwrap_or(d.completion_feature),
+         ..d
+     };
++    let vocab = model.config.vocab_size;
+     let load = |split: &str| -> nuvec::Result<Option<Dataset>> {
+-        let path = data.join(format!("{split}.jsonl"));
++        if let Some(path) = &frozen {
++            return (split == "train")
++                .then(|| token_batch(path, vocab))
++                .transpose();
++        }
++        let (dir, tokenizer, template, eos) = text_data
++            .as_ref()
++            .ok_or_else(|| invalid("--data DIR is required"))?;
++        let path = dir.join(format!("{split}.jsonl"));
+         path.exists()
+-            .then(|| Dataset::load_with(&path, &tokenizer, template.as_ref(), eos, &data_options))
++            .then(|| Dataset::load_with(&path, tokenizer, template.as_ref(), *eos, &data_options))
+             .transpose()
+     };
+     if model.config.num_hidden_layers < config.num_layers {
+@@ -181,13 +267,12 @@
+     );
+ 
+     if o.flag("train") {
+-        let train_set = load("train")?.ok_or_else(|| {
+-            nuvec::Error::InvalidArgument(format!("{}: no train.jsonl", data.display()))
+-        })?;
++        let train_set = load("train")?
++            .ok_or_else(|| nuvec::Error::InvalidArgument("missing train.jsonl".into()))?;
+         let valid_set = load("valid")?;
+         let learning_rate = match o.config.get("lr_schedule") {
+             Some(s) if !matches!(s, Json::Null) => tuner::build_schedule(s)?,
+-            _ => LearningRate::Constant(o.number("learning_rate", 1e-5)),
++            _ => LearningRate::Constant(o.number("learning_rate", 1e-5)?),
+         };
+         let name = o.text("optimizer").unwrap_or_else(|| "adam".into());
+         let optimizer_config = o
+@@ -208,10 +293,9 @@
+         )?;
+     }
+     if o.flag("test") {
+-        let test_set = load("test")?.ok_or_else(|| {
+-            nuvec::Error::InvalidArgument(format!("{}: no test.jsonl", data.display()))
+-        })?;
+-        let batches = match o.number::<i64>("test_batches", 500) {
++        let test_set = load("test")?
++            .ok_or_else(|| nuvec::Error::InvalidArgument("missing test.jsonl".into()))?;
++        let batches = match o.number::<i64>("test_batches", 500)? {
+             n if n < 0 => None,
+             n => Some(n as usize),
+         };
+@@ -262,7 +346,7 @@
+             println!(
+                 "REPORT {{\"iteration\": {iteration}, \"train_loss\": {loss}, \
+                  \"iterations_per_second\": {iterations_per_second}, \"tokens_per_second\": \
+-                 {tokens_per_second}, \"trained_tokens\": {trained_tokens}, \"peak_memory\": {peak}}}"
++                 {tokens_per_second}, \"trained_tokens\": {trained_tokens}, \"peak_memory\": {peak}, \"peak_bytes\": {peak_memory}}}"
+             );
+         }
+         Event::Validation {

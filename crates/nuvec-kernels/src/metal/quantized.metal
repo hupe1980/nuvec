@@ -69,6 +69,11 @@ NUVEC_Q_TYPE(float16, half)
 NUVEC_Q_TYPE(bfloat16, bfloat16_t)
 NUVEC_Q_TYPE(float32, float)
 
+// The sorted affine activation gradient multiplies by the packed experts directly.
+NUVEC_Q(gather_qmm_rhs, float16, half, 64, 4, "_nn", 16, 32, 32, 1, 2, false)
+NUVEC_Q(gather_qmm_rhs, bfloat16, bfloat16_t, 64, 4, "_nn", 16, 32, 32, 1, 2, false)
+NUVEC_Q(gather_qmm_rhs, float32, float, 64, 4, "_nn", 16, 32, 32, 1, 2, false)
+
 // MLX's `qmv_quad` (K of 64 or 128): the bit widths MLX routes to it (powers of two; 1 bit
 // only at K = 128).
 #define NUVEC_QMV_QUAD_D(iname, T, gs, b, d)                                              \

@@ -10,6 +10,9 @@
 
 #include "fast.h"
 
+constant bool row_in_place [[function_constant(451)]];
+constant bool row_has_input = !is_function_constant_defined(row_in_place) || !row_in_place;
+
 namespace mlx {
 namespace softmax {
 
@@ -41,14 +44,15 @@ inline bfloat16_t softmax_exp(bfloat16_t x) {
 // lowest finite value: the masked composition's scores, without the separate mask pass.
 template <typename T, typename AccT = T, int N_READS = SOFTMAX_N_READS, bool CAUSAL = false>
 [[kernel]] void softmax_single_row(
-    const device T* in,
-    device T* out,
-    constant int& axis_size,
+    const device T* in [[buffer(0), function_constant(row_has_input)]],
+    device T* out [[buffer(1)]],
+    constant int& axis_size [[buffer(2)]],
     constant int& tile_rows [[buffer(3)]],
     uint gid [[threadgroup_position_in_grid]],
     uint _lid [[thread_position_in_threadgroup]],
     uint simd_lane_id [[thread_index_in_simdgroup]],
     uint simd_group_id [[simdgroup_index_in_threadgroup]]) {
+  if (is_function_constant_defined(row_in_place) && row_in_place) in = out;
   int lid = _lid;
 
   constexpr int SIMD_SIZE = 32;
@@ -141,15 +145,16 @@ template <typename T, typename AccT = T, int N_READS = SOFTMAX_N_READS, bool CAU
 
 template <typename T, typename AccT = T, int N_READS = SOFTMAX_N_READS, bool CAUSAL = false>
 [[kernel]] void softmax_looped(
-    const device T* in,
-    device T* out,
-    constant int& axis_size,
+    const device T* in [[buffer(0), function_constant(row_has_input)]],
+    device T* out [[buffer(1)]],
+    constant int& axis_size [[buffer(2)]],
     constant int& tile_rows [[buffer(3)]],
     uint gid [[threadgroup_position_in_grid]],
     uint lid [[thread_position_in_threadgroup]],
     uint lsize [[threads_per_threadgroup]],
     uint simd_lane_id [[thread_index_in_simdgroup]],
     uint simd_group_id [[simdgroup_index_in_threadgroup]]) {
+  if (is_function_constant_defined(row_in_place) && row_in_place) in = out;
   in += gid * size_t(axis_size);
   // (CAUSAL: columns past `last` read as T's lowest finite value.)
   int last = CAUSAL ? int(gid % uint(tile_rows)) + axis_size - tile_rows : axis_size;

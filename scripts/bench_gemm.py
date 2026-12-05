@@ -63,11 +63,14 @@ def burst(a: mx.array, b: mx.array, count: int) -> float:
     return (time.perf_counter() - t) / count
 
 
-def mlx_results(shapes) -> dict[tuple[str, str], float]:
+def mlx_samples(shapes, half_only=False):
     mx.set_default_device(mx.gpu)
     out = {}
     for label, dtype in DTYPES.items():
+        if half_only and label == "float32":
+            continue
         for name, batch, m, k, n, bt in shapes:
+            mx.random.seed(1707)
             a_shape = (batch, m, k) if batch > 1 else (m, k)
             b_shape = (n, k) if bt else (k, n)
             if batch > 1:
@@ -80,8 +83,7 @@ def mlx_results(shapes) -> dict[tuple[str, str], float]:
             flops = 2 * batch * m * n * k
             reps = min(max(2_000_000_000_000 // 10 // max(flops, 1), 20), 2000)
 
-            burst(a, b, reps)  # warm-up: GPU clocks ramp up
-            out[(name, label)] = min(burst(a, b, reps) for _ in range(3)) * 1e6
+            out[(name, label)] = [burst(a, b, reps) * 1e6 for _ in range(4)]
     return out
 
 
@@ -98,15 +100,35 @@ def nuvec_results(names) -> dict[tuple[str, str], float]:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Benchmark Metal matrix products against MLX.")
     names = [shape[0] for shape in SHAPES]
+    parser.add_argument("--baseline", metavar="REF", help="run an order-balanced trial against this nuvec revision and pinned MLX")
+    parser.add_argument("--out", type=Path, help="write the trial record to this path")
+    parser.add_argument("--mlx-worker", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("shapes", nargs="*", metavar="SHAPE", help=", ".join(names))
-    selected = parser.parse_args().shapes
+    args = parser.parse_args()
+    selected = args.shapes
     for name in selected:
         if name not in names:
             parser.error(f"unknown shape {name!r} (see --help for available shapes)")
     shapes = [shape for shape in SHAPES if not selected or shape[0] in selected]
+    if args.mlx_worker:
+        for (name, label), samples in mlx_samples(shapes, half_only=True).items():
+            print(name, label, *samples, sep="\t")
+        return
+    if args.baseline or args.out:
+        from gemm_trial import TRIAL_SHAPES, run_trial
+
+        if not (args.baseline and args.out):
+            parser.error("--baseline and --out are required together")
+        if selected and sorted(selected) != sorted(TRIAL_SHAPES):
+            parser.error(f"trial shapes must occur once each: {', '.join(TRIAL_SHAPES)}")
+        raise SystemExit(run_trial(ROOT, args.baseline, args.out, mx, SHAPES))
     # Throughput drifts over minutes (thermals, background load): alternate the two
     # programs twice and keep each side's best time per case.
-    runs = [(nuvec_results(selected), mlx_results(shapes)) for _ in range(2)]
+    runs = []
+    for _ in range(2):
+        ours = nuvec_results(selected)
+        theirs = {key: min(values[1:]) for key, values in mlx_samples(shapes).items()}
+        runs.append((ours, theirs))
     ours = {key: min(r[0][key] for r in runs) for key in runs[0][0]}
     theirs = {key: min(r[1][key] for r in runs) for key in runs[0][1]}
     print(f"GPU GEMM, {platform.machine()} {platform.mac_ver()[0]}; MLX {mx.__version__}; "

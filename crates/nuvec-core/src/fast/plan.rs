@@ -396,6 +396,16 @@ fn composed_scratch(key: &RouteKey, rows: usize) -> usize {
     let mask = match (key.mask, key.window) {
         (_, Some(_)) => 3 * rows * l + 4 * (rows + l),
         (MaskKind::Causal, None) => rows * l + 4 * (rows + l),
+        (MaskKind::Array, None) if !key.sinks => {
+            // An additive mask first builds one visibility bit (a byte) per score.
+            // Both encodings keep one byte per query row while normalizing.
+            let live_rows = key.b * key.hq * rows;
+            if key.bool_mask {
+                live_rows
+            } else {
+                n.saturating_add(live_rows)
+            }
+        }
         _ => 0,
     };
     scaled_q

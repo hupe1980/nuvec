@@ -52,9 +52,11 @@ fn main() {
         "cargo::rustc-check-cfg=cfg(nuvec_nax_metallib, values(\"precompiled\", \"source\", \"absent\"))"
     );
     println!("cargo::rerun-if-env-changed={REQUIRE_NAX}");
-    // A directory is rescanned recursively, so header edits trigger a rebuild too.
-    println!("cargo::rerun-if-changed=src/metal");
-    println!("cargo::rerun-if-changed=src/contracted.rs");
+    // Cargo tracks env! at compile time. Moving between checkouts in one target
+    // directory must regenerate the library even if the other sources have older mtimes.
+    let manifest = env!("CARGO_MANIFEST_DIR");
+    println!("cargo::rerun-if-changed={manifest}/src/metal");
+    println!("cargo::rerun-if-changed={manifest}/src/contracted.rs");
     println!("cargo::rerun-if-env-changed={OPT_OUT}");
     println!("cargo::rerun-if-env-changed={REQUIRE}");
     println!("cargo::rerun-if-env-changed=DEVELOPER_DIR");

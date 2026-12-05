@@ -1,0 +1,326 @@
+{
+  "schema": 1,
+  "cohort_sha256": "48bdefb3ef55ccfd007222416a0693de0eb1831365c6a7dc5cab46e905a73e3c",
+  "primary_sha256": "ac209c8a07ca3b7194827c970cb5c2e462655296cc06775dc01bdd61b79f4e81",
+  "adapter": {
+    "weights_sha256": "9a4ea678b816097a81aba72ea6757f6d4afe938a6d8effbc43978bc6e59be63a",
+    "config_sha256": "e820b01eaff1458b34045db045d706409c672a40f7e304f9defdc35adde8da3f"
+  },
+  "worker_sha256": "f973f1c30f98684148b11e51d4ad74d5a381fe59ce445683ec6c4b1e0c6e5c15",
+  "scorer_sha256": "d7e2d5fd9b111ed534f2e20468f4063b8f79f2c259b186a8f4b5be70f5e6da32",
+  "snapshot": "d388dead1515f5e085ef7a0431dd8fadf0886c57",
+  "prompt_files": {
+    "tokenizer_config.json": "253153d0738ceb4c668d2eff957714dd2bea0b56de772a9fdccd96cbf517e6a0",
+    "special_tokens_map.json": "76862e765266b85aa9459767e33cbaf13970f327a0e88d1c65846c2ddd3a1ecd"
+  },
+  "host": {
+    "chip": "Apple M4 Pro",
+    "memory_bytes": 51539607552,
+    "macos": "27.2.1",
+    "rustc": "rustc 1.99.0 (b940084d7 2026-09-28)",
+    "node": "v26.13.1"
+  },
+  "observations": [
+    {
+      "id": "memory-margin",
+      "state": "base",
+      "prompt_sha256": "f8cf5bd75bdcfdebfca98a6cdc8835bc6396e74e80585d05e79d8480bcc42229",
+      "completion": "```rust\nstd::cmp::clamp(physical / 8, 2 * 1 << 30, 6 * 1 << 30)\n```",
+      "generation": {
+        "prompt_tokens": 120,
+        "generated_tokens": 35,
+        "generation_seconds": 3.659669958,
+        "peak_allocator_bytes": 11877434880
+      },
+      "process_seconds": 8.058914083056152,
+      "peak_rss_bytes": 4922785792,
+      "score": {
+        "status": "unsupported",
+        "actual": []
+      }
+    },
+    {
+      "id": "memory-margin",
+      "state": "adapter",
+      "prompt_sha256": "f8cf5bd75bdcfdebfca98a6cdc8835bc6396e74e80585d05e79d8480bcc42229",
+      "completion": "```rust\nstd::cmp::clamp(physical / 8, 2 * 1 << 30, 6 * 1 << 30)\n```",
+      "generation": {
+        "prompt_tokens": 120,
+        "generated_tokens": 35,
+        "generation_seconds": 0.946605,
+        "peak_allocator_bytes": 11876404480
+      },
+      "process_seconds": 5.241280624992214,
+      "peak_rss_bytes": 8567078912,
+      "score": {
+        "status": "unsupported",
+        "actual": []
+      }
+    },
+    {
+      "id": "binding-limit",
+      "state": "adapter",
+      "prompt_sha256": "886114792daaad8b568414e67dbc4411d5cf34cfbc2d97f5a99573f6d284ee45",
+      "completion": "```rust\nif working <= physical && working <= available { 0 } else if physical <= available { 1 } else { 2 }\n```",
+      "generation": {
+        "prompt_tokens": 124,
+        "generated_tokens": 30,
+        "generation_seconds": 0.8613475,
+        "peak_allocator_bytes": 11876297984
+      },
+      "process_seconds": 4.95504858403001,
+      "peak_rss_bytes": 7980285952,
+      "score": {
+        "status": "pass",
+        "actual": [
+          0,
+          1,
+          2,
+          0,
+          0,
+          1,
+          0,
+          2
+        ]
+      }
+    },
+    {
+      "id": "binding-limit",
+      "state": "base",
+      "prompt_sha256": "886114792daaad8b568414e67dbc4411d5cf34cfbc2d97f5a99573f6d284ee45",
+      "completion": "```rust\nif working <= physical && working <= available { 0 } else if physical <= available { 1 } else { 2 }\n```",
+      "generation": {
+        "prompt_tokens": 124,
+        "generated_tokens": 30,
+        "generation_seconds": 1.470126166,
+        "peak_allocator_bytes": 11878860288
+      },
+      "process_seconds": 4.668645250028931,
+      "peak_rss_bytes": 8132542464,
+      "score": {
+        "status": "pass",
+        "actual": [
+          0,
+          1,
+          2,
+          0,
+          0,
+          1,
+          0,
+          2
+        ]
+      }
+    },
+    {
+      "id": "upper-midpoint",
+      "state": "base",
+      "prompt_sha256": "a89bba784891d49a4c0289e8974df35d327c1913630230453ae339e25e0c6951",
+      "completion": "```rust\nif lo == hi { lo } else { lo + (hi - lo + 1) / 2 }\n```",
+      "generation": {
+        "prompt_tokens": 119,
+        "generated_tokens": 27,
+        "generation_seconds": 0.85923225,
+        "peak_allocator_bytes": 11876043264
+      },
+      "process_seconds": 4.540332207921892,
+      "peak_rss_bytes": 8242610176,
+      "score": {
+        "status": "trap",
+        "actual": [
+          0,
+          1,
+          1,
+          12,
+          13,
+          null,
+          18446744073709551614,
+          18446744073709551615
+        ]
+      }
+    },
+    {
+      "id": "upper-midpoint",
+      "state": "adapter",
+      "prompt_sha256": "a89bba784891d49a4c0289e8974df35d327c1913630230453ae339e25e0c6951",
+      "completion": "```rust\nif lo == hi { lo } else { lo + (hi - lo + 1) / 2 }\n```",
+      "generation": {
+        "prompt_tokens": 119,
+        "generated_tokens": 27,
+        "generation_seconds": 1.344994666,
+        "peak_allocator_bytes": 11877075200
+      },
+      "process_seconds": 5.526870499947108,
+      "peak_rss_bytes": 8288206848,
+      "score": {
+        "status": "trap",
+        "actual": [
+          0,
+          1,
+          1,
+          12,
+          13,
+          null,
+          18446744073709551614,
+          18446744073709551615
+        ]
+      }
+    },
+    {
+      "id": "cache-pages",
+      "state": "adapter",
+      "prompt_sha256": "cb17a0b4cf67b6c6239b47613e2b5f075a060b29b42e32b0d299f29db979f32f",
+      "completion": "```rust\nif positions == 0 { 0 } else { (positions + block - 1) / block }\n```",
+      "generation": {
+        "prompt_tokens": 116,
+        "generated_tokens": 26,
+        "generation_seconds": 1.685578375,
+        "peak_allocator_bytes": 11876010240
+      },
+      "process_seconds": 5.220149292028509,
+      "peak_rss_bytes": 8253145088,
+      "score": {
+        "status": "trap",
+        "actual": [
+          0,
+          1,
+          1,
+          2,
+          8,
+          null,
+          null,
+          null
+        ]
+      }
+    },
+    {
+      "id": "cache-pages",
+      "state": "base",
+      "prompt_sha256": "cb17a0b4cf67b6c6239b47613e2b5f075a060b29b42e32b0d299f29db979f32f",
+      "completion": "```rust\nif positions == 0 { 0 } else { (positions + block - 1) / block }\n```",
+      "generation": {
+        "prompt_tokens": 116,
+        "generated_tokens": 26,
+        "generation_seconds": 1.408958666,
+        "peak_allocator_bytes": 11876009472
+      },
+      "process_seconds": 5.297189041040838,
+      "peak_rss_bytes": 8396767232,
+      "score": {
+        "status": "trap",
+        "actual": [
+          0,
+          1,
+          1,
+          2,
+          8,
+          null,
+          null,
+          null
+        ]
+      }
+    },
+    {
+      "id": "shard-end",
+      "state": "base",
+      "prompt_sha256": "c012604af8959d5b2cbddd79b027774a5d5fb0df9bd763a158a78f781053e1f5",
+      "completion": "```rust\nbase + (length * rank).checked_div(ranks).unwrap_or(0)\n```",
+      "generation": {
+        "prompt_tokens": 146,
+        "generated_tokens": 21,
+        "generation_seconds": 1.760301917,
+        "peak_allocator_bytes": 11884233984
+      },
+      "process_seconds": 5.488025791011751,
+      "peak_rss_bytes": 8954085376,
+      "score": {
+        "status": "wrong-result",
+        "actual": [
+          0,
+          10,
+          10,
+          13,
+          16,
+          8,
+          9,
+          117
+        ]
+      }
+    },
+    {
+      "id": "shard-end",
+      "state": "adapter",
+      "prompt_sha256": "c012604af8959d5b2cbddd79b027774a5d5fb0df9bd763a158a78f781053e1f5",
+      "completion": "```rust\nbase + (length * rank).saturating_div(ranks)\n```",
+      "generation": {
+        "prompt_tokens": 146,
+        "generated_tokens": 18,
+        "generation_seconds": 0.957482,
+        "peak_allocator_bytes": 11884234752
+      },
+      "process_seconds": 4.770916082896292,
+      "peak_rss_bytes": 9511436288,
+      "score": {
+        "status": "unsupported",
+        "actual": []
+      }
+    },
+    {
+      "id": "draft-room",
+      "state": "adapter",
+      "prompt_sha256": "75d29e0c295ece4f3dbf708580f54cb4a727ce4a9c0a947c14f9f4763735b270",
+      "completion": "```rust\nstd::cmp::min(requested, rows.saturating_sub(1).saturating_mul(remaining.saturating_add(1)))\n```",
+      "generation": {
+        "prompt_tokens": 127,
+        "generated_tokens": 33,
+        "generation_seconds": 0.808799791,
+        "peak_allocator_bytes": 11877878016
+      },
+      "process_seconds": 4.398274792009033,
+      "peak_rss_bytes": 9437216768,
+      "score": {
+        "status": "unsupported",
+        "actual": []
+      }
+    },
+    {
+      "id": "draft-room",
+      "state": "base",
+      "prompt_sha256": "75d29e0c295ece4f3dbf708580f54cb4a727ce4a9c0a947c14f9f4763735b270",
+      "completion": "```rust\nstd::cmp::min(requested, rows.saturating_sub(1).saturating_mul(remaining.saturating_add(1)))\n```",
+      "generation": {
+        "prompt_tokens": 127,
+        "generated_tokens": 33,
+        "generation_seconds": 0.919342334,
+        "peak_allocator_bytes": 11877877248
+      },
+      "process_seconds": 3.8406622080365196,
+      "peak_rss_bytes": 9101475840,
+      "score": {
+        "status": "unsupported",
+        "actual": []
+      }
+    }
+  ],
+  "summary": {
+    "passed": {
+      "base": 1,
+      "adapter": 1
+    },
+    "paired": {
+      "gained": [],
+      "lost": [],
+      "both_pass": [
+        "binding-limit"
+      ],
+      "both_fail": [
+        "memory-margin",
+        "upper-midpoint",
+        "cache-pages",
+        "shard-end",
+        "draft-room"
+      ]
+    },
+    "delta_tasks": 0,
+    "outcome": "tie"
+  }
+}

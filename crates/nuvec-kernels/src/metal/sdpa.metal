@@ -718,9 +718,75 @@ struct ExpSubOp {
 struct DivOp {
   template <typename T>
   METAL_FUNC static constexpr T apply(T x, T y) {
-    return x / y;
+    return att_has_mask && y == 0 ? T(0) : x / y;
   }
 };
+
+// One SIMD-group per query when the compiled steel tile exceeds the device's
+// threadgroup memory. Tiled heads are at most 256 wide (eight values per lane).
+template <typename T, typename MaskT>
+[[kernel]] void attention_row(
+    const device T* q [[buffer(0)]], const device T* k [[buffer(1)]],
+    const device T* v [[buffer(2)]], device T* out [[buffer(3)]],
+    constant AttnParams& p [[buffer(4)]],
+    constant AttnMaskParams& mp [[buffer(5), function_constant(att_has_mask)]],
+    const device MaskT* mask [[buffer(6), function_constant(att_has_mask)]],
+    const device T* sinks [[buffer(7), function_constant(att_has_sinks)]],
+    device float* lse [[buffer(8), function_constant(att_save_lse)]],
+    constant int& window [[buffer(9), function_constant(att_has_window)]],
+    constant int& dv [[buffer(10)]], uint3 tid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  const int row = tid.x, head = tid.y, batch = tid.z;
+  const int kv_head = head / p.gqa_factor;
+  q += batch * p.Q_strides[0] + head * p.Q_strides[1] + row * p.Q_strides[2];
+  k += batch * p.K_strides[0] + kv_head * p.K_strides[1];
+  v += batch * p.V_strides[0] + kv_head * p.V_strides[1];
+  out += batch * p.O_strides[0] + head * p.O_strides[1] + row * p.O_strides[2];
+  if (att_has_mask)
+    mask += batch * mp.M_strides[0] + head * mp.M_strides[1] + row * mp.M_strides[2];
+
+  const int end = att_do_causal ? min(p.kL, row + p.qL_off + 1) : p.kL;
+  const int start = att_has_window ? max(0, end - window) : 0;
+  float maximum = att_has_sinks ? float(sinks[head]) : Limits<float>::finite_min;
+  float total = att_has_sinks ? 1.0f : 0.0f;
+  float acc[8] = {};
+  for (int j = start; j < end; ++j) {
+    float bias = 0;
+    if (att_has_mask) {
+      if constexpr (is_same_v<MaskT, bool>) {
+        if (!mask[j]) continue;
+      } else {
+        bias = float(mask[j]);
+        if (bias == Limits<float>::min) continue;
+      }
+    }
+    float dot = 0;
+    for (int i = int(lane); i < p.D; i += 32)
+      dot += float(q[i]) * float(k[j * p.K_strides[2] + i]);
+    const float score = simd_sum(dot) * p.scale + bias;
+    const float next = max(maximum, score);
+    const float previous = fast::exp(maximum - next);
+    const float weight = fast::exp(score - next);
+    total = total * previous + weight;
+    for (int i = int(lane); i < dv; i += 32)
+      acc[i / 32] = acc[i / 32] * previous + weight * float(v[j * p.V_strides[2] + i]);
+    maximum = next;
+  }
+  for (int i = int(lane); i < dv; i += 32)
+    out[i] = total == 0 ? T(0) : T(acc[i / 32] / total);
+  if (att_save_lse && lane == 0)
+    lse[(int64_t(batch) * p.H + head) * p.qL + row] = maximum + metal::log(total);
+}
+
+#define INSTANTIATE_ROW(T, M, NAME) \
+  template [[host_name("nuvec_attention_row_" NAME)]] [[kernel]] decltype(attention_row<T, M>) attention_row<T, M>;
+INSTANTIATE_ROW(float, float, "float32_maskfloat32")
+INSTANTIATE_ROW(float, bool, "float32_maskbool")
+INSTANTIATE_ROW(half, half, "float16_maskfloat16")
+INSTANTIATE_ROW(half, bool, "float16_maskbool")
+INSTANTIATE_ROW(bfloat16_t, bfloat16_t, "bfloat16_maskbfloat16")
+INSTANTIATE_ROW(bfloat16_t, bool, "bfloat16_maskbool")
+#undef INSTANTIATE_ROW
 
 // clang-format off
 template <
@@ -1045,7 +1111,7 @@ template <
     if (!att_align_K && kb == (params->NK_aligned)) {
       using stile_t = decltype(Stile);
       using selem_t = typename stile_t::elem_type;
-      constexpr auto neg_inf = Limits<selem_t>::finite_min;
+      const auto neg_inf = att_has_mask ? Limits<selem_t>::min : Limits<selem_t>::finite_min;
 
       STEEL_PRAGMA_UNROLL
       for (short i = 0; i < stile_t::kTileRows; i++) {
@@ -1090,7 +1156,9 @@ template <
     if (att_has_mask) {
       using stile_t = decltype(Stile);
       using selem_t = typename stile_t::elem_type;
-      constexpr auto neg_inf = Limits<selem_t>::finite_min;
+      // Hidden keys carry exactly zero weight even if the whole row is hidden.
+      // max_score starts at finite_min so exp2(-inf - max_score) is defined.
+      constexpr auto neg_inf = Limits<selem_t>::min;
 
       constexpr bool is_bool = is_same_v<MaskType, bool>;
       using melem_t = typename metal::conditional_t<is_bool, bool, selem_t>;
@@ -1123,7 +1191,10 @@ template <
               Stile.frag_at(i, j)[jj] =
                   mfrag[jj] ? Stile.frag_at(i, j)[jj] : neg_inf;
             } else {
-              Stile.frag_at(i, j)[jj] += M_LOG2E_F * selem_t(mfrag[jj]);
+              // A hidden key stays hidden when finite Q/K overflow their dot product.
+              const auto score = Stile.frag_at(i, j)[jj];
+              const auto penalty = selem_t(mfrag[jj]);
+              Stile.frag_at(i, j)[jj] = penalty == neg_inf ? neg_inf : score + M_LOG2E_F * penalty;
             }
           }
         }

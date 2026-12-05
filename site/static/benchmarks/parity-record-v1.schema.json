@@ -121,6 +121,18 @@
             },
             "dirty": {
               "type": "boolean"
+            },
+            "binary_sha256": {
+              "$ref": "#/$defs/sha256"
+            },
+            "source_sha256": {
+              "$ref": "#/$defs/sha256"
+            },
+            "build": {
+              "enum": [
+                "cargo-release-default",
+                "unverified"
+              ]
             }
           }
         },
@@ -135,6 +147,18 @@
         },
         "python": {
           "type": "string"
+        },
+        "driver_sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "build_flags": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "probe_sha256": {
+          "$ref": "#/$defs/sha256"
         }
       }
     },
@@ -245,8 +269,17 @@
             },
             "threshold": {
               "type": "number"
+            },
+            "binary_sha256": {
+              "$ref": "#/$defs/sha256"
+            },
+            "rust": {
+              "type": "string"
             }
           }
+        },
+        "decode_eos": {
+          "const": "ignored"
         }
       }
     },
@@ -573,6 +606,20 @@
               },
               "tok_s": {
                 "$ref": "#/$defs/pair"
+              },
+              "prompt_sha256": {
+                "type": "object",
+                "properties": {
+                  "nuvec": {
+                    "$ref": "#/$defs/sha256"
+                  },
+                  "mlx_lm": {
+                    "$ref": "#/$defs/sha256"
+                  },
+                  "baseline": {
+                    "$ref": "#/$defs/sha256"
+                  }
+                }
               }
             }
           }
@@ -603,7 +650,26 @@
               }
             },
             "legacy": {
-              "type": "array"
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "prompt_sha256": {
+                    "type": "object",
+                    "properties": {
+                      "nuvec": {
+                        "$ref": "#/$defs/sha256"
+                      },
+                      "mlx_lm": {
+                        "$ref": "#/$defs/sha256"
+                      },
+                      "baseline": {
+                        "$ref": "#/$defs/sha256"
+                      }
+                    }
+                  }
+                }
+              }
             }
           }
         },
@@ -744,6 +810,10 @@
           "$ref": "#/$defs/pair"
         }
       }
+    },
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
     }
   }
 }

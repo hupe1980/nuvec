@@ -17,6 +17,12 @@ Evaluating a graph encodes one Metal compute dispatch per node into command buff
 
 Kernels are compiled ahead of time into `nuvec.metallib` when Apple's Metal toolchain is installed. Otherwise their sources are embedded and compiled, with the same options, when the GPU is first used: about 20 seconds once, then cached by macOS (`NUVEC_METALLIB=off` selects this mode; `NUVEC_REQUIRE_METALLIB=1` makes it a build error).
 
+Metal shader validation can change a compiled kernel’s threadgroup memory requirement. For example, on the M4 Pro one FP32 grouped-query pipeline used 16,640 bytes normally and 33,280 bytes with validation, above the 32,768-byte device limit. Nuvec checks the compiled requirement when it creates the pipeline. Long grouped-query attention can use the regular first pass, and tiled attention can stream a row without allocating a score matrix. Both uninstrumented six-pair sessions kept two dispatches per long grouped-query call and one per tiled call. The initial 4.4% GQA slowdown reversed to a 2.2% improvement in the repeat. Tiled elapsed time changed by −1.2% and +2.5% across the two sessions. [Compiled pipeline sizes and raw timing pairs](/nuvec/experiments/attention-forward-resources-m4-pro.json)
+
+To exercise the affected routes, run `MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 NUVEC_REQUIRE_GPU=1 cargo test -p nuvec-core --test fast attention -- --test-threads=1`.
+
+When comparing revisions, give each checkout its own Cargo target directory. The kernel build script tracks the checkout path as well as shader source changes. The decode confirmation isolates its temporary working build automatically.
+
 ## Unified memory, safely
 
 Buffers live in shared memory: the CPU reads GPU results in place. Rust's ownership keeps CPU and GPU from racing: CPU access waits until submitted work using a buffer is done, and GPU writes need exclusive access to the buffer.
@@ -26,6 +32,8 @@ Three techniques keep memory low:
 - **Reuse while the GPU runs.** A buffer dropped while submitted work still uses it goes back to the cache immediately; later GPU work may reuse it, ordered after those uses by its fences (MLX does the same).
 - **In-place updates (donation).** When an update's input is owned by nothing else — no other handle, view or pending consumer — the update writes into it instead of copying. That covers inputs computed earlier in the same evaluation and inputs still being computed by earlier, in-flight work, which is what lets a decode loop submit step *n + 1* before reading token *n*. Element-wise operations and softmax do the same with an input of the output's dtype and shape, as in MLX.
 - **Early release.** Intermediates of 16 MiB or more return to the allocator as soon as their last consumer is encoded, without waiting for the command buffer to be committed.
+
+When writing an in-place Metal kernel, pass the writable range through one device pointer. Read the prior value and write its replacement through that pointer. A fence orders separate dispatches. Apple defines the argument overlap rule within a single dispatch in section 5.2. [Metal Shading Language specification](https://developer.apple.com/metal/Metal-Shading-Language-Specification.pdf)
 
 ## Memory limits
 

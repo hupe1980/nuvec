@@ -9,15 +9,19 @@ site/static/benchmarks) against its schema (`schema` field),
 and every path in index.json. Exit 1 on any error.
 
 `uv run scripts/validate_parity.py --compare BASE CANDIDATE [--max-drop 0.02]`: the
-nuvec / mlx-lm ratio of every decode and legacy prefill cell present in both; exit 1 if
-any fell by more than `max-drop`.
+nuvec / mlx-lm ratio of matched decode and legacy prefill cells. A missing or changed
+workload dimension, or a drop beyond `max-drop`, exits unsuccessfully.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
+import re
+import statistics
+import subprocess
 import sys
 from pathlib import Path
 
@@ -32,12 +36,26 @@ from bench_parity import (
     REGRESSION,
     REPEATS,
     RUNS,
+    add_to_index,
+    archive_report,
     baseline_cells,
+    machine_slug,
+    pairs_of,
+    summary,
 )
+from release_evidence import digest, release_commit
 
 ROOT = Path(__file__).resolve().parent.parent
 BENCH = ROOT / "site/static/benchmarks"
 SCHEMAS = {"nuvec-parity-record": "parity-record-v1.schema.json"}
+
+
+def archive_path(index: Path, relative: str) -> Path:
+    base = index.parent.resolve()
+    target = (base / relative).resolve()
+    if Path(relative).is_absolute() or not target.is_relative_to(base):
+        raise ValueError(f"{relative}: expected a path within the benchmark archive")
+    return target
 
 
 def validate(paths: list[Path]) -> int:
@@ -51,11 +69,35 @@ def validate(paths: list[Path]) -> int:
             continue
         kind = data.get("schema") if isinstance(data, dict) else None
         if kind == "nuvec-parity-index":
-            for release in data["releases"]:
-                for rec in release["records"]:
-                    if not (path.parent / rec["path"]).exists():
-                        print(f"✗ {path}: {rec['path']} does not exist")
-                        errors += 1
+            try:
+                for release in data["releases"]:
+                    for rec in release["records"]:
+                        perf = archive_path(path, rec["path"])
+                        if not perf.is_file() or ("sha256" in rec and digest(perf) != rec["sha256"]):
+                            raise ValueError(f"{perf}: missing record or digest mismatch")
+                        if rec["kind"] == "verified-quick":
+                            numerical = archive_path(path, rec["numerics"])
+                            if digest(numerical) != hash_field(rec, "numerics_sha256"):
+                                raise ValueError(f"{numerical}: digest mismatch")
+                            observed, other = (json.loads(p.read_bytes()) for p in (perf, numerical))
+                            build = observed["environment"]["nuvec"]
+                            if (rec["sha256"] != digest(perf) or release["version"] != build["version"]
+                                    or build["dirty"] is not False or rec["commit"] != build["commit"]
+                                    or rec["commit"] != other["environment"]["nuvec"]["commit"]
+                                    or rec["control_commit"] != observed["settings"]["regression_baseline"]["commit"]
+                                    or other["status"] != "passed" or other["mode"] != "full"
+                                    or rec["tier"] != observed["settings"]["tier"] or rec["tier"] != "quick"
+                                    or rec["machine"] != machine_slug(observed["environment"])):
+                                raise ValueError(f"{perf}: verified index attribution mismatch")
+            except (OSError, KeyError, TypeError, ValueError) as error:
+                print(f"✗ {path}: {error}", file=sys.stderr)
+                errors += 1
+            continue
+        if kind is None and path.parent.name == "numerics" and isinstance(data, dict):
+            if (path.stem != digest(path) or data.get("mode") != "full"
+                    or data.get("status") != "passed" or data.get("fixture_rows") != 336):
+                print(f"✗ {path}: incomplete or modified numerical archive", file=sys.stderr)
+                errors += 1
             continue
         if kind not in SCHEMAS:
             if path.name.endswith(".schema.json"):
@@ -152,15 +194,107 @@ def require_quick(record: dict, baseline: str) -> None:
         raise CandidateRegression("below the previous-release gate: " + ", ".join(regressions))
 
 
+def field(obj: dict, key: str):
+    if not isinstance(obj, dict):
+        raise TypeError(f"expected a record containing {key}")
+    value = obj.get(key)
+    if value is None or value == "" or value == "unknown":
+        raise ValueError(f"missing {key}")
+    return value
+
+
+def hash_field(obj: dict, key: str) -> str:
+    value = field(obj, key)
+    if not isinstance(value, str) or not re.fullmatch(r"[a-f0-9]{64}", value):
+        raise ValueError(f"invalid {key} digest")
+    return value
+
+
+def configuration(record: dict) -> dict:
+    env, settings = record["environment"], record["settings"]
+    config = {k: field(env, k) for k in ("machine", "chip", "gpu_cores", "memory_bytes", "sdk",
+                                         "rust", "mlx", "mlx_lm", "python", "build_flags")}
+    config["driver_sha256"] = hash_field(env, "driver_sha256")
+    config["probe_sha256"] = hash_field(env, "probe_sha256")
+    config["nuvec.build"] = field(env["nuvec"], "build")
+    if config["nuvec.build"] != "cargo-release-default":
+        raise ValueError("unverified nuvec.build configuration")
+    for group, keys in (("macos", ("version", "build")), ("cpu_cores", ("performance", "efficiency")),
+                        ("power", ("source", "low_power_mode"))):
+        for key in keys:
+            try:
+                config[f"{group}.{key}"] = field(env[group], key)
+            except ValueError as error:
+                raise ValueError(f"{group}: {error}") from error
+    for k in ("tier", "max_tokens", "legacy_repeats", "decode_eos", "passes", "runs_per_pass"):
+        config[k] = field(settings, k)
+    return config
+
+
+def matched_workloads(record: dict, require_control: bool = False) -> dict:
+    identities = {}
+    for model in record["models"]:
+        for section, rows, key in (("decode", model.get("decode", []), "tok_s"),
+                                   ("prefill", model.get("ttft", {}).get("legacy", []), "prefill_tok_s")):
+            for row in rows:
+                cell = model["id"], section, row["repeats"]
+                hashes = row.get("prompt_sha256", {})
+                engines = ("nuvec", "mlx_lm", "baseline") if require_control else ("nuvec", "mlx_lm")
+                try:
+                    if len({hash_field(hashes, e) for e in engines}) != 1:
+                        raise ValueError("prompt_sha256 mismatch between engines")
+                    lengths = [field(row["prompt_tokens"], e) for e in engines]
+                    if len(set(lengths)) != 1 or lengths[0] < 1:
+                        raise ValueError("prompt_tokens mismatch between engines")
+                    pair = row[key]
+                    if any(field(pair[e], "unit") != "tok/s" for e in engines):
+                        raise ValueError("invalid unit")
+                    minimum = record["settings"]["passes"] * record["settings"]["runs_per_pass"]
+                    for engine in engines:
+                        values = pair[engine]["samples"]
+                        if len(values) < minimum or any(v <= 0 or not math.isfinite(v) for v in values):
+                            raise ValueError(f"{engine}: invalid samples for sampling budget")
+                        if statistics.median(values) != pair[engine]["median"]:
+                            raise ValueError(f"{engine}: median differs from samples")
+                    a, b = (pair[e]["median"] for e in ("nuvec", "mlx_lm"))
+                    if round(a / b, 4) != pair["ratio"]:
+                        raise ValueError("ratio disagrees with median samples")
+                    identities[cell] = {"snapshot": field(model, "snapshot"), "prompt_tokens": lengths[0],
+                                        "prompt_sha256": hashes["nuvec"]}
+                except (KeyError, TypeError, ValueError, statistics.StatisticsError) as error:
+                    raise ValueError(f"{cell}: {error}") from error
+    return identities
+
+
+def same_fields(base: dict, candidate: dict, context: str):
+    for key, value in base.items():
+        if value != candidate[key]:
+            raise ValueError(f"{context}: different {key}")
+
+
 def compare(base: Path, candidate: Path, max_drop: float) -> int:
     try:
-        b, c = cells(json.loads(base.read_text())), cells(json.loads(candidate.read_text()))
-    except (OSError, TypeError, KeyError, ValueError) as error:
+        if not math.isfinite(max_drop) or not 0 <= max_drop < 1:
+            raise ValueError("max-drop must be in [0, 1)")
+        previous, current = (json.loads(p.read_bytes()) for p in (base, candidate))
+        b, c = cells(previous), cells(current)
+        if not b or set(b) != set(c):
+            raise ValueError("records have missing, disjoint or invalid comparison cells")
+        same_fields(configuration(previous), configuration(current), "workload")
+        def roster(report):
+            return sorted((m["id"], m.get("snapshot"), m.get("status")) for m in report["models"])
+        if roster(previous) != roster(current):
+            raise ValueError("model roster, snapshot or completion status differs")
+        left, right = matched_workloads(previous), matched_workloads(current)
+        for key in left:
+            same_fields(left[key], right[key], str(key))
+    except (OSError, TypeError, KeyError, ValueError, AttributeError, ArithmeticError) as error:
         print(error, file=sys.stderr)
         return 1
-    if not b or set(b) != set(c):
-        print("records have missing, disjoint or invalid comparison cells", file=sys.stderr)
-        return 1
+    print("Matched decode and legacy prefill cells, nuvec / mlx-lm median throughput")
+    for model in current["models"]:
+        if model.get("status") != "ok":
+            print(f"{model['id']}: {model.get('status')}, {model.get('reason', 'incomplete')}")
     print("| model | metric | repeats | base | candidate | change |")
     print("|---|---|---:|---:|---:|---:|")
     dropped = []
@@ -178,13 +312,129 @@ def compare(base: Path, candidate: Path, max_drop: float) -> int:
     return 0
 
 
+def tagged_file(root: Path, sha: str, path: str) -> bytes:
+    result = subprocess.run(["git", "show", f"{sha}:{path}"], cwd=root, capture_output=True, check=False)
+    if result.returncode:
+        raise ValueError(f"release {sha} lacks qualification input {path}")
+    return result.stdout
+
+
+def require_release(record: dict, numerics: dict, tag: str, baseline: str, root: Path = ROOT):
+    env, control = record["environment"], record["settings"]["regression_baseline"]
+    candidate_sha, baseline_sha = release_commit(tag, root), release_commit(baseline, root)
+    if candidate_sha == baseline_sha or subprocess.run(
+        ["git", "merge-base", "--is-ancestor", baseline_sha, candidate_sha], cwd=root, check=False,
+    ).returncode:
+        raise ValueError(f"candidate {tag} and baseline {baseline} must be distinct ordered releases")
+    for run in (env, numerics.get("environment", {})):
+        build = field(run, "nuvec")
+        if (build.get("dirty") is not False or build.get("commit") != candidate_sha
+                or build.get("version") != tag[1:]):
+            raise ValueError(f"{tag}: expected clean candidate {candidate_sha}, got {build}")
+    if not (control.get("ref") == baseline and control.get("commit") == baseline_sha):
+        raise ValueError(f"expected measured baseline {baseline} at {baseline_sha}")
+    field(control, "rust")
+    hash_field(control, "binary_sha256")
+    hash_field(env["nuvec"], "binary_sha256")
+    configuration(record)
+    expected_quick = {"decode", "ttft", "memory", "load", "concurrency"}
+    if not expected_quick <= set(record["sections"]):
+        raise ValueError("missing required quick sections")
+    regression_error = None
+    try:
+        require_quick(record, baseline)
+    except CandidateRegression as error:
+        # Validate the evidence before reporting either independent performance verdict.
+        regression_error = str(error)
+    counts = [len(list(baseline_cells(m))) for m in record["models"]]
+    if counts != [10] * 4:
+        raise ValueError(f"expected exactly ten regression cells per checkpoint, got {counts}")
+    cells(record)
+    matched_workloads(record, require_control=True)
+    if record["settings"]["gates"] != {"gate": 0.98, "goal": 1.0}:
+        raise ValueError("expected published MLX targets")
+    for model in record["models"]:
+        if {row["repeats"] for row in model["ttft"]["legacy"]} != set(REPEATS):
+            raise ValueError(f"{model['id']}: incomplete legacy-prefill cohort")
+        for key, pair in pairs_of(model):
+            if pair["ratio"] is None:
+                continue
+            ours, reference = (statistics.median(pair[side]["samples"]) for side in ("nuvec", "mlx_lm"))
+            r = (ours / reference if key in ("decode", "prefill_legacy") or key.startswith(
+                ("concurrency_", "speculative_")) else reference / ours)
+            gated = key != "memory" and not key.startswith("speculative_")
+            if (pair["ratio"] != round(r, 4)
+                    or (gated and pair.get("gate_pass") is not (r >= 0.98))
+                    or (gated and pair.get("goal_pass") is not (r >= 1.0))):
+                raise ValueError(f"{model['id']}: inconsistent MLX ratio for {key}")
+    if record["summary"] != summary(record["models"], control["threshold"]):
+        raise ValueError("reported summary differs from measured cells")
+
+    if (numerics.get("mode") != "full" or numerics.get("status") != "passed"
+            or numerics.get("fixture_rows") != 336):
+        raise ValueError("expected complete passing numerical qualification with all 336 fixture rows")
+    fixture = tagged_file(root, candidate_sha, "crates/nuvec-core/tests/fixtures/elementwise.txt")
+    if hashlib.sha256(fixture).hexdigest() != numerics.get("fixture_sha256"):
+        raise ValueError("numerical fixture digest differs from release")
+    for name in ("qualify_mlx.py", "greedy_reference.py", "elementwise_fixtures.py",
+                 "bench_parity.py", "release_evidence.py"):
+        hash_field(field(numerics, "driver_sha256"), name)
+    other = numerics["environment"]
+    for key in ("machine", "chip", "cpu_cores", "gpu_cores", "memory_bytes", "macos",
+                "sdk", "rust", "mlx", "mlx_lm"):
+        if field(env, key) != field(other, key):
+            raise ValueError(f"numerical and performance reports disagree on {key}")
+    machine = numerics["machine"]
+    if (not machine.get("architecture", "").startswith("applegpu") or machine["chip"] != env["chip"]
+            or machine["macos"] != env["macos"]["version"]):
+        raise ValueError("numerics require the same physical Apple GPU configuration")
+    pinned = tagged_file(root, candidate_sha, "scripts/qualify_mlx.py").decode()
+    for key, package in (("mlx", "mlx"), ("mlx_lm", "mlx-lm")):
+        if numerics[key] != env[key] or f'"{package}=={env[key]}"' not in pinned:
+            raise ValueError(f"oracle {package} differs from release pin")
+    greedy = numerics.get("greedy", [])
+    models = {m["id"]: m["snapshot"] for m in record["models"]}
+    if sorted(row["model"] for row in greedy) != sorted(QUICK_MODELS[:2]):
+        raise ValueError("numerical replay requires the two fixed Qwen snapshots")
+    for row in greedy:
+        model = row["model"]
+        corpus = tagged_file(root, candidate_sha, f"scripts/fixtures/qualification/{model.split('/')[-1]}.json")
+        cases = json.loads(corpus)
+        expected = [len(c["prompt"]) for c in cases["cases"]]
+        if (row["snapshot"] != models[model] or row["snapshot"] != cases["snapshot"]
+                or row["corpus_sha256"] != hashlib.sha256(corpus).hexdigest()
+                or len(expected) != 8 or [c["prompt_tokens"] for c in row["cases"]] != expected
+                or any(c["matched_tokens"] != 256 or c["status"] != "pass" for c in row["cases"])):
+            raise ValueError(f"incomplete numerical evidence for {model}")
+    if regression_error:
+        raise CandidateRegression(f"{regression_error}\nMLX cells below 0.98x: {record['summary']['below_gate']}")
+
+
+def publish(record: dict, numerics: dict, tag: str, directory: Path = BENCH) -> None:
+    version = tag[1:]
+    perf, sha = archive_report(record, directory / version)
+    numeric, nsha = archive_report(numerics, directory / version / "numerics")
+    entry = {"kind": "verified-quick", "tier": "quick", "machine": machine_slug(record["environment"]),
+             "commit": record["environment"]["nuvec"]["commit"],
+             "control_commit": record["settings"]["regression_baseline"]["commit"],
+             "path": str(perf.relative_to(directory)), "sha256": sha,
+             "numerics": str(numeric.relative_to(directory)), "numerics_sha256": nsha}
+    add_to_index(version, entry, directory)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("paths", nargs="*", type=Path)
     ap.add_argument("--compare", nargs=2, type=Path, metavar=("BASE", "CANDIDATE"))
     ap.add_argument("--max-drop", type=float, default=0.02)
     ap.add_argument("--require-quick", metavar="BASELINE", help="require a complete quick release gate")
+    ap.add_argument("--release-tag", help="verify the exact clean release and its numerical report")
+    ap.add_argument("--numerics", type=Path, help="full numerical qualification report")
+    ap.add_argument("--publish", action="store_true", help="index a verified release pair locally")
     args = ap.parse_args()
+    if (args.release_tag or args.numerics or args.publish) and not (
+            args.release_tag and args.numerics and args.require_quick and len(args.paths) == 1 and not args.compare):
+        ap.error("release verification needs --release-tag TAG --numerics REPORT --require-quick BASE RECORD")
     if args.compare:
         return compare(*args.compare, args.max_drop)
     paths = args.paths or sorted(BENCH.rglob("*.json"))
@@ -195,8 +445,17 @@ def main() -> int:
             ap.error("--require-quick needs a record path")
         for path in paths:
             try:
-                require_quick(json.loads(path.read_text()), args.require_quick)
-            except (ValueError, KeyError, TypeError) as error:
+                record = json.loads(path.read_bytes())
+                if args.release_tag:
+                    numerics = json.loads(args.numerics.read_bytes())
+                    require_release(record, numerics, args.release_tag, args.require_quick)
+                    if args.publish:
+                        publish(record, numerics, args.release_tag)
+                    print(f"{args.release_tag}: 40 regression cells, 336 fixture rows, 16 greedy prompts")
+                    print(f"MLX cells below 0.98x: {record['summary']['below_gate']}")
+                else:
+                    require_quick(record, args.require_quick)
+            except (OSError, ValueError, KeyError, TypeError, ArithmeticError) as error:
                 print(f"{path}: {error}", file=sys.stderr)
                 return 1
     return 0

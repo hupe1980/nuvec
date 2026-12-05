@@ -1,0 +1,352 @@
+{
+  "schema": "nuvec-attention-forward-resources-v1",
+  "machine": "Apple M4 Pro",
+  "storage_limit_bytes": 32768,
+  "method": "Same release timing worker in both builds. Six alternating control/integrated process pairs per session, primed within each process, nine batches of twelve synchronized calls per shape. Each reported nanosecond value is the median batch duration per call. The second session overlapped CPU-only Miri compilation.",
+  "worker_source": "use nuvec_core::{Array, Device, Result, Stream, fast, set_default_stream};\nuse std::time::Instant;\n\nfn main() -> Result<()> {\n    set_default_stream(Stream::default_for(Device::gpu(0)));\n    for (name, h, hkv, qlen, klen) in [(\"gqa\", 16, 2, 1, 9000), (\"tiled\", 8, 4, 128, 256)] {\n        let input = |heads, len, seed| {\n            let data: Vec<f32> = (0..heads * len * 128).map(|i| ((i * seed + 3) % 31) as f32 * 0.01 - 0.15).collect();\n            Array::from_slice(&data, [1, heads, len, 128])\n        };\n        let q = input(h, qlen, 3);\n        let k = input(hkv, klen, 5);\n        let v = input(hkv, klen, 7);\n        let run = || fast::scaled_dot_product_attention(&q, &k, &v, 0.08838835, &fast::AttentionOptions::default()).eval();\n        for _ in 0..8 { run()?; }\n        let before = nuvec_core::__gpu_dispatches();\n        let mut batches = vec![];\n        for _ in 0..9 {\n            let start = Instant::now();\n            for _ in 0..12 { run()?; }\n            batches.push(start.elapsed().as_nanos() / 12);\n        }\n        batches.sort();\n        println!(\"{name} {} {}\", batches[4], nuvec_core::__gpu_dispatches() - before);\n    }\n    Ok(())\n}\n",
+  "probe_source": "#import <Foundation/Foundation.h>\n#import <Metal/Metal.h>\nint main(int argc, char **argv) {\n  @autoreleasepool {\n    id<MTLDevice> device = MTLCreateSystemDefaultDevice();\n    NSError *err = nil;\n    id<MTLLibrary> lib = [device newLibraryWithURL:[NSURL fileURLWithPath:@(argv[1])] error:&err];\n    if (!lib) { NSLog(@\"%@\", err); return 1; }\n    for (NSString *suffix in @[@\"gqa_8_float32_128_128\", @\"gqa_12_float32_128_128\", @\"gqa_16_float32_128_128\", @\"gqa_8_float32_64_64\", @\"float32_128_128\", @\"nuvec_steel_attention_float32_bq32_bk16_bd128_bv128_wm4_wn1_maskfloat32\", @\"nuvec_steel_attention_float32_bq32_bk32_bd64_bv64_wm4_wn1_maskfloat32\", @\"nuvec_steel_attention_float32_bq32_bk32_bd96_bv64_wm4_wn1_maskfloat32\", @\"nuvec_steel_attention_float32_bq32_bk32_bd80_bv80_wm4_wn1_maskfloat32\", @\"nuvec_attention_row_float32_maskfloat32\"]) {\n      bool tiled = [suffix hasPrefix:@\"nuvec_\"];\n      NSString *name = tiled ? suffix : [@\"nuvec_sdpa_vector_2pass_1_\" stringByAppendingString:suffix];\n      MTLFunctionConstantValues *values = [MTLFunctionConstantValues new];\n      bool off=false; int blocks=64;\n      for (int i = 30; i <= 37; ++i) {\n        if (i == 36) [values setConstantValue:&blocks type:MTLDataTypeInt atIndex:i];\n        else [values setConstantValue:&off type:MTLDataTypeBool atIndex:i];\n      }\n      if (tiled) {\n        bool on = true;\n        for (int i = 210; i <= 211; ++i) [values setConstantValue:&on type:MTLDataTypeBool atIndex:i];\n        for (int i = 310; i <= 314; ++i) [values setConstantValue:&off type:MTLDataTypeBool atIndex:i];\n      }\n      id<MTLFunction> fn = [lib newFunctionWithName:name constantValues:values error:&err];\n      if (!fn) { NSLog(@\"%@\", err); return 2; }\n      id<MTLComputePipelineState> p = [device newComputePipelineStateWithFunction:fn error:&err];\n      if (!p) { NSLog(@\"%@\", err); return 3; }\n      printf(\"%s static=%lu limit=%lu threads=%lu validation=%ld\\n\", [name UTF8String], (unsigned long)p.staticThreadgroupMemoryLength, (unsigned long)device.maxThreadgroupMemoryLength, (unsigned long)p.maxTotalThreadsPerThreadgroup, (long)p.shaderValidation);\n    }\n  }\n  return 0;\n}\n",
+  "worker_sha256": {
+    "control": "59a2d66d3a8c127412c1f18e1964ce4bbc66336a4eea3ea14005202a638e98ce",
+    "integrated": "01c249392e6e6835d21345cf1183804f7151b98ad33a8ca28c8f3373c1e4005e"
+  },
+  "compiled_pipelines": {
+    "nuvec_sdpa_vector_2pass_1_gqa_8_float32_128_128": {
+      "normal": 16640,
+      "validated": 33280
+    },
+    "nuvec_sdpa_vector_2pass_1_gqa_12_float32_128_128": {
+      "normal": 24960,
+      "validated": 49920
+    },
+    "nuvec_sdpa_vector_2pass_1_gqa_16_float32_128_128": {
+      "normal": 16640,
+      "validated": 33280
+    },
+    "nuvec_sdpa_vector_2pass_1_gqa_8_float32_64_64": {
+      "normal": 16896,
+      "validated": 33792
+    },
+    "nuvec_sdpa_vector_2pass_1_float32_128_128": {
+      "normal": 0,
+      "validated": 0
+    },
+    "nuvec_steel_attention_float32_bq32_bk16_bd128_bv128_wm4_wn1_maskfloat32": {
+      "normal": 27136,
+      "validated": 54272
+    },
+    "nuvec_steel_attention_float32_bq32_bk32_bd64_bv64_wm4_wn1_maskfloat32": {
+      "normal": 17920,
+      "validated": 35840
+    },
+    "nuvec_steel_attention_float32_bq32_bk32_bd96_bv64_wm4_wn1_maskfloat32": {
+      "normal": 26624,
+      "validated": 53248
+    },
+    "nuvec_steel_attention_float32_bq32_bk32_bd80_bv80_wm4_wn1_maskfloat32": {
+      "normal": 22272,
+      "validated": 44544
+    }
+  },
+  "sessions": [
+    {
+      "first_engine": [
+        "control",
+        "integrated",
+        "control",
+        "integrated",
+        "control",
+        "integrated"
+      ],
+      "pairs": [
+        {
+          "control": {
+            "gqa": [
+              446506,
+              216
+            ],
+            "tiled": [
+              353941,
+              108
+            ]
+          },
+          "integrated": {
+            "gqa": [
+              452284,
+              216
+            ],
+            "tiled": [
+              344843,
+              108
+            ]
+          }
+        },
+        {
+          "integrated": {
+            "gqa": [
+              468621,
+              216
+            ],
+            "tiled": [
+              327260,
+              108
+            ]
+          },
+          "control": {
+            "gqa": [
+              413118,
+              216
+            ],
+            "tiled": [
+              327024,
+              108
+            ]
+          }
+        },
+        {
+          "control": {
+            "gqa": [
+              427604,
+              216
+            ],
+            "tiled": [
+              325354,
+              108
+            ]
+          },
+          "integrated": {
+            "gqa": [
+              472649,
+              216
+            ],
+            "tiled": [
+              336913,
+              108
+            ]
+          }
+        },
+        {
+          "integrated": {
+            "gqa": [
+              443944,
+              216
+            ],
+            "tiled": [
+              349600,
+              108
+            ]
+          },
+          "control": {
+            "gqa": [
+              522746,
+              216
+            ],
+            "tiled": [
+              365906,
+              108
+            ]
+          }
+        },
+        {
+          "control": {
+            "gqa": [
+              470076,
+              216
+            ],
+            "tiled": [
+              370548,
+              108
+            ]
+          },
+          "integrated": {
+            "gqa": [
+              505177,
+              216
+            ],
+            "tiled": [
+              356847,
+              108
+            ]
+          }
+        },
+        {
+          "integrated": {
+            "gqa": [
+              438500,
+              216
+            ],
+            "tiled": [
+              343159,
+              108
+            ]
+          },
+          "control": {
+            "gqa": [
+              449888,
+              216
+            ],
+            "tiled": [
+              337069,
+              108
+            ]
+          }
+        }
+      ],
+      "median_paired_elapsed_ratio": {
+        "gqa": 1.0438056899416097,
+        "tiled": 0.987508405229558
+      }
+    },
+    {
+      "first_engine": [
+        "control",
+        "integrated",
+        "control",
+        "integrated",
+        "control",
+        "integrated"
+      ],
+      "pairs": [
+        {
+          "control": {
+            "gqa": [
+              685652,
+              216
+            ],
+            "tiled": [
+              382701,
+              108
+            ]
+          },
+          "integrated": {
+            "gqa": [
+              557583,
+              216
+            ],
+            "tiled": [
+              388774,
+              108
+            ]
+          }
+        },
+        {
+          "integrated": {
+            "gqa": [
+              574013,
+              216
+            ],
+            "tiled": [
+              372725,
+              108
+            ]
+          },
+          "control": {
+            "gqa": [
+              479097,
+              216
+            ],
+            "tiled": [
+              372638,
+              108
+            ]
+          }
+        },
+        {
+          "control": {
+            "gqa": [
+              592291,
+              216
+            ],
+            "tiled": [
+              405413,
+              108
+            ]
+          },
+          "integrated": {
+            "gqa": [
+              526465,
+              216
+            ],
+            "tiled": [
+              465326,
+              108
+            ]
+          }
+        },
+        {
+          "integrated": {
+            "gqa": [
+              524878,
+              216
+            ],
+            "tiled": [
+              403694,
+              108
+            ]
+          },
+          "control": {
+            "gqa": [
+              532517,
+              216
+            ],
+            "tiled": [
+              390045,
+              108
+            ]
+          }
+        },
+        {
+          "control": {
+            "gqa": [
+              549979,
+              216
+            ],
+            "tiled": [
+              384225,
+              108
+            ]
+          },
+          "integrated": {
+            "gqa": [
+              605312,
+              216
+            ],
+            "tiled": [
+              407191,
+              108
+            ]
+          }
+        },
+        {
+          "integrated": {
+            "gqa": [
+              517260,
+              216
+            ],
+            "tiled": [
+              390302,
+              108
+            ]
+          },
+          "control": {
+            "gqa": [
+              533017,
+              216
+            ],
+            "tiled": [
+              388670,
+              108
+            ]
+          }
+        }
+      ],
+      "median_paired_elapsed_ratio": {
+        "gqa": 0.9780465045758667,
+        "tiled": 1.0254310917447778
+      }
+    }
+  ],
+  "validated_row_pipeline": {
+    "name": "nuvec_attention_row_float32_maskfloat32",
+    "static_bytes": 0
+  }
+}

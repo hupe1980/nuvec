@@ -1,0 +1,87 @@
+{
+  "manifest": {
+    "url": "https://raw.githubusercontent.com/hupe1980/mrun/c45cfb34b6becb131bc5f3eafc87cf3035055ef0/crates/mrun-engine/src/budget.rs",
+    "source_sha256": "497167478c55988b2a0f7d20c67537319f2ff0282b72e70836dd2f1575592fbe",
+    "source_tokens": 9631,
+    "starts": [
+      0,
+      511,
+      1022,
+      1533,
+      2044,
+      2555,
+      3066,
+      3577,
+      4088,
+      4599,
+      5110,
+      5621,
+      6132,
+      6643,
+      7154,
+      7665,
+      8176,
+      8687,
+      9198
+    ],
+    "lengths": [
+      512,
+      512,
+      512,
+      512,
+      512,
+      512,
+      512,
+      512,
+      512,
+      512,
+      512,
+      512,
+      512,
+      512,
+      512,
+      512,
+      512,
+      512,
+      433
+    ],
+    "excluded_starts": [],
+    "batch_sha256": "a4bdc6aabb3fa54813536833ede2237c7d0251f5ee1c90e7eadfc37dcb6aeb92",
+    "targets": 9630
+  },
+  "snapshot": "d388dead1515f5e085ef7a0431dd8fadf0886c57",
+  "adapter": {
+    "weights_sha256": "9a4ea678b816097a81aba72ea6757f6d4afe938a6d8effbc43978bc6e59be63a",
+    "config_sha256": "e820b01eaff1458b34045db045d706409c672a40f7e304f9defdc35adde8da3f"
+  },
+  "native_sha256": "8c8e829611a381e90c5dcbef1b0be245fdd37982ec18b42e98bfa35bcca3701e",
+  "collector_sha256": "e5a2b1b9a2bb8a663cb8511b139160d0c76e457d6969e74dd8fef52d32303cc0",
+  "nuvec": {
+    "targets": 9630,
+    "base_sum_nll": 18984.896911621094,
+    "adapter_sum_nll": 18689.654663085938,
+    "base_mean_nll": 1.9714327011029174,
+    "adapter_mean_nll": 1.9407741083162968,
+    "delta_mean_nll": -0.03065859278662053
+  },
+  "mlx": {
+    "base": {
+      "file": "budget.rs",
+      "targets": 9630,
+      "sum_nll": 18984.897023439407,
+      "mean_nll": 1.9714327127143725
+    },
+    "adapted": {
+      "file": "budget.rs",
+      "targets": 9630,
+      "sum_nll": 18689.654381513596,
+      "mean_nll": 1.9407740790772166
+    }
+  },
+  "max_gap": 2.9239080268084194e-08,
+  "signed_deltas": [
+    -0.03065859278662053,
+    -0.03065863363715593
+  ],
+  "outcome": "improved"
+}

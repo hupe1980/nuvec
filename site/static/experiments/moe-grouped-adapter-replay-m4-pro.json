@@ -1,0 +1,225 @@
+{
+  "schema": "nuvec-grouped-adapter-integrated-replay-v1",
+  "frozen_candidate_sha256": "6f8bd3c5acaeaf61f6088f3cf896c3521d84ed9d3b7d5521258bff5bc42d102c",
+  "integrated_worker_sha256": "6773c21b551b8478fce21f9d2264e696febdd3edecb4b4484ff4e057dd845640",
+  "changed_runtime_sources": {
+    "crates/nuvec-core/src/gpu.rs": "a03144e7936cad2adb0a19f33bb2521ee2e01eab190649f6b1f5161efc4ba05d",
+    "crates/nuvec-gpu/src/metal/mod.rs": "0ba31c2122cd4e507b5ee23a26e48e9df1a7608f74e82a2dc67a6b3a9745c666",
+    "crates/nuvec-kernels/src/metal/sdpa.metal": "265094d1b14d08b4eb2ff856fca4d3ae080b8d762733bde18add312144662c35"
+  },
+  "replays": [
+    {
+      "source": "moe-grouped-training-capacity-m4-pro.json",
+      "source_sha256": "d39e79f5f5f555423b9f6573c7183a5251e7767fd5c7200fa179b7aa4a3ec004",
+      "output": {
+        "host": {
+          "chip": "Apple M4 Pro",
+          "memory_bytes": 51539607552,
+          "macos": "27.2.1",
+          "mlx": "0.32.5",
+          "mlx_lm": "0.32.2",
+          "nuvec_base_commit": "unreported (prebuilt executable)",
+          "binary_sha256": "6773c21b551b8478fce21f9d2264e696febdd3edecb4b4484ff4e057dd845640",
+          "driver_sha256": "4142a15243cb580e424e641510dd1b030085cf71adeeb1a405ef80d21a73ceac",
+          "collector_commit": "84868caebcd2678149647016bc20ca76e832d365"
+        },
+        "recipe": {
+          "snapshot": "d388dead1515f5e085ef7a0431dd8fadf0886c57",
+          "config_sha256": "5a5fdac36fffb64ead4a539e0cd4ca865105a01298d62f3346e407c25e6ff3e6",
+          "shards": {
+            "model-00001-of-00004.safetensors": "18e9a14cae093ba31a9033f065a9815d048dd46ee5b3550a4804f0c11edc5d40",
+            "model-00002-of-00004.safetensors": "b4d2137faf0903ab2bdaeebda18e8ce201af08c6a07bc732ed2d437cf327e321",
+            "model-00003-of-00004.safetensors": "345483f1cd9ba445a764330cccf3f5545c59bbc02f4ec38eac842f200e445ddc",
+            "model-00004-of-00004.safetensors": "2d41885ffa0a1f4edd67def6208573d92afdbbf6f49eee39a13a16fb89bad956"
+          },
+          "adapter_sha256": "b7c5ecd2c3c37067b8e3a7b951d4d5f80f737fa42dc2628362e42138844258e6",
+          "batch_size": 4,
+          "rank": 8,
+          "last_layers": 1,
+          "optimizer": "Adam",
+          "learning_rate": 1e-05,
+          "adapter_scale": 20,
+          "seed": 0,
+          "adapter_dropout": 0.0,
+          "mask": "all next tokens",
+          "warmup_updates": 1,
+          "timed_updates": 5,
+          "corpus": {
+            "sha256": "23cdc2dfd49ea09b15717c9d9c3f2ab531f85d23d6b4dd6ffb1951b0478bdb07",
+            "tokenizer_sha256": "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4",
+            "windows": "first four consecutive windows, no added special tokens",
+            "tokens": 2628
+          },
+          "routed_b": {
+            "model.layers.47.mlp.switch_mlp.down_proj.lora_b": [
+              128,
+              2048,
+              8
+            ],
+            "model.layers.47.mlp.switch_mlp.gate_proj.lora_b": [
+              128,
+              768,
+              8
+            ],
+            "model.layers.47.mlp.switch_mlp.up_proj.lora_b": [
+              128,
+              768,
+              8
+            ]
+          }
+        },
+        "budget_bytes": 19327352832,
+        "confirmation": {
+          "engine": "nuvec",
+          "workload": "3b3ce86dc5c498876c1920c901ca1cb0e237e394c308e49ba4201332f0e46367",
+          "run": "35f94236cc5e2d717ddc1bea7a67daf0aac9434512f799c123e658173094c08b",
+          "number": 4,
+          "updated_expert_rows": {
+            "model.layers.47.mlp.switch_mlp.down_proj.lora_b": 111,
+            "model.layers.47.mlp.switch_mlp.gate_proj.lora_b": 111,
+            "model.layers.47.mlp.switch_mlp.up_proj.lora_b": 111
+          },
+          "status": "complete",
+          "peak_bytes": 17838028032,
+          "rss_bytes": 11828330496,
+          "losses": [
+            2.298935,
+            2.2762015,
+            2.2320087,
+            2.1813803,
+            2.1303766,
+            2.07238
+          ],
+          "tokens_per_step": [
+            1020,
+            1020,
+            1020,
+            1020,
+            1020,
+            1020
+          ],
+          "seconds": [
+            2.867766042,
+            1.314247,
+            1.307937417,
+            1.30953125,
+            1.309162542,
+            1.31163725
+          ],
+          "length": 256,
+          "checkpoint": false,
+          "fits": true
+        }
+      }
+    },
+    {
+      "source": "moe-grouped-training-512-m4-pro.json",
+      "source_sha256": "2380188bc3d0b1d55a40f03b26b7f565607956c0a57774fd67c65b51c46101af",
+      "output": {
+        "host": {
+          "chip": "Apple M4 Pro",
+          "memory_bytes": 51539607552,
+          "macos": "27.2.1",
+          "mlx": "0.32.5",
+          "mlx_lm": "0.32.2",
+          "nuvec_base_commit": "unreported (prebuilt executable)",
+          "binary_sha256": "6773c21b551b8478fce21f9d2264e696febdd3edecb4b4484ff4e057dd845640",
+          "driver_sha256": "4142a15243cb580e424e641510dd1b030085cf71adeeb1a405ef80d21a73ceac",
+          "collector_commit": "84868caebcd2678149647016bc20ca76e832d365"
+        },
+        "recipe": {
+          "snapshot": "d388dead1515f5e085ef7a0431dd8fadf0886c57",
+          "config_sha256": "5a5fdac36fffb64ead4a539e0cd4ca865105a01298d62f3346e407c25e6ff3e6",
+          "shards": {
+            "model-00001-of-00004.safetensors": "18e9a14cae093ba31a9033f065a9815d048dd46ee5b3550a4804f0c11edc5d40",
+            "model-00002-of-00004.safetensors": "b4d2137faf0903ab2bdaeebda18e8ce201af08c6a07bc732ed2d437cf327e321",
+            "model-00003-of-00004.safetensors": "345483f1cd9ba445a764330cccf3f5545c59bbc02f4ec38eac842f200e445ddc",
+            "model-00004-of-00004.safetensors": "2d41885ffa0a1f4edd67def6208573d92afdbbf6f49eee39a13a16fb89bad956"
+          },
+          "adapter_sha256": "b7c5ecd2c3c37067b8e3a7b951d4d5f80f737fa42dc2628362e42138844258e6",
+          "batch_size": 4,
+          "rank": 8,
+          "last_layers": 1,
+          "optimizer": "Adam",
+          "learning_rate": 1e-05,
+          "adapter_scale": 20,
+          "seed": 0,
+          "adapter_dropout": 0.0,
+          "mask": "all next tokens",
+          "warmup_updates": 1,
+          "timed_updates": 5,
+          "corpus": {
+            "sha256": "23cdc2dfd49ea09b15717c9d9c3f2ab531f85d23d6b4dd6ffb1951b0478bdb07",
+            "tokenizer_sha256": "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4",
+            "windows": "first four consecutive windows, no added special tokens",
+            "tokens": 2628
+          },
+          "routed_b": {
+            "model.layers.47.mlp.switch_mlp.down_proj.lora_b": [
+              128,
+              2048,
+              8
+            ],
+            "model.layers.47.mlp.switch_mlp.gate_proj.lora_b": [
+              128,
+              768,
+              8
+            ],
+            "model.layers.47.mlp.switch_mlp.up_proj.lora_b": [
+              128,
+              768,
+              8
+            ]
+          }
+        },
+        "budget_bytes": 19327352832,
+        "confirmation": {
+          "engine": "nuvec",
+          "workload": "9a47dd3c9ed0b052ac60db83eb3b7d0bbf01bfd2640c5a3e874add9faf04e37e",
+          "run": "35f94236cc5e2d717ddc1bea7a67daf0aac9434512f799c123e658173094c08b",
+          "number": 4,
+          "updated_expert_rows": {
+            "model.layers.47.mlp.switch_mlp.down_proj.lora_b": 115,
+            "model.layers.47.mlp.switch_mlp.gate_proj.lora_b": 115,
+            "model.layers.47.mlp.switch_mlp.up_proj.lora_b": 115
+          },
+          "status": "complete",
+          "peak_bytes": 18421035264,
+          "rss_bytes": 11496636416,
+          "losses": [
+            1.7808522,
+            1.7656336,
+            1.7363528,
+            1.7024059,
+            1.6667601,
+            1.6281865
+          ],
+          "tokens_per_step": [
+            2044,
+            2044,
+            2044,
+            2044,
+            2044,
+            2044
+          ],
+          "seconds": [
+            3.316815583,
+            2.5570107909999997,
+            2.560375084,
+            2.569139167,
+            2.554790792,
+            2.558624959
+          ],
+          "length": 512,
+          "checkpoint": false,
+          "fits": true
+        }
+      }
+    }
+  ],
+  "integrated_standard_metal_library_sha256": "2d76e70bf37f637a25ce17e1506ae47053d860253658af5460a1f93782fd7399",
+  "build": {
+    "command": "cargo build --locked --release -p nuvec-lm --example lora",
+    "rustc": "1.99.0 (b940084d7 2026-09-28)"
+  }
+}

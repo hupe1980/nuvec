@@ -594,37 +594,45 @@ fn mapped_files_are_read_without_a_copy_and_never_written() {
 }
 
 #[test]
-fn same_must_refer_to_a_written_argument() {
+fn donated_operand_reads_through_the_written_slot() {
     let Some(device) = device() else { return };
-    let pipeline = device.pipeline("nuvec_add_f32").unwrap();
-    let a = device.buffer_from(&f32s(&[1.0; 4])).unwrap();
-    let mut out = device.new_buffer(16).unwrap();
-    let mut cmd = device.command_buffer().unwrap();
-    let n = 4u32.to_le_bytes();
-    // `Same` of a read-only argument would let the kernel write a buffer nobody counts as
-    // written.
-    let args = [
-        Arg::read(&a),
-        Arg::Same(0, 0),
-        Arg::write(&mut out),
-        Arg::bytes(&n),
-    ];
-    // SAFETY: rejected before anything is encoded.
-    let result = unsafe { cmd.dispatch(&pipeline, &args, 4) };
-    assert!(
-        matches!(result, Err(GpuError::InvalidArgument(_))),
-        "{result:?}"
-    );
-    // `Same` of a written argument is the in-place pattern.
-    let args = [
-        Arg::read(&a),
-        Arg::Same(2, 0),
-        Arg::write(&mut out),
-        Arg::bytes(&n),
-    ];
-    // SAFETY: four floats in each bound buffer, four threads.
-    unsafe { cmd.dispatch(&pipeline, &args, 4) }.unwrap();
-    cmd.commit().wait().unwrap();
+    let values = [[0u8, 1, 1, 0], [8, 9, 10, 11], [4, 5, 6, 7]];
+    let inputs = values.map(|v| device.buffer_from(&v).unwrap());
+    // Each input of select can become the writable storage, including a byte-sized mask.
+    for (slot, initial) in values.iter().enumerate() {
+        let mut out = device.buffer_from(initial).unwrap();
+        let pipeline = device
+            .pipeline_with_constants(
+                "nuvec_select_8_c",
+                &[(450, nuvec_gpu::Constant::Int(slot as i32))],
+            )
+            .unwrap();
+        let mut args = Vec::new();
+        for (i, input) in inputs.iter().enumerate() {
+            args.push(if i == slot {
+                Arg::Unused
+            } else {
+                Arg::read(input)
+            });
+        }
+        args.push(Arg::write(&mut out));
+        args.extend([
+            Arg::bytes(&[0; 8]),
+            Arg::bytes(&[0; 8]),
+            Arg::bytes(&[0; 8]),
+            Arg::bytes(&[0; 4]),
+        ]);
+        let mut cmd = device.command_buffer().unwrap();
+        // SAFETY: every live span is four bytes, the specialized inactive slot is clear,
+        // and each thread reads and writes only its own element.
+        unsafe { cmd.dispatch(&pipeline, &args, 4) }.unwrap();
+        cmd.commit().wait().unwrap();
+        assert_eq!(
+            out.contents().unwrap(),
+            [4, 9, 10, 7],
+            "donated slot {slot}"
+        );
+    }
 }
 
 #[test]

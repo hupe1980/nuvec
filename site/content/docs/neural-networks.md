@@ -165,3 +165,51 @@ nuvec::load_into("run.safetensors", &mut state)?;
 `save_weights` writes only the model (MLX's `save_weights`; MLX loads it), `save_trainable` only what is trained (an adapter). For LoRA on LLMs, `nuvec_lm::lora::linear_to_lora_layers` replaces projections by path and `save_adapters`/`load_adapters` read and write mlx-lm's adapter directories.
 
 Results match MLX's layers, optimizers and dropout masks on recorded fixtures. The repository's `just mnist` trains MLX's MNIST example model (with a `compile_mut` step) and compares it with MLX.
+
+## Find a training workload that fits
+
+Look up a measured batch size and sequence length before loading the model. The report shows the allocator peak, spare bytes, supervised tokens per second and loss for the selected setting.
+
+```sh
+just training-capacity --select site/static/experiments/training-capacity-m4-pro.json --budget 6GiB
+```
+
+To calibrate the cached Qwen3-0.6B-4bit checkpoint on your Mac, run `just training-capacity --budget 6GiB --out target/capacity.json`. Use `--replay target/capacity.json --budget 6GiB` to repeat the selected workload.
+
+## Calibrate a routed adapter on your own text
+
+Pass a local UTF-8 file with at least four times the longest requested row length in tokens. This command adapts the last transformer block of a four-bit Qwen3-30B-A3B checkpoint.
+
+```sh
+just training-capacity --model mlx-community/Qwen3-30B-A3B-4bit \
+  --corpus corpus.txt --num-layers 1 --lengths 128,256,512 --budget 18GiB --out target/moe.json
+just training-capacity --select target/moe.json --budget 18GiB
+just training-capacity --replay target/moe.json --corpus corpus.txt --budget 18GiB
+```
+
+On a 48 GiB M4 Pro, four 512-token rows with checkpointing off used 17.16 GiB and reached 660 supervised tokens/s. This measurement includes mapped weights in the training budget. Other models, layer counts and sequence lengths need their own calibration. [Measured recipe](/nuvec/experiments/moe-grouped-training-512-m4-pro.json)
+
+## Compare an adapter with its base
+
+Put one JSON object per line in `data/test.jsonl`, such as `{"text":"fn main() {}"}`. Point `model` at the local checkpoint and `adapter` at its saved adapter directory.
+
+```sh
+cargo run --release -p nuvec-lm --example lora -- \
+  --model "$model" --test --data data --adapter-path "$adapter" --compare-base --test-batches -1
+```
+
+The `COMPARE` record gives the target count, both losses and the signed change in nats per target. A negative change favors the adapter. To score exact token IDs, replace `--data data --test-batches -1` with `--token-batch rows.json --max-seq-length 512`. Each row needs at least two IDs.
+
+From a checkout, `just adapter-quality` displays the recorded comparison. To repeat it with the pinned checkpoint cached locally and keep the trained factors, use a fresh output directory.
+
+```sh
+just adapter-quality collect --bundle target/my-adapter
+just adapter-quality check target/my-adapter/report.json
+```
+
+Pass `target/my-adapter` directly to the [generation example](@/docs/llm.md#generate-with-a-saved-adapter). To inspect the six-task Rust evaluation, run `just rust-completions`. With Node.js installed, add the Rust target and execute the recorded answers independently.
+
+```sh
+rustup target add wasm32-unknown-unknown
+just rust-completions check --rescore
+```

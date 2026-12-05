@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use nuvec::io::json::Json;
+use nuvec::io::json::{self, Json};
 use nuvec::tree::{Visit, VisitMut};
 use nuvec::{Array, Error, Result, Tree};
 use nuvec_nn::optim::{Adafactor, Adam, AdamW, LearningRate, Muon, Optimizer, Sgd, schedules};
@@ -227,7 +227,7 @@ fn invalid(m: String) -> Error {
 /// mlx-lm's files use a subset of YAML, which is what this reads: block mappings by
 /// indentation, block sequences (`- item`), flow sequences (`[a, b]`), quoted and plain
 /// scalars (`null`, booleans, integers and floats such as `1e-5`, as mlx-lm's loader reads
-/// them), and `#` comments. Anything else is an error naming the line.
+/// them), and `#` comments. A JSON object is accepted as a complete configuration.
 pub fn read_config(path: impl AsRef<Path>) -> Result<Json> {
     let path = path.as_ref();
     let text =
@@ -237,6 +237,9 @@ pub fn read_config(path: impl AsRef<Path>) -> Result<Json> {
 
 /// The YAML subset of [`read_config`].
 pub(crate) fn parse_yaml(text: &str) -> std::result::Result<Json, String> {
+    if text.trim_start().starts_with('{') {
+        return json::parse(text.as_bytes()).map_err(|e| e.to_string());
+    }
     let lines: Vec<(usize, usize, &str)> = text
         .lines()
         .enumerate()
@@ -446,6 +449,25 @@ hf_dataset:
   - name: a
     split: train
 "#;
+
+    #[test]
+    fn routed_expert_json_config_preserves_targets() {
+        let config = parse_yaml(
+            r#"{"num_layers":1,"lora_parameters":{"keys":["mlp.switch_mlp.gate_proj"]}}"#,
+        )
+        .unwrap();
+        assert_eq!(config.get("num_layers").and_then(Json::as_i64), Some(1));
+        assert_eq!(
+            config
+                .get("lora_parameters")
+                .and_then(|p| p.get("keys"))
+                .and_then(Json::as_array)
+                .unwrap()[0]
+                .as_str(),
+            Some("mlp.switch_mlp.gate_proj")
+        );
+        assert!(parse_yaml("{broken: 1}").is_err());
+    }
 
     #[test]
     fn reads_mlx_lm_config_files() {

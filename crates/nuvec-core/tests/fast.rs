@@ -2352,20 +2352,21 @@ mod gpu {
             return;
         }
         let mut rng = Rng::new(0x87);
-        // (batch, query heads, kv heads, queries, keys, head size, causal)
+        // (batch, query heads, kv heads, queries, keys, query/key width, value width, causal)
         let cases = [
-            (2, 4, 2, 37, 37, 64, true),
-            (1, 4, 4, 64, 64, 128, false),
-            (1, 8, 2, 16, 80, 64, true),
-            (1, 2, 1, 1100, 1100, 64, true),
-            (1, 2, 1, 1027, 2100, 64, false),
+            (2, 4, 2, 37, 37, 64, 64, true),
+            (1, 4, 4, 64, 64, 128, 128, false),
+            (1, 8, 2, 16, 80, 64, 64, true),
+            (1, 2, 1, 1100, 1100, 64, 64, true),
+            (1, 2, 1, 1027, 2100, 64, 64, false),
+            (1, 4, 2, 1027, 1031, 96, 64, false),
         ];
-        for (b, hq, hkv, lq, lk, d, causal) in cases {
+        for (b, hq, hkv, lq, lk, d, dv, causal) in cases {
             for dtype in [DType::F32, DType::F16, DType::BF16] {
                 let q = random(&mut rng, &[b, hq, lq, d], dtype);
                 let k = random(&mut rng, &[b, hkv, lk, d], dtype);
-                let v = random(&mut rng, &[b, hkv, lk, d], dtype);
-                let w = random(&mut rng, &[b, hq, lq, d], DType::F32);
+                let v = random(&mut rng, &[b, hkv, lk, dv], dtype);
+                let w = random(&mut rng, &[b, hq, lq, dv], DType::F32);
                 let scale = (d as f32).powf(-0.5);
                 let seen: Vec<bool> = (0..lq * lk)
                     .map(|x| !causal || x % lk <= x / lk + (lk - lq))
@@ -2393,18 +2394,25 @@ mod gpu {
                     };
                     let primals = (q.clone(), k.clone(), v.clone());
                     let (lf, (gq, gk, gv)) = value_and_grad(f)(&primals).unwrap();
+                    if d != dv {
+                        assert!(matches!(
+                            graph::primitive(&gq),
+                            Some(graph::Primitive::Fast(fast::FastOp::AttentionVjp { .. }))
+                        ));
+                    }
                     let (lc, (cq, ck, cv)) = value_and_grad(c)(&primals).unwrap();
-                    // In half precision MLX's backward rounds P and dS to the dtype before its
-                    // products, as the composed graph rounds elsewhere: both are measured
-                    // against the float32 composed backward, and the fused one may err at
-                    // most twice as much (plus the dtype's tolerance).
+                    // The blocked and composed backward round at different points.
+                    // Compare both to the same float32 composition.
                     if dtype != DType::F32 {
                         let up = |a: &Array| a.astype(DType::F32);
                         let (_, (rq, rk, rv)) =
                             value_and_grad(c)(&(up(&q), up(&k), up(&v))).unwrap();
                         let err = |a: &Array, r: &Array| {
+                            assert_eq!(a.shape(), r.shape());
+                            assert_eq!(a.dtype(), dtype);
                             let (a, r) =
                                 (up(a).to_vec::<f32>().unwrap(), r.to_vec::<f32>().unwrap());
+                            assert!(a.iter().chain(&r).all(|x| x.is_finite()));
                             let scale = r.iter().fold(1e-6f32, |m, x| m.max(x.abs()));
                             a.iter()
                                 .zip(&r)
@@ -2412,7 +2420,7 @@ mod gpu {
                                 .fold(0.0f32, f32::max)
                                 / scale
                         };
-                        let name = format!("{dtype} {:?}", (b, hq, hkv, lq, lk, d, causal));
+                        let name = format!("{dtype} {:?}", (b, hq, hkv, lq, lk, d, dv, causal));
                         for (what, fused, composed, r) in [
                             ("dq", &gq, &cq, &rq),
                             ("dk", &gk, &ck, &rk),
@@ -2427,7 +2435,7 @@ mod gpu {
                         assert_close(&format!("{name} loss"), &lf, &lc, tolerance(dtype) * 4.0);
                         return;
                     }
-                    let name = format!("{dtype} {:?}", (b, hq, hkv, lq, lk, d, causal));
+                    let name = format!("{dtype} {:?}", (b, hq, hkv, lq, lk, d, dv, causal));
                     let tol = tolerance(dtype) * 4.0;
                     assert_close(&format!("{name} loss"), &lf, &lc, tol);
                     assert_close(&format!("{name} dq"), &gq, &cq, tol);
@@ -2491,6 +2499,238 @@ mod gpu {
             }
         });
     }
+}
+
+/// Empty and visible queries can share a batch and a strided, broadcast mask.
+#[test]
+fn attention_masked_rows() {
+    fn check(device: Device) {
+        with_stream(device, || {
+            for dtype in [DType::F32, DType::F16, DType::BF16] {
+                // One query selects vector kernels on Metal, 17 selects the tiled
+                // kernel. Include a partial key tile and a full one.
+                for (queries, keys) in [(1, 8), (17, 64), (17, 35)] {
+                    let q = ops::ones([1, 4, queries, 64], dtype);
+                    let kv = ops::ones([1, 1, keys, 64], dtype);
+                    for mask in [
+                        ops::zeros([1, 1, 1, keys], DType::Bool),
+                        ops::full([1, 1, 1, keys], f32::NEG_INFINITY).astype(dtype),
+                    ] {
+                        let opts = fast::AttentionOptions::default().mask(&mask);
+                        let out = fast::scaled_dot_product_attention(&q, &kv, &kv, 0.125, &opts);
+                        assert_eq!(out.dtype(), dtype);
+                        assert_eq!(out.shape(), q.shape());
+                        assert!(
+                            values(&out).iter().all(|&x| x == 0.0),
+                            "{device:?} {dtype} {queries}/{keys} {:?}",
+                            mask.dtype()
+                        );
+                    }
+                }
+                // Finite operands can overflow their dot product. Hidden scores
+                // still contribute no probability to an all-negative-infinity row.
+                if dtype != DType::F16 {
+                    let q = ops::full([1, 1, 17, 64], 1e30f32).astype(dtype);
+                    let k = ops::full([1, 1, 64, 64], 1e30f32).astype(dtype);
+                    let mask = ops::full([1, 1, 1, 64], f32::NEG_INFINITY).astype(dtype);
+                    let opts = fast::AttentionOptions::default().mask(&mask);
+                    let out = fast::scaled_dot_product_attention(
+                        &q,
+                        &k,
+                        &ops::ones_like(&k),
+                        0.125,
+                        &opts,
+                    );
+                    assert!(values(&out).iter().all(|&x| x == 0.0));
+                }
+                for d in [64, 3] {
+                    let q = ops::ones([1, 4, 2, d], dtype);
+                    let k = ops::ones([1, 1, 2, d], dtype);
+                    let v = array![2.0f32, 6.0]
+                        .astype(dtype)
+                        .reshape([1, 1, 2, 1])
+                        .broadcast_to([1, 1, 2, d]);
+                    let bool_mask = array![[false, false], [false, true]].t();
+                    let additive = array![
+                        [f32::NEG_INFINITY, f32::NEG_INFINITY],
+                        [f32::NEG_INFINITY, 0.0]
+                    ]
+                    .t()
+                    .astype(dtype);
+                    for mask in [bool_mask, additive] {
+                        let opts = fast::AttentionOptions::default().mask(&mask);
+                        let apply =
+                            |v: &Array| fast::scaled_dot_product_attention(&q, &k, v, 0.125, &opts);
+                        let output = apply(&v);
+                        assert_eq!(output.shape(), q.shape());
+                        assert_eq!(output.dtype(), dtype);
+                        for head in values(&output).chunks_exact(2 * d) {
+                            assert!(
+                                head[..d].iter().all(|&x| x == 0.0),
+                                "{device:?} {dtype} empty row"
+                            );
+                            assert!(head[d..].iter().all(|&x| x == 6.0));
+                        }
+                        let (_, dv) = vjp(apply, &v, &ops::ones_like(&output)).unwrap();
+                        let derivative = values(&dv);
+                        assert!(derivative[..d].iter().all(|&x| x == 0.0));
+                        assert!(derivative[d..].iter().all(|&x| x == 4.0));
+                    }
+                    let penalty = ops::full([2, 2], -2.0f32).astype(dtype);
+                    let opts = fast::AttentionOptions::default().mask(&penalty);
+                    let output = fast::scaled_dot_product_attention(&q, &k, &v, 0.125, &opts);
+                    assert!(values(&output).iter().all(|&x| x == 4.0));
+                    let bad_mask = ops::zeros([3], DType::Bool);
+                    assert!(
+                        fast::scaled_dot_product_attention(
+                            &q,
+                            &k,
+                            &v,
+                            0.125,
+                            &fast::AttentionOptions::default().mask(&bad_mask)
+                        )
+                        .eval()
+                        .is_err()
+                    );
+                }
+            }
+        });
+    }
+    with_stream(Device::cpu(), || {
+        let q = array![0.4f32, 0.3].reshape([1, 1, 2, 1]);
+        let k = array![1.0f32, -1.0].reshape([1, 1, 2, 1]);
+        let v = array![2.0f32, 6.0].reshape([1, 1, 2, 1]);
+        let mask = array![[f32::NEG_INFINITY, f32::NEG_INFINITY], [0.0, 0.0]];
+        let opts = fast::AttentionOptions::default().mask(&mask);
+        let loss = |q: &Array| fast::scaled_dot_product_attention(q, &k, &v, 1.0, &opts).sum(..);
+        let tangent = ops::ones_like(&q);
+        let (_, forward) = jvp(loss, &q, &tangent).unwrap();
+        let (_, reverse) = vjp(loss, &q, &Array::from(1.0f32)).unwrap();
+        let reverse = reverse.to_vec::<f32>().unwrap();
+        assert_eq!(reverse[0], 0.0);
+        let step = 0.001f32;
+        let diff = (loss(&q.add(step)).item::<f32>().unwrap()
+            - loss(&q.subtract(step)).item::<f32>().unwrap())
+            / (2.0 * step);
+        assert!((diff - reverse[1]).abs() < 0.001);
+        assert!((forward.item::<f32>().unwrap() - reverse[1]).abs() < 1e-5);
+    });
+    check(Device::cpu());
+    #[cfg(target_os = "macos")]
+    if crate::common::require_gpu().is_some() {
+        check(Device::gpu(0));
+    }
+}
+
+#[test]
+fn attention_small_cotangents() {
+    let check = |device| {
+        with_stream(device, || {
+            let mut state = 212u32;
+            let mut input = |shape: [usize; 4], scale: f32, dtype| {
+                let samples: Vec<_> = (0..shape.iter().product::<usize>())
+                    .map(|_| {
+                        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                        let u = (state >> 8) as f32 / 16777216.0;
+                        (2.0 * u - 1.0) * 1.7320508 * scale
+                    })
+                    .collect();
+                Array::from_slice(&samples, shape).astype(dtype)
+            };
+            for (dtype, limit) in [(DType::F16, 0.05), (DType::BF16, 0.01)] {
+                let q = input([2, 4, 200, 64], 1.0, dtype);
+                let k = input([2, 2, 232, 64], 1.0, dtype);
+                let v = input([2, 2, 232, 64], 1.0, dtype);
+                let incoming = input([2, 4, 200, 64], 1e-5, dtype);
+                let primals = (q.clone(), k.clone(), v.clone());
+                let fp32 = (
+                    q.astype(DType::F32),
+                    k.astype(DType::F32),
+                    v.astype(DType::F32),
+                );
+                for causal in [false, true] {
+                    let opts = if causal {
+                        fast::AttentionOptions::causal()
+                    } else {
+                        fast::AttentionOptions::default()
+                    };
+                    let attn = |(q, k, v): &(Array, Array, Array)| {
+                        fast::scaled_dot_product_attention(q, k, v, 0.125, &opts)
+                    };
+                    let (_, actual) = vjp(attn, &primals, &incoming).unwrap();
+                    // An array mask takes the ordinary composed backward. Promote after rounding.
+                    let visible: Vec<bool> = (0..200 * 232)
+                        .map(|p| !causal || p % 232 <= p / 232 + 32)
+                        .collect();
+                    let mask = Array::from_slice(&visible, [200, 232]);
+                    let opts = fast::AttentionOptions::default().mask(&mask);
+                    let reference = |(q, k, v): &(Array, Array, Array)| {
+                        fast::scaled_dot_product_attention(q, k, v, 0.125, &opts)
+                    };
+                    let (_, expected) =
+                        vjp(reference, &fp32, &incoming.astype(DType::F32)).unwrap();
+                    for (got, want) in [
+                        (actual.0, expected.0),
+                        (actual.1, expected.1),
+                        (actual.2, expected.2),
+                    ] {
+                        assert_eq!(got.shape(), want.shape());
+                        assert_eq!(got.dtype(), dtype);
+                        let (got, want) = (values(&got), values(&want));
+                        let diff: f64 = got.iter().zip(&want).map(|(x, y)| (x - y).powi(2)).sum();
+                        let norm: f64 = want.iter().map(|x| x.powi(2)).sum();
+                        let err = (diff / norm).sqrt();
+                        assert!(err < limit, "{dtype} causal={causal}: relative L2 = {err}");
+                    }
+                    let (_, (dq, dk, dv)) =
+                        vjp(attn, &primals, &ops::zeros_like(&incoming)).unwrap();
+                    for grad in [dq, dk, dv] {
+                        assert!(values(&grad).iter().all(|&x| x == 0.0));
+                    }
+                }
+            }
+        })
+    };
+    check(Device::cpu());
+    #[cfg(target_os = "macos")]
+    if crate::common::require_gpu().is_some() {
+        check(Device::gpu(0));
+    }
+}
+
+/// Equal logits imply uniform probabilities even when a score cannot be represented in BF16.
+#[cfg(target_os = "macos")]
+#[test]
+fn attention_large_scores_preserve_value_gradients() {
+    if crate::common::require_gpu().is_none() {
+        return;
+    }
+    with_stream(Device::gpu(0), || {
+        for dtype in [DType::BF16, DType::F16, DType::F32] {
+            for amplitude in [1.0f32, 31.0] {
+                let q = ops::full([1, 1, 17, 64], amplitude).astype(dtype);
+                let k = ops::full([1, 1, 64, 64], amplitude).astype(dtype);
+                let v = ops::ones_like(&k);
+                let incoming = ops::ones_like(&q);
+                let attention = |(q, k, v): &(Array, Array, Array)| {
+                    fast::scaled_dot_product_attention(
+                        q,
+                        k,
+                        v,
+                        0.125,
+                        &fast::AttentionOptions::default(),
+                    )
+                };
+                let (out, (dq, dk, dv)) = vjp(attention, &(q, k, v), &incoming).unwrap();
+                assert!(values(&out).iter().all(|&x| x == 1.0));
+                assert!(values(&dq).iter().chain(&values(&dk)).all(|&x| x == 0.0));
+                assert!(
+                    values(&dv).iter().all(|x| (x - 17.0 / 64.0).abs() < 0.0001),
+                    "{dtype} amplitude={amplitude}"
+                );
+            }
+        }
+    });
 }
 
 /// Attention by hand for one head: `softmax(scale · q kᵀ) v`.
@@ -2681,6 +2921,70 @@ mod attention_gpu {
 
     fn on<R>(device: Device, f: impl FnOnce() -> R) -> R {
         with_stream(device, f)
+    }
+
+    #[test]
+    fn long_grouped_query_attention_fits_the_device() {
+        if common::require_gpu().is_none() {
+            return;
+        }
+        on(Device::gpu(0), || {
+            for (group, d) in [(8, 64), (8, 128), (12, 128), (16, 128)] {
+                let q = ops::zeros([1, 2 * group, 1, d], DType::F32);
+                let k = ops::zeros([1, 2, 8193, d], DType::F32);
+                let heads = Array::from_slice(&[1.0f32, 2.0], [1, 2, 1, 1]);
+                let v = heads.broadcast_to(k.shape());
+                let out = fast::scaled_dot_product_attention(
+                    &q,
+                    &k,
+                    &v,
+                    1.0,
+                    &fast::AttentionOptions::default(),
+                );
+                // Every key of a KV head has the same value, including the last partial tile.
+                let expected = heads.broadcast_to([1, 2, group, d]).reshape(q.shape());
+                assert_close("long grouped query", &out, &expected, 1e-5);
+            }
+        });
+    }
+
+    #[test]
+    fn wide_tiled_attention_respects_a_one_byte_score_cap() {
+        if common::require_gpu().is_none() {
+            return;
+        }
+        let mut rng = Rng::new(0x138);
+        for dtype in [DType::F32, DType::F16, DType::BF16] {
+            let q = random(&mut rng, &[1, 4, 33, 256], dtype);
+            let k = random(&mut rng, &[1, 45, 2, 256], dtype).swapaxes(1, 2);
+            let v = random(&mut rng, &[1, 45, 2, 256], dtype).swapaxes(1, 2);
+            let actual = on(Device::gpu(0), || {
+                fast::scaled_dot_product_attention(
+                    &q,
+                    &k,
+                    &v,
+                    0.0625,
+                    &fast::AttentionOptions::causal().max_score_bytes(1),
+                )
+            });
+            let expected = on(Device::cpu(), || {
+                let f = |a: &Array| a.astype(DType::F32);
+                fast::scaled_dot_product_attention(
+                    &f(&q),
+                    &f(&k),
+                    &f(&v),
+                    0.0625,
+                    &fast::AttentionOptions::causal(),
+                )
+                .astype(dtype)
+            });
+            assert_close(
+                "capped 256-wide attention",
+                &actual,
+                &expected,
+                tolerance(dtype),
+            );
+        }
     }
 
     #[test]

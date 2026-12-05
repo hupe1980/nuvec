@@ -1,0 +1,466 @@
+{
+ "schema": "nuvec-parity-record",
+ "schema_version": 1,
+ "created": "2026-12-04T18:33:19+00:00",
+ "environment": {
+  "machine": "Mac16,7",
+  "chip": "Apple M4 Pro",
+  "cpu_cores": {
+   "performance": 10,
+   "efficiency": 4
+  },
+  "gpu_cores": 20,
+  "memory_bytes": 51539607552,
+  "macos": {
+   "version": "27.2.1",
+   "build": "26B131"
+  },
+  "power": {
+   "source": "ac",
+   "low_power_mode": false
+  },
+  "load_average_at_start": [
+   4.638671875,
+   4.71923828125,
+   8.23828125
+  ],
+  "sdk": "27.2",
+  "swap_used_bytes_at_start": 35497443328,
+  "nuvec": {
+   "version": "0.16.0",
+   "commit": "84868caebcd2678149647016bc20ca76e832d365",
+   "dirty": true,
+   "source_sha256": "4195eeb41558f4a1ba290697846a2c95badc10f3988903227b9ee116d4e28443",
+   "binary_sha256": "2d41d8444c731c82f3e386387a7ecbe8af5b4c34f8f354458612f457f249129c",
+   "build": "unverified"
+  },
+  "rust": "rustc 1.99.0 (b940084d7 2026-09-28)",
+  "mlx": "0.32.5",
+  "mlx_lm": "0.32.2",
+  "python": "3.13.12",
+  "driver_sha256": "9254e923a24f3aede8a147bb22252af9fcf3e7504ebfb8cf2f4fbe30ab50b356",
+  "probe_sha256": "fbccb0bd40989f8654bcd833eb0a0616155d2a22c7944cf1531a91543e88de70",
+  "build_flags": {
+   "MACOSX_DEPLOYMENT_TARGET": "",
+   "NUVEC_METALLIB": "",
+   "NUVEC_NAX": "",
+   "NUVEC_PROFILE": "",
+   "NUVEC_ATTENTION_CAPPED_KERNEL": "",
+   "NUVEC_CONV_WINOGRAD": "",
+   "cargo_overrides_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
+  }
+ },
+ "settings": {
+  "tier": "quick",
+  "decode_eos": "ignored",
+  "passes": 2,
+  "runs_per_pass": 2,
+  "max_tokens": 128,
+  "prompt_tokens": [
+   2048
+  ],
+  "legacy_repeats": [
+   1,
+   40,
+   160
+  ],
+  "extra_prompt_tokens": {},
+  "concurrency": {
+   "levels": [
+    4
+   ],
+   "prompt_tokens": 512,
+   "max_tokens": 128,
+   "eos": "ignored"
+  },
+  "load": {
+   "samples": 3,
+   "first_token_prompt_tokens": 16,
+   "cold_method": null
+  },
+  "memory": {
+   "method": "peak_with_mapped-vs-get_peak_memory+ru_maxrss",
+   "note": "nuvec counts mapped files whole; both engines copy unaligned (mlx-community) checkpoints once"
+  },
+  "gates": {
+   "gate": 0.98,
+   "goal": 1.0
+  },
+  "regression_baseline": {
+   "ref": "v0.16.0",
+   "commit": "84868caebcd2678149647016bc20ca76e832d365",
+   "binary_sha256": "94a69d9aba5faef9cb5484ff45b3806c61e38e9df854c146ef1755beed13cf56",
+   "rust": "rustc 1.99.0 (b940084d7 2026-09-28)",
+   "threshold": 0.97
+  }
+ },
+ "sections": [
+  "decode"
+ ],
+ "models": [
+  {
+   "id": "mlx-community/Qwen3.5-9B-4bit",
+   "kind": "hybrid",
+   "snapshot": "8b2b98c00a6b4d291155e4890773ca8f769aee53",
+   "decode": [
+    {
+     "prompt_sha256": {
+      "mlx_lm": "18b53ca9313c1e619edb511c1864b4d019c953e3240faa3f190e4b5217aac600",
+      "nuvec": "18b53ca9313c1e619edb511c1864b4d019c953e3240faa3f190e4b5217aac600",
+      "baseline": "18b53ca9313c1e619edb511c1864b4d019c953e3240faa3f190e4b5217aac600"
+     },
+     "repeats": 1,
+     "prompt_tokens": {
+      "nuvec": 25,
+      "mlx_lm": 25,
+      "baseline": 25
+     },
+     "tok_s": {
+      "nuvec": {
+       "median": 49.985,
+       "samples": [
+        50.07,
+        50.06,
+        49.91,
+        49.22
+       ],
+       "unit": "tok/s"
+      },
+      "mlx_lm": {
+       "median": 49.59049145341176,
+       "samples": [
+        49.554113782107514,
+        49.61310324995621,
+        49.705965885630285,
+        49.56787965686731
+       ],
+       "unit": "tok/s"
+      },
+      "ratio": 1.008,
+      "gate_pass": true,
+      "goal_pass": true,
+      "baseline": {
+       "median": 48.25,
+       "samples": [
+        48.6,
+        45.33,
+        48.64,
+        47.9
+       ],
+       "unit": "tok/s"
+      },
+      "vs_baseline": 1.0294
+     }
+    },
+    {
+     "prompt_sha256": {
+      "mlx_lm": "40f1933df76be92e6691938ff89f4123f751572f1f5563dcdf066e85c4cdfdda",
+      "nuvec": "40f1933df76be92e6691938ff89f4123f751572f1f5563dcdf066e85c4cdfdda",
+      "baseline": "40f1933df76be92e6691938ff89f4123f751572f1f5563dcdf066e85c4cdfdda"
+     },
+     "repeats": 40,
+     "prompt_tokens": {
+      "nuvec": 961,
+      "mlx_lm": 961,
+      "baseline": 961
+     },
+     "tok_s": {
+      "nuvec": {
+       "median": 48.615,
+       "samples": [
+        49.62,
+        49.39,
+        47.84,
+        47.42
+       ],
+       "unit": "tok/s"
+      },
+      "mlx_lm": {
+       "median": 48.974868738232914,
+       "samples": [
+        49.57546696903831,
+        49.33302334999527,
+        48.61671412647055,
+        47.880485029327744
+       ],
+       "unit": "tok/s"
+      },
+      "ratio": 0.9927,
+      "gate_pass": true,
+      "goal_pass": false,
+      "baseline": {
+       "median": 48.365,
+       "samples": [
+        45.72,
+        47.39,
+        49.38,
+        49.34
+       ],
+       "unit": "tok/s"
+      },
+      "vs_baseline": 1.0049
+     }
+    },
+    {
+     "prompt_sha256": {
+      "mlx_lm": "5f524f3a2023c0d1a9e96ddf82294e8ebf22ac6060edc7988470ae048075ec70",
+      "nuvec": "5f524f3a2023c0d1a9e96ddf82294e8ebf22ac6060edc7988470ae048075ec70",
+      "baseline": "5f524f3a2023c0d1a9e96ddf82294e8ebf22ac6060edc7988470ae048075ec70"
+     },
+     "repeats": 160,
+     "prompt_tokens": {
+      "nuvec": 3841,
+      "mlx_lm": 3841,
+      "baseline": 3841
+     },
+     "tok_s": {
+      "nuvec": {
+       "median": 46.32,
+       "samples": [
+        46.5,
+        46.14,
+        36.95,
+        48.0
+       ],
+       "unit": "tok/s"
+      },
+      "mlx_lm": {
+       "median": 48.081947555874834,
+       "samples": [
+        48.3670909808796,
+        48.40185351816077,
+        47.79680413087006,
+        47.74263786060734
+       ],
+       "unit": "tok/s"
+      },
+      "ratio": 0.9634,
+      "gate_pass": false,
+      "goal_pass": false,
+      "baseline": {
+       "median": 47.745,
+       "samples": [
+        40.9,
+        48.33,
+        47.87,
+        47.62
+       ],
+       "unit": "tok/s"
+      },
+      "vs_baseline": 0.9932
+     }
+    }
+   ],
+   "ttft": {
+    "legacy": [
+     {
+      "prompt_sha256": {
+       "mlx_lm": "18b53ca9313c1e619edb511c1864b4d019c953e3240faa3f190e4b5217aac600",
+       "nuvec": "18b53ca9313c1e619edb511c1864b4d019c953e3240faa3f190e4b5217aac600",
+       "baseline": "18b53ca9313c1e619edb511c1864b4d019c953e3240faa3f190e4b5217aac600"
+      },
+      "repeats": 1,
+      "prompt_tokens": {
+       "nuvec": 25,
+       "mlx_lm": 25,
+       "baseline": 25
+      },
+      "prefill_tok_s": {
+       "nuvec": {
+        "median": 238.60500000000002,
+        "samples": [
+         239.15,
+         238.06,
+         246.37,
+         234.9
+        ],
+        "unit": "tok/s"
+       },
+       "mlx_lm": {
+        "median": 228.4247606113143,
+        "samples": [
+         230.0814633435632,
+         225.8587142975089,
+         229.39129573991517,
+         227.45822548271346
+        ],
+        "unit": "tok/s"
+       },
+       "ratio": 1.0446,
+       "gate_pass": true,
+       "goal_pass": true,
+       "baseline": {
+        "median": 230.495,
+        "samples": [
+         242.43,
+         240.66,
+         220.33,
+         196.02
+        ],
+        "unit": "tok/s"
+       },
+       "vs_baseline": 1.0163
+      }
+     },
+     {
+      "prompt_sha256": {
+       "mlx_lm": "40f1933df76be92e6691938ff89f4123f751572f1f5563dcdf066e85c4cdfdda",
+       "nuvec": "40f1933df76be92e6691938ff89f4123f751572f1f5563dcdf066e85c4cdfdda",
+       "baseline": "40f1933df76be92e6691938ff89f4123f751572f1f5563dcdf066e85c4cdfdda"
+      },
+      "repeats": 40,
+      "prompt_tokens": {
+       "nuvec": 961,
+       "mlx_lm": 961,
+       "baseline": 961
+      },
+      "prefill_tok_s": {
+       "nuvec": {
+        "median": 423.12,
+        "samples": [
+         468.9,
+         470.45,
+         377.34,
+         355.4
+        ],
+        "unit": "tok/s"
+       },
+       "mlx_lm": {
+        "median": 435.454305339381,
+        "samples": [
+         474.54554087181197,
+         475.07298406723885,
+         396.36306980694997,
+         359.12086009601444
+        ],
+        "unit": "tok/s"
+       },
+       "ratio": 0.9717,
+       "gate_pass": false,
+       "goal_pass": false,
+       "baseline": {
+        "median": 453.21000000000004,
+        "samples": [
+         462.28,
+         453.67,
+         368.07,
+         452.75
+        ],
+        "unit": "tok/s"
+       },
+       "vs_baseline": 1.0177
+      }
+     },
+     {
+      "prompt_sha256": {
+       "mlx_lm": "5f524f3a2023c0d1a9e96ddf82294e8ebf22ac6060edc7988470ae048075ec70",
+       "nuvec": "5f524f3a2023c0d1a9e96ddf82294e8ebf22ac6060edc7988470ae048075ec70",
+       "baseline": "5f524f3a2023c0d1a9e96ddf82294e8ebf22ac6060edc7988470ae048075ec70"
+      },
+      "repeats": 160,
+      "prompt_tokens": {
+       "nuvec": 3841,
+       "mlx_lm": 3841,
+       "baseline": 3841
+      },
+      "prefill_tok_s": {
+       "nuvec": {
+        "median": 430.67499999999995,
+        "samples": [
+         467.58,
+         465.52,
+         328.62,
+         395.83
+        ],
+        "unit": "tok/s"
+       },
+       "mlx_lm": {
+        "median": 461.2494574819997,
+        "samples": [
+         473.5228411979177,
+         473.51591154935744,
+         401.9642036766952,
+         448.983003414642
+        ],
+        "unit": "tok/s"
+       },
+       "ratio": 0.9337,
+       "gate_pass": false,
+       "goal_pass": false,
+       "baseline": {
+        "median": 444.845,
+        "samples": [
+         458.61,
+         448.24,
+         441.45,
+         394.72
+        ],
+        "unit": "tok/s"
+       },
+       "vs_baseline": 1.0196
+      }
+     }
+    ]
+   },
+   "status": "ok"
+  }
+ ],
+ "summary": {
+  "below_gate": {
+   "decode": [
+    {
+     "model": "mlx-community/Qwen3.5-9B-4bit",
+     "ratio": 0.9634
+    }
+   ],
+   "prefill_legacy": [
+    {
+     "model": "mlx-community/Qwen3.5-9B-4bit",
+     "ratio": 0.9717
+    },
+    {
+     "model": "mlx-community/Qwen3.5-9B-4bit",
+     "ratio": 0.9337
+    }
+   ]
+  },
+  "below_goal": {
+   "decode": [
+    {
+     "model": "mlx-community/Qwen3.5-9B-4bit",
+     "ratio": 0.9927
+    },
+    {
+     "model": "mlx-community/Qwen3.5-9B-4bit",
+     "ratio": 0.9634
+    }
+   ],
+   "prefill_legacy": [
+    {
+     "model": "mlx-community/Qwen3.5-9B-4bit",
+     "ratio": 0.9717
+    },
+    {
+     "model": "mlx-community/Qwen3.5-9B-4bit",
+     "ratio": 0.9337
+    }
+   ]
+  },
+  "correctness_flags": [],
+  "baseline_geomean": {
+   "value": 1.0091,
+   "n": 3
+  },
+  "regressions": [],
+  "decode_geomean": {
+   "value": 0.9879,
+   "n": 3
+  },
+  "ttft_geomean": {
+   "legacy_prefill": {
+    "value": 0.9525,
+    "n": 2
+   }
+  }
+ }
+}

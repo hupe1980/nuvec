@@ -13,6 +13,18 @@
 using namespace metal;
 using namespace nuvec;
 
+// A donated input is read through the output pointer. All other inputs retain their
+// normal bindings. The specialization disappears from the compiled inner loop.
+constant int ew_donated_slot [[function_constant(450)]];
+constant int ew_donated = is_function_constant_defined(ew_donated_slot) ? ew_donated_slot : -1;
+constant bool ew_has_input_0 = ew_donated != 0;
+constant bool ew_has_input_1 = ew_donated != 1;
+constant bool ew_has_input_2 = ew_donated != 2;
+template <int Slot, typename T, typename U>
+inline device const T* ew_input(device const T* input, device U* output) {
+    return ew_donated == Slot ? reinterpret_cast<device const T*>(output) : input;
+}
+
 // ── Operations ───────────────────────────────────────────────────────────────
 
 #define NUVEC_UNARY_OP(Name, fn)                                \
@@ -81,42 +93,46 @@ NUVEC_BINARY_OP(Ge, nbool{uchar(op_lt(b, a) || op_eq(a, b))})
 
 template <typename T, typename U, typename Op>
 [[kernel]] void unary_c(
-    device const T* a [[buffer(0)]],
+    device const T* a [[buffer(0), function_constant(ew_has_input_0)]],
     device U* out [[buffer(1)]],
     constant long& a_off [[buffer(2)]],
     constant uint& a_scalar [[buffer(3)]],
     uint i [[thread_position_in_grid]]) {
+    a = ew_input<0>(a, out);
     out[i] = Op()(a[a_off + (a_scalar ? 0 : i)]);
 }
 
 template <typename T, typename U, typename Op>
 [[kernel]] void unary_g(
-    device const T* a [[buffer(0)]],
+    device const T* a [[buffer(0), function_constant(ew_has_input_0)]],
     device U* out [[buffer(1)]],
     constant long& a_off [[buffer(2)]],
     constant int* shape [[buffer(3)]],
     constant long* a_strides [[buffer(4)]],
     constant int& ndim [[buffer(5)]],
     uint i [[thread_position_in_grid]]) {
+    a = ew_input<0>(a, out);
     out[i] = Op()(a[a_off + loc(i, shape, a_strides, ndim)]);
 }
 
 template <typename T, typename U, typename Op>
 [[kernel]] void binary_c(
-    device const T* a [[buffer(0)]],
-    device const T* b [[buffer(1)]],
+    device const T* a [[buffer(0), function_constant(ew_has_input_0)]],
+    device const T* b [[buffer(1), function_constant(ew_has_input_1)]],
     device U* out [[buffer(2)]],
     constant long& a_off [[buffer(3)]],
     constant long& b_off [[buffer(4)]],
     constant uint& scalars [[buffer(5)]],
     uint i [[thread_position_in_grid]]) {
+    a = ew_input<0>(a, out);
+    b = ew_input<1>(b, out);
     out[i] = Op()(a[a_off + ((scalars & 1) ? 0 : i)], b[b_off + ((scalars & 2) ? 0 : i)]);
 }
 
 template <typename T, typename U, typename Op>
 [[kernel]] void binary_g(
-    device const T* a [[buffer(0)]],
-    device const T* b [[buffer(1)]],
+    device const T* a [[buffer(0), function_constant(ew_has_input_0)]],
+    device const T* b [[buffer(1), function_constant(ew_has_input_1)]],
     device U* out [[buffer(2)]],
     constant long& a_off [[buffer(3)]],
     constant long& b_off [[buffer(4)]],
@@ -125,6 +141,8 @@ template <typename T, typename U, typename Op>
     constant long* b_strides [[buffer(7)]],
     constant int& ndim [[buffer(8)]],
     uint i [[thread_position_in_grid]]) {
+    a = ew_input<0>(a, out);
+    b = ew_input<1>(b, out);
     out[i] = Op()(a[a_off + loc(i, shape, a_strides, ndim)], b[b_off + loc(i, shape, b_strides, ndim)]);
 }
 
@@ -133,12 +151,13 @@ template <typename T, typename U, typename Op>
 
 template <typename T, typename U, typename Op, int N = NUVEC_PER_THREAD(T)>
 [[kernel]] void unary_cn(
-    device const T* a [[buffer(0)]],
+    device const T* a [[buffer(0), function_constant(ew_has_input_0)]],
     device U* out [[buffer(1)]],
     constant long& a_off [[buffer(2)]],
     constant uint& a_scalar [[buffer(3)]],
     constant uint& size [[buffer(4)]],
     uint index [[thread_position_in_grid]]) {
+    a = ew_input<0>(a, out);
     device const T* x = a + a_off;
     uint i = index * N;
     uint end = min(i + N, size);
@@ -156,14 +175,16 @@ template <typename T, typename U, typename Op, int N = NUVEC_PER_THREAD(T)>
 
 template <typename T, typename U, typename Op, int N = NUVEC_PER_THREAD(T)>
 [[kernel]] void binary_cn(
-    device const T* a [[buffer(0)]],
-    device const T* b [[buffer(1)]],
+    device const T* a [[buffer(0), function_constant(ew_has_input_0)]],
+    device const T* b [[buffer(1), function_constant(ew_has_input_1)]],
     device U* out [[buffer(2)]],
     constant long& a_off [[buffer(3)]],
     constant long& b_off [[buffer(4)]],
     constant uint& scalars [[buffer(5)]],
     constant uint& size [[buffer(6)]],
     uint index [[thread_position_in_grid]]) {
+    a = ew_input<0>(a, out);
+    b = ew_input<1>(b, out);
     device const T* x = a + a_off;
     device const T* y = b + b_off;
     uint i = index * N;
@@ -187,9 +208,9 @@ template <typename T, typename U, typename Op, int N = NUVEC_PER_THREAD(T)>
 
 template <typename T, int N = NUVEC_PER_THREAD(T)>
 [[kernel]] void select_cn(
-    device const uchar* c [[buffer(0)]],
-    device const T* a [[buffer(1)]],
-    device const T* b [[buffer(2)]],
+    device const uchar* c [[buffer(0), function_constant(ew_has_input_0)]],
+    device const T* a [[buffer(1), function_constant(ew_has_input_1)]],
+    device const T* b [[buffer(2), function_constant(ew_has_input_2)]],
     device T* out [[buffer(3)]],
     constant long& c_off [[buffer(4)]],
     constant long& a_off [[buffer(5)]],
@@ -197,6 +218,9 @@ template <typename T, int N = NUVEC_PER_THREAD(T)>
     constant uint& scalars [[buffer(7)]],
     constant uint& size [[buffer(8)]],
     uint index [[thread_position_in_grid]]) {
+    c = ew_input<0>(c, out);
+    a = ew_input<1>(a, out);
+    b = ew_input<2>(b, out);
     device const uchar* w = c + c_off;
     device const T* x = a + a_off;
     device const T* y = b + b_off;
@@ -211,24 +235,27 @@ template <typename T, int N = NUVEC_PER_THREAD(T)>
 // Select moves elements by size: the element type does not matter.
 template <typename T>
 [[kernel]] void select_c(
-    device const uchar* c [[buffer(0)]],
-    device const T* a [[buffer(1)]],
-    device const T* b [[buffer(2)]],
+    device const uchar* c [[buffer(0), function_constant(ew_has_input_0)]],
+    device const T* a [[buffer(1), function_constant(ew_has_input_1)]],
+    device const T* b [[buffer(2), function_constant(ew_has_input_2)]],
     device T* out [[buffer(3)]],
     constant long& c_off [[buffer(4)]],
     constant long& a_off [[buffer(5)]],
     constant long& b_off [[buffer(6)]],
     constant uint& scalars [[buffer(7)]],
     uint i [[thread_position_in_grid]]) {
+    c = ew_input<0>(c, out);
+    a = ew_input<1>(a, out);
+    b = ew_input<2>(b, out);
     bool take = c[c_off + ((scalars & 1) ? 0 : i)] != 0;
     out[i] = take ? a[a_off + ((scalars & 2) ? 0 : i)] : b[b_off + ((scalars & 4) ? 0 : i)];
 }
 
 template <typename T>
 [[kernel]] void select_g(
-    device const uchar* c [[buffer(0)]],
-    device const T* a [[buffer(1)]],
-    device const T* b [[buffer(2)]],
+    device const uchar* c [[buffer(0), function_constant(ew_has_input_0)]],
+    device const T* a [[buffer(1), function_constant(ew_has_input_1)]],
+    device const T* b [[buffer(2), function_constant(ew_has_input_2)]],
     device T* out [[buffer(3)]],
     constant long& c_off [[buffer(4)]],
     constant long& a_off [[buffer(5)]],
@@ -239,26 +266,30 @@ template <typename T>
     constant long* b_strides [[buffer(10)]],
     constant int& ndim [[buffer(11)]],
     uint i [[thread_position_in_grid]]) {
+    c = ew_input<0>(c, out);
+    a = ew_input<1>(a, out);
+    b = ew_input<2>(b, out);
     bool take = c[c_off + loc(i, shape, c_strides, ndim)] != 0;
     out[i] = take ? a[a_off + loc(i, shape, a_strides, ndim)] : b[b_off + loc(i, shape, b_strides, ndim)];
 }
 
 template <typename T, typename U, typename Op>
 [[kernel]] void unary_g3(
-    device const T* a [[buffer(0)]],
+    device const T* a [[buffer(0), function_constant(ew_has_input_0)]],
     device U* out [[buffer(1)]],
     constant long& a_off [[buffer(2)]],
     constant int* shape [[buffer(3)]],
     constant long* a_strides [[buffer(4)]],
     constant int& ndim [[buffer(5)]],
     uint3 p [[thread_position_in_grid]]) {
+    a = ew_input<0>(a, out);
     out[out3(p, shape)] = Op()(a[a_off + loc3(p, a_strides)]);
 }
 
 template <typename T, typename U, typename Op>
 [[kernel]] void binary_g3(
-    device const T* a [[buffer(0)]],
-    device const T* b [[buffer(1)]],
+    device const T* a [[buffer(0), function_constant(ew_has_input_0)]],
+    device const T* b [[buffer(1), function_constant(ew_has_input_1)]],
     device U* out [[buffer(2)]],
     constant long& a_off [[buffer(3)]],
     constant long& b_off [[buffer(4)]],
@@ -267,25 +298,28 @@ template <typename T, typename U, typename Op>
     constant long* b_strides [[buffer(7)]],
     constant int& ndim [[buffer(8)]],
     uint3 p [[thread_position_in_grid]]) {
+    a = ew_input<0>(a, out);
+    b = ew_input<1>(b, out);
     out[out3(p, shape)] = Op()(a[a_off + loc3(p, a_strides)], b[b_off + loc3(p, b_strides)]);
 }
 
 template <typename T, typename U, typename Op>
 [[kernel]] void unary_g3s(
-    device const T* a [[buffer(0)]],
+    device const T* a [[buffer(0), function_constant(ew_has_input_0)]],
     device U* out [[buffer(1)]],
     constant long& a_off [[buffer(2)]],
     constant int* shape [[buffer(3)]],
     constant long* a_strides [[buffer(4)]],
     constant int& ndim [[buffer(5)]],
     uint3 p [[thread_position_in_grid]]) {
+    a = ew_input<0>(a, out);
     out[out3s(p, shape)] = Op()((a + a_off)[loc3s(p, a_strides)]);
 }
 
 template <typename T, typename U, typename Op>
 [[kernel]] void binary_g3s(
-    device const T* a [[buffer(0)]],
-    device const T* b [[buffer(1)]],
+    device const T* a [[buffer(0), function_constant(ew_has_input_0)]],
+    device const T* b [[buffer(1), function_constant(ew_has_input_1)]],
     device U* out [[buffer(2)]],
     constant long& a_off [[buffer(3)]],
     constant long& b_off [[buffer(4)]],
@@ -294,6 +328,8 @@ template <typename T, typename U, typename Op>
     constant long* b_strides [[buffer(7)]],
     constant int& ndim [[buffer(8)]],
     uint3 p [[thread_position_in_grid]]) {
+    a = ew_input<0>(a, out);
+    b = ew_input<1>(b, out);
     out[out3s(p, shape)] =
         Op()((a + a_off)[loc3s(p, a_strides)], (b + b_off)[loc3s(p, b_strides)]);
 }
@@ -346,9 +382,9 @@ template <typename T>
 
 template <typename T>
 [[kernel]] void select_g3s(
-    device const uchar* c [[buffer(0)]],
-    device const T* a [[buffer(1)]],
-    device const T* b [[buffer(2)]],
+    device const uchar* c [[buffer(0), function_constant(ew_has_input_0)]],
+    device const T* a [[buffer(1), function_constant(ew_has_input_1)]],
+    device const T* b [[buffer(2), function_constant(ew_has_input_2)]],
     device T* out [[buffer(3)]],
     constant long& c_off [[buffer(4)]],
     constant long& a_off [[buffer(5)]],
@@ -359,6 +395,9 @@ template <typename T>
     constant long* b_strides [[buffer(10)]],
     constant int& ndim [[buffer(11)]],
     uint3 p [[thread_position_in_grid]]) {
+    c = ew_input<0>(c, out);
+    a = ew_input<1>(a, out);
+    b = ew_input<2>(b, out);
     bool take = (c + c_off)[loc3s(p, c_strides)] != 0;
     out[out3s(p, shape)] =
         take ? (a + a_off)[loc3s(p, a_strides)] : (b + b_off)[loc3s(p, b_strides)];
@@ -366,9 +405,9 @@ template <typename T>
 
 template <typename T>
 [[kernel]] void select_g3(
-    device const uchar* c [[buffer(0)]],
-    device const T* a [[buffer(1)]],
-    device const T* b [[buffer(2)]],
+    device const uchar* c [[buffer(0), function_constant(ew_has_input_0)]],
+    device const T* a [[buffer(1), function_constant(ew_has_input_1)]],
+    device const T* b [[buffer(2), function_constant(ew_has_input_2)]],
     device T* out [[buffer(3)]],
     constant long& c_off [[buffer(4)]],
     constant long& a_off [[buffer(5)]],
@@ -379,6 +418,9 @@ template <typename T>
     constant long* b_strides [[buffer(10)]],
     constant int& ndim [[buffer(11)]],
     uint3 p [[thread_position_in_grid]]) {
+    c = ew_input<0>(c, out);
+    a = ew_input<1>(a, out);
+    b = ew_input<2>(b, out);
     bool take = c[c_off + loc3(p, c_strides)] != 0;
     out[out3(p, shape)] = take ? a[a_off + loc3(p, a_strides)] : b[b_off + loc3(p, b_strides)];
 }

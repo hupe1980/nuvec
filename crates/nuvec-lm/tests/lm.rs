@@ -2756,9 +2756,7 @@ mod lora {
         }
     }
 
-    /// Without keys, every linear layer of the selected blocks (mlx-lm's default), expert
-    /// layers left as they are; naming an expert layer is an error naming its type, and so
-    /// is a layer that is LoRA already; on an error nothing changes.
+    /// Default and explicit ordinary targets, including atomic duplicate detection.
     #[test]
     fn default_keys_and_unsupported_layers() {
         if !gpu() {
@@ -2784,28 +2782,206 @@ mod lora {
         let before = names(&partly);
         assert!(lora::linear_to_lora_layers(&mut partly, 1, None, LoraParams::default()).is_err());
         assert_eq!(names(&partly), before, "nothing changed");
-        let (dir, ..) = fixture("qwen3_moe_f32");
-        let mut moe = load_model(&dir).unwrap();
-        let before = names(&moe);
-        let err = lora::linear_to_lora_layers(
-            &mut moe,
-            1,
-            Some(&["mlp.switch_mlp.gate_proj"]),
-            LoraParams::default(),
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(err.contains("SwitchProjection"), "{err}");
-        assert_eq!(names(&moe), before, "nothing changed");
-        // Without keys, the attention, router and shared projections; experts untouched.
-        let mut all = load_model(&dir).unwrap();
-        assert!(lora::linear_to_lora_layers(&mut all, 1, None, LoraParams::default()).unwrap() > 0);
-        // The router (a plain projection) is fine.
-        assert_eq!(
-            lora::linear_to_lora_layers(&mut moe, 1, Some(&["mlp.gate"]), LoraParams::default())
-                .unwrap(),
-            1
-        );
+    }
+
+    #[test]
+    fn saved_ordinary_adapter_rejects_a_missing_or_integer_factor() {
+        nuvec::with_stream(nuvec::Device::cpu(), || {
+            let (base, ..) = fixture("qwen3_f32");
+            let source = base.parent().unwrap().join("adapters_qwen3");
+            let scratch =
+                std::env::temp_dir().join(format!("nuvec-ordinary-factors-{}", std::process::id()));
+            std::fs::create_dir_all(&scratch).unwrap();
+            std::fs::copy(
+                source.join("adapter_config.json"),
+                scratch.join("adapter_config.json"),
+            )
+            .unwrap();
+            let weights = nuvec::io::load_safetensors(source.join("adapters.safetensors"))
+                .unwrap()
+                .tensors;
+            let name = weights.keys().find(|k| k.ends_with(".lora_a")).unwrap();
+            let mut model = load_model(&base).unwrap();
+            let before = names(&model);
+            for wrong_type in [false, true] {
+                let mut broken = weights.clone();
+                if wrong_type {
+                    broken.insert(name.clone(), weights[name].astype(DType::I32));
+                } else {
+                    broken.remove(name);
+                }
+                let refs: Vec<_> = broken.iter().map(|(k, v)| (k.as_str(), v)).collect();
+                nuvec::io::save_safetensors(scratch.join("adapters.safetensors"), &refs, &[])
+                    .unwrap();
+                let error = lora::load_adapters(&scratch, &mut model)
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    error.contains(name) && error.contains("adapters.safetensors"),
+                    "{error}"
+                );
+                assert_eq!(names(&model), before);
+            }
+            std::fs::remove_dir_all(scratch).unwrap();
+        });
+    }
+
+    /// Pinned mlx-lm adapter, exact round trip, ordinary-only implicit selection and atomic errors.
+    #[test]
+    fn routed_expert_model_directory() {
+        let key = "mlp.switch_mlp.gate_proj";
+        let (dir, prompt, ..) = fixture("qwen3_moe_f32");
+        let parent = dir.parent().unwrap();
+        let source = parent.join("adapters_qwen3_moe");
+        let read = |p| nuvec::io::load_safetensors(p).unwrap().tensors;
+        let expected = read(source.join("expected.safetensors"));
+        let original = read(source.join("adapters.safetensors"));
+        let scratch = std::env::temp_dir().join(format!("nuvec-126-{}", std::process::id()));
+        std::fs::create_dir_all(&scratch).unwrap();
+        for device in [
+            Some(nuvec::Device::cpu()),
+            gpu().then(|| nuvec::Device::gpu(0)),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            nuvec::with_stream(device, || {
+                let mut model = load_model(&dir).unwrap();
+                let config = lora::load_adapters(&source, &mut model).unwrap();
+                let adapted = logits(&model, &prompt);
+                let want = expected["logits"].to_vec::<f32>().unwrap();
+                assert_eq!(adapted.len(), want.len());
+                for (i, (&a, &b)) in adapted.iter().zip(&want).enumerate() {
+                    assert!(
+                        (a - b).abs() <= 5e-4 * (1.0 + b.abs()),
+                        "{device:?} logit {i}: {a} vs {b}"
+                    );
+                }
+                lora::save_adapters(&scratch, &model, &config).unwrap();
+                let saved = read(scratch.join("adapters.safetensors"));
+                assert_eq!(
+                    saved.keys().collect::<Vec<_>>(),
+                    original.keys().collect::<Vec<_>>()
+                );
+                for (k, v) in saved {
+                    assert_eq!(
+                        v.to_vec::<f32>().unwrap(),
+                        original[&k].to_vec::<f32>().unwrap()
+                    );
+                }
+                let mut replay = load_model(&dir).unwrap();
+                lora::load_adapters(&scratch, &mut replay).unwrap();
+                assert_eq!(logits(&replay, &prompt), adapted);
+
+                let (name, factor) = original.first_key_value().unwrap();
+                nuvec::io::save_safetensors(
+                    scratch.join("adapters.safetensors"),
+                    &[(name.as_str(), factor)],
+                    &[],
+                )
+                .unwrap();
+                let mut base = load_model(&dir).unwrap();
+                let before = names(&base);
+                let err = lora::load_adapters(&scratch, &mut base)
+                    .unwrap_err()
+                    .to_string();
+                assert!(err.contains("missing routed adapter factor"), "{err}");
+                assert_eq!(names(&base), before);
+
+                // A bare checkpoint can supply either both factors or neither. An expert's
+                // frozen base cannot be supplied by an adapter resume file.
+                let partial = scratch.join("adapters.safetensors");
+                let previous = logits(&model, &prompt);
+                assert!(lora::load_weights(&partial, &mut model).is_err());
+                let frozen = "model.layers.2.mlp.switch_mlp.gate_proj.linear.weight";
+                let (_, weight) = model
+                    .parameters()
+                    .into_iter()
+                    .find(|(k, _)| k == frozen)
+                    .unwrap();
+                nuvec::io::save_safetensors(&partial, &[(frozen, &weight.zeros_like())], &[])
+                    .unwrap();
+                assert!(lora::load_weights(&partial, &mut model).is_err());
+                for corrupt in [factor.astype(DType::U32), factor.reshape([-1])] {
+                    let tensors: Vec<_> = original
+                        .iter()
+                        .map(|(k, v)| (k.as_str(), if k == name { &corrupt } else { v }))
+                        .collect();
+                    nuvec::io::save_safetensors(&partial, &tensors, &[]).unwrap();
+                    assert!(lora::load_adapters(&scratch, &mut base).is_err());
+                    assert!(lora::load_weights(&partial, &mut model).is_err());
+                }
+                assert_eq!(names(&base), before);
+                assert_eq!(logits(&model, &prompt), previous);
+
+                let explicit =
+                    AdapterConfig::new(1, LoraParams::default()).keys(["self_attn.q_proj"]);
+                lora::apply(&mut base, &explicit).unwrap();
+                // Old implicit Nuvec adapters stored only ordinary factors. Their valid
+                // directory must still reload without allocating new expert factors.
+                let implicit = AdapterConfig::new(1, LoraParams::default());
+                lora::save_adapters(&scratch, &base, &implicit).unwrap();
+                let mut ordinary_only = load_model(&dir).unwrap();
+                lora::load_adapters(&scratch, &mut ordinary_only).unwrap();
+                assert!(
+                    ordinary_only
+                        .trainable_parameters()
+                        .iter()
+                        .all(|(p, _)| !p.contains("switch_mlp"))
+                );
+                assert_eq!(logits(&ordinary_only, &prompt), logits(&base, &prompt));
+
+                for name in ["qwen3_moe_f32", "qwen3_moe_q4"] {
+                    let mut m = load_model(fixture(name).0).unwrap();
+                    let untouched = names(&m);
+                    for invalid in [
+                        AdapterConfig::new(1, LoraParams::default()).keys([key, "mlp.nonexistent"]),
+                        AdapterConfig::new(1, LoraParams::default())
+                            .fine_tune_type(lora::FineTuneType::Dora),
+                        AdapterConfig::new(
+                            1,
+                            LoraParams {
+                                rank: 0,
+                                ..Default::default()
+                            },
+                        ),
+                    ] {
+                        assert!(lora::apply(&mut m, &invalid).is_err());
+                        assert_eq!(names(&m), untouched);
+                    }
+                    let mut attention_only = m.clone();
+                    let attention_dora = AdapterConfig::new(1, LoraParams::default())
+                        .fine_tune_type(lora::FineTuneType::Dora)
+                        .keys(["self_attn.q_proj"]);
+                    assert_eq!(
+                        lora::apply(&mut attention_only, &attention_dora).unwrap(),
+                        1
+                    );
+                    assert_eq!(attention_only.trainable_parameters().len(), 3);
+                    let frozen_logits = logits(&m, &prompt);
+                    assert_eq!(lora::apply(&mut m, &implicit).unwrap(), 8);
+                    let trainable = m.trainable_parameters();
+                    assert_eq!(trainable.len(), 16);
+                    assert_eq!(
+                        trainable
+                            .iter()
+                            .filter(|(p, _)| p.contains(".switch_mlp."))
+                            .count(),
+                        6
+                    );
+                    assert!(
+                        trainable
+                            .iter()
+                            .all(|(p, _)| p.ends_with(".lora_a") || p.ends_with(".lora_b"))
+                    );
+                    assert_eq!(logits(&m, &prompt), frozen_logits);
+                    let trained = names(&m);
+                    assert!(lora::apply(&mut m, &implicit).is_err());
+                    assert_eq!(names(&m), trained);
+                }
+            });
+        }
+        std::fs::remove_dir_all(scratch).unwrap();
     }
 
     /// Adapter directories written by mlx-lm load with mlx-lm's names, values and logits, and

@@ -30,11 +30,8 @@ pub enum Arg<'a> {
     Write(&'a mut Buffer, usize),
     /// Small constant data copied into the command stream (at most 4 KiB).
     Bytes(&'a [u8]),
-    /// The buffer of the argument at this index bound again, from byte `offset` on: an
-    /// in-place kernel reading and writing one buffer through two slots. That argument must
-    /// be an [`Arg::Write`] (whose hazards cover both slots); anything else is an
-    /// [`GpuError::InvalidArgument`].
-    Same(usize, usize),
+    /// An inactive slot in the selected kernel, cleared when reusing an encoder.
+    Unused,
 }
 
 impl<'a> Arg<'a> {
@@ -57,7 +54,7 @@ impl<'a> Arg<'a> {
         match self {
             Self::Read(b, offset) => Some((b, *offset, false)),
             Self::Write(b, offset) => Some((b, *offset, true)),
-            Self::Bytes(_) | Self::Same(..) => None,
+            Self::Bytes(_) | Self::Unused => None,
         }
     }
 }
@@ -195,14 +192,14 @@ impl CommandBuffer {
     /// `0..args.len()`. The threadgroup size is derived from the pipeline's limits.
     ///
     /// Arguments are validated (slot count, inline size, offsets within their buffers,
-    /// [`Arg::Same`] targets, ordering with other command buffers), but what the kernel does
+    /// ordering with other command buffers), but what the kernel does
     /// with them is not: nuvec cannot see which elements a kernel touches.
     ///
     /// # Safety
     ///
     /// The kernel, run over this grid, must access each bound buffer only within its length
-    /// from the bound offset (and write only the buffers bound with [`Arg::Write`] or
-    /// [`Arg::Same`]). An out-of-bounds access reads or writes memory that other buffers,
+    /// from the bound offset. Writable ranges must have one device binding per dispatch,
+    /// supplied with [`Arg::Write`]. [`Arg::Unused`] slots must be inactive. An out-of-bounds access reads or writes memory that other buffers,
     /// possibly referenced by safe code, own.
     pub unsafe fn dispatch(
         &mut self,
@@ -356,11 +353,9 @@ impl CommandBuffer {
                     // command buffer until the GPU has finished.
                     unsafe { encoder.setBuffer_offset_atIndex(buffer.raw(), offset, index) };
                 }
-                Arg::Same(earlier, offset) => {
-                    let (buffer, _, _) = args[*earlier].buffer().expect("validated");
-                    // SAFETY: as above: `validate` checked that `earlier` names another
-                    // buffer argument and `offset <= buffer.len()`.
-                    unsafe { encoder.setBuffer_offset_atIndex(buffer.raw(), *offset, index) };
+                Arg::Unused => {
+                    // SAFETY: the index is validated. Passing nil clears the previous binding.
+                    unsafe { encoder.setBuffer_offset_atIndex(None, 0, index) };
                 }
             }
         }
@@ -626,15 +621,6 @@ fn validate(args: &[Arg<'_>]) -> Result<()> {
                 )));
             }
             Arg::Write(b, _) if b.is_mapped() => return Err(GpuError::ReadOnly),
-            Arg::Same(earlier, offset) => match args.get(*earlier) {
-                Some(Arg::Write(b, _)) if *offset <= b.len() => {}
-                _ => {
-                    return Err(GpuError::InvalidArgument(format!(
-                        "argument {index}: `Same({earlier}, {offset})` needs a written \
-                         (`Arg::Write`) argument and an offset within it"
-                    )));
-                }
-            },
             Arg::Read(..) | Arg::Write(..)
                 if arg.buffer().is_some_and(|(b, offset, _)| offset > b.len()) =>
             {

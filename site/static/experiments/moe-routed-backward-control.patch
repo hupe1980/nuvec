@@ -1,0 +1,269 @@
+diff --git a/crates/nuvec-core/src/fast/imp.rs b/crates/nuvec-core/src/fast/imp.rs
+index deaac64..4d985eb 100644
+--- a/crates/nuvec-core/src/fast/imp.rs
++++ b/crates/nuvec-core/src/fast/imp.rs
+@@ -1315,12 +1315,15 @@ impl FastOp {
+                             row_exact: crate::row_exact(),
+                         };
+                         let columns = product.quantized_columns(w, &inputs[2..], *quant)?;
+-                        // Affine kernels take transposed weights (`x · wᵀ`) and the scales'
+-                        // dtype; the floating-point modes uint8 scales either way, and a
++                        // Affine kernels take the scales' dtype. Floating-point modes take
++                        // uint8 scales in either orientation, and a
+                         // float32 global scale per weight batch for nvfp4.
+                         let kernel = match quant.mode {
+                             crate::QuantMode::Affine => {
+-                                !global_scale && inputs[2].dtype() == x.dtype() && *transpose
++                                !global_scale
++                                    && inputs[2].dtype() == x.dtype()
++                                    && (*transpose
++                                        || (offsets.is_some() && quant.grouped_affine_nn()))
+                             }
+                             mode => {
+                                 let ops = crate::quantized::GatherOperands::split(
+@@ -1351,7 +1354,7 @@ impl FastOp {
+                         let experts: usize = w.dims()[..w.ndim() - 2].iter().product();
+                         x.ndim() == 3
+                             && m == 1
+-                            && rhs.ndim() == 1
++                            && rhs.dims() == [x.dims()[0]]
+                             && o.dtype() == DType::I32
+                             && o.dims() == [experts]
+                     }
+@@ -1678,17 +1681,10 @@ impl FastOp {
+                 let pool = crate::indexing::put_along_axis(pool, &at, &new, 0)?;
+                 vec![out.pop().expect("two outputs"), pool]
+             }
+-            Self::GatherMm => {
+-                let rows = |a: &Array, indices: &Array| -> Result<Array> {
+-                    let nd = a.ndim();
+-                    let shape = [-1, a.dims()[nd - 2] as isize, a.dims()[nd - 1] as isize];
+-                    crate::indexing::take(&reshape(a, &shape)?, indices, Some(0))
+-                };
+-                vec![crate::ops::imp::matmul(
+-                    &rows(x, &inputs[2])?,
+-                    &rows(&inputs[1], &inputs[3])?,
+-                )?]
+-            }
++            Self::GatherMm => vec![crate::ops::imp::matmul(
++                &crate::quantized::gather_matrices(x, &inputs[2])?,
++                &crate::quantized::gather_matrices(&inputs[1], &inputs[3])?,
++            )?],
+             Self::GatherQmm {
+                 quant,
+                 transpose,
+@@ -1808,6 +1804,32 @@ impl FastOp {
+                 ];
+                 Ok(vec![Some(one(Self::CrossEntropyVjp, all)?), None])
+             }
++            // The grouped forward already arranged one activation row per routed pair.
++            // Reverse its product through the same packed experts and offsets. An earlier
++            // take/broadcast in the model still accumulates duplicate token contributions.
++            // Router indices and their derived offsets can depend on the activations.
++            // As in fallback_vjp, those integer inputs receive no cotangent.
++            Self::GatherQmm {
++                quant,
++                transpose,
++                global_scale: false,
++            } if quant.grouped_affine_nn()
++                && inputs.len() == 7
++                && wanted[0]
++                && !wanted[2]
++                && !wanted[3] =>
++            {
++                let mut operands = inputs.to_vec();
++                operands[0] = g.clone();
++                let adjoint = Self::GatherQmm {
++                    quant: *quant,
++                    transpose: !transpose,
++                    global_scale: false,
++                };
++                let mut gradients = vec![None; inputs.len()];
++                gradients[0] = Some(one(adjoint, operands)?);
++                Ok(gradients)
++            }
+             Self::AddRmsNorm { .. }
+             | Self::ResidualRmsNorm { .. }
+             | Self::NormRope { .. }
+diff --git a/crates/nuvec-core/src/gpu.rs b/crates/nuvec-core/src/gpu.rs
+index f090804..7ad23c2 100644
+--- a/crates/nuvec-core/src/gpu.rs
++++ b/crates/nuvec-core/src/gpu.rs
+@@ -1691,7 +1691,9 @@ mod metal {
+                 }
+                 (Primitive::Dequantize { .. }, _) => outputs[0].size > 0,
+                 (Primitive::RandomBits { .. }, _) => outputs[0].size > 0,
+-                (Primitive::QuantizedMatmul { .. }, Some(d)) => is_float(d) && outputs[0].size > 0,
++                (Primitive::QuantizedMatmul { .. }, Some(d)) => {
++                    is_float(d) && operands[0].0.size > 0 && outputs[0].size > 0
++                }
+                 _ => false,
+             }
+         }
+@@ -4508,12 +4514,21 @@ mod metal {
+             {
+                 let (group_size, bits) = quant.checked("gather_qmm")?;
+                 let mut out = alloc(&outputs[0])?;
++                if outputs[0].size == 0 {
++                    return Ok(vec![Data::new(out)]);
++                }
+                 if quant.mode != crate::QuantMode::Affine {
+                     let options = (quant, transpose, global_scale);
+                     self.fp_gather_qmm(operands, &outputs[0], options, &mut out)?;
+                     return Ok(vec![Data::new(out)]);
+                 }
+-                self.gather_qmm(operands, &outputs[0], (group_size, bits as u8), &mut out)?;
++                self.gather_qmm(
++                    operands,
++                    &outputs[0],
++                    (group_size, bits as u8),
++                    transpose,
++                    &mut out,
++                )?;
+                 return Ok(vec![Data::new(out)]);
+             }
+             if *op == FastOp::GatherMm {
+@@ -7350,6 +7457,7 @@ mod metal {
+             operands: &[Operand<'_>],
+             out: &Output,
+             (group_size, bits): (usize, u8),
++            transpose: bool,
+             buffer: &mut Buffer,
+         ) -> Result<()> {
+             // The sorted kernels index rows and experts densely: dense operands for them
+@@ -7386,7 +7494,8 @@ mod metal {
+                 ];
+                 // On the matrix units (NAX) when active: 64 × 64 tiles within each
+                 // expert's rows, for the bit widths whose 32 values fill whole words.
+-                if batch >= 64
++                if transpose
++                    && batch >= 64
+                     && n >= 64
+                     && k.is_multiple_of(64)
+                     && matches!(bits, 2 | 4 | 8)
+@@ -7402,7 +7511,8 @@ mod metal {
+                         return self.counted();
+                     }
+                 }
+-                let name = format!("nuvec_affine_gather_qmm_rhs_{base}_nt");
++                let orientation = if transpose { "nt" } else { "nn" };
++                let name = format!("nuvec_affine_gather_qmm_rhs_{base}_{orientation}");
+                 let constants = [(201, n.is_multiple_of(32)), (202, k.is_multiple_of(32))];
+                 let pipeline = self.pipeline_with(&name, &constants)?;
+                 // Every expert adds at most one partial row tile.
+diff --git a/crates/nuvec-core/src/quantized.rs b/crates/nuvec-core/src/quantized.rs
+index d3ae4d9..5d33549 100644
+--- a/crates/nuvec-core/src/quantized.rs
++++ b/crates/nuvec-core/src/quantized.rs
+@@ -133,6 +133,11 @@ impl Quant {
+         Self { bits, ..self }
+     }
+ 
++    /// The affine format with a grouped, non-transposed Metal kernel.
++    pub(crate) fn grouped_affine_nn(self) -> bool {
++        self == Self::affine(64, 4)
++    }
++
+     /// The group size and bit width, after MLX's checks for the mode.
+     pub(crate) fn checked(self, op: &str) -> Result<(usize, usize)> {
+         let invalid = |msg: String| Err(Error::InvalidArgument(format!("{op}: {msg}")));
+@@ -650,7 +655,9 @@ pub(crate) fn gather_qmm(
+     // top-8 routing, so rows stay independent (the row-independence contract).
+     let experts: usize = w.dims()[..w.ndim() - 2].iter().product();
+     let sorted = lhs_indices.is_none() && options.sorted_indices && grouped(rhs.size(), experts);
+-    if let Some(offsets) = sorted_offsets(&x, w, &rhs, sorted)? {
++    let offsets = sorted_offsets(&x, w, &rhs, sorted)?;
++    let grouped_nn = offsets.is_some() && quant.grouped_affine_nn();
++    if let Some(offsets) = offsets {
+         inputs.push(offsets);
+     }
+     let op = crate::fast::imp::FastOp::GatherQmm {
+@@ -658,8 +665,8 @@ pub(crate) fn gather_qmm(
+         transpose: options.transpose,
+         global_scale: global_scale.is_some(),
+     };
+-    // Affine gathers have kernels for transposed weights only.
+-    let kernel = (options.transpose || quant.mode != QuantMode::Affine)
++    // Grouped affine 4-bit/64 products have kernels for both weight orientations.
++    let kernel = (options.transpose || quant.mode != QuantMode::Affine || grouped_nn)
+         && crate::fast::imp::on_gpu(dtype, x.size());
+     // With a global scale the primitive runs on the CPU too (its fallback): it refuses the
+     // global scale's derivative, as MLX's `GatherQMM`, where the graph would differentiate
+@@ -672,6 +679,19 @@ pub(crate) fn gather_qmm(
+     Ok(out)
+ }
+ 
++/// Select matrices from the flattened batch axes. The batch count remains known when
++/// a matrix axis is empty and cannot be inferred by reshape.
++pub(crate) fn gather_matrices(a: &Array, indices: &Array) -> Result<Array> {
++    let n = a.ndim();
++    let batches = a.dims()[..n - 2].iter().product::<usize>();
++    let shape = [
++        batches as isize,
++        a.dims()[n - 2] as isize,
++        a.dims()[n - 1] as isize,
++    ];
++    crate::indexing::take(&reshape(a, &shape)?, indices, Some(0))
++}
++
+ /// The gathered product of [`FastOp::GatherQmm`](crate::fast::imp::FastOp::GatherQmm) as
+ /// a graph: each operand's gathered batches, then one batched product. A global scale
+ /// multiplies each expert's decoded weights by `global_scale / (448 · 6)` (MLX's point, per
+@@ -683,23 +703,20 @@ pub(crate) fn gather_qmm_graph(
+     global_scale: bool,
+ ) -> Result<Array> {
+     let ops = GatherOperands::split(inputs, quant.mode, global_scale);
+-    let rows = |a: &Array, indices: &Array| -> Result<Array> {
+-        let nd = a.ndim();
+-        let mut shape = vec![-1];
+-        shape.extend(a.dims()[nd.saturating_sub(2)..].iter().map(|&d| d as isize));
+-        crate::indexing::take(&reshape(a, &shape)?, indices, Some(0))
+-    };
+     let (x, w, s) = (
+-        rows(ops.x, ops.lhs)?,
+-        rows(ops.w, ops.rhs)?,
+-        rows(ops.scales, ops.rhs)?,
++        gather_matrices(ops.x, ops.lhs)?,
++        gather_matrices(ops.w, ops.rhs)?,
++        gather_matrices(ops.scales, ops.rhs)?,
+     );
+     let Some(gs) = ops.global_scale else {
+-        let b = ops.biases.map(|b| rows(b, ops.rhs)).transpose()?;
++        let b = ops
++            .biases
++            .map(|b| gather_matrices(b, ops.rhs))
++            .transpose()?;
+         return quantized_matmul(&x, &w, &s, b.as_ref(), transpose, quant, None);
+     };
+     let factor = crate::ops::imp::divide(
+-        &rows(&expand_dims(&expand_dims(gs, -1)?, -1)?, ops.rhs)?,
++        &gather_matrices(&expand_dims(&expand_dims(gs, -1)?, -1)?, ops.rhs)?,
+         crate::fp8::E4M3_MAX * crate::fp8::E2M1_MAX,
+     )?;
+     let dense = multiply(
+@@ -771,7 +788,8 @@ fn gather_indices(
+ /// walk every weight batch once).
+ fn sorted_offsets(a: &Array, b: &Array, rhs: &Array, sorted: bool) -> Result<Option<Array>> {
+     let m = a.dims()[a.ndim() - 2];
+-    if !(sorted && m == 1 && a.ndim() == 3 && rhs.ndim() == 1) {
++    // The grouped kernel reads input row i directly. A broadcast input needs its LHS indices.
++    if !(sorted && m == 1 && a.ndim() == 3 && rhs.dims() == [a.dims()[0]]) {
+         return Ok(None);
+     }
+     let groups: usize = b.dims()[..b.ndim() - 2].iter().product();
+diff --git a/crates/nuvec-kernels/src/metal/quantized.metal b/crates/nuvec-kernels/src/metal/quantized.metal
+index 8b1ebe7..537c928 100644
+--- a/crates/nuvec-kernels/src/metal/quantized.metal
++++ b/crates/nuvec-kernels/src/metal/quantized.metal
+@@ -69,6 +69,11 @@ NUVEC_Q_TYPE(float16, half)
+ NUVEC_Q_TYPE(bfloat16, bfloat16_t)
+ NUVEC_Q_TYPE(float32, float)
+ 
++// The sorted affine activation gradient multiplies by the packed experts directly.
++NUVEC_Q(gather_qmm_rhs, float16, half, 64, 4, "_nn", 16, 32, 32, 1, 2, false)
++NUVEC_Q(gather_qmm_rhs, bfloat16, bfloat16_t, 64, 4, "_nn", 16, 32, 32, 1, 2, false)
++NUVEC_Q(gather_qmm_rhs, float32, float, 64, 4, "_nn", 16, 32, 32, 1, 2, false)
++
+ // MLX's `qmv_quad` (K of 64 or 128): the bit widths MLX routes to it (powers of two; 1 bit
+ // only at K = 128).
+ #define NUVEC_QMV_QUAD_D(iname, T, gs, b, d)                                              \

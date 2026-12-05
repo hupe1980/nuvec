@@ -1,0 +1,1334 @@
+{
+  "schema": "nuvec-attention-numerics-v1",
+  "experiment": "Attention masked rows and small cotangents",
+  "date": "2026-12-04",
+  "host": {
+    "chip": "Apple M4 Pro",
+    "gpu_cores": 20,
+    "memory_gib": 48,
+    "macos": "27.2.1 (26B131)",
+    "metal_sdk": "27.2",
+    "rust": "1.99.0"
+  },
+  "release": {
+    "tag": "v0.16.0",
+    "commit": "84868caebcd2678149647016bc20ca76e832d365",
+    "bench_sha256": "27277415fd54b30cae66d56943040e7b040e0c121e1203ff7f7494f76d4f1b3f"
+  },
+  "candidate": {
+    "description": "float32 scores for float16 and bfloat16; float32 derivative products for float16; causal 256 x 256 tiles for half formats; unrestricted 1024 x 1024",
+    "bench_sha256": "0db983fbd8bb2faacb0939b0eaf1b73b47003972c9c1a18563f839af81307827"
+  },
+  "reference": {
+    "mlx": "0.32.5",
+    "small_gradient": "Float32 compositional VJP on rounded inputs. Relative L2 for each derivative."
+  },
+  "method": {
+    "shape": "B4 Hq16 Hkv8 D64; value_and_grad(sum(attention * w))",
+    "commands": [
+      "cargo bench -p nuvec-core --bench attention_vjp",
+      "uv run scripts/bench_attention_vjp.py l512-d64",
+      "uv run scripts/bench_attention_vjp.py l2048-d64"
+    ],
+    "timings": "Each pass is a fresh process. Warm the workload once, then take the best of five synchronized evaluations. The report uses the median of the three passes. Peak is the framework allocator after reset and excludes process RSS.",
+    "background": "The GPU was reserved. CPU-only compilation/trybuild continued during the beginning of the matrix. CI paused during the final pass. Other numerical test and benchmark processes were held.",
+    "engine_order": [
+      [
+        "release",
+        "candidate",
+        "mlx"
+      ],
+      [
+        "mlx",
+        "release",
+        "candidate"
+      ],
+      [
+        "candidate",
+        "mlx",
+        "release"
+      ]
+    ]
+  },
+  "measurements": [
+    {
+      "tokens": 512,
+      "dtype": "float16",
+      "mask": "causal",
+      "release": {
+        "elapsed_us": [
+          4599.8,
+          10140.2,
+          4920.0
+        ],
+        "peak_bytes": [
+          172229120,
+          172229120,
+          172229120
+        ]
+      },
+      "candidate": {
+        "elapsed_us": [
+          5782.5,
+          3909.2,
+          3987.8
+        ],
+        "peak_bytes": [
+          115606016,
+          115606016,
+          115606016
+        ]
+      },
+      "mlx": {
+        "elapsed_us": [
+          5017.250077798963,
+          4063.4999750182033,
+          4210.37501655519
+        ],
+        "peak_bytes": [
+          260440604,
+          243532316,
+          243532320
+        ]
+      }
+    },
+    {
+      "tokens": 512,
+      "dtype": "float16",
+      "mask": "full",
+      "release": {
+        "elapsed_us": [
+          4349.7,
+          4107.5,
+          4845.9
+        ],
+        "peak_bytes": [
+          172229120,
+          172229120,
+          172229120
+        ]
+      },
+      "candidate": {
+        "elapsed_us": [
+          5057.1,
+          4956.6,
+          5077.4
+        ],
+        "peak_bytes": [
+          226755072,
+          226755072,
+          226755072
+        ]
+      },
+      "mlx": {
+        "elapsed_us": [
+          4747.958038933575,
+          4343.791981227696,
+          4583.99998024106
+        ],
+        "peak_bytes": [
+          243532316,
+          243532316,
+          243532312
+        ]
+      }
+    },
+    {
+      "tokens": 512,
+      "dtype": "bfloat16",
+      "mask": "causal",
+      "release": {
+        "elapsed_us": [
+          3802.0,
+          3730.2,
+          4304.3
+        ],
+        "peak_bytes": [
+          172229120,
+          172229120,
+          172229120
+        ]
+      },
+      "candidate": {
+        "elapsed_us": [
+          3598.4,
+          3680.0,
+          3638.3
+        ],
+        "peak_bytes": [
+          111411712,
+          111411712,
+          111411712
+        ]
+      },
+      "mlx": {
+        "elapsed_us": [
+          4114.415962249041,
+          3901.250078342855,
+          4072.9580214247108
+        ],
+        "peak_bytes": [
+          243532316,
+          243532312,
+          289801244
+        ]
+      }
+    },
+    {
+      "tokens": 512,
+      "dtype": "bfloat16",
+      "mask": "full",
+      "release": {
+        "elapsed_us": [
+          4114.8,
+          4001.6,
+          4829.1
+        ],
+        "peak_bytes": [
+          172229120,
+          172229120,
+          172229120
+        ]
+      },
+      "candidate": {
+        "elapsed_us": [
+          4418.2,
+          4542.7,
+          4547.8
+        ],
+        "peak_bytes": [
+          218366464,
+          218366464,
+          218366464
+        ]
+      },
+      "mlx": {
+        "elapsed_us": [
+          4416.5829895064235,
+          4385.000094771385,
+          4665.332962758839
+        ],
+        "peak_bytes": [
+          243532316,
+          243532316,
+          474481696
+        ]
+      }
+    },
+    {
+      "tokens": 2048,
+      "dtype": "float16",
+      "mask": "causal",
+      "release": {
+        "elapsed_us": [
+          35601.0,
+          41596.1,
+          35624.3
+        ],
+        "peak_bytes": [
+          663749120,
+          663749120,
+          663749120
+        ]
+      },
+      "candidate": {
+        "elapsed_us": [
+          40243.6,
+          40077.8,
+          39836.5
+        ],
+        "peak_bytes": [
+          330301952,
+          330301952,
+          330301952
+        ]
+      },
+      "mlx": {
+        "elapsed_us": [
+          39368.20791568607,
+          39321.042015217245,
+          39561.16596236825
+        ],
+        "peak_bytes": [
+          923795992,
+          923795992,
+          1797260316
+        ]
+      }
+    },
+    {
+      "tokens": 2048,
+      "dtype": "float16",
+      "mask": "full",
+      "release": {
+        "elapsed_us": [
+          49962.5,
+          50299.9,
+          49778.2
+        ],
+        "peak_bytes": [
+          663749120,
+          663749120,
+          663749120
+        ]
+      },
+      "candidate": {
+        "elapsed_us": [
+          62146.8,
+          62941.8,
+          61852.2
+        ],
+        "peak_bytes": [
+          865075712,
+          865075712,
+          865075712
+        ]
+      },
+      "mlx": {
+        "elapsed_us": [
+          56066.50002300739,
+          55771.70895412564,
+          56367.49998666346
+        ],
+        "peak_bytes": [
+          923795992,
+          923795992,
+          923795992
+        ]
+      }
+    },
+    {
+      "tokens": 2048,
+      "dtype": "bfloat16",
+      "mask": "causal",
+      "release": {
+        "elapsed_us": [
+          35453.6,
+          36410.7,
+          35613.6
+        ],
+        "peak_bytes": [
+          663749120,
+          663749120,
+          663749120
+        ]
+      },
+      "candidate": {
+        "elapsed_us": [
+          36348.4,
+          36591.6,
+          36397.0
+        ],
+        "peak_bytes": [
+          326107648,
+          326107648,
+          326107648
+        ]
+      },
+      "mlx": {
+        "elapsed_us": [
+          39289.95807655156,
+          38998.41697420925,
+          39213.16599007696
+        ],
+        "peak_bytes": [
+          923795992,
+          923795992,
+          923795996
+        ]
+      }
+    },
+    {
+      "tokens": 2048,
+      "dtype": "bfloat16",
+      "mask": "full",
+      "release": {
+        "elapsed_us": [
+          49717.6,
+          50712.1,
+          49757.0
+        ],
+        "peak_bytes": [
+          663749120,
+          663749120,
+          663749120
+        ]
+      },
+      "candidate": {
+        "elapsed_us": [
+          56520.5,
+          56842.8,
+          56448.7
+        ],
+        "peak_bytes": [
+          848298496,
+          848298496,
+          848298496
+        ]
+      },
+      "mlx": {
+        "elapsed_us": [
+          56133.875041268766,
+          56318.41695867479,
+          55656.917043961585
+        ],
+        "peak_bytes": [
+          923795996,
+          923795992,
+          923795992
+        ]
+      }
+    }
+  ],
+  "tile_sweep": {
+    "method": "Each geometry was measured in a fresh process per sequence length. Values are one warmed minimum of five. Only float16 is tuned.",
+    "samples": [
+      {
+        "q_tile": 1024,
+        "k_tile": 1024,
+        "workload": "b4-h16-kv8-l512-d64-causal",
+        "elapsed_us": 3984.2,
+        "peak_bytes": 226755072
+      },
+      {
+        "q_tile": 1024,
+        "k_tile": 1024,
+        "workload": "b4-h16-kv8-l512-d64-full",
+        "elapsed_us": 4335.2,
+        "peak_bytes": 226755072
+      },
+      {
+        "q_tile": 1024,
+        "k_tile": 1024,
+        "workload": "b4-h16-kv8-l2048-d64-causal",
+        "elapsed_us": 40242.1,
+        "peak_bytes": 865075712
+      },
+      {
+        "q_tile": 1024,
+        "k_tile": 1024,
+        "workload": "b4-h16-kv8-l2048-d64-full",
+        "elapsed_us": 56891.0,
+        "peak_bytes": 865075712
+      },
+      {
+        "q_tile": 512,
+        "k_tile": 512,
+        "workload": "b4-h16-kv8-l512-d64-causal",
+        "elapsed_us": 3982.7,
+        "peak_bytes": 226755072
+      },
+      {
+        "q_tile": 512,
+        "k_tile": 512,
+        "workload": "b4-h16-kv8-l512-d64-full",
+        "elapsed_us": 4382.8,
+        "peak_bytes": 226755072
+      },
+      {
+        "q_tile": 512,
+        "k_tile": 512,
+        "workload": "b4-h16-kv8-l2048-d64-causal",
+        "elapsed_us": 36974.4,
+        "peak_bytes": 441451008
+      },
+      {
+        "q_tile": 512,
+        "k_tile": 512,
+        "workload": "b4-h16-kv8-l2048-d64-full",
+        "elapsed_us": 59528.4,
+        "peak_bytes": 441451008
+      },
+      {
+        "q_tile": 256,
+        "k_tile": 512,
+        "workload": "b4-h16-kv8-l512-d64-causal",
+        "elapsed_us": 4163.8,
+        "peak_bytes": 155451904
+      },
+      {
+        "q_tile": 256,
+        "k_tile": 512,
+        "workload": "b4-h16-kv8-l512-d64-full",
+        "elapsed_us": 4541.5,
+        "peak_bytes": 155451904
+      },
+      {
+        "q_tile": 256,
+        "k_tile": 512,
+        "workload": "b4-h16-kv8-l2048-d64-causal",
+        "elapsed_us": 38774.1,
+        "peak_bytes": 370147840
+      },
+      {
+        "q_tile": 256,
+        "k_tile": 512,
+        "workload": "b4-h16-kv8-l2048-d64-full",
+        "elapsed_us": 62274.2,
+        "peak_bytes": 370147840
+      },
+      {
+        "q_tile": 512,
+        "k_tile": 256,
+        "workload": "b4-h16-kv8-l512-d64-causal",
+        "elapsed_us": 4189.0,
+        "peak_bytes": 153354752
+      },
+      {
+        "q_tile": 512,
+        "k_tile": 256,
+        "workload": "b4-h16-kv8-l512-d64-full",
+        "elapsed_us": 4557.3,
+        "peak_bytes": 153354752
+      },
+      {
+        "q_tile": 512,
+        "k_tile": 256,
+        "workload": "b4-h16-kv8-l2048-d64-causal",
+        "elapsed_us": 39241.8,
+        "peak_bytes": 368050688
+      },
+      {
+        "q_tile": 512,
+        "k_tile": 256,
+        "workload": "b4-h16-kv8-l2048-d64-full",
+        "elapsed_us": 63061.9,
+        "peak_bytes": 368050688
+      },
+      {
+        "q_tile": 256,
+        "k_tile": 256,
+        "workload": "b4-h16-kv8-l512-d64-causal",
+        "elapsed_us": 3512.0,
+        "peak_bytes": 115606016
+      },
+      {
+        "q_tile": 256,
+        "k_tile": 256,
+        "workload": "b4-h16-kv8-l512-d64-full",
+        "elapsed_us": 4581.7,
+        "peak_bytes": 115606016
+      },
+      {
+        "q_tile": 256,
+        "k_tile": 256,
+        "workload": "b4-h16-kv8-l2048-d64-causal",
+        "elapsed_us": 36508.8,
+        "peak_bytes": 330301952
+      },
+      {
+        "q_tile": 256,
+        "k_tile": 256,
+        "workload": "b4-h16-kv8-l2048-d64-full",
+        "elapsed_us": 63368.6,
+        "peak_bytes": 330301952
+      },
+      {
+        "q_tile": 128,
+        "k_tile": 512,
+        "workload": "b4-h16-kv8-l512-d64-causal",
+        "elapsed_us": 4442.4,
+        "peak_bytes": 119800320
+      },
+      {
+        "q_tile": 128,
+        "k_tile": 512,
+        "workload": "b4-h16-kv8-l512-d64-full",
+        "elapsed_us": 4793.7,
+        "peak_bytes": 119800320
+      },
+      {
+        "q_tile": 128,
+        "k_tile": 512,
+        "workload": "b4-h16-kv8-l2048-d64-causal",
+        "elapsed_us": 41372.5,
+        "peak_bytes": 334496256
+      },
+      {
+        "q_tile": 128,
+        "k_tile": 512,
+        "workload": "b4-h16-kv8-l2048-d64-full",
+        "elapsed_us": 66285.5,
+        "peak_bytes": 334496256
+      },
+      {
+        "q_tile": 128,
+        "k_tile": 256,
+        "workload": "b4-h16-kv8-l512-d64-causal",
+        "elapsed_us": 3655.0,
+        "peak_bytes": 96731648
+      },
+      {
+        "q_tile": 128,
+        "k_tile": 256,
+        "workload": "b4-h16-kv8-l512-d64-full",
+        "elapsed_us": 4807.6,
+        "peak_bytes": 96731648
+      },
+      {
+        "q_tile": 128,
+        "k_tile": 256,
+        "workload": "b4-h16-kv8-l2048-d64-causal",
+        "elapsed_us": 39016.2,
+        "peak_bytes": 311427584
+      },
+      {
+        "q_tile": 128,
+        "k_tile": 256,
+        "workload": "b4-h16-kv8-l2048-d64-full",
+        "elapsed_us": 68589.5,
+        "peak_bytes": 311427584
+      },
+      {
+        "q_tile": 128,
+        "k_tile": 128,
+        "workload": "b4-h16-kv8-l512-d64-causal",
+        "elapsed_us": 3334.3,
+        "peak_bytes": 85197312
+      },
+      {
+        "q_tile": 128,
+        "k_tile": 128,
+        "workload": "b4-h16-kv8-l512-d64-full",
+        "elapsed_us": 4891.9,
+        "peak_bytes": 85197312
+      },
+      {
+        "q_tile": 128,
+        "k_tile": 128,
+        "workload": "b4-h16-kv8-l2048-d64-causal",
+        "elapsed_us": 37883.5,
+        "peak_bytes": 299893248
+      },
+      {
+        "q_tile": 128,
+        "k_tile": 128,
+        "workload": "b4-h16-kv8-l2048-d64-full",
+        "elapsed_us": 67599.4,
+        "peak_bytes": 299893248
+      },
+      {
+        "q_tile": 64,
+        "k_tile": 256,
+        "workload": "b4-h16-kv8-l512-d64-causal",
+        "elapsed_us": 3902.3,
+        "peak_bytes": 87294464
+      },
+      {
+        "q_tile": 64,
+        "k_tile": 256,
+        "workload": "b4-h16-kv8-l512-d64-full",
+        "elapsed_us": 5106.7,
+        "peak_bytes": 87294464
+      },
+      {
+        "q_tile": 64,
+        "k_tile": 256,
+        "workload": "b4-h16-kv8-l2048-d64-causal",
+        "elapsed_us": 41399.2,
+        "peak_bytes": 301990400
+      },
+      {
+        "q_tile": 64,
+        "k_tile": 256,
+        "workload": "b4-h16-kv8-l2048-d64-full",
+        "elapsed_us": 72004.6,
+        "peak_bytes": 301990400
+      },
+      {
+        "q_tile": 64,
+        "k_tile": 128,
+        "workload": "b4-h16-kv8-l512-d64-causal",
+        "elapsed_us": 3630.2,
+        "peak_bytes": 79954432
+      },
+      {
+        "q_tile": 64,
+        "k_tile": 128,
+        "workload": "b4-h16-kv8-l512-d64-full",
+        "elapsed_us": 5382.8,
+        "peak_bytes": 79954432
+      },
+      {
+        "q_tile": 64,
+        "k_tile": 128,
+        "workload": "b4-h16-kv8-l2048-d64-causal",
+        "elapsed_us": 41024.8,
+        "peak_bytes": 294650368
+      },
+      {
+        "q_tile": 64,
+        "k_tile": 128,
+        "workload": "b4-h16-kv8-l2048-d64-full",
+        "elapsed_us": 74491.9,
+        "peak_bytes": 294650368
+      },
+      {
+        "q_tile": 64,
+        "k_tile": 64,
+        "workload": "b4-h16-kv8-l512-d64-causal",
+        "elapsed_us": 3877.9,
+        "peak_bytes": 76284416
+      },
+      {
+        "q_tile": 64,
+        "k_tile": 64,
+        "workload": "b4-h16-kv8-l512-d64-full",
+        "elapsed_us": 6276.6,
+        "peak_bytes": 76284416
+      },
+      {
+        "q_tile": 64,
+        "k_tile": 64,
+        "workload": "b4-h16-kv8-l2048-d64-causal",
+        "elapsed_us": 47655.3,
+        "peak_bytes": 290980352
+      },
+      {
+        "q_tile": 64,
+        "k_tile": 64,
+        "workload": "b4-h16-kv8-l2048-d64-full",
+        "elapsed_us": 89354.9,
+        "peak_bytes": 290980352
+      }
+    ]
+  },
+  "small_gradient_cases": {
+    "seed": 212,
+    "shape": "B2 Hq4 Hkv2 Lq200 Lk232 D64",
+    "incoming_scale": 1e-05,
+    "candidate_metal": [
+      {
+        "dtype": "F16",
+        "mask": "full",
+        "derivative": "dq",
+        "relative_l2": 0.01671814
+      },
+      {
+        "dtype": "F16",
+        "mask": "full",
+        "derivative": "dk",
+        "relative_l2": 0.01257851
+      },
+      {
+        "dtype": "F16",
+        "mask": "full",
+        "derivative": "dv",
+        "relative_l2": 0.01750233
+      },
+      {
+        "dtype": "F16",
+        "mask": "causal",
+        "derivative": "dq",
+        "relative_l2": 0.01149053
+      },
+      {
+        "dtype": "F16",
+        "mask": "causal",
+        "derivative": "dk",
+        "relative_l2": 0.00865956
+      },
+      {
+        "dtype": "F16",
+        "mask": "causal",
+        "derivative": "dv",
+        "relative_l2": 0.01198023
+      },
+      {
+        "dtype": "BF16",
+        "mask": "full",
+        "derivative": "dq",
+        "relative_l2": 0.00295016
+      },
+      {
+        "dtype": "BF16",
+        "mask": "full",
+        "derivative": "dk",
+        "relative_l2": 0.00342108
+      },
+      {
+        "dtype": "BF16",
+        "mask": "full",
+        "derivative": "dv",
+        "relative_l2": 0.00301594
+      },
+      {
+        "dtype": "BF16",
+        "mask": "causal",
+        "derivative": "dq",
+        "relative_l2": 0.00300497
+      },
+      {
+        "dtype": "BF16",
+        "mask": "causal",
+        "derivative": "dk",
+        "relative_l2": 0.00347368
+      },
+      {
+        "dtype": "BF16",
+        "mask": "causal",
+        "derivative": "dv",
+        "relative_l2": 0.0029976
+      }
+    ],
+    "candidate_cpu": [
+      "F16 causal=false dq 0.03608068",
+      "F16 causal=false dk 0.03611514",
+      "F16 causal=false dv 0.01749818",
+      "F16 causal=true dq 0.02029046",
+      "F16 causal=true dk 0.02050450",
+      "F16 causal=true dv 0.01200387",
+      "BF16 causal=false dq 0.00434592",
+      "BF16 causal=false dk 0.00475890",
+      "BF16 causal=false dv 0.00466327",
+      "BF16 causal=true dq 0.00397414",
+      "BF16 causal=true dk 0.00440458",
+      "BF16 causal=true dv 0.00431774"
+    ]
+  },
+  "large_equal_score_cases": {
+    "shape": "B1 H1 Lq17 Lk64 D64; scale 1/8; Q/K constant; unit V and incoming cotangent",
+    "analytic_value_gradient": 0.265625,
+    "bad_bfloat16_dv_before_score_fix": 8.916855e-05,
+    "candidate": [
+      "BF16 amplitude=1 output=1 dv=0.265625 expected=0.265625",
+      "BF16 amplitude=31 output=1 dv=0.265625 expected=0.265625",
+      "F16 amplitude=1 output=1 dv=0.265625 expected=0.265625",
+      "F16 amplitude=31 output=1 dv=0.265625 expected=0.265625",
+      "F32 amplitude=1 output=1 dv=0.26562476 expected=0.265625",
+      "F32 amplitude=31 output=1 dv=0.26567596 expected=0.265625"
+    ],
+    "mlx_0_32_5": [
+      "mlx.core.bfloat16 1 1.0 0.265625",
+      "mlx.core.bfloat16 31 1.0 0.265625",
+      "mlx.core.float16 1 1.0 0.265625",
+      "mlx.core.float16 31 1.0 0.265625",
+      "mlx.core.float32 1 1.0 0.2656247615814209",
+      "mlx.core.float32 31 1.0 0.26567596197128296"
+    ]
+  },
+  "empty_row_cases": {
+    "inputs": "Q, K, V all ones. Hq4 D64; Boolean all-false and additive all-negative-infinity; float32,float16,bfloat16.",
+    "candidate": "CPU and Metal produce 256 zeros of 256 for 1x8 and 4352 of 4352 for both 17x64 and 17x35. With one query head, finite float32 or bfloat16 Q/K of 1e30 and all-negative-infinity masking, all 1088 outputs are zero.",
+    "mlx_0_32_5_metal": [
+      "mlx.core.float32 1 8 mlx.core.bool 256 0 0.0",
+      "mlx.core.float32 1 8 mlx.core.float32 256 0 0.0",
+      "mlx.core.float16 1 8 mlx.core.bool 256 0 0.0",
+      "mlx.core.float16 1 8 mlx.core.float16 256 0 0.0",
+      "mlx.core.bfloat16 1 8 mlx.core.bool 256 0 0.0",
+      "mlx.core.bfloat16 1 8 mlx.core.bfloat16 256 0 0.0",
+      "mlx.core.float32 17 64 mlx.core.bool 0 0 1.0",
+      "mlx.core.float32 17 64 mlx.core.float32 0 4352 nan",
+      "mlx.core.float16 17 64 mlx.core.bool 0 0 1.0",
+      "mlx.core.float16 17 64 mlx.core.float16 0 4352 nan",
+      "mlx.core.bfloat16 17 64 mlx.core.bool 0 0 1.0",
+      "mlx.core.bfloat16 17 64 mlx.core.bfloat16 0 4352 nan",
+      "mlx.core.float32 17 35 mlx.core.bool 0 0 0.546875",
+      "mlx.core.float32 17 35 mlx.core.float32 4352 0 0.0",
+      "mlx.core.float16 17 35 mlx.core.bool 0 0 0.546875",
+      "mlx.core.float16 17 35 mlx.core.float16 4352 0 0.0",
+      "mlx.core.bfloat16 17 35 mlx.core.bool 0 0 0.546875",
+      "mlx.core.bfloat16 17 35 mlx.core.bfloat16 4352 0 0.0"
+    ]
+  },
+  "float16_prototypes": {
+    "1024_all_masks": {
+      "method": "each cell best of 5 warmed evaluations, two fresh runs with order reversed",
+      "binary_sha256": {
+        "release": "27277415fd54b30cae66d56943040e7b040e0c121e1203ff7f7494f76d4f1b3f",
+        "candidate": "2f0e63cb7763198280d5515aac7c1c7d2b2f4d714c88c200d37134930a2f8127"
+      },
+      "measurements": [
+        {
+          "pass": 1,
+          "engine": "release",
+          "shape": "b4-h16-kv8-l512-d64-causal",
+          "dtype": "float16",
+          "us": 5091.3,
+          "bytes": 172229120
+        },
+        {
+          "pass": 1,
+          "engine": "release",
+          "shape": "b4-h16-kv8-l512-d64-full",
+          "dtype": "float16",
+          "us": 4550.5,
+          "bytes": 172229120
+        },
+        {
+          "pass": 1,
+          "engine": "candidate",
+          "shape": "b4-h16-kv8-l512-d64-causal",
+          "dtype": "float16",
+          "us": 3961.8,
+          "bytes": 226755072
+        },
+        {
+          "pass": 1,
+          "engine": "candidate",
+          "shape": "b4-h16-kv8-l512-d64-full",
+          "dtype": "float16",
+          "us": 4330.5,
+          "bytes": 226755072
+        },
+        {
+          "pass": 1,
+          "engine": "mlx",
+          "shape": "b4-h16-kv8-l512-d64-causal",
+          "dtype": "float16",
+          "us": 3777.4170050397515,
+          "bytes": 243532316
+        },
+        {
+          "pass": 1,
+          "engine": "mlx",
+          "shape": "b4-h16-kv8-l512-d64-full",
+          "dtype": "float16",
+          "us": 4075.4160145297647,
+          "bytes": 243532316
+        },
+        {
+          "pass": 1,
+          "engine": "release",
+          "shape": "b4-h16-kv8-l2048-d64-causal",
+          "dtype": "float16",
+          "us": 33900.2,
+          "bytes": 663749120
+        },
+        {
+          "pass": 1,
+          "engine": "release",
+          "shape": "b4-h16-kv8-l2048-d64-full",
+          "dtype": "float16",
+          "us": 47691.0,
+          "bytes": 663749120
+        },
+        {
+          "pass": 1,
+          "engine": "candidate",
+          "shape": "b4-h16-kv8-l2048-d64-causal",
+          "dtype": "float16",
+          "us": 40817.3,
+          "bytes": 865075712
+        },
+        {
+          "pass": 1,
+          "engine": "candidate",
+          "shape": "b4-h16-kv8-l2048-d64-full",
+          "dtype": "float16",
+          "us": 57499.6,
+          "bytes": 865075712
+        },
+        {
+          "pass": 1,
+          "engine": "mlx",
+          "shape": "b4-h16-kv8-l2048-d64-causal",
+          "dtype": "float16",
+          "us": 36267.66602974385,
+          "bytes": 923795992
+        },
+        {
+          "pass": 1,
+          "engine": "mlx",
+          "shape": "b4-h16-kv8-l2048-d64-full",
+          "dtype": "float16",
+          "us": 52073.458093218505,
+          "bytes": 923795992
+        },
+        {
+          "pass": 2,
+          "engine": "mlx",
+          "shape": "b4-h16-kv8-l512-d64-causal",
+          "dtype": "float16",
+          "us": 3634.2499079182744,
+          "bytes": 243532316
+        },
+        {
+          "pass": 2,
+          "engine": "mlx",
+          "shape": "b4-h16-kv8-l512-d64-full",
+          "dtype": "float16",
+          "us": 4046.9999657943845,
+          "bytes": 243532316
+        },
+        {
+          "pass": 2,
+          "engine": "candidate",
+          "shape": "b4-h16-kv8-l512-d64-causal",
+          "dtype": "float16",
+          "us": 4137.9,
+          "bytes": 226755072
+        },
+        {
+          "pass": 2,
+          "engine": "candidate",
+          "shape": "b4-h16-kv8-l512-d64-full",
+          "dtype": "float16",
+          "us": 4458.0,
+          "bytes": 226755072
+        },
+        {
+          "pass": 2,
+          "engine": "release",
+          "shape": "b4-h16-kv8-l512-d64-causal",
+          "dtype": "float16",
+          "us": 3384.7,
+          "bytes": 172229120
+        },
+        {
+          "pass": 2,
+          "engine": "release",
+          "shape": "b4-h16-kv8-l512-d64-full",
+          "dtype": "float16",
+          "us": 3733.3,
+          "bytes": 172229120
+        },
+        {
+          "pass": 2,
+          "engine": "mlx",
+          "shape": "b4-h16-kv8-l2048-d64-causal",
+          "dtype": "float16",
+          "us": 36478.45797240734,
+          "bytes": 923795992
+        },
+        {
+          "pass": 2,
+          "engine": "mlx",
+          "shape": "b4-h16-kv8-l2048-d64-full",
+          "dtype": "float16",
+          "us": 52140.58293495327,
+          "bytes": 923795992
+        },
+        {
+          "pass": 2,
+          "engine": "candidate",
+          "shape": "b4-h16-kv8-l2048-d64-causal",
+          "dtype": "float16",
+          "us": 41028.8,
+          "bytes": 865075712
+        },
+        {
+          "pass": 2,
+          "engine": "candidate",
+          "shape": "b4-h16-kv8-l2048-d64-full",
+          "dtype": "float16",
+          "us": 58160.5,
+          "bytes": 865075712
+        },
+        {
+          "pass": 2,
+          "engine": "release",
+          "shape": "b4-h16-kv8-l2048-d64-causal",
+          "dtype": "float16",
+          "us": 33925.9,
+          "bytes": 663749120
+        },
+        {
+          "pass": 2,
+          "engine": "release",
+          "shape": "b4-h16-kv8-l2048-d64-full",
+          "dtype": "float16",
+          "us": 47767.2,
+          "bytes": 663749120
+        }
+      ]
+    },
+    "256_causal_before_bfloat16_repair": {
+      "method": "each cell best of 5 warmed evaluations; three fresh runs cycling engine order",
+      "binary_sha256": {
+        "release": "27277415fd54b30cae66d56943040e7b040e0c121e1203ff7f7494f76d4f1b3f",
+        "candidate": "9aa3a3453cc026ab073f7e7ba7cf551a2d7dd159a1f2ccbac249bdd2b77a7f25"
+      },
+      "measurements": [
+        {
+          "pass": 1,
+          "engine": "release",
+          "shape": "b4-h16-kv8-l512-d64-causal",
+          "dtype": "float16",
+          "us": 3559.2,
+          "bytes": 172229120
+        },
+        {
+          "pass": 1,
+          "engine": "release",
+          "shape": "b4-h16-kv8-l512-d64-full",
+          "dtype": "float16",
+          "us": 3731.7,
+          "bytes": 172229120
+        },
+        {
+          "pass": 1,
+          "engine": "candidate",
+          "shape": "b4-h16-kv8-l512-d64-causal",
+          "dtype": "float16",
+          "us": 3501.4,
+          "bytes": 115606016
+        },
+        {
+          "pass": 1,
+          "engine": "candidate",
+          "shape": "b4-h16-kv8-l512-d64-full",
+          "dtype": "float16",
+          "us": 4378.0,
+          "bytes": 226755072
+        },
+        {
+          "pass": 1,
+          "engine": "mlx",
+          "shape": "b4-h16-kv8-l512-d64-causal",
+          "dtype": "float16",
+          "us": 3557.958989404142,
+          "bytes": 243532316
+        },
+        {
+          "pass": 1,
+          "engine": "mlx",
+          "shape": "b4-h16-kv8-l512-d64-full",
+          "dtype": "float16",
+          "us": 3940.4589915648103,
+          "bytes": 243532320
+        },
+        {
+          "pass": 1,
+          "engine": "release",
+          "shape": "b4-h16-kv8-l2048-d64-causal",
+          "dtype": "float16",
+          "us": 33834.0,
+          "bytes": 663749120
+        },
+        {
+          "pass": 1,
+          "engine": "release",
+          "shape": "b4-h16-kv8-l2048-d64-full",
+          "dtype": "float16",
+          "us": 47630.8,
+          "bytes": 663749120
+        },
+        {
+          "pass": 1,
+          "engine": "candidate",
+          "shape": "b4-h16-kv8-l2048-d64-causal",
+          "dtype": "float16",
+          "us": 36504.0,
+          "bytes": 330301952
+        },
+        {
+          "pass": 1,
+          "engine": "candidate",
+          "shape": "b4-h16-kv8-l2048-d64-full",
+          "dtype": "float16",
+          "us": 56926.0,
+          "bytes": 865075712
+        },
+        {
+          "pass": 1,
+          "engine": "mlx",
+          "shape": "b4-h16-kv8-l2048-d64-causal",
+          "dtype": "float16",
+          "us": 36249.41606540233,
+          "bytes": 923795992
+        },
+        {
+          "pass": 1,
+          "engine": "mlx",
+          "shape": "b4-h16-kv8-l2048-d64-full",
+          "dtype": "float16",
+          "us": 52179.08404301852,
+          "bytes": 923795992
+        },
+        {
+          "pass": 2,
+          "engine": "mlx",
+          "shape": "b4-h16-kv8-l512-d64-causal",
+          "dtype": "float16",
+          "us": 3550.1669626682997,
+          "bytes": 243532320
+        },
+        {
+          "pass": 2,
+          "engine": "mlx",
+          "shape": "b4-h16-kv8-l512-d64-full",
+          "dtype": "float16",
+          "us": 3966.3331117480993,
+          "bytes": 243532320
+        },
+        {
+          "pass": 2,
+          "engine": "release",
+          "shape": "b4-h16-kv8-l512-d64-causal",
+          "dtype": "float16",
+          "us": 3404.9,
+          "bytes": 172229120
+        },
+        {
+          "pass": 2,
+          "engine": "release",
+          "shape": "b4-h16-kv8-l512-d64-full",
+          "dtype": "float16",
+          "us": 3714.2,
+          "bytes": 172229120
+        },
+        {
+          "pass": 2,
+          "engine": "candidate",
+          "shape": "b4-h16-kv8-l512-d64-causal",
+          "dtype": "float16",
+          "us": 3565.4,
+          "bytes": 115606016
+        },
+        {
+          "pass": 2,
+          "engine": "candidate",
+          "shape": "b4-h16-kv8-l512-d64-full",
+          "dtype": "float16",
+          "us": 4469.7,
+          "bytes": 226755072
+        },
+        {
+          "pass": 2,
+          "engine": "mlx",
+          "shape": "b4-h16-kv8-l2048-d64-causal",
+          "dtype": "float16",
+          "us": 36324.541084468365,
+          "bytes": 923795992
+        },
+        {
+          "pass": 2,
+          "engine": "mlx",
+          "shape": "b4-h16-kv8-l2048-d64-full",
+          "dtype": "float16",
+          "us": 52023.33303168416,
+          "bytes": 923795992
+        },
+        {
+          "pass": 2,
+          "engine": "release",
+          "shape": "b4-h16-kv8-l2048-d64-causal",
+          "dtype": "float16",
+          "us": 33866.8,
+          "bytes": 663749120
+        },
+        {
+          "pass": 2,
+          "engine": "release",
+          "shape": "b4-h16-kv8-l2048-d64-full",
+          "dtype": "float16",
+          "us": 47705.0,
+          "bytes": 663749120
+        },
+        {
+          "pass": 2,
+          "engine": "candidate",
+          "shape": "b4-h16-kv8-l2048-d64-causal",
+          "dtype": "float16",
+          "us": 36589.6,
+          "bytes": 330301952
+        },
+        {
+          "pass": 2,
+          "engine": "candidate",
+          "shape": "b4-h16-kv8-l2048-d64-full",
+          "dtype": "float16",
+          "us": 57139.4,
+          "bytes": 865075712
+        },
+        {
+          "pass": 3,
+          "engine": "candidate",
+          "shape": "b4-h16-kv8-l512-d64-causal",
+          "dtype": "float16",
+          "us": 3453.2,
+          "bytes": 115606016
+        },
+        {
+          "pass": 3,
+          "engine": "candidate",
+          "shape": "b4-h16-kv8-l512-d64-full",
+          "dtype": "float16",
+          "us": 4395.0,
+          "bytes": 226755072
+        },
+        {
+          "pass": 3,
+          "engine": "mlx",
+          "shape": "b4-h16-kv8-l512-d64-causal",
+          "dtype": "float16",
+          "us": 3605.874953791499,
+          "bytes": 243532316
+        },
+        {
+          "pass": 3,
+          "engine": "mlx",
+          "shape": "b4-h16-kv8-l512-d64-full",
+          "dtype": "float16",
+          "us": 3935.9580259770155,
+          "bytes": 243532320
+        },
+        {
+          "pass": 3,
+          "engine": "release",
+          "shape": "b4-h16-kv8-l512-d64-causal",
+          "dtype": "float16",
+          "us": 3421.5,
+          "bytes": 172229120
+        },
+        {
+          "pass": 3,
+          "engine": "release",
+          "shape": "b4-h16-kv8-l512-d64-full",
+          "dtype": "float16",
+          "us": 3714.9,
+          "bytes": 172229120
+        },
+        {
+          "pass": 3,
+          "engine": "candidate",
+          "shape": "b4-h16-kv8-l2048-d64-causal",
+          "dtype": "float16",
+          "us": 36632.3,
+          "bytes": 330301952
+        },
+        {
+          "pass": 3,
+          "engine": "candidate",
+          "shape": "b4-h16-kv8-l2048-d64-full",
+          "dtype": "float16",
+          "us": 56921.0,
+          "bytes": 865075712
+        },
+        {
+          "pass": 3,
+          "engine": "mlx",
+          "shape": "b4-h16-kv8-l2048-d64-causal",
+          "dtype": "float16",
+          "us": 36178.624955937266,
+          "bytes": 923795992
+        },
+        {
+          "pass": 3,
+          "engine": "mlx",
+          "shape": "b4-h16-kv8-l2048-d64-full",
+          "dtype": "float16",
+          "us": 51985.04205327481,
+          "bytes": 923795992
+        },
+        {
+          "pass": 3,
+          "engine": "release",
+          "shape": "b4-h16-kv8-l2048-d64-causal",
+          "dtype": "float16",
+          "us": 33964.5,
+          "bytes": 663749120
+        },
+        {
+          "pass": 3,
+          "engine": "release",
+          "shape": "b4-h16-kv8-l2048-d64-full",
+          "dtype": "float16",
+          "us": 47971.2,
+          "bytes": 663749120
+        }
+      ]
+    }
+  }
+}

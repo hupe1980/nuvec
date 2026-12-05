@@ -23,7 +23,7 @@ use nuvec_nn::{Linear, Param, QuantizedLinear};
 
 use super::{
     Attention, Block, BlockMlp, GatedDeltaNet, GptOssMlp, Mixer, Mlp, Model, MoeMlp, OutProj,
-    Projection, SwitchGlu, SwitchProjection,
+    Projection, SwitchBase, SwitchGlu, SwitchProjection,
 };
 
 fn invalid(m: String) -> Error {
@@ -145,6 +145,17 @@ impl Projection {
 }
 
 impl SwitchProjection {
+    fn shard_base(&self, path: &str) -> Result<&SwitchBase> {
+        match self {
+            Self::Base(base) => Ok(base),
+            Self::Lora(_) => Err(invalid(format!(
+                "{path}: sharding routed LoRA adapters is unsupported"
+            ))),
+        }
+    }
+}
+
+impl SwitchBase {
     /// Every expert's output rows (axis 1 of `[E, out, in]`).
     fn rows(&self, what: &str, n: i32, r: i32) -> Result<Self> {
         Ok(match self {
@@ -229,10 +240,18 @@ impl SwitchProjection {
 
 impl SwitchGlu {
     fn shard(&self, path: &str, n: i32, r: i32) -> Result<Self> {
+        let rows = |projection: &SwitchProjection, name: &str| {
+            let path = format!("{path}.{name}");
+            projection
+                .shard_base(&path)?
+                .rows(&path, n, r)
+                .map(SwitchProjection::Base)
+        };
+        let down = format!("{path}.down_proj");
         Ok(Self {
-            gate_proj: self.gate_proj.rows(&format!("{path}.gate_proj"), n, r)?,
-            up_proj: self.up_proj.rows(&format!("{path}.up_proj"), n, r)?,
-            down_proj: self.down_proj.cols(&format!("{path}.down_proj"), n, r)?,
+            gate_proj: rows(&self.gate_proj, "gate_proj")?,
+            up_proj: rows(&self.up_proj, "up_proj")?,
+            down_proj: SwitchProjection::Base(self.down_proj.shard_base(&down)?.cols(&down, n, r)?),
             activation: self.activation,
         })
     }

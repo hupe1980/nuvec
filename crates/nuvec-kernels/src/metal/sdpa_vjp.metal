@@ -49,15 +49,14 @@ struct SdpaVjpTileParams {
   int causal;
 };
 
-template <typename T>
+template <typename T, typename GradT>
 [[kernel]] void sdpa_vjp_ds(
-    const device T* S [[buffer(0)]],        // [BH, bq, bk]
-    const device T* dP [[buffer(1)]],       // [BH, bq, bk]
+    device float* S [[buffer(0)]],          // score, then wide dS for float16/float32
+    device T* dP [[buffer(1)]],             // then P for float16/float32, dS for bfloat16
     const device float* lse [[buffer(2)]],  // [B, H, qL]
     const device float* odo [[buffer(3)]],  // [B, H, qL]
-    device T* dS [[buffer(4)]],             // [BH, bq, bk]
-    device T* P [[buffer(5)]],              // [BH, bq, bk]
-    const constant SdpaVjpTileParams& p [[buffer(6)]],
+    const constant SdpaVjpTileParams& p [[buffer(4)]],
+    device T* narrow_P [[buffer(5)]],       // bfloat16 only
     uint3 gid [[thread_position_in_grid]]) {
   const int col = int(gid.x), row = int(gid.y), bh = int(gid.z);
   if (row >= p.bq || col >= p.bk) {
@@ -77,13 +76,18 @@ template <typename T>
     pv = metal::fast::exp(static_cast<float>(S[sbase + col]) * p.scale - l);
   }
   const float dsv = pv * (static_cast<float>(dP[sbase + col]) - dlt) * p.scale;
-  dS[sbase + col] = static_cast<T>(dsv);
-  P[sbase + col] = static_cast<T>(pv);
+  if constexpr (metal::is_same_v<GradT, float>) {
+    S[sbase + col] = dsv;
+    dP[sbase + col] = static_cast<T>(pv);
+  } else {
+    dP[sbase + col] = static_cast<T>(dsv);
+    narrow_P[sbase + col] = static_cast<T>(pv);
+  }
 }
 
-template <typename T, bool Accum>
+template <typename T, bool Accum, typename SrcT = T>
 [[kernel]] void sdpa_vjp_reduce(
-    const device T* src [[buffer(0)]],
+    const device SrcT* src [[buffer(0)]],
     device float* acc [[buffer(1)]],
     device T* out [[buffer(2)]],
     const constant int& rows [[buffer(3)]],
@@ -108,16 +112,21 @@ template <typename T, bool Accum>
   out[ai] = static_cast<T>(total);
 }
 
-#define instantiate_sdpa_vjp(tname, type)                                                     \
-  template [[host_name("nuvec_sdpa_vjp_odo_" #tname)]] [[kernel]] decltype(sdpa_vjp_odo<type>) \
-      sdpa_vjp_odo<type>;                                                                      \
-  template [[host_name("nuvec_sdpa_vjp_ds_" #tname)]] [[kernel]] decltype(sdpa_vjp_ds<type>)   \
-      sdpa_vjp_ds<type>;                                                                       \
-  template [[host_name("nuvec_sdpa_vjp_reduce_add_" #tname)]] [[kernel]]                       \
-      decltype(sdpa_vjp_reduce<type, true>) sdpa_vjp_reduce<type, true>;                       \
-  template [[host_name("nuvec_sdpa_vjp_reduce_set_" #tname)]] [[kernel]]                       \
+#define instantiate_sdpa_vjp(tname, type, grad_type)                                          \
+  template [[host_name("nuvec_sdpa_vjp_odo_" #tname)]] [[kernel]] decltype(sdpa_vjp_odo<type>)\
+      sdpa_vjp_odo<type>;                                                                     \
+  template [[host_name("nuvec_sdpa_vjp_ds_" #tname)]] [[kernel]]                              \
+      decltype(sdpa_vjp_ds<type, grad_type>) sdpa_vjp_ds<type, grad_type>;                    \
+  template [[host_name("nuvec_sdpa_vjp_reduce_add_" #tname)]] [[kernel]]                      \
+      decltype(sdpa_vjp_reduce<type, true>) sdpa_vjp_reduce<type, true>;                      \
+  template [[host_name("nuvec_sdpa_vjp_reduce_set_" #tname)]] [[kernel]]                      \
       decltype(sdpa_vjp_reduce<type, false>) sdpa_vjp_reduce<type, false>;
 
-instantiate_sdpa_vjp(float32, float)
-instantiate_sdpa_vjp(float16, half)
-instantiate_sdpa_vjp(bfloat16, bfloat16_t)
+instantiate_sdpa_vjp(float32, float, float)
+instantiate_sdpa_vjp(float16, half, float)
+instantiate_sdpa_vjp(bfloat16, bfloat16_t, bfloat16_t)
+
+template [[host_name("nuvec_sdpa_vjp_reduce_add_f32_float16")]] [[kernel]]
+decltype(sdpa_vjp_reduce<half, true, float>) sdpa_vjp_reduce<half, true, float>;
+template [[host_name("nuvec_sdpa_vjp_reduce_set_f32_float16")]] [[kernel]]
+decltype(sdpa_vjp_reduce<half, false, float>) sdpa_vjp_reduce<half, false, float>;

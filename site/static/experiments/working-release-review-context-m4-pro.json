@@ -1,0 +1,2964 @@
+{
+  "description": "Working candidate on Apple M4 Pro, December 4. Normal power mode uses value 0. Minute samples report only selected compiler processes and indexing, editor renderer and virtualization activity above 5% CPU. A single fully utilized core is 100%. The samples do not continuously measure the host. The quick worker completion list gives the last archived version of each distinct job key. Earlier captured versions from repeated screens are listed separately.",
+  "builds": {
+    "candidate_base": "84868caebcd2678149647016bc20ca76e832d365",
+    "candidate_sources_sha256": "4195eeb41558f4a1ba290697846a2c95badc10f3988903227b9ee116d4e28443",
+    "harness": "9254e923a24f3aede8a147bb22252af9fcf3e7504ebfb8cf2f4fbe30ab50b356",
+    "control_sha": "84868caebcd2678149647016bc20ca76e832d365",
+    "models": {
+      "mlx-community/Qwen3-8B-4bit": "545dc4251c05440727734bcd94334791f6ab0192",
+      "mlx-community/Qwen3.5-9B-4bit": "8b2b98c00a6b4d291155e4890773ca8f769aee53",
+      "mlx-community/Qwen3-30B-A3B-4bit": "d388dead1515f5e085ef7a0431dd8fadf0886c57",
+      "mlx-community/gpt-oss-20b-MXFP4-Q8": "773a7da77e569019bb0fd17a554b263738d669a3"
+    },
+    "tag_quick_sha256": "94a69d9aba5faef9cb5484ff45b3806c61e38e9df854c146ef1755beed13cf56",
+    "candidate_quick_sha256": "2d41d8444c731c82f3e386387a7ecbe8af5b4c34f8f354458612f457f249129c",
+    "tag_attention_sha256": "27277415fd54b30cae66d56943040e7b040e0c121e1203ff7f7494f76d4f1b3f",
+    "candidate_attention_sha256": "73f7429f9739e113c81cccfc693c8d395cd087fa8083f9345dac3458f0df325a",
+    "original_124_tag_sha256": "27277415fd54b30cae66d56943040e7b040e0c121e1203ff7f7494f76d4f1b3f",
+    "tag_metallib_sha256": "db43dfef367bd9f6fd3ac5e37ea64127c07c8ff7c4b30ed9420fe4639123d669",
+    "candidate_metallib_sha256": "db5f1ac2801f5cbc4c2544ff8b2bbddcdd52f9c236c30d916e3a2945f69b5b4d"
+  },
+  "measurement_periods_utc": {
+    "attention": [
+      "2026-12-04T17:42:16Z",
+      "2026-12-04T17:42:48Z"
+    ],
+    "quick": [
+      "2026-12-04T17:47:00Z",
+      "2026-12-04T18:26:15Z"
+    ],
+    "interrupted_quick": [
+      "2026-12-04T17:42:48Z",
+      "2026-12-04T17:47:00Z"
+    ],
+    "attention_repeat": [
+      "2026-12-04T18:26:16Z",
+      "2026-12-04T18:26:45Z"
+    ],
+    "warm_load_repeat": [
+      "2026-12-04T18:26:48Z",
+      "2026-12-04T18:28:59Z"
+    ],
+    "attention_kernel_profile": [
+      "2026-12-04T18:26:45+00:00",
+      "2026-12-04T18:26:47+00:00"
+    ],
+    "focused": [
+      "2026-12-04T18:28:59Z",
+      "2026-12-04T18:33:20Z"
+    ]
+  },
+  "attention_sha256": "fbf2326e2e8cdab15eb0332527875d385cebb27e06ea6e66f9c4f01528d38bd6",
+  "quick_sha256": "2901daa7b4874773d4317c799e8cc3f04a39cf77507cd7f541ba075805eb07e7",
+  "host_samples": [
+    {
+      "utc": "2026-12-04T17:42:16+00:00",
+      "power": "battery",
+      "battery_percent": 50,
+      "mode": 0,
+      "compiler_cpu_percent": {
+        "rustc": 97.6
+      },
+      "background_cpu_percent": {
+        "indexing": 33.2,
+        "virtualization": 7.1,
+        "editor_renderer": 83.2
+      },
+      "load_averages": [
+        14.59,
+        31.24,
+        28.79
+      ]
+    },
+    {
+      "utc": "2026-12-04T17:43:16+00:00",
+      "power": "battery",
+      "battery_percent": 48,
+      "mode": 0,
+      "compiler_cpu_percent": {},
+      "background_cpu_percent": {
+        "indexing": 28.8,
+        "editor_renderer": 18.8,
+        "virtualization": 13.3
+      },
+      "load_averages": [
+        10.07,
+        26.99,
+        27.37
+      ]
+    },
+    {
+      "utc": "2026-12-04T17:44:16+00:00",
+      "power": "battery",
+      "battery_percent": 46,
+      "mode": 0,
+      "compiler_cpu_percent": {
+        "rustc": 33.5
+      },
+      "background_cpu_percent": {
+        "indexing": 44.0,
+        "virtualization": 6.2,
+        "editor_renderer": 44.4
+      },
+      "load_averages": [
+        6.55,
+        22.85,
+        25.79
+      ]
+    },
+    {
+      "utc": "2026-12-04T17:45:16+00:00",
+      "power": "battery",
+      "battery_percent": 45,
+      "mode": 0,
+      "compiler_cpu_percent": {
+        "rustc": 48.4
+      },
+      "background_cpu_percent": {
+        "indexing": 15.7,
+        "editor_renderer": 74.6
+      },
+      "load_averages": [
+        41.74,
+        29.35,
+        27.97
+      ]
+    },
+    {
+      "utc": "2026-12-04T17:46:16+00:00",
+      "power": "battery",
+      "battery_percent": 44,
+      "mode": 0,
+      "compiler_cpu_percent": {},
+      "background_cpu_percent": {
+        "indexing": 12.3,
+        "virtualization": 24.3
+      },
+      "load_averages": [
+        19.35,
+        25.14,
+        26.48
+      ]
+    },
+    {
+      "utc": "2026-12-04T17:47:00+00:00",
+      "power": "ac",
+      "battery_percent": 44,
+      "mode": 0,
+      "compiler_cpu_percent": {},
+      "background_cpu_percent": {
+        "indexing": 297.3,
+        "virtualization": 7.7
+      },
+      "load_averages": [
+        18.7,
+        23.87,
+        25.93
+      ]
+    },
+    {
+      "utc": "2026-12-04T17:48:00+00:00",
+      "power": "ac",
+      "battery_percent": 44,
+      "mode": 0,
+      "compiler_cpu_percent": {
+        "rustc": 56.2
+      },
+      "background_cpu_percent": {
+        "indexing": 186.0,
+        "editor_renderer": 61.3
+      },
+      "load_averages": [
+        19.93,
+        23.29,
+        25.57
+      ]
+    },
+    {
+      "utc": "2026-12-04T17:49:00+00:00",
+      "power": "ac",
+      "battery_percent": 44,
+      "mode": 0,
+      "compiler_cpu_percent": {
+        "rustc": 205.4
+      },
+      "background_cpu_percent": {
+        "indexing": 97.1,
+        "virtualization": 15.9,
+        "editor_renderer": 10.3
+      },
+      "load_averages": [
+        30.86,
+        25.59,
+        26.26
+      ]
+    },
+    {
+      "utc": "2026-12-04T17:50:00+00:00",
+      "power": "ac",
+      "battery_percent": 44,
+      "mode": 0,
+      "compiler_cpu_percent": {},
+      "background_cpu_percent": {
+        "indexing": 40.3,
+        "virtualization": 6.2
+      },
+      "load_averages": [
+        20.16,
+        23.45,
+        25.41
+      ]
+    },
+    {
+      "utc": "2026-12-04T17:51:00+00:00",
+      "power": "ac",
+      "battery_percent": 44,
+      "mode": 0,
+      "compiler_cpu_percent": {
+        "rustc": 588.2
+      },
+      "background_cpu_percent": {
+        "virtualization": 12.6
+      },
+      "load_averages": [
+        28.77,
+        24.67,
+        25.7
+      ]
+    },
+    {
+      "utc": "2026-12-04T17:52:00+00:00",
+      "power": "ac",
+      "battery_percent": 44,
+      "mode": 0,
+      "compiler_cpu_percent": {},
+      "background_cpu_percent": {
+        "indexing": 17.9,
+        "virtualization": 8.4,
+        "editor_renderer": 35.2
+      },
+      "load_averages": [
+        30.86,
+        26.68,
+        26.42
+      ]
+    },
+    {
+      "utc": "2026-12-04T17:53:01+00:00",
+      "power": "ac",
+      "battery_percent": 44,
+      "mode": 0,
+      "compiler_cpu_percent": {
+        "rustc": 72.3
+      },
+      "background_cpu_percent": {
+        "indexing": 17.7,
+        "virtualization": 22.3,
+        "editor_renderer": 7.3
+      },
+      "load_averages": [
+        14.17,
+        22.63,
+        24.92
+      ]
+    },
+    {
+      "utc": "2026-12-04T17:54:01+00:00",
+      "power": "ac",
+      "battery_percent": 44,
+      "mode": 0,
+      "compiler_cpu_percent": {
+        "rustc": 98.7
+      },
+      "background_cpu_percent": {
+        "indexing": 156.5,
+        "virtualization": 13.9
+      },
+      "load_averages": [
+        12.57,
+        20.45,
+        23.93
+      ]
+    },
+    {
+      "utc": "2026-12-04T17:55:01+00:00",
+      "power": "ac",
+      "battery_percent": 44,
+      "mode": 0,
+      "compiler_cpu_percent": {
+        "rustc": 733.1
+      },
+      "background_cpu_percent": {
+        "indexing": 34.0,
+        "virtualization": 42.6
+      },
+      "load_averages": [
+        24.25,
+        21.96,
+        24.23
+      ]
+    },
+    {
+      "utc": "2026-12-04T17:56:01+00:00",
+      "power": "ac",
+      "battery_percent": 44,
+      "mode": 0,
+      "compiler_cpu_percent": {
+        "rustc": 522.1,
+        "ld": 146.9
+      },
+      "background_cpu_percent": {
+        "indexing": 56.7,
+        "editor_renderer": 5.0,
+        "virtualization": 30.1
+      },
+      "load_averages": [
+        50.47,
+        29.86,
+        27.03
+      ]
+    },
+    {
+      "utc": "2026-12-04T17:57:01+00:00",
+      "power": "ac",
+      "battery_percent": 43,
+      "mode": 0,
+      "compiler_cpu_percent": {
+        "rustc": 160.4
+      },
+      "background_cpu_percent": {
+        "virtualization": 41.1
+      },
+      "load_averages": [
+        30.12,
+        28.39,
+        26.71
+      ]
+    },
+    {
+      "utc": "2026-12-04T17:58:01+00:00",
+      "power": "ac",
+      "battery_percent": 43,
+      "mode": 0,
+      "compiler_cpu_percent": {
+        "rustc": 102.2
+      },
+      "background_cpu_percent": {
+        "virtualization": 63.3
+      },
+      "load_averages": [
+        16.66,
+        24.92,
+        25.53
+      ]
+    },
+    {
+      "utc": "2026-12-04T17:59:01+00:00",
+      "power": "ac",
+      "battery_percent": 43,
+      "mode": 0,
+      "compiler_cpu_percent": {
+        "rustc": 99.8
+      },
+      "background_cpu_percent": {},
+      "load_averages": [
+        11.03,
+        21.89,
+        24.36
+      ]
+    },
+    {
+      "utc": "2026-12-04T18:00:01+00:00",
+      "power": "ac",
+      "battery_percent": 43,
+      "mode": 0,
+      "compiler_cpu_percent": {
+        "rustc": 167.6
+      },
+      "background_cpu_percent": {},
+      "load_averages": [
+        8.85,
+        19.27,
+        23.21
+      ]
+    },
+    {
+      "utc": "2026-12-04T18:01:01+00:00",
+      "power": "ac",
+      "battery_percent": 43,
+      "mode": 0,
+      "compiler_cpu_percent": {
+        "rustc": 97.6
+      },
+      "background_cpu_percent": {
+        "virtualization": 6.5
+      },
+      "load_averages": [
+        5.42,
+        16.45,
+        21.89
+      ]
+    },
+    {
+      "utc": "2026-12-04T18:02:01+00:00",
+      "power": "ac",
+      "battery_percent": 43,
+      "mode": 0,
+      "compiler_cpu_percent": {},
+      "background_cpu_percent": {},
+      "load_averages": [
+        7.96,
+        15.17,
+        21.04
+      ]
+    },
+    {
+      "utc": "2026-12-04T18:03:01+00:00",
+      "power": "ac",
+      "battery_percent": 43,
+      "mode": 0,
+      "compiler_cpu_percent": {
+        "rustc": 159.5
+      },
+      "background_cpu_percent": {
+        "virtualization": 11.9
+      },
+      "load_averages": [
+        8.12,
+        13.65,
+        20.05
+      ]
+    },
+    {
+      "utc": "2026-12-04T18:04:01+00:00",
+      "power": "ac",
+      "battery_percent": 43,
+      "mode": 0,
+      "compiler_cpu_percent": {
+        "rustc": 197.4
+      },
+      "background_cpu_percent": {},
+      "load_averages": [
+        7.01,
+        12.45,
+        19.17
+      ]
+    },
+    {
+      "utc": "2026-12-04T18:05:01+00:00",
+      "power": "ac",
+      "battery_percent": 43,
+      "mode": 0,
+      "compiler_cpu_percent": {
+        "rustc": 98.8
+      },
+      "background_cpu_percent": {
+        "virtualization": 13.6,
+        "editor_renderer": 12.4
+      },
+      "load_averages": [
+        8.36,
+        11.87,
+        18.5
+      ]
+    },
+    {
+      "utc": "2026-12-04T18:06:01+00:00",
+      "power": "ac",
+      "battery_percent": 43,
+      "mode": 0,
+      "compiler_cpu_percent": {},
+      "background_cpu_percent": {
+        "virtualization": 5.1,
+        "editor_renderer": 11.8
+      },
+      "load_averages": [
+        7.64,
+        11.15,
+        17.78
+      ]
+    },
+    {
+      "utc": "2026-12-04T18:07:01+00:00",
+      "power": "ac",
+      "battery_percent": 43,
+      "mode": 0,
+      "compiler_cpu_percent": {},
+      "background_cpu_percent": {},
+      "load_averages": [
+        6.46,
+        10.13,
+        16.95
+      ]
+    },
+    {
+      "utc": "2026-12-04T18:08:01+00:00",
+      "power": "ac",
+      "battery_percent": 43,
+      "mode": 0,
+      "compiler_cpu_percent": {},
+      "background_cpu_percent": {
+        "indexing": 8.7,
+        "virtualization": 8.0,
+        "editor_renderer": 29.4
+      },
+      "load_averages": [
+        17.61,
+        12.55,
+        17.38
+      ]
+    },
+    {
+      "utc": "2026-12-04T18:09:01+00:00",
+      "power": "ac",
+      "battery_percent": 43,
+      "mode": 0,
+      "compiler_cpu_percent": {},
+      "background_cpu_percent": {
+        "virtualization": 5.1
+      },
+      "load_averages": [
+        20.23,
+        13.94,
+        17.55
+      ]
+    },
+    {
+      "utc": "2026-12-04T18:10:02+00:00",
+      "power": "ac",
+      "battery_percent": 43,
+      "mode": 0,
+      "compiler_cpu_percent": {},
+      "background_cpu_percent": {
+        "editor_renderer": 6.6
+      },
+      "load_averages": [
+        12.8,
+        13.18,
+        17.03
+      ]
+    },
+    {
+      "utc": "2026-12-04T18:11:02+00:00",
+      "power": "ac",
+      "battery_percent": 43,
+      "mode": 0,
+      "compiler_cpu_percent": {},
+      "background_cpu_percent": {
+        "virtualization": 14.3,
+        "editor_renderer": 72.2
+      },
+      "load_averages": [
+        9.9,
+        12.22,
+        16.4
+      ]
+    },
+    {
+      "utc": "2026-12-04T18:12:02+00:00",
+      "power": "ac",
+      "battery_percent": 44,
+      "mode": 0,
+      "compiler_cpu_percent": {
+        "rustc": 57.7
+      },
+      "background_cpu_percent": {
+        "editor_renderer": 14.6
+      },
+      "load_averages": [
+        7.29,
+        10.99,
+        15.65
+      ]
+    },
+    {
+      "utc": "2026-12-04T18:13:02+00:00",
+      "power": "ac",
+      "battery_percent": 45,
+      "mode": 0,
+      "compiler_cpu_percent": {},
+      "background_cpu_percent": {
+        "virtualization": 17.2
+      },
+      "load_averages": [
+        7.99,
+        10.54,
+        15.17
+      ]
+    },
+    {
+      "utc": "2026-12-04T18:14:02+00:00",
+      "power": "ac",
+      "battery_percent": 45,
+      "mode": 0,
+      "compiler_cpu_percent": {},
+      "background_cpu_percent": {
+        "virtualization": 149.9
+      },
+      "load_averages": [
+        6.42,
+        9.63,
+        14.51
+      ]
+    },
+    {
+      "utc": "2026-12-04T18:15:02+00:00",
+      "power": "ac",
+      "battery_percent": 46,
+      "mode": 0,
+      "compiler_cpu_percent": {},
+      "background_cpu_percent": {
+        "virtualization": 8.7,
+        "editor_renderer": 5.4
+      },
+      "load_averages": [
+        6.62,
+        9.31,
+        14.07
+      ]
+    },
+    {
+      "utc": "2026-12-04T18:16:03+00:00",
+      "power": "ac",
+      "battery_percent": 46,
+      "mode": 0,
+      "compiler_cpu_percent": {},
+      "background_cpu_percent": {
+        "virtualization": 8.3,
+        "editor_renderer": 94.8
+      },
+      "load_averages": [
+        9.53,
+        9.41,
+        13.77
+      ]
+    },
+    {
+      "utc": "2026-12-04T18:17:03+00:00",
+      "power": "ac",
+      "battery_percent": 47,
+      "mode": 0,
+      "compiler_cpu_percent": {},
+      "background_cpu_percent": {
+        "virtualization": 58.6
+      },
+      "load_averages": [
+        6.41,
+        8.59,
+        13.16
+      ]
+    },
+    {
+      "utc": "2026-12-04T18:18:03+00:00",
+      "power": "ac",
+      "battery_percent": 47,
+      "mode": 0,
+      "compiler_cpu_percent": {},
+      "background_cpu_percent": {
+        "virtualization": 13.2
+      },
+      "load_averages": [
+        4.7,
+        7.7,
+        12.52
+      ]
+    },
+    {
+      "utc": "2026-12-04T18:19:03+00:00",
+      "power": "ac",
+      "battery_percent": 48,
+      "mode": 0,
+      "compiler_cpu_percent": {},
+      "background_cpu_percent": {},
+      "load_averages": [
+        4.54,
+        7.16,
+        11.99
+      ]
+    },
+    {
+      "utc": "2026-12-04T18:20:03+00:00",
+      "power": "ac",
+      "battery_percent": 49,
+      "mode": 0,
+      "compiler_cpu_percent": {},
+      "background_cpu_percent": {
+        "virtualization": 12.4,
+        "editor_renderer": 47.5
+      },
+      "load_averages": [
+        5.23,
+        6.96,
+        11.59
+      ]
+    },
+    {
+      "utc": "2026-12-04T18:21:03+00:00",
+      "power": "ac",
+      "battery_percent": 49,
+      "mode": 0,
+      "compiler_cpu_percent": {
+        "rustc": 98.0
+      },
+      "background_cpu_percent": {
+        "virtualization": 11.8
+      },
+      "load_averages": [
+        6.61,
+        6.85,
+        11.22
+      ]
+    },
+    {
+      "utc": "2026-12-04T18:22:03+00:00",
+      "power": "ac",
+      "battery_percent": 49,
+      "mode": 0,
+      "compiler_cpu_percent": {},
+      "background_cpu_percent": {
+        "editor_renderer": 15.4
+      },
+      "load_averages": [
+        8.04,
+        7.14,
+        11.03
+      ]
+    },
+    {
+      "utc": "2026-12-04T18:23:03+00:00",
+      "power": "ac",
+      "battery_percent": 49,
+      "mode": 0,
+      "compiler_cpu_percent": {},
+      "background_cpu_percent": {
+        "virtualization": 28.0
+      },
+      "load_averages": [
+        5.52,
+        6.6,
+        10.56
+      ]
+    },
+    {
+      "utc": "2026-12-04T18:24:03+00:00",
+      "power": "ac",
+      "battery_percent": 50,
+      "mode": 0,
+      "compiler_cpu_percent": {},
+      "background_cpu_percent": {},
+      "load_averages": [
+        4.45,
+        6.15,
+        10.12
+      ]
+    },
+    {
+      "utc": "2026-12-04T18:25:03+00:00",
+      "power": "ac",
+      "battery_percent": 51,
+      "mode": 0,
+      "compiler_cpu_percent": {},
+      "background_cpu_percent": {},
+      "load_averages": [
+        3.86,
+        5.67,
+        9.67
+      ]
+    },
+    {
+      "utc": "2026-12-04T18:26:03+00:00",
+      "power": "ac",
+      "battery_percent": 52,
+      "mode": 0,
+      "compiler_cpu_percent": {},
+      "background_cpu_percent": {
+        "editor_renderer": 15.1
+      },
+      "load_averages": [
+        3.25,
+        5.1,
+        9.18
+      ]
+    },
+    {
+      "utc": "2026-12-04T18:26:15+00:00",
+      "power": "ac",
+      "battery_percent": 52,
+      "mode": 0,
+      "compiler_cpu_percent": {},
+      "background_cpu_percent": {
+        "virtualization": 5.8,
+        "editor_renderer": 52.3
+      },
+      "load_averages": [
+        3.52,
+        5.08,
+        9.1
+      ]
+    },
+    {
+      "utc": "2026-12-04T18:26:16+00:00",
+      "power": "ac",
+      "battery_percent": 52,
+      "mode": 0,
+      "compiler_cpu_percent": {},
+      "background_cpu_percent": {
+        "virtualization": 6.1
+      },
+      "load_averages": [
+        3.52,
+        5.08,
+        9.1
+      ]
+    },
+    {
+      "utc": "2026-12-04T18:26:45+00:00",
+      "power": "ac",
+      "battery_percent": 52,
+      "mode": 0,
+      "compiler_cpu_percent": {},
+      "background_cpu_percent": {
+        "virtualization": 11.3
+      },
+      "load_averages": [
+        3.07,
+        4.84,
+        8.9
+      ]
+    },
+    {
+      "utc": "2026-12-04T18:26:48+00:00",
+      "power": "ac",
+      "battery_percent": 52,
+      "mode": 0,
+      "compiler_cpu_percent": {},
+      "background_cpu_percent": {
+        "virtualization": 12.0,
+        "editor_renderer": 56.1
+      },
+      "load_averages": [
+        3.07,
+        4.81,
+        8.86
+      ]
+    },
+    {
+      "utc": "2026-12-04T18:28:59+00:00",
+      "power": "ac",
+      "battery_percent": 55,
+      "mode": 0,
+      "compiler_cpu_percent": {},
+      "background_cpu_percent": {
+        "virtualization": 6.1
+      },
+      "load_averages": [
+        4.64,
+        4.72,
+        8.24
+      ]
+    },
+    {
+      "utc": "2026-12-04T18:28:59+00:00",
+      "power": "ac",
+      "battery_percent": 55,
+      "mode": 0,
+      "compiler_cpu_percent": {},
+      "background_cpu_percent": {
+        "virtualization": 9.0
+      },
+      "load_averages": [
+        4.64,
+        4.72,
+        8.24
+      ]
+    },
+    {
+      "utc": "2026-12-04T18:33:19+00:00",
+      "power": "ac",
+      "battery_percent": 56,
+      "mode": 0,
+      "compiler_cpu_percent": {
+        "rustc": 100.0
+      },
+      "background_cpu_percent": {
+        "virtualization": 15.1,
+        "editor_renderer": 5.8
+      },
+      "load_averages": [
+        4.83,
+        5.61,
+        7.77
+      ]
+    }
+  ],
+  "quick_worker_completions_utc": [
+    {
+      "model": "Qwen3-8B-4bit",
+      "worker": "mlx-ids-2048",
+      "completed": "2026-12-04T17:47:03+00:00"
+    },
+    {
+      "model": "Qwen3-8B-4bit",
+      "worker": "nuvec-decode-p0",
+      "completed": "2026-12-04T17:47:43+00:00"
+    },
+    {
+      "model": "Qwen3-8B-4bit",
+      "worker": "nuvec@84868caebcd2-decode-p0",
+      "completed": "2026-12-04T17:48:25+00:00"
+    },
+    {
+      "model": "Qwen3-8B-4bit",
+      "worker": "mlx-decode-p0",
+      "completed": "2026-12-04T17:49:09+00:00"
+    },
+    {
+      "model": "Qwen3-8B-4bit",
+      "worker": "nuvec-decode-p1",
+      "completed": "2026-12-04T17:49:50+00:00"
+    },
+    {
+      "model": "Qwen3-8B-4bit",
+      "worker": "nuvec@84868caebcd2-decode-p1",
+      "completed": "2026-12-04T17:50:33+00:00"
+    },
+    {
+      "model": "Qwen3-8B-4bit",
+      "worker": "mlx-decode-p1",
+      "completed": "2026-12-04T17:51:28+00:00"
+    },
+    {
+      "model": "Qwen3-8B-4bit",
+      "worker": "nuvec-ttft-2048-p0",
+      "completed": "2026-12-04T17:51:45+00:00"
+    },
+    {
+      "model": "Qwen3-8B-4bit",
+      "worker": "nuvec@84868caebcd2-ttft-2048-p0",
+      "completed": "2026-12-04T17:51:57+00:00"
+    },
+    {
+      "model": "Qwen3-8B-4bit",
+      "worker": "mlx-ttft-2048-p0",
+      "completed": "2026-12-04T17:52:10+00:00"
+    },
+    {
+      "model": "Qwen3-8B-4bit",
+      "worker": "nuvec-ttft-2048-p1",
+      "completed": "2026-12-04T17:52:22+00:00"
+    },
+    {
+      "model": "Qwen3-8B-4bit",
+      "worker": "nuvec@84868caebcd2-ttft-2048-p1",
+      "completed": "2026-12-04T17:52:34+00:00"
+    },
+    {
+      "model": "Qwen3-8B-4bit",
+      "worker": "mlx-ttft-2048-p1",
+      "completed": "2026-12-04T17:52:46+00:00"
+    },
+    {
+      "model": "Qwen3-8B-4bit",
+      "worker": "nuvec-mem-load-p0",
+      "completed": "2026-12-04T17:52:47+00:00"
+    },
+    {
+      "model": "Qwen3-8B-4bit",
+      "worker": "nuvec@84868caebcd2-mem-load-p0",
+      "completed": "2026-12-04T17:52:47+00:00"
+    },
+    {
+      "model": "Qwen3-8B-4bit",
+      "worker": "mlx-mem-load-p0",
+      "completed": "2026-12-04T17:52:49+00:00"
+    },
+    {
+      "model": "Qwen3-8B-4bit",
+      "worker": "nuvec-mem-load-p1",
+      "completed": "2026-12-04T17:52:49+00:00"
+    },
+    {
+      "model": "Qwen3-8B-4bit",
+      "worker": "nuvec@84868caebcd2-mem-load-p1",
+      "completed": "2026-12-04T17:52:50+00:00"
+    },
+    {
+      "model": "Qwen3-8B-4bit",
+      "worker": "mlx-mem-load-p1",
+      "completed": "2026-12-04T17:52:51+00:00"
+    },
+    {
+      "model": "Qwen3-8B-4bit",
+      "worker": "nuvec-mem-decode-p0",
+      "completed": "2026-12-04T17:52:56+00:00"
+    },
+    {
+      "model": "Qwen3-8B-4bit",
+      "worker": "nuvec@84868caebcd2-mem-decode-p0",
+      "completed": "2026-12-04T17:53:02+00:00"
+    },
+    {
+      "model": "Qwen3-8B-4bit",
+      "worker": "mlx-mem-decode-p0",
+      "completed": "2026-12-04T17:53:08+00:00"
+    },
+    {
+      "model": "Qwen3-8B-4bit",
+      "worker": "nuvec-mem-decode-p1",
+      "completed": "2026-12-04T17:53:14+00:00"
+    },
+    {
+      "model": "Qwen3-8B-4bit",
+      "worker": "nuvec@84868caebcd2-mem-decode-p1",
+      "completed": "2026-12-04T17:53:19+00:00"
+    },
+    {
+      "model": "Qwen3-8B-4bit",
+      "worker": "mlx-mem-decode-p1",
+      "completed": "2026-12-04T17:53:26+00:00"
+    },
+    {
+      "model": "Qwen3-8B-4bit",
+      "worker": "nuvec-mem-prefill_2048-p0",
+      "completed": "2026-12-04T17:53:33+00:00"
+    },
+    {
+      "model": "Qwen3-8B-4bit",
+      "worker": "nuvec@84868caebcd2-mem-prefill_2048-p0",
+      "completed": "2026-12-04T17:53:41+00:00"
+    },
+    {
+      "model": "Qwen3-8B-4bit",
+      "worker": "mlx-mem-prefill_2048-p0",
+      "completed": "2026-12-04T17:53:49+00:00"
+    },
+    {
+      "model": "Qwen3-8B-4bit",
+      "worker": "nuvec-mem-prefill_2048-p1",
+      "completed": "2026-12-04T17:53:57+00:00"
+    },
+    {
+      "model": "Qwen3-8B-4bit",
+      "worker": "nuvec@84868caebcd2-mem-prefill_2048-p1",
+      "completed": "2026-12-04T17:54:04+00:00"
+    },
+    {
+      "model": "Qwen3-8B-4bit",
+      "worker": "mlx-mem-prefill_2048-p1",
+      "completed": "2026-12-04T17:54:13+00:00"
+    },
+    {
+      "model": "Qwen3-8B-4bit",
+      "worker": "nuvec-load-prime",
+      "completed": "2026-12-04T17:54:14+00:00"
+    },
+    {
+      "model": "Qwen3-8B-4bit",
+      "worker": "mlx-load-prime",
+      "completed": "2026-12-04T17:54:15+00:00"
+    },
+    {
+      "model": "Qwen3-8B-4bit",
+      "worker": "nuvec@84868caebcd2-load-warm-0",
+      "completed": "2026-12-04T17:54:16+00:00"
+    },
+    {
+      "model": "Qwen3-8B-4bit",
+      "worker": "nuvec-load-warm-0",
+      "completed": "2026-12-04T17:54:16+00:00"
+    },
+    {
+      "model": "Qwen3-8B-4bit",
+      "worker": "mlx-load-warm-0",
+      "completed": "2026-12-04T17:54:18+00:00"
+    },
+    {
+      "model": "Qwen3-8B-4bit",
+      "worker": "nuvec@84868caebcd2-load-warm-1",
+      "completed": "2026-12-04T17:54:18+00:00"
+    },
+    {
+      "model": "Qwen3-8B-4bit",
+      "worker": "nuvec-load-warm-1",
+      "completed": "2026-12-04T17:54:19+00:00"
+    },
+    {
+      "model": "Qwen3-8B-4bit",
+      "worker": "mlx-load-warm-1",
+      "completed": "2026-12-04T17:54:20+00:00"
+    },
+    {
+      "model": "Qwen3-8B-4bit",
+      "worker": "nuvec@84868caebcd2-load-warm-2",
+      "completed": "2026-12-04T17:54:21+00:00"
+    },
+    {
+      "model": "Qwen3-8B-4bit",
+      "worker": "nuvec-load-warm-2",
+      "completed": "2026-12-04T17:54:22+00:00"
+    },
+    {
+      "model": "Qwen3-8B-4bit",
+      "worker": "mlx-load-warm-2",
+      "completed": "2026-12-04T17:54:23+00:00"
+    },
+    {
+      "model": "Qwen3-8B-4bit",
+      "worker": "nuvec-conc-4",
+      "completed": "2026-12-04T17:54:49+00:00"
+    },
+    {
+      "model": "Qwen3-8B-4bit",
+      "worker": "nuvec@84868caebcd2-conc-4",
+      "completed": "2026-12-04T17:55:16+00:00"
+    },
+    {
+      "model": "Qwen3-8B-4bit",
+      "worker": "mlx-conc-4",
+      "completed": "2026-12-04T17:55:33+00:00"
+    },
+    {
+      "model": "Qwen3.5-9B-4bit",
+      "worker": "nuvec-decode-p0",
+      "completed": "2026-12-04T17:56:26+00:00"
+    },
+    {
+      "model": "Qwen3.5-9B-4bit",
+      "worker": "nuvec@84868caebcd2-decode-p0",
+      "completed": "2026-12-04T17:57:08+00:00"
+    },
+    {
+      "model": "Qwen3.5-9B-4bit",
+      "worker": "mlx-decode-p0",
+      "completed": "2026-12-04T17:57:51+00:00"
+    },
+    {
+      "model": "Qwen3.5-9B-4bit",
+      "worker": "nuvec-decode-p1",
+      "completed": "2026-12-04T17:58:36+00:00"
+    },
+    {
+      "model": "Qwen3.5-9B-4bit",
+      "worker": "nuvec@84868caebcd2-decode-p1",
+      "completed": "2026-12-04T17:59:17+00:00"
+    },
+    {
+      "model": "Qwen3.5-9B-4bit",
+      "worker": "mlx-decode-p1",
+      "completed": "2026-12-04T18:00:00+00:00"
+    },
+    {
+      "model": "Qwen3.5-9B-4bit",
+      "worker": "nuvec-ttft-2048-p0",
+      "completed": "2026-12-04T18:00:13+00:00"
+    },
+    {
+      "model": "Qwen3.5-9B-4bit",
+      "worker": "nuvec@84868caebcd2-ttft-2048-p0",
+      "completed": "2026-12-04T18:00:26+00:00"
+    },
+    {
+      "model": "Qwen3.5-9B-4bit",
+      "worker": "mlx-ttft-2048-p0",
+      "completed": "2026-12-04T18:00:40+00:00"
+    },
+    {
+      "model": "Qwen3.5-9B-4bit",
+      "worker": "nuvec-ttft-2048-p1",
+      "completed": "2026-12-04T18:00:52+00:00"
+    },
+    {
+      "model": "Qwen3.5-9B-4bit",
+      "worker": "nuvec@84868caebcd2-ttft-2048-p1",
+      "completed": "2026-12-04T18:01:04+00:00"
+    },
+    {
+      "model": "Qwen3.5-9B-4bit",
+      "worker": "mlx-ttft-2048-p1",
+      "completed": "2026-12-04T18:01:18+00:00"
+    },
+    {
+      "model": "Qwen3.5-9B-4bit",
+      "worker": "nuvec-mem-load-p0",
+      "completed": "2026-12-04T18:01:19+00:00"
+    },
+    {
+      "model": "Qwen3.5-9B-4bit",
+      "worker": "nuvec@84868caebcd2-mem-load-p0",
+      "completed": "2026-12-04T18:01:19+00:00"
+    },
+    {
+      "model": "Qwen3.5-9B-4bit",
+      "worker": "mlx-mem-load-p0",
+      "completed": "2026-12-04T18:01:21+00:00"
+    },
+    {
+      "model": "Qwen3.5-9B-4bit",
+      "worker": "nuvec-mem-load-p1",
+      "completed": "2026-12-04T18:01:22+00:00"
+    },
+    {
+      "model": "Qwen3.5-9B-4bit",
+      "worker": "nuvec@84868caebcd2-mem-load-p1",
+      "completed": "2026-12-04T18:01:22+00:00"
+    },
+    {
+      "model": "Qwen3.5-9B-4bit",
+      "worker": "mlx-mem-load-p1",
+      "completed": "2026-12-04T18:01:24+00:00"
+    },
+    {
+      "model": "Qwen3.5-9B-4bit",
+      "worker": "nuvec-mem-decode-p0",
+      "completed": "2026-12-04T18:01:31+00:00"
+    },
+    {
+      "model": "Qwen3.5-9B-4bit",
+      "worker": "nuvec@84868caebcd2-mem-decode-p0",
+      "completed": "2026-12-04T18:01:37+00:00"
+    },
+    {
+      "model": "Qwen3.5-9B-4bit",
+      "worker": "mlx-mem-decode-p0",
+      "completed": "2026-12-04T18:01:45+00:00"
+    },
+    {
+      "model": "Qwen3.5-9B-4bit",
+      "worker": "nuvec-mem-decode-p1",
+      "completed": "2026-12-04T18:01:51+00:00"
+    },
+    {
+      "model": "Qwen3.5-9B-4bit",
+      "worker": "nuvec@84868caebcd2-mem-decode-p1",
+      "completed": "2026-12-04T18:01:58+00:00"
+    },
+    {
+      "model": "Qwen3.5-9B-4bit",
+      "worker": "mlx-mem-decode-p1",
+      "completed": "2026-12-04T18:02:05+00:00"
+    },
+    {
+      "model": "Qwen3.5-9B-4bit",
+      "worker": "nuvec-mem-prefill_2048-p0",
+      "completed": "2026-12-04T18:02:13+00:00"
+    },
+    {
+      "model": "Qwen3.5-9B-4bit",
+      "worker": "nuvec@84868caebcd2-mem-prefill_2048-p0",
+      "completed": "2026-12-04T18:02:21+00:00"
+    },
+    {
+      "model": "Qwen3.5-9B-4bit",
+      "worker": "mlx-mem-prefill_2048-p0",
+      "completed": "2026-12-04T18:02:30+00:00"
+    },
+    {
+      "model": "Qwen3.5-9B-4bit",
+      "worker": "nuvec-mem-prefill_2048-p1",
+      "completed": "2026-12-04T18:02:38+00:00"
+    },
+    {
+      "model": "Qwen3.5-9B-4bit",
+      "worker": "nuvec@84868caebcd2-mem-prefill_2048-p1",
+      "completed": "2026-12-04T18:02:46+00:00"
+    },
+    {
+      "model": "Qwen3.5-9B-4bit",
+      "worker": "mlx-mem-prefill_2048-p1",
+      "completed": "2026-12-04T18:02:55+00:00"
+    },
+    {
+      "model": "Qwen3.5-9B-4bit",
+      "worker": "nuvec-load-prime",
+      "completed": "2026-12-04T18:02:56+00:00"
+    },
+    {
+      "model": "Qwen3.5-9B-4bit",
+      "worker": "mlx-load-prime",
+      "completed": "2026-12-04T18:02:58+00:00"
+    },
+    {
+      "model": "Qwen3.5-9B-4bit",
+      "worker": "nuvec@84868caebcd2-load-warm-0",
+      "completed": "2026-12-04T18:02:59+00:00"
+    },
+    {
+      "model": "Qwen3.5-9B-4bit",
+      "worker": "nuvec-load-warm-0",
+      "completed": "2026-12-04T18:03:00+00:00"
+    },
+    {
+      "model": "Qwen3.5-9B-4bit",
+      "worker": "mlx-load-warm-0",
+      "completed": "2026-12-04T18:03:02+00:00"
+    },
+    {
+      "model": "Qwen3.5-9B-4bit",
+      "worker": "nuvec@84868caebcd2-load-warm-1",
+      "completed": "2026-12-04T18:03:03+00:00"
+    },
+    {
+      "model": "Qwen3.5-9B-4bit",
+      "worker": "nuvec-load-warm-1",
+      "completed": "2026-12-04T18:03:04+00:00"
+    },
+    {
+      "model": "Qwen3.5-9B-4bit",
+      "worker": "mlx-load-warm-1",
+      "completed": "2026-12-04T18:03:06+00:00"
+    },
+    {
+      "model": "Qwen3.5-9B-4bit",
+      "worker": "nuvec@84868caebcd2-load-warm-2",
+      "completed": "2026-12-04T18:03:07+00:00"
+    },
+    {
+      "model": "Qwen3.5-9B-4bit",
+      "worker": "nuvec-load-warm-2",
+      "completed": "2026-12-04T18:03:08+00:00"
+    },
+    {
+      "model": "Qwen3.5-9B-4bit",
+      "worker": "mlx-load-warm-2",
+      "completed": "2026-12-04T18:03:10+00:00"
+    },
+    {
+      "model": "Qwen3.5-9B-4bit",
+      "worker": "mlx-ids-2048",
+      "completed": "2026-12-04T18:04:19+00:00"
+    },
+    {
+      "model": "Qwen3.5-9B-4bit",
+      "worker": "nuvec-conc-4",
+      "completed": "2026-12-04T18:04:46+00:00"
+    },
+    {
+      "model": "Qwen3.5-9B-4bit",
+      "worker": "nuvec@84868caebcd2-conc-4",
+      "completed": "2026-12-04T18:05:13+00:00"
+    },
+    {
+      "model": "Qwen3.5-9B-4bit",
+      "worker": "mlx-conc-4",
+      "completed": "2026-12-04T18:05:26+00:00"
+    },
+    {
+      "model": "Qwen3.5-9B-4bit",
+      "worker": "nuvec-conc-4-r1",
+      "completed": "2026-12-04T18:05:53+00:00"
+    },
+    {
+      "model": "Qwen3.5-9B-4bit",
+      "worker": "nuvec@84868caebcd2-conc-4-r1",
+      "completed": "2026-12-04T18:06:19+00:00"
+    },
+    {
+      "model": "Qwen3.5-9B-4bit",
+      "worker": "mlx-conc-4-r1",
+      "completed": "2026-12-04T18:06:32+00:00"
+    },
+    {
+      "model": "Qwen3-30B-A3B-4bit",
+      "worker": "nuvec-ttft-2048-p0",
+      "completed": "2026-12-04T18:09:45+00:00"
+    },
+    {
+      "model": "Qwen3-30B-A3B-4bit",
+      "worker": "nuvec@84868caebcd2-ttft-2048-p0",
+      "completed": "2026-12-04T18:09:55+00:00"
+    },
+    {
+      "model": "Qwen3-30B-A3B-4bit",
+      "worker": "mlx-ttft-2048-p0",
+      "completed": "2026-12-04T18:10:05+00:00"
+    },
+    {
+      "model": "Qwen3-30B-A3B-4bit",
+      "worker": "nuvec-ttft-2048-p1",
+      "completed": "2026-12-04T18:10:16+00:00"
+    },
+    {
+      "model": "Qwen3-30B-A3B-4bit",
+      "worker": "nuvec@84868caebcd2-ttft-2048-p1",
+      "completed": "2026-12-04T18:10:25+00:00"
+    },
+    {
+      "model": "Qwen3-30B-A3B-4bit",
+      "worker": "mlx-ttft-2048-p1",
+      "completed": "2026-12-04T18:10:38+00:00"
+    },
+    {
+      "model": "Qwen3-30B-A3B-4bit",
+      "worker": "nuvec-mem-load-p0",
+      "completed": "2026-12-04T18:10:43+00:00"
+    },
+    {
+      "model": "Qwen3-30B-A3B-4bit",
+      "worker": "nuvec@84868caebcd2-mem-load-p0",
+      "completed": "2026-12-04T18:10:45+00:00"
+    },
+    {
+      "model": "Qwen3-30B-A3B-4bit",
+      "worker": "mlx-mem-load-p0",
+      "completed": "2026-12-04T18:10:49+00:00"
+    },
+    {
+      "model": "Qwen3-30B-A3B-4bit",
+      "worker": "nuvec-mem-load-p1",
+      "completed": "2026-12-04T18:10:53+00:00"
+    },
+    {
+      "model": "Qwen3-30B-A3B-4bit",
+      "worker": "nuvec@84868caebcd2-mem-load-p1",
+      "completed": "2026-12-04T18:10:56+00:00"
+    },
+    {
+      "model": "Qwen3-30B-A3B-4bit",
+      "worker": "mlx-mem-load-p1",
+      "completed": "2026-12-04T18:11:00+00:00"
+    },
+    {
+      "model": "Qwen3-30B-A3B-4bit",
+      "worker": "nuvec-mem-decode-p0",
+      "completed": "2026-12-04T18:11:07+00:00"
+    },
+    {
+      "model": "Qwen3-30B-A3B-4bit",
+      "worker": "nuvec@84868caebcd2-mem-decode-p0",
+      "completed": "2026-12-04T18:11:14+00:00"
+    },
+    {
+      "model": "Qwen3-30B-A3B-4bit",
+      "worker": "mlx-mem-decode-p0",
+      "completed": "2026-12-04T18:11:22+00:00"
+    },
+    {
+      "model": "Qwen3-30B-A3B-4bit",
+      "worker": "nuvec-mem-decode-p1",
+      "completed": "2026-12-04T18:11:30+00:00"
+    },
+    {
+      "model": "Qwen3-30B-A3B-4bit",
+      "worker": "nuvec@84868caebcd2-mem-decode-p1",
+      "completed": "2026-12-04T18:11:36+00:00"
+    },
+    {
+      "model": "Qwen3-30B-A3B-4bit",
+      "worker": "mlx-mem-decode-p1",
+      "completed": "2026-12-04T18:11:44+00:00"
+    },
+    {
+      "model": "Qwen3-30B-A3B-4bit",
+      "worker": "nuvec-mem-prefill_2048-p0",
+      "completed": "2026-12-04T18:11:52+00:00"
+    },
+    {
+      "model": "Qwen3-30B-A3B-4bit",
+      "worker": "nuvec@84868caebcd2-mem-prefill_2048-p0",
+      "completed": "2026-12-04T18:11:59+00:00"
+    },
+    {
+      "model": "Qwen3-30B-A3B-4bit",
+      "worker": "mlx-mem-prefill_2048-p0",
+      "completed": "2026-12-04T18:12:11+00:00"
+    },
+    {
+      "model": "Qwen3-30B-A3B-4bit",
+      "worker": "nuvec-mem-prefill_2048-p1",
+      "completed": "2026-12-04T18:12:20+00:00"
+    },
+    {
+      "model": "Qwen3-30B-A3B-4bit",
+      "worker": "nuvec@84868caebcd2-mem-prefill_2048-p1",
+      "completed": "2026-12-04T18:12:28+00:00"
+    },
+    {
+      "model": "Qwen3-30B-A3B-4bit",
+      "worker": "mlx-mem-prefill_2048-p1",
+      "completed": "2026-12-04T18:12:36+00:00"
+    },
+    {
+      "model": "Qwen3-30B-A3B-4bit",
+      "worker": "nuvec-conc-4",
+      "completed": "2026-12-04T18:13:48+00:00"
+    },
+    {
+      "model": "Qwen3-30B-A3B-4bit",
+      "worker": "nuvec@84868caebcd2-conc-4",
+      "completed": "2026-12-04T18:14:06+00:00"
+    },
+    {
+      "model": "Qwen3-30B-A3B-4bit",
+      "worker": "mlx-conc-4",
+      "completed": "2026-12-04T18:14:21+00:00"
+    },
+    {
+      "model": "Qwen3-30B-A3B-4bit",
+      "worker": "mlx-ids-2048",
+      "completed": "2026-12-04T18:14:22+00:00"
+    },
+    {
+      "model": "Qwen3-30B-A3B-4bit",
+      "worker": "nuvec-decode-p0",
+      "completed": "2026-12-04T18:14:49+00:00"
+    },
+    {
+      "model": "Qwen3-30B-A3B-4bit",
+      "worker": "nuvec@84868caebcd2-decode-p0",
+      "completed": "2026-12-04T18:15:14+00:00"
+    },
+    {
+      "model": "Qwen3-30B-A3B-4bit",
+      "worker": "mlx-decode-p0",
+      "completed": "2026-12-04T18:15:43+00:00"
+    },
+    {
+      "model": "Qwen3-30B-A3B-4bit",
+      "worker": "nuvec-decode-p1",
+      "completed": "2026-12-04T18:16:17+00:00"
+    },
+    {
+      "model": "Qwen3-30B-A3B-4bit",
+      "worker": "nuvec@84868caebcd2-decode-p1",
+      "completed": "2026-12-04T18:16:46+00:00"
+    },
+    {
+      "model": "Qwen3-30B-A3B-4bit",
+      "worker": "mlx-decode-p1",
+      "completed": "2026-12-04T18:17:15+00:00"
+    },
+    {
+      "model": "Qwen3-30B-A3B-4bit",
+      "worker": "nuvec-decode-p2",
+      "completed": "2026-12-04T18:17:43+00:00"
+    },
+    {
+      "model": "Qwen3-30B-A3B-4bit",
+      "worker": "nuvec@84868caebcd2-decode-p2",
+      "completed": "2026-12-04T18:18:08+00:00"
+    },
+    {
+      "model": "Qwen3-30B-A3B-4bit",
+      "worker": "mlx-decode-p2",
+      "completed": "2026-12-04T18:18:35+00:00"
+    },
+    {
+      "model": "Qwen3-30B-A3B-4bit",
+      "worker": "nuvec-load-prime",
+      "completed": "2026-12-04T18:18:41+00:00"
+    },
+    {
+      "model": "Qwen3-30B-A3B-4bit",
+      "worker": "mlx-load-prime",
+      "completed": "2026-12-04T18:18:45+00:00"
+    },
+    {
+      "model": "Qwen3-30B-A3B-4bit",
+      "worker": "nuvec@84868caebcd2-load-warm-0",
+      "completed": "2026-12-04T18:18:50+00:00"
+    },
+    {
+      "model": "Qwen3-30B-A3B-4bit",
+      "worker": "nuvec-load-warm-0",
+      "completed": "2026-12-04T18:18:52+00:00"
+    },
+    {
+      "model": "Qwen3-30B-A3B-4bit",
+      "worker": "mlx-load-warm-0",
+      "completed": "2026-12-04T18:18:58+00:00"
+    },
+    {
+      "model": "Qwen3-30B-A3B-4bit",
+      "worker": "nuvec@84868caebcd2-load-warm-1",
+      "completed": "2026-12-04T18:19:02+00:00"
+    },
+    {
+      "model": "Qwen3-30B-A3B-4bit",
+      "worker": "nuvec-load-warm-1",
+      "completed": "2026-12-04T18:19:05+00:00"
+    },
+    {
+      "model": "Qwen3-30B-A3B-4bit",
+      "worker": "mlx-load-warm-1",
+      "completed": "2026-12-04T18:19:11+00:00"
+    },
+    {
+      "model": "Qwen3-30B-A3B-4bit",
+      "worker": "nuvec@84868caebcd2-load-warm-2",
+      "completed": "2026-12-04T18:19:15+00:00"
+    },
+    {
+      "model": "Qwen3-30B-A3B-4bit",
+      "worker": "nuvec-load-warm-2",
+      "completed": "2026-12-04T18:19:18+00:00"
+    },
+    {
+      "model": "Qwen3-30B-A3B-4bit",
+      "worker": "mlx-load-warm-2",
+      "completed": "2026-12-04T18:19:23+00:00"
+    },
+    {
+      "model": "Qwen3-30B-A3B-4bit",
+      "worker": "nuvec@84868caebcd2-load-warm-3",
+      "completed": "2026-12-04T18:19:28+00:00"
+    },
+    {
+      "model": "Qwen3-30B-A3B-4bit",
+      "worker": "nuvec-load-warm-3",
+      "completed": "2026-12-04T18:19:31+00:00"
+    },
+    {
+      "model": "Qwen3-30B-A3B-4bit",
+      "worker": "mlx-load-warm-3",
+      "completed": "2026-12-04T18:19:37+00:00"
+    },
+    {
+      "model": "gpt-oss-20b-MXFP4-Q8",
+      "worker": "nuvec-decode-p0",
+      "completed": "2026-12-04T18:20:05+00:00"
+    },
+    {
+      "model": "gpt-oss-20b-MXFP4-Q8",
+      "worker": "nuvec@84868caebcd2-decode-p0",
+      "completed": "2026-12-04T18:20:30+00:00"
+    },
+    {
+      "model": "gpt-oss-20b-MXFP4-Q8",
+      "worker": "mlx-decode-p0",
+      "completed": "2026-12-04T18:20:59+00:00"
+    },
+    {
+      "model": "gpt-oss-20b-MXFP4-Q8",
+      "worker": "nuvec-decode-p1",
+      "completed": "2026-12-04T18:21:26+00:00"
+    },
+    {
+      "model": "gpt-oss-20b-MXFP4-Q8",
+      "worker": "nuvec@84868caebcd2-decode-p1",
+      "completed": "2026-12-04T18:21:52+00:00"
+    },
+    {
+      "model": "gpt-oss-20b-MXFP4-Q8",
+      "worker": "mlx-decode-p1",
+      "completed": "2026-12-04T18:22:20+00:00"
+    },
+    {
+      "model": "gpt-oss-20b-MXFP4-Q8",
+      "worker": "nuvec-ttft-2048-p0",
+      "completed": "2026-12-04T18:22:28+00:00"
+    },
+    {
+      "model": "gpt-oss-20b-MXFP4-Q8",
+      "worker": "nuvec@84868caebcd2-ttft-2048-p0",
+      "completed": "2026-12-04T18:22:37+00:00"
+    },
+    {
+      "model": "gpt-oss-20b-MXFP4-Q8",
+      "worker": "mlx-ttft-2048-p0",
+      "completed": "2026-12-04T18:22:47+00:00"
+    },
+    {
+      "model": "gpt-oss-20b-MXFP4-Q8",
+      "worker": "nuvec-ttft-2048-p1",
+      "completed": "2026-12-04T18:22:55+00:00"
+    },
+    {
+      "model": "gpt-oss-20b-MXFP4-Q8",
+      "worker": "nuvec@84868caebcd2-ttft-2048-p1",
+      "completed": "2026-12-04T18:23:03+00:00"
+    },
+    {
+      "model": "gpt-oss-20b-MXFP4-Q8",
+      "worker": "mlx-ttft-2048-p1",
+      "completed": "2026-12-04T18:23:13+00:00"
+    },
+    {
+      "model": "gpt-oss-20b-MXFP4-Q8",
+      "worker": "nuvec-mem-load-p0",
+      "completed": "2026-12-04T18:23:14+00:00"
+    },
+    {
+      "model": "gpt-oss-20b-MXFP4-Q8",
+      "worker": "nuvec@84868caebcd2-mem-load-p0",
+      "completed": "2026-12-04T18:23:16+00:00"
+    },
+    {
+      "model": "gpt-oss-20b-MXFP4-Q8",
+      "worker": "mlx-mem-load-p0",
+      "completed": "2026-12-04T18:23:18+00:00"
+    },
+    {
+      "model": "gpt-oss-20b-MXFP4-Q8",
+      "worker": "nuvec-mem-load-p1",
+      "completed": "2026-12-04T18:23:19+00:00"
+    },
+    {
+      "model": "gpt-oss-20b-MXFP4-Q8",
+      "worker": "nuvec@84868caebcd2-mem-load-p1",
+      "completed": "2026-12-04T18:23:21+00:00"
+    },
+    {
+      "model": "gpt-oss-20b-MXFP4-Q8",
+      "worker": "mlx-mem-load-p1",
+      "completed": "2026-12-04T18:23:23+00:00"
+    },
+    {
+      "model": "gpt-oss-20b-MXFP4-Q8",
+      "worker": "nuvec-mem-decode-p0",
+      "completed": "2026-12-04T18:23:28+00:00"
+    },
+    {
+      "model": "gpt-oss-20b-MXFP4-Q8",
+      "worker": "nuvec@84868caebcd2-mem-decode-p0",
+      "completed": "2026-12-04T18:23:33+00:00"
+    },
+    {
+      "model": "gpt-oss-20b-MXFP4-Q8",
+      "worker": "mlx-mem-decode-p0",
+      "completed": "2026-12-04T18:23:40+00:00"
+    },
+    {
+      "model": "gpt-oss-20b-MXFP4-Q8",
+      "worker": "nuvec-mem-decode-p1",
+      "completed": "2026-12-04T18:23:45+00:00"
+    },
+    {
+      "model": "gpt-oss-20b-MXFP4-Q8",
+      "worker": "nuvec@84868caebcd2-mem-decode-p1",
+      "completed": "2026-12-04T18:23:51+00:00"
+    },
+    {
+      "model": "gpt-oss-20b-MXFP4-Q8",
+      "worker": "mlx-mem-decode-p1",
+      "completed": "2026-12-04T18:23:57+00:00"
+    },
+    {
+      "model": "gpt-oss-20b-MXFP4-Q8",
+      "worker": "nuvec-mem-prefill_2048-p0",
+      "completed": "2026-12-04T18:24:03+00:00"
+    },
+    {
+      "model": "gpt-oss-20b-MXFP4-Q8",
+      "worker": "nuvec@84868caebcd2-mem-prefill_2048-p0",
+      "completed": "2026-12-04T18:24:09+00:00"
+    },
+    {
+      "model": "gpt-oss-20b-MXFP4-Q8",
+      "worker": "mlx-mem-prefill_2048-p0",
+      "completed": "2026-12-04T18:24:15+00:00"
+    },
+    {
+      "model": "gpt-oss-20b-MXFP4-Q8",
+      "worker": "nuvec-mem-prefill_2048-p1",
+      "completed": "2026-12-04T18:24:21+00:00"
+    },
+    {
+      "model": "gpt-oss-20b-MXFP4-Q8",
+      "worker": "nuvec@84868caebcd2-mem-prefill_2048-p1",
+      "completed": "2026-12-04T18:24:27+00:00"
+    },
+    {
+      "model": "gpt-oss-20b-MXFP4-Q8",
+      "worker": "mlx-mem-prefill_2048-p1",
+      "completed": "2026-12-04T18:24:34+00:00"
+    },
+    {
+      "model": "gpt-oss-20b-MXFP4-Q8",
+      "worker": "nuvec-conc-4",
+      "completed": "2026-12-04T18:25:16+00:00"
+    },
+    {
+      "model": "gpt-oss-20b-MXFP4-Q8",
+      "worker": "nuvec@84868caebcd2-conc-4",
+      "completed": "2026-12-04T18:25:34+00:00"
+    },
+    {
+      "model": "gpt-oss-20b-MXFP4-Q8",
+      "worker": "mlx-conc-4",
+      "completed": "2026-12-04T18:25:45+00:00"
+    },
+    {
+      "model": "gpt-oss-20b-MXFP4-Q8",
+      "worker": "mlx-ids-2048",
+      "completed": "2026-12-04T18:25:46+00:00"
+    },
+    {
+      "model": "gpt-oss-20b-MXFP4-Q8",
+      "worker": "nuvec-load-prime",
+      "completed": "2026-12-04T18:25:48+00:00"
+    },
+    {
+      "model": "gpt-oss-20b-MXFP4-Q8",
+      "worker": "mlx-load-prime",
+      "completed": "2026-12-04T18:25:51+00:00"
+    },
+    {
+      "model": "gpt-oss-20b-MXFP4-Q8",
+      "worker": "nuvec@84868caebcd2-load-warm-0",
+      "completed": "2026-12-04T18:25:52+00:00"
+    },
+    {
+      "model": "gpt-oss-20b-MXFP4-Q8",
+      "worker": "nuvec-load-warm-0",
+      "completed": "2026-12-04T18:25:54+00:00"
+    },
+    {
+      "model": "gpt-oss-20b-MXFP4-Q8",
+      "worker": "mlx-load-warm-0",
+      "completed": "2026-12-04T18:25:57+00:00"
+    },
+    {
+      "model": "gpt-oss-20b-MXFP4-Q8",
+      "worker": "nuvec@84868caebcd2-load-warm-1",
+      "completed": "2026-12-04T18:25:58+00:00"
+    },
+    {
+      "model": "gpt-oss-20b-MXFP4-Q8",
+      "worker": "nuvec-load-warm-1",
+      "completed": "2026-12-04T18:26:00+00:00"
+    },
+    {
+      "model": "gpt-oss-20b-MXFP4-Q8",
+      "worker": "mlx-load-warm-1",
+      "completed": "2026-12-04T18:26:03+00:00"
+    },
+    {
+      "model": "gpt-oss-20b-MXFP4-Q8",
+      "worker": "nuvec@84868caebcd2-load-warm-2",
+      "completed": "2026-12-04T18:26:04+00:00"
+    },
+    {
+      "model": "gpt-oss-20b-MXFP4-Q8",
+      "worker": "nuvec-load-warm-2",
+      "completed": "2026-12-04T18:26:06+00:00"
+    },
+    {
+      "model": "gpt-oss-20b-MXFP4-Q8",
+      "worker": "mlx-load-warm-2",
+      "completed": "2026-12-04T18:26:09+00:00"
+    },
+    {
+      "model": "gpt-oss-20b-MXFP4-Q8",
+      "worker": "nuvec@84868caebcd2-load-warm-3",
+      "completed": "2026-12-04T18:26:10+00:00"
+    },
+    {
+      "model": "gpt-oss-20b-MXFP4-Q8",
+      "worker": "nuvec-load-warm-3",
+      "completed": "2026-12-04T18:26:12+00:00"
+    },
+    {
+      "model": "gpt-oss-20b-MXFP4-Q8",
+      "worker": "mlx-load-warm-3",
+      "completed": "2026-12-04T18:26:15+00:00"
+    }
+  ],
+  "interrupted_quick": "AC power arrived during the first checkpoint. We kept each completed timing worker from that incomplete attempt and started a new, full quick session with all workers on AC. The original MLX prompt-ID worker also completed. Its generated token IDs match the full run.",
+  "interrupted_quick_timing_observations": [
+    {
+      "model": "Qwen3-8B-4bit",
+      "worker": "nuvec-decode-p0",
+      "completed": "2026-12-04T17:43:36+00:00",
+      "lines": [
+        {
+          "repeats": 1,
+          "prompt_tokens": 25,
+          "prefill": 262.72,
+          "ttft_s": 0.0952,
+          "decode": 53.29,
+          "decode_s": 2.3831,
+          "tokens": 128,
+          "peak_bytes": 4654335744,
+          "drafted": 0,
+          "accepted": 0
+        },
+        {
+          "repeats": 1,
+          "prompt_tokens": 25,
+          "prefill": 261.75,
+          "ttft_s": 0.0955,
+          "decode": 53.31,
+          "decode_s": 2.3822,
+          "tokens": 128,
+          "peak_bytes": 4654335744,
+          "drafted": 0,
+          "accepted": 0
+        },
+        {
+          "repeats": 40,
+          "prompt_tokens": 961,
+          "prefill": 477.36,
+          "ttft_s": 2.0132,
+          "decode": 47.98,
+          "decode_s": 2.6468,
+          "tokens": 128,
+          "peak_bytes": 4941320448,
+          "drafted": 0,
+          "accepted": 0
+        },
+        {
+          "repeats": 40,
+          "prompt_tokens": 961,
+          "prefill": 464.88,
+          "ttft_s": 2.0672,
+          "decode": 51.0,
+          "decode_s": 2.4901,
+          "tokens": 128,
+          "peak_bytes": 4941320448,
+          "drafted": 0,
+          "accepted": 0
+        },
+        {
+          "repeats": 160,
+          "prompt_tokens": 3841,
+          "prefill": 451.4,
+          "ttft_s": 8.509,
+          "decode": 46.79,
+          "decode_s": 2.714,
+          "tokens": 128,
+          "peak_bytes": 5515288576,
+          "drafted": 0,
+          "accepted": 0
+        },
+        {
+          "repeats": 160,
+          "prompt_tokens": 3841,
+          "prefill": 446.55,
+          "ttft_s": 8.6015,
+          "decode": 46.92,
+          "decode_s": 2.7067,
+          "tokens": 128,
+          "peak_bytes": 5515288576,
+          "drafted": 0,
+          "accepted": 0
+        }
+      ],
+      "maxrss": 3154919424,
+      "error": null
+    },
+    {
+      "model": "Qwen3-8B-4bit",
+      "worker": "nuvec@84868caebcd2-decode-p0",
+      "completed": "2026-12-04T17:44:18+00:00",
+      "lines": [
+        {
+          "repeats": 1,
+          "prompt_tokens": 25,
+          "prefill": 261.08,
+          "ttft_s": 0.0958,
+          "decode": 53.97,
+          "decode_s": 2.353,
+          "tokens": 128,
+          "peak_bytes": 4654335744,
+          "drafted": 0,
+          "accepted": 0
+        },
+        {
+          "repeats": 1,
+          "prompt_tokens": 25,
+          "prefill": 249.2,
+          "ttft_s": 0.1003,
+          "decode": 50.53,
+          "decode_s": 2.5132,
+          "tokens": 128,
+          "peak_bytes": 4654335744,
+          "drafted": 0,
+          "accepted": 0
+        },
+        {
+          "repeats": 40,
+          "prompt_tokens": 961,
+          "prefill": 472.91,
+          "ttft_s": 2.0321,
+          "decode": 50.35,
+          "decode_s": 2.5224,
+          "tokens": 128,
+          "peak_bytes": 4941320448,
+          "drafted": 0,
+          "accepted": 0
+        },
+        {
+          "repeats": 40,
+          "prompt_tokens": 961,
+          "prefill": 468.23,
+          "ttft_s": 2.0524,
+          "decode": 50.07,
+          "decode_s": 2.5363,
+          "tokens": 128,
+          "peak_bytes": 4941320448,
+          "drafted": 0,
+          "accepted": 0
+        },
+        {
+          "repeats": 160,
+          "prompt_tokens": 3841,
+          "prefill": 443.63,
+          "ttft_s": 8.6581,
+          "decode": 44.96,
+          "decode_s": 2.8249,
+          "tokens": 128,
+          "peak_bytes": 5515288576,
+          "drafted": 0,
+          "accepted": 0
+        },
+        {
+          "repeats": 160,
+          "prompt_tokens": 3841,
+          "prefill": 446.97,
+          "ttft_s": 8.5935,
+          "decode": 43.52,
+          "decode_s": 2.9185,
+          "tokens": 128,
+          "peak_bytes": 5515288576,
+          "drafted": 0,
+          "accepted": 0
+        }
+      ],
+      "maxrss": 4807852032,
+      "error": null
+    },
+    {
+      "model": "Qwen3-8B-4bit",
+      "worker": "mlx-decode-p0",
+      "completed": "2026-12-04T17:45:06+00:00",
+      "lines": [
+        {
+          "repeats": 1,
+          "prompt_tokens": 25,
+          "prefill": 231.74049013041193,
+          "ttft_s": 0.1078792919870466,
+          "decode": 52.58333124443387,
+          "decode_s": 2.415214042062871,
+          "tokens": 128
+        },
+        {
+          "repeats": 1,
+          "prompt_tokens": 25,
+          "prefill": 223.47359289743378,
+          "ttft_s": 0.11187004100065678,
+          "decode": 53.137508363457215,
+          "decode_s": 2.390025500091724,
+          "tokens": 128
+        },
+        {
+          "repeats": 40,
+          "prompt_tokens": 961,
+          "prefill": 418.29002516364704,
+          "ttft_s": 2.297448999946937,
+          "decode": 49.4527191781517,
+          "decode_s": 2.5681095420150086,
+          "tokens": 128
+        },
+        {
+          "repeats": 40,
+          "prompt_tokens": 961,
+          "prefill": 405.4530767295364,
+          "ttft_s": 2.370187958003953,
+          "decode": 49.392682280883726,
+          "decode_s": 2.57123108394444,
+          "tokens": 128
+        },
+        {
+          "repeats": 160,
+          "prompt_tokens": 3841,
+          "prefill": 382.30565475632653,
+          "ttft_s": 10.04693483398296,
+          "decode": 25.703545595112473,
+          "decode_s": 4.9409525829833,
+          "tokens": 128
+        },
+        {
+          "repeats": 160,
+          "prompt_tokens": 3841,
+          "prefill": 359.00269173762774,
+          "ttft_s": 10.699084124993533,
+          "decode": 45.36230686965869,
+          "decode_s": 2.7996812500059605,
+          "tokens": 128
+        }
+      ],
+      "maxrss": 4975722496,
+      "error": null
+    },
+    {
+      "model": "Qwen3-8B-4bit",
+      "worker": "nuvec-decode-p1",
+      "completed": "2026-12-04T17:45:54+00:00",
+      "lines": [
+        {
+          "repeats": 1,
+          "prompt_tokens": 25,
+          "prefill": 243.9,
+          "ttft_s": 0.1025,
+          "decode": 50.74,
+          "decode_s": 2.5027,
+          "tokens": 128,
+          "peak_bytes": 4656235264,
+          "drafted": 0,
+          "accepted": 0
+        },
+        {
+          "repeats": 1,
+          "prompt_tokens": 25,
+          "prefill": 133.23,
+          "ttft_s": 0.1876,
+          "decode": 46.35,
+          "decode_s": 2.7399,
+          "tokens": 128,
+          "peak_bytes": 4656235264,
+          "drafted": 0,
+          "accepted": 0
+        },
+        {
+          "repeats": 40,
+          "prompt_tokens": 961,
+          "prefill": 342.97,
+          "ttft_s": 2.802,
+          "decode": 50.28,
+          "decode_s": 2.5257,
+          "tokens": 128,
+          "peak_bytes": 4941320448,
+          "drafted": 0,
+          "accepted": 0
+        },
+        {
+          "repeats": 40,
+          "prompt_tokens": 961,
+          "prefill": 352.44,
+          "ttft_s": 2.7267,
+          "decode": 51.27,
+          "decode_s": 2.4769,
+          "tokens": 128,
+          "peak_bytes": 4941320448,
+          "drafted": 0,
+          "accepted": 0
+        },
+        {
+          "repeats": 160,
+          "prompt_tokens": 3841,
+          "prefill": 339.49,
+          "ttft_s": 11.3139,
+          "decode": 44.29,
+          "decode_s": 2.8674,
+          "tokens": 128,
+          "peak_bytes": 5515288576,
+          "drafted": 0,
+          "accepted": 0
+        },
+        {
+          "repeats": 160,
+          "prompt_tokens": 3841,
+          "prefill": 349.89,
+          "ttft_s": 10.9778,
+          "decode": 46.24,
+          "decode_s": 2.7463,
+          "tokens": 128,
+          "peak_bytes": 5515288576,
+          "drafted": 0,
+          "accepted": 0
+        }
+      ],
+      "maxrss": 4818092032,
+      "error": null
+    },
+    {
+      "model": "Qwen3-8B-4bit",
+      "worker": "nuvec@84868caebcd2-decode-p1",
+      "completed": "2026-12-04T17:46:38+00:00",
+      "lines": [
+        {
+          "repeats": 1,
+          "prompt_tokens": 25,
+          "prefill": 164.84,
+          "ttft_s": 0.1517,
+          "decode": 50.53,
+          "decode_s": 2.5132,
+          "tokens": 128,
+          "peak_bytes": 4654335744,
+          "drafted": 0,
+          "accepted": 0
+        },
+        {
+          "repeats": 1,
+          "prompt_tokens": 25,
+          "prefill": 181.28,
+          "ttft_s": 0.1379,
+          "decode": 52.73,
+          "decode_s": 2.4083,
+          "tokens": 128,
+          "peak_bytes": 4654335744,
+          "drafted": 0,
+          "accepted": 0
+        },
+        {
+          "repeats": 40,
+          "prompt_tokens": 961,
+          "prefill": 360.47,
+          "ttft_s": 2.666,
+          "decode": 51.41,
+          "decode_s": 2.4705,
+          "tokens": 128,
+          "peak_bytes": 4941320448,
+          "drafted": 0,
+          "accepted": 0
+        },
+        {
+          "repeats": 40,
+          "prompt_tokens": 961,
+          "prefill": 360.09,
+          "ttft_s": 2.6688,
+          "decode": 51.28,
+          "decode_s": 2.4768,
+          "tokens": 128,
+          "peak_bytes": 4941320448,
+          "drafted": 0,
+          "accepted": 0
+        },
+        {
+          "repeats": 160,
+          "prompt_tokens": 3841,
+          "prefill": 388.78,
+          "ttft_s": 9.8796,
+          "decode": 46.36,
+          "decode_s": 2.7397,
+          "tokens": 128,
+          "peak_bytes": 5515288576,
+          "drafted": 0,
+          "accepted": 0
+        },
+        {
+          "repeats": 160,
+          "prompt_tokens": 3841,
+          "prefill": 395.77,
+          "ttft_s": 9.705,
+          "decode": 47.53,
+          "decode_s": 2.6722,
+          "tokens": 128,
+          "peak_bytes": 5515288576,
+          "drafted": 0,
+          "accepted": 0
+        }
+      ],
+      "maxrss": 4815781888,
+      "error": null
+    }
+  ],
+  "driver_disk_space_events": [
+    "2026-12-04T17:58:02+00:00 held driver 0.744 GiB available",
+    "2026-12-04T17:58:36+00:00 continued driver 15.025 GiB available",
+    "2026-12-04T18:07:47+00:00 held driver 0.476 GiB available",
+    "2026-12-04T18:08:11+00:00 continued driver 30.691 GiB available"
+  ],
+  "native_runtime_sha256": "634f8f051b278469bca0712e1cbb30fcbcff8f67e9e28f395cbf3f9f83f677c7",
+  "native_runtime_hash_method": "SHA-256 over sorted git-worktree paths for crates, Cargo.lock, Cargo.toml and rust-toolchain.toml, appending relative path, NUL and file bytes. Omit tests, benches, Markdown and examples other than bench.rs. The independent frozen checkout matched the repository runtime at report assembly. The benchmark driver is fingerprinted separately.",
+  "initial_screen_retention": "The archived quick driver replaces affected worker files when confirming a suspected miss. Its quick record retains every sample used for the prespecified verdict. An observer preserved prior versions from Qwen3-30B-A3B onward. The initial trigger on Qwen3.5 concurrency preceded that observer. See each subsequent confirmation sample in the full quick record.",
+  "replaced_worker_screens": [
+    {
+      "model": "Qwen3-30B-A3B-4bit",
+      "worker": "mlx-decode-p0",
+      "completed": "2026-12-04T18:08:11+00:00",
+      "lines": [
+        {
+          "repeats": 1,
+          "prompt_tokens": 25,
+          "prefill": 102.0327823644031,
+          "ttft_s": 0.245019291061908,
+          "decode": 29.281246553543152,
+          "decode_s": 4.337247041985393,
+          "tokens": 128
+        },
+        {
+          "repeats": 1,
+          "prompt_tokens": 25,
+          "prefill": 199.19617798293157,
+          "ttft_s": 0.12550441606435925,
+          "decode": 58.287165089412746,
+          "decode_s": 2.1788673339178786,
+          "tokens": 128
+        },
+        {
+          "repeats": 40,
+          "prompt_tokens": 961,
+          "prefill": 932.089270581257,
+          "ttft_s": 1.0310171250021085,
+          "decode": 82.10061867036201,
+          "decode_s": 1.546882375027053,
+          "tokens": 128
+        },
+        {
+          "repeats": 40,
+          "prompt_tokens": 961,
+          "prefill": 952.6005239789712,
+          "ttft_s": 1.0088174169650301,
+          "decode": 83.02458793496017,
+          "decode_s": 1.529667333001271,
+          "tokens": 128
+        },
+        {
+          "repeats": 160,
+          "prompt_tokens": 3841,
+          "prefill": 860.2764334557096,
+          "ttft_s": 4.464843916008249,
+          "decode": 73.89269863758264,
+          "decode_s": 1.7187083750031888,
+          "tokens": 128
+        },
+        {
+          "repeats": 160,
+          "prompt_tokens": 3841,
+          "prefill": 858.7899839270412,
+          "ttft_s": 4.472571958089247,
+          "decode": 74.62794553868319,
+          "decode_s": 1.7017753749387339,
+          "tokens": 128
+        }
+      ],
+      "maxrss": 9596092416,
+      "error": null
+    },
+    {
+      "model": "Qwen3-30B-A3B-4bit",
+      "worker": "mlx-decode-p1",
+      "completed": "2026-12-04T18:09:35+00:00",
+      "lines": [
+        {
+          "repeats": 1,
+          "prompt_tokens": 25,
+          "prefill": 228.6855527577743,
+          "ttft_s": 0.10932041704654694,
+          "decode": 91.49244530048755,
+          "decode_s": 1.388092749984935,
+          "tokens": 128
+        },
+        {
+          "repeats": 1,
+          "prompt_tokens": 25,
+          "prefill": 230.707738984535,
+          "ttft_s": 0.10836220800410956,
+          "decode": 93.22558883188945,
+          "decode_s": 1.362286917050369,
+          "tokens": 128
+        },
+        {
+          "repeats": 40,
+          "prompt_tokens": 961,
+          "prefill": 950.4520420275696,
+          "ttft_s": 1.011097832932137,
+          "decode": 82.62131853181056,
+          "decode_s": 1.537133542005904,
+          "tokens": 128
+        },
+        {
+          "repeats": 40,
+          "prompt_tokens": 961,
+          "prefill": 949.9740078847149,
+          "ttft_s": 1.0116066250484437,
+          "decode": 83.3464337088941,
+          "decode_s": 1.5237604579888284,
+          "tokens": 128
+        },
+        {
+          "repeats": 160,
+          "prompt_tokens": 3841,
+          "prefill": 861.1590396921835,
+          "ttft_s": 4.460267874994315,
+          "decode": 75.29254789179481,
+          "decode_s": 1.6867539159720764,
+          "tokens": 128
+        },
+        {
+          "repeats": 160,
+          "prompt_tokens": 3841,
+          "prefill": 859.1417588553344,
+          "ttft_s": 4.470740666962229,
+          "decode": 73.9588131540807,
+          "decode_s": 1.7171719580655918,
+          "tokens": 128
+        }
+      ],
+      "maxrss": 12269617152,
+      "error": null
+    },
+    {
+      "model": "Qwen3-30B-A3B-4bit",
+      "worker": "mlx-load-warm-0",
+      "completed": "2026-12-04T18:12:58+00:00",
+      "lines": [
+        {
+          "phase": "load",
+          "model_ready_s": 2.3820778749650344,
+          "first_token_s": 4.269323916872963
+        }
+      ],
+      "maxrss": 10618241024,
+      "error": null
+    },
+    {
+      "model": "Qwen3-30B-A3B-4bit",
+      "worker": "mlx-load-warm-1",
+      "completed": "2026-12-04T18:13:10+00:00",
+      "lines": [
+        {
+          "phase": "load",
+          "model_ready_s": 2.228170583024621,
+          "first_token_s": 3.8032087080646306
+        }
+      ],
+      "maxrss": 10559143936,
+      "error": null
+    },
+    {
+      "model": "Qwen3-30B-A3B-4bit",
+      "worker": "mlx-load-warm-2",
+      "completed": "2026-12-04T18:13:24+00:00",
+      "lines": [
+        {
+          "phase": "load",
+          "model_ready_s": 2.678578875027597,
+          "first_token_s": 4.693055083975196
+        }
+      ],
+      "maxrss": 9952411648,
+      "error": null
+    },
+    {
+      "model": "Qwen3-30B-A3B-4bit",
+      "worker": "nuvec-decode-p0",
+      "completed": "2026-12-04T18:07:03+00:00",
+      "lines": [
+        {
+          "repeats": 1,
+          "prompt_tokens": 25,
+          "prefill": 244.68,
+          "ttft_s": 0.1022,
+          "decode": 94.32,
+          "decode_s": 1.3465,
+          "tokens": 128,
+          "peak_bytes": 17209468160,
+          "drafted": 0,
+          "accepted": 0
+        },
+        {
+          "repeats": 1,
+          "prompt_tokens": 25,
+          "prefill": 244.16,
+          "ttft_s": 0.1024,
+          "decode": 94.44,
+          "decode_s": 1.3448,
+          "tokens": 128,
+          "peak_bytes": 17209468160,
+          "drafted": 0,
+          "accepted": 0
+        },
+        {
+          "repeats": 40,
+          "prompt_tokens": 961,
+          "prefill": 952.21,
+          "ttft_s": 1.0092,
+          "decode": 76.4,
+          "decode_s": 1.6622,
+          "tokens": 128,
+          "peak_bytes": 17411019264,
+          "drafted": 0,
+          "accepted": 0
+        },
+        {
+          "repeats": 40,
+          "prompt_tokens": 961,
+          "prefill": 952.18,
+          "ttft_s": 1.0093,
+          "decode": 86.96,
+          "decode_s": 1.4604,
+          "tokens": 128,
+          "peak_bytes": 17411019264,
+          "drafted": 0,
+          "accepted": 0
+        },
+        {
+          "repeats": 160,
+          "prompt_tokens": 3841,
+          "prefill": 858.33,
+          "ttft_s": 4.475,
+          "decode": 75.47,
+          "decode_s": 1.6828,
+          "tokens": 128,
+          "peak_bytes": 17793949184,
+          "drafted": 0,
+          "accepted": 0
+        },
+        {
+          "repeats": 160,
+          "prompt_tokens": 3841,
+          "prefill": 858.96,
+          "ttft_s": 4.4717,
+          "decode": 72.92,
+          "decode_s": 1.7417,
+          "tokens": 128,
+          "peak_bytes": 17793949184,
+          "drafted": 0,
+          "accepted": 0
+        }
+      ],
+      "maxrss": 6594871296,
+      "error": null
+    },
+    {
+      "model": "Qwen3-30B-A3B-4bit",
+      "worker": "nuvec-decode-p1",
+      "completed": "2026-12-04T18:08:40+00:00",
+      "lines": [
+        {
+          "repeats": 1,
+          "prompt_tokens": 25,
+          "prefill": 222.62,
+          "ttft_s": 0.1123,
+          "decode": 81.79,
+          "decode_s": 1.5528,
+          "tokens": 128,
+          "peak_bytes": 17209467648,
+          "drafted": 0,
+          "accepted": 0
+        },
+        {
+          "repeats": 1,
+          "prompt_tokens": 25,
+          "prefill": 223.58,
+          "ttft_s": 0.1118,
+          "decode": 77.69,
+          "decode_s": 1.6347,
+          "tokens": 128,
+          "peak_bytes": 17210005760,
+          "drafted": 0,
+          "accepted": 0
+        },
+        {
+          "repeats": 40,
+          "prompt_tokens": 961,
+          "prefill": 926.09,
+          "ttft_s": 1.0377,
+          "decode": 75.66,
+          "decode_s": 1.6785,
+          "tokens": 128,
+          "peak_bytes": 17411019264,
+          "drafted": 0,
+          "accepted": 0
+        },
+        {
+          "repeats": 40,
+          "prompt_tokens": 961,
+          "prefill": 932.1,
+          "ttft_s": 1.031,
+          "decode": 74.89,
+          "decode_s": 1.6958,
+          "tokens": 128,
+          "peak_bytes": 17411019264,
+          "drafted": 0,
+          "accepted": 0
+        },
+        {
+          "repeats": 160,
+          "prompt_tokens": 3841,
+          "prefill": 836.57,
+          "ttft_s": 4.5914,
+          "decode": 75.39,
+          "decode_s": 1.6846,
+          "tokens": 128,
+          "peak_bytes": 17793949184,
+          "drafted": 0,
+          "accepted": 0
+        },
+        {
+          "repeats": 160,
+          "prompt_tokens": 3841,
+          "prefill": 858.5,
+          "ttft_s": 4.4741,
+          "decode": 75.01,
+          "decode_s": 1.6931,
+          "tokens": 128,
+          "peak_bytes": 17793949184,
+          "drafted": 0,
+          "accepted": 0
+        }
+      ],
+      "maxrss": 11893932032,
+      "error": null
+    },
+    {
+      "model": "Qwen3-30B-A3B-4bit",
+      "worker": "nuvec-load-warm-0",
+      "completed": "2026-12-04T18:12:53+00:00",
+      "lines": [
+        {
+          "phase": "load",
+          "model_ready_s": 1.6123,
+          "first_token_s": 1.8947
+        }
+      ],
+      "maxrss": 9230467072,
+      "error": null
+    },
+    {
+      "model": "Qwen3-30B-A3B-4bit",
+      "worker": "nuvec-load-warm-1",
+      "completed": "2026-12-04T18:13:05+00:00",
+      "lines": [
+        {
+          "phase": "load",
+          "model_ready_s": 1.6384,
+          "first_token_s": 1.8577
+        }
+      ],
+      "maxrss": 9063710720,
+      "error": null
+    },
+    {
+      "model": "Qwen3-30B-A3B-4bit",
+      "worker": "nuvec-load-warm-2",
+      "completed": "2026-12-04T18:13:18+00:00",
+      "lines": [
+        {
+          "phase": "load",
+          "model_ready_s": 1.6875,
+          "first_token_s": 2.0028
+        }
+      ],
+      "maxrss": 8833925120,
+      "error": null
+    },
+    {
+      "model": "Qwen3-30B-A3B-4bit",
+      "worker": "nuvec@84868caebcd2-decode-p0",
+      "completed": "2026-12-04T18:07:30+00:00",
+      "lines": [
+        {
+          "repeats": 1,
+          "prompt_tokens": 25,
+          "prefill": 243.34,
+          "ttft_s": 0.1027,
+          "decode": 94.6,
+          "decode_s": 1.3424,
+          "tokens": 128,
+          "peak_bytes": 17209468160,
+          "drafted": 0,
+          "accepted": 0
+        },
+        {
+          "repeats": 1,
+          "prompt_tokens": 25,
+          "prefill": 242.42,
+          "ttft_s": 0.1031,
+          "decode": 92.7,
+          "decode_s": 1.37,
+          "tokens": 128,
+          "peak_bytes": 17210006272,
+          "drafted": 0,
+          "accepted": 0
+        },
+        {
+          "repeats": 40,
+          "prompt_tokens": 961,
+          "prefill": 931.21,
+          "ttft_s": 1.032,
+          "decode": 63.42,
+          "decode_s": 2.0024,
+          "tokens": 128,
+          "peak_bytes": 17411019264,
+          "drafted": 0,
+          "accepted": 0
+        },
+        {
+          "repeats": 40,
+          "prompt_tokens": 961,
+          "prefill": 936.91,
+          "ttft_s": 1.0257,
+          "decode": 85.16,
+          "decode_s": 1.4913,
+          "tokens": 128,
+          "peak_bytes": 17411019264,
+          "drafted": 0,
+          "accepted": 0
+        },
+        {
+          "repeats": 160,
+          "prompt_tokens": 3841,
+          "prefill": 858.3,
+          "ttft_s": 4.4751,
+          "decode": 76.13,
+          "decode_s": 1.6682,
+          "tokens": 128,
+          "peak_bytes": 17793949184,
+          "drafted": 0,
+          "accepted": 0
+        },
+        {
+          "repeats": 160,
+          "prompt_tokens": 3841,
+          "prefill": 857.98,
+          "ttft_s": 4.4768,
+          "decode": 72.06,
+          "decode_s": 1.7625,
+          "tokens": 128,
+          "peak_bytes": 17793949184,
+          "drafted": 0,
+          "accepted": 0
+        }
+      ],
+      "maxrss": 8692613120,
+      "error": null
+    },
+    {
+      "model": "Qwen3-30B-A3B-4bit",
+      "worker": "nuvec@84868caebcd2-decode-p1",
+      "completed": "2026-12-04T18:09:07+00:00",
+      "lines": [
+        {
+          "repeats": 1,
+          "prompt_tokens": 25,
+          "prefill": 243.88,
+          "ttft_s": 0.1025,
+          "decode": 91.84,
+          "decode_s": 1.3829,
+          "tokens": 128,
+          "peak_bytes": 17210006272,
+          "drafted": 0,
+          "accepted": 0
+        },
+        {
+          "repeats": 1,
+          "prompt_tokens": 25,
+          "prefill": 244.49,
+          "ttft_s": 0.1023,
+          "decode": 92.41,
+          "decode_s": 1.3743,
+          "tokens": 128,
+          "peak_bytes": 17210006272,
+          "drafted": 0,
+          "accepted": 0
+        },
+        {
+          "repeats": 40,
+          "prompt_tokens": 961,
+          "prefill": 938.59,
+          "ttft_s": 1.0239,
+          "decode": 80.22,
+          "decode_s": 1.5831,
+          "tokens": 128,
+          "peak_bytes": 17411019264,
+          "drafted": 0,
+          "accepted": 0
+        },
+        {
+          "repeats": 40,
+          "prompt_tokens": 961,
+          "prefill": 927.73,
+          "ttft_s": 1.0359,
+          "decode": 50.61,
+          "decode_s": 2.5093,
+          "tokens": 128,
+          "peak_bytes": 17411019264,
+          "drafted": 0,
+          "accepted": 0
+        },
+        {
+          "repeats": 160,
+          "prompt_tokens": 3841,
+          "prefill": 852.84,
+          "ttft_s": 4.5038,
+          "decode": 76.66,
+          "decode_s": 1.6566,
+          "tokens": 128,
+          "peak_bytes": 17793949184,
+          "drafted": 0,
+          "accepted": 0
+        },
+        {
+          "repeats": 160,
+          "prompt_tokens": 3841,
+          "prefill": 860.6,
+          "ttft_s": 4.4632,
+          "decode": 78.68,
+          "decode_s": 1.6142,
+          "tokens": 128,
+          "peak_bytes": 17793949184,
+          "drafted": 0,
+          "accepted": 0
+        }
+      ],
+      "maxrss": 9310879744,
+      "error": null
+    },
+    {
+      "model": "Qwen3-30B-A3B-4bit",
+      "worker": "nuvec@84868caebcd2-load-warm-0",
+      "completed": "2026-12-04T18:12:50+00:00",
+      "lines": [
+        {
+          "phase": "load",
+          "model_ready_s": 1.3633,
+          "first_token_s": 2.2016
+        }
+      ],
+      "maxrss": 11620188160,
+      "error": null
+    },
+    {
+      "model": "Qwen3-30B-A3B-4bit",
+      "worker": "nuvec@84868caebcd2-load-warm-1",
+      "completed": "2026-12-04T18:13:02+00:00",
+      "lines": [
+        {
+          "phase": "load",
+          "model_ready_s": 1.4675,
+          "first_token_s": 2.474
+        }
+      ],
+      "maxrss": 11411161088,
+      "error": null
+    },
+    {
+      "model": "Qwen3-30B-A3B-4bit",
+      "worker": "nuvec@84868caebcd2-load-warm-2",
+      "completed": "2026-12-04T18:13:15+00:00",
+      "lines": [
+        {
+          "phase": "load",
+          "model_ready_s": 1.4018,
+          "first_token_s": 2.379
+        }
+      ],
+      "maxrss": 11483037696,
+      "error": null
+    },
+    {
+      "model": "gpt-oss-20b-MXFP4-Q8",
+      "worker": "mlx-load-warm-0",
+      "completed": "2026-12-04T18:24:45+00:00",
+      "lines": [
+        {
+          "phase": "load",
+          "model_ready_s": 1.1797230000374839,
+          "first_token_s": 1.7167714580427855
+        }
+      ],
+      "maxrss": 11517984768,
+      "error": null
+    },
+    {
+      "model": "gpt-oss-20b-MXFP4-Q8",
+      "worker": "mlx-load-warm-1",
+      "completed": "2026-12-04T18:24:51+00:00",
+      "lines": [
+        {
+          "phase": "load",
+          "model_ready_s": 1.320805500028655,
+          "first_token_s": 1.8736106670694426
+        }
+      ],
+      "maxrss": 11169792000,
+      "error": null
+    },
+    {
+      "model": "gpt-oss-20b-MXFP4-Q8",
+      "worker": "mlx-load-warm-2",
+      "completed": "2026-12-04T18:24:57+00:00",
+      "lines": [
+        {
+          "phase": "load",
+          "model_ready_s": 1.2626722500426695,
+          "first_token_s": 1.8138312919763848
+        }
+      ],
+      "maxrss": 11212980224,
+      "error": null
+    },
+    {
+      "model": "gpt-oss-20b-MXFP4-Q8",
+      "worker": "nuvec-load-warm-0",
+      "completed": "2026-12-04T18:24:42+00:00",
+      "lines": [
+        {
+          "phase": "load",
+          "model_ready_s": 1.0384,
+          "first_token_s": 1.2084
+        }
+      ],
+      "maxrss": 11827232768,
+      "error": null
+    },
+    {
+      "model": "gpt-oss-20b-MXFP4-Q8",
+      "worker": "nuvec-load-warm-1",
+      "completed": "2026-12-04T18:24:48+00:00",
+      "lines": [
+        {
+          "phase": "load",
+          "model_ready_s": 1.0729,
+          "first_token_s": 1.2424
+        }
+      ],
+      "maxrss": 11683479552,
+      "error": null
+    },
+    {
+      "model": "gpt-oss-20b-MXFP4-Q8",
+      "worker": "nuvec-load-warm-2",
+      "completed": "2026-12-04T18:24:54+00:00",
+      "lines": [
+        {
+          "phase": "load",
+          "model_ready_s": 1.1181,
+          "first_token_s": 1.2958
+        }
+      ],
+      "maxrss": 11552423936,
+      "error": null
+    },
+    {
+      "model": "gpt-oss-20b-MXFP4-Q8",
+      "worker": "nuvec@84868caebcd2-load-warm-0",
+      "completed": "2026-12-04T18:24:40+00:00",
+      "lines": [
+        {
+          "phase": "load",
+          "model_ready_s": 0.9692,
+          "first_token_s": 1.2996
+        }
+      ],
+      "maxrss": 11855282176,
+      "error": null
+    },
+    {
+      "model": "gpt-oss-20b-MXFP4-Q8",
+      "worker": "nuvec@84868caebcd2-load-warm-1",
+      "completed": "2026-12-04T18:24:46+00:00",
+      "lines": [
+        {
+          "phase": "load",
+          "model_ready_s": 1.0027,
+          "first_token_s": 1.187
+        }
+      ],
+      "maxrss": 11902779392,
+      "error": null
+    },
+    {
+      "model": "gpt-oss-20b-MXFP4-Q8",
+      "worker": "nuvec@84868caebcd2-load-warm-2",
+      "completed": "2026-12-04T18:24:52+00:00",
+      "lines": [
+        {
+          "phase": "load",
+          "model_ready_s": 1.0305,
+          "first_token_s": 1.1977
+        }
+      ],
+      "maxrss": 11612372992,
+      "error": null
+    }
+  ],
+  "attention_repeat_sha256": "5d765d654e573628d24a11d21dd93fb6b54de1fb5f36ca5a10aac138af89b56d",
+  "warm_load_repeat_sha256": "bc528b0b88a3147b140594ffd2839d419453cdc96319d7bfff967ccc8aeeb106",
+  "attention_kernel_profile_sha256": "b49088e3f0602913e8cb9b4ba11f45165a44fd81254c62553894067f005787fc",
+  "focused_sha256": "505f2c089d87852ca815fa791e363296322370ee6eb04d80f7dc441c88d7928f"
+}

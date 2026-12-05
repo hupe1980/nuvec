@@ -60,17 +60,32 @@ def prompts(tokenizer, lengths):
     return out
 
 
-def run(model, prompt, tokens):
+def score_pair(array):
+    ordered = mx.argsort(-array.astype(mx.float32))[:2]
+    values = array[ordered].astype(mx.float32)
+    return [[int(t), float(v)] for t, v in zip(ordered.tolist(), values.tolist())]
+
+
+def run(model, prompt, tokens, inspect_step=None):
     sampler = make_sampler(temp=0.0)
-    ids, top2 = [], []
+    ids, top2, inspection = [], [], {}
+
+    def inspect(history, logits):
+        if len(history) == len(prompt) + inspect_step:
+            row = logits.reshape(-1)
+            inspection.update(step=inspect_step, logits_dtype=str(row.dtype), logits=score_pair(row))
+        return logits
+
     for token, logprobs in generate_step(
-        mx.array(prompt), model, max_tokens=tokens, sampler=sampler, prefill_step_size=2048
+        mx.array(prompt), model, max_tokens=tokens, sampler=sampler, prefill_step_size=2048,
+        logits_processors=[inspect] if inspect_step is not None else None,
     ):
-        order = mx.argsort(-logprobs.astype(mx.float32))[:2]
-        values = logprobs[order].astype(mx.float32)
+        pair = score_pair(logprobs)
+        if len(ids) == inspect_step:
+            inspection.update(logprobs_dtype=str(logprobs.dtype), logprobs=pair)
         ids.append(int(token))
-        top2.append([[int(t), float(v)] for t, v in zip(order.tolist(), values.tolist())])
-    return ids, top2
+        top2.append(pair)
+    return ids, top2, inspection
 
 
 def main():
@@ -80,7 +95,10 @@ def main():
     parser.add_argument("--tokens", type=int, default=256)
     parser.add_argument("--lengths", default=",".join(map(str, LENGTHS)))
     parser.add_argument("--prompts-from", type=Path, help="use the exact prompt IDs in a frozen corpus")
+    parser.add_argument("--inspect-step", type=int, help="retain the two highest raw and normalized scores at a zero-based output step")
     args = parser.parse_args()
+    if args.inspect_step is not None and not 0 <= args.inspect_step < args.tokens:
+        parser.error("--inspect-step must select a generated token")
     if args.tokens < 1:
         parser.error("--tokens must be positive")
     model, tokenizer = load(args.model)
@@ -93,8 +111,12 @@ def main():
     if [len(case) for case in selected] != lengths or min(lengths) < 1:
         parser.error("prompt IDs do not match the requested nonempty lengths")
     for prompt in selected:
-        tokens, top2 = run(model, prompt, args.tokens)
+        tokens, top2, inspection = run(model, prompt, args.tokens, args.inspect_step)
         cases.append({"prompt": prompt, "tokens": tokens, "top2": top2})
+        if args.inspect_step is not None:
+            if "logits" not in inspection or "logprobs" not in inspection:
+                parser.error("the selected step was not observed")
+            cases[-1]["inspection"] = inspection
         print(f"{len(prompt)} prompt tokens", file=sys.stderr)
         mx.clear_cache()
     info = mx.device_info()

@@ -38,20 +38,13 @@ Array operations build a graph. Reading a result with `item()` or `to_vec()` eva
 
 ## Models
 
-- **Training.** Add `nuvec-nn` for layers, optimizers and `#[derive(Module)]`. Use `compile_mut` to compile a training step over a model and its optimizer. [Neural networks](https://hupe1980.github.io/nuvec/docs/neural-networks/)
-- **Inference.** Add `nuvec-lm` to stream tokens from local Hugging Face checkpoints. It supports batched and speculative decoding, quantized KV caches and multi-Mac inference. [Supported models and generation](https://hupe1980.github.io/nuvec/docs/llm/)
-
-From the repository, try the generation example with a cached model.
+Use `nuvec-nn` for neural-network layers, optimizers and compiled training steps. Use `nuvec-lm` to generate text from a local checkpoint, batch requests or train a LoRA adapter on quantized experts. [Model guide](https://hupe1980.github.io/nuvec/docs/llm/) · [Adapter training](https://hupe1980.github.io/nuvec/docs/neural-networks/#find-a-training-workload-that-fits)
 
 ```sh
 hf download mlx-community/Qwen3-8B-4bit
 cargo run --release -p nuvec-lm --example generate -- \
-    --model mlx-community/Qwen3-8B-4bit --prompt "Write a haiku about Rust"
+  --model mlx-community/Qwen3-8B-4bit --prompt "Write a haiku about Rust"
 ```
-
-## Performance
-
-Across four checkpoints on a 48 GB M4 Pro, nuvec-lm reached 1.01× the decode throughput of mlx-lm 0.32.2 and took about the same time to the first token with a 2,048-token prompt. The benchmark uses the same token IDs and reports per-model samples. [Measurements and method](https://hupe1980.github.io/nuvec/docs/benchmarks/#m4-pro-qualification-results)
 
 ## Building and testing
 

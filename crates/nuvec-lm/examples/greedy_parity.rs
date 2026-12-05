@@ -11,7 +11,9 @@
 //! (per step, mlx-lm's two best `[id, logprob]`), as mrun's `scripts/gen_reference.py` writes
 //! it. Prints one line per case: identical, or the first differing step with mlx-lm's
 //! margin between its two best tokens and nuvec's; then a summary. `--dump` writes each
-//! step's logits (float32) for comparison.
+//! step's logits (float32) for comparison. With `--jsonl --inspect-step N`, also print
+//! the two highest raw logits and normalized scores at zero-based step `N` on a shared prefix.
+//! For a single case, `--layer-trace FILE` saves its block outputs and final head input.
 
 use nuvec::Array;
 use nuvec::io::json::{self, Json};
@@ -89,6 +91,27 @@ fn margins(case: &Json, tokens: &[u32], vocab: usize) -> nuvec::Result<Vec<f64>>
         .collect()
 }
 
+fn score_pair(row: &Array) -> nuvec::Result<String> {
+    let values = row.astype(nuvec::DType::F32).to_vec::<f32>()?;
+    let mut first = (0, f32::NEG_INFINITY);
+    let mut second = first;
+    for (id, value) in values.into_iter().enumerate() {
+        if value > first.1 {
+            second = first;
+            first = (id, value);
+        } else if value > second.1 {
+            second = (id, value);
+        }
+    }
+    if !second.1.is_finite() || !first.1.is_finite() {
+        return Err(invalid("expected two finite vocabulary scores"));
+    }
+    Ok(format!(
+        "[[{},{}],[{},{}]]",
+        first.0, first.1, second.0, second.1
+    ))
+}
+
 fn main() -> nuvec::Result<()> {
     nuvec::set_default_stream(nuvec::Stream::default_for(nuvec::Device::gpu(0)));
     let args: Vec<String> = std::env::args().collect();
@@ -131,6 +154,21 @@ fn main() -> nuvec::Result<()> {
         .transpose()
         .map_err(|e| nuvec::Error::Io(e.to_string()))?;
     let json_lines = args.iter().any(|arg| arg == "--jsonl");
+    let inspect_step = value("--inspect-step")
+        .map(|s| {
+            s.parse::<usize>()
+                .map_err(|_| invalid("invalid inspection step"))
+        })
+        .transpose()?;
+    if inspect_step.is_some() && !json_lines {
+        return Err(invalid("--inspect-step requires --jsonl"));
+    }
+    let trace_path = value("--layer-trace");
+    if trace_path.is_some() && (inspect_step.is_none() || limit != 1) {
+        return Err(invalid(
+            "--layer-trace requires --inspect-step and a single case",
+        ));
+    }
     let (mut same, mut ties) = (0, 0);
     for (i, case) in cases.iter().take(limit).enumerate() {
         let vocab = model.config.vocab_size;
@@ -138,6 +176,9 @@ fn main() -> nuvec::Result<()> {
         let expected = ids(case, "tokens", vocab)?;
         let top2 = margins(case, &expected, vocab)?;
         let n = count(value("--tokens"), expected.len())?;
+        if inspect_step.is_some_and(|step| step >= n) {
+            return Err(invalid("inspection step outside requested tokens"));
+        }
         let mut cache = model.new_cache();
         let (head, last) = prompt.split_at(prompt.len() - 1);
         for part in head.chunks(step) {
@@ -153,7 +194,22 @@ fn main() -> nuvec::Result<()> {
         let mut token = last[0];
         let mut differs = None;
         for (t, want) in expected.iter().take(n).enumerate() {
-            let logits = model.forward(&Array::from_slice(&[token], [1, 1]), &mut cache);
+            let input = Array::from_slice(&[token], [1, 1]);
+            let logits = if let Some(path) = trace_path.as_ref().filter(|_| inspect_step == Some(t))
+            {
+                let mut observed_cache = cache.clone();
+                let (ordinary, hidden) = model.forward_hidden(&input, &mut cache);
+                let ids: Vec<_> = (0..model.config.num_hidden_layers).collect();
+                let (observed, blocks) = model.forward_layers(&input, &mut observed_cache, &ids);
+                if !ordinary.equal(&observed).all(..).item::<bool>()? {
+                    return Err(invalid("observing the layers changed the logits"));
+                }
+                let blocks = blocks.reshape([ids.len() as i32, model.config.hidden_size as i32]);
+                nuvec::io::save_safetensors(path, &[("blocks", &blocks), ("head", &hidden)], &[])?;
+                ordinary
+            } else {
+                model.forward(&input, &mut cache)
+            };
             let last = logits.reshape([-1]);
             if let Some(dump) = &mut dump {
                 use std::io::Write;
@@ -166,6 +222,15 @@ fn main() -> nuvec::Result<()> {
                 .map_err(|e| nuvec::Error::Io(e.to_string()))?;
             }
             let logprobs = last.subtract(last.logsumexp_keepdims(-1));
+            if inspect_step == Some(t) {
+                println!(
+                    r#"{{"case":{i},"step":{t},"logits_dtype":"{}","logits":{},"logprobs_dtype":"{}","logprobs":{}}}"#,
+                    last.dtype(),
+                    score_pair(&last)?,
+                    logprobs.dtype(),
+                    score_pair(&logprobs)?
+                );
+            }
             token = logprobs.argmax(-1).item::<u32>()?;
             if token != *want {
                 let values = logprobs.astype(nuvec::DType::F32).to_vec::<f32>()?;

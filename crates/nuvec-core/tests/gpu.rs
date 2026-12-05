@@ -642,12 +642,21 @@ fn wide_gemv_matches_mlx_at_a_rounding_boundary() {
     on(Device::gpu(0), || {
         // 528 and 1040 exercise one main-loop block and a tail with 16 and 32 lanes.
         for (m, n, k, half, bfloat) in [
+            // At eight rows use the serial reference. Sixteen uses ordinary GEMM.
+            (8, 14, 16, (45923, 44387), (48744, 48552)),
+            (16, 14, 16, (45924, 44388), (48744, 48552)),
             (9, 14, 16, (45923, 44387), (48744, 48552)),
             (11, 65, 528, (51103, 50063), (49392, 49262)),
             (14, 14, 16, (45923, 44387), (48744, 48552)),
             (14, 14, 1040, (52097, 51065), (49516, 49387)),
             (15, 65, 16, (45923, 44387), (48744, 48552)),
         ] {
+            if matches!(m, 8 | 16)
+                && !nuvec_gpu::Device::shared()
+                    .is_some_and(|d| d.info().architecture == "applegpu_g16s")
+            {
+                continue;
+            }
             for (dtype, (product, biased)) in [(DType::F16, half), (DType::BF16, bfloat)] {
                 let rows = |bits: &[u16], count| {
                     Array::from_slice(&bits.repeat(count * k / bits.len()), [count, k])
@@ -679,6 +688,63 @@ fn wide_gemv_matches_mlx_at_a_rounding_boundary() {
                 vec![expected; 2 * 14 * 14]
             );
         }
+    });
+}
+
+/// All 57,344 output bits per layout are recorded by scripts/wide_gemv_fixtures.py.
+#[test]
+fn wide_gemv_long_k_matches_mlx_at_both_offsets() {
+    if common::require_gpu().is_none()
+        || !nuvec_gpu::Device::shared().is_some_and(|d| d.info().architecture == "applegpu_g16s")
+    {
+        return;
+    }
+    const M: usize = 14;
+    const K: usize = 4096;
+    const N: usize = 4096;
+    fn inputs(len: usize, seed: u32) -> Vec<u16> {
+        (0..len)
+            .map(|i| {
+                let mut x = i as u32 + seed;
+                x = (x ^ (x >> 16)).wrapping_mul(0x7feb_352d);
+                x = (x ^ (x >> 15)).wrapping_mul(0x846c_a68b);
+                x ^= x >> 16;
+                ((x & 0x83ff) | ((6 + ((x >> 18) & 15)) << 10)) as u16
+            })
+            .collect()
+    }
+    let bytes = include_bytes!("fixtures/wide-gemv-m4-pro.bin");
+    assert_eq!(bytes.len(), 4 * M * N * 2);
+    let mut cases = bytes.as_chunks::<{ M * N * 2 }>().0.iter();
+    on(Device::gpu(0), || {
+        let w = Array::from_slice(&inputs(N * K, 99), [N, K]).view(DType::F16);
+        let x = inputs(M * K, 17);
+        let mut differences = Vec::new();
+        for dtype in [DType::F16, DType::BF16] {
+            let wt = w.astype(dtype).t();
+            for offset in [0, 2] {
+                let mut data = vec![0; offset];
+                data.extend_from_slice(&x);
+                let storage = Array::from_slice(&data, [data.len()])
+                    .view(DType::F16)
+                    .astype(dtype);
+                storage.eval().unwrap();
+                let a = storage.i(offset as i32..).reshape([M, K]);
+                let actual = a.matmul(&wt).view(DType::U16).to_vec::<u16>().unwrap();
+                assert_eq!(actual.len(), M * N);
+                let expected = cases.next().unwrap().as_chunks::<2>().0;
+                let count = actual
+                    .iter()
+                    .zip(expected.iter().copied().map(u16::from_le_bytes))
+                    .filter(|(a, e)| **a != *e)
+                    .count();
+                differences.push((dtype, offset * 2, count));
+            }
+        }
+        assert!(
+            differences.iter().all(|(_, _, n)| *n == 0),
+            "(dtype, offset bytes, mismatches) {differences:?}"
+        );
     });
 }
 

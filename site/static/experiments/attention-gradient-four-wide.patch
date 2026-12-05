@@ -1,0 +1,55 @@
+--- a/crates/nuvec-core/src/gpu.rs
++++ b/crates/nuvec-core/src/gpu.rs
+@@ -6401,6 +6401,11 @@
+                 causal: i32,
+             }
+             let ds_pipeline = self.pipeline(&name("ds"))?;
++            let packed_ds = if !causal && dtype == DType::F16 {
++                Some(self.pipeline("nuvec_sdpa_vjp_ds4_float16")?)
++            } else {
++                None
++            };
+             let reduce = [
+                 self.pipeline(&name("reduce_set"))?,
+                 self.pipeline(&name("reduce_add"))?,
+@@ -6472,7 +6477,11 @@
+                                 None => Arg::bytes(&[0u8; 4]), // unused shader argument
+                             },
+                         ];
+-                        self.encode_threads(&ds_pipeline, &args, [bk_len, bq_len, bh], [32, 8, 1])?;
++                        let (pipeline, width) = match &packed_ds {
++                            Some(pipe) if bk_len % 4 == 0 => (pipe, bk_len / 4),
++                            _ => (&ds_pipeline, bk_len),
++                        };
++                        self.encode_threads(pipeline, &args, [width, bq_len, bh], [32, 8, 1])?;
+                         self.counted()?;
+                     }
+                     // dQ = dS·K, dK = dSᵀ·Q, dV = Pᵀ·dO
+--- a/crates/nuvec-kernels/src/metal/sdpa_vjp.metal
++++ b/crates/nuvec-kernels/src/metal/sdpa_vjp.metal
+@@ -85,6 +85,25 @@
+   }
+ }
+ 
++// Four aligned scores per lane on unrestricted half-precision tiles.
++[[kernel]] void nuvec_sdpa_vjp_ds4_float16(
++    device float4* scores [[buffer(0)]],
++    device half4* dp [[buffer(1)]],
++    const device float* lse [[buffer(2)]],
++    const device float* odo [[buffer(3)]],
++    const constant SdpaVjpTileParams& p [[buffer(4)]],
++    uint3 gid [[thread_position_in_grid]]) {
++  const size_t width = size_t(p.bk) / 4;
++  if (gid.x >= width || int(gid.y) >= p.bq) return;
++  const size_t idx = (size_t(gid.z) * p.bq + gid.y) * width + gid.x;
++  const size_t qi = size_t(gid.z) * p.qL + p.i0 + gid.y;
++  const float l = lse[qi];
++  const float4 prob = l < 0 && metal::isinf(l) ? float4(0) :
++      metal::fast::exp(scores[idx] * p.scale - l);
++  scores[idx] = prob * (float4(dp[idx]) - odo[qi]) * p.scale;
++  dp[idx] = half4(prob);
++}
++
+ template <typename T, bool Accum, typename SrcT = T>
+ [[kernel]] void sdpa_vjp_reduce(
+     const device SrcT* src [[buffer(0)]],

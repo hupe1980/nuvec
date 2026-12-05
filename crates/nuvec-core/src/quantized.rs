@@ -133,6 +133,11 @@ impl Quant {
         Self { bits, ..self }
     }
 
+    /// The affine format with a grouped, non-transposed Metal kernel.
+    pub(crate) fn grouped_affine_nn(self) -> bool {
+        self == Self::affine(64, 4)
+    }
+
     /// The group size and bit width, after MLX's checks for the mode.
     pub(crate) fn checked(self, op: &str) -> Result<(usize, usize)> {
         let invalid = |msg: String| Err(Error::InvalidArgument(format!("{op}: {msg}")));
@@ -650,7 +655,9 @@ pub(crate) fn gather_qmm(
     // top-8 routing, so rows stay independent (the row-independence contract).
     let experts: usize = w.dims()[..w.ndim() - 2].iter().product();
     let sorted = lhs_indices.is_none() && options.sorted_indices && grouped(rhs.size(), experts);
-    if let Some(offsets) = sorted_offsets(&x, w, &rhs, sorted)? {
+    let offsets = sorted_offsets(&x, w, &rhs, sorted)?;
+    let grouped_nn = offsets.is_some() && quant.grouped_affine_nn();
+    if let Some(offsets) = offsets {
         inputs.push(offsets);
     }
     let op = crate::fast::imp::FastOp::GatherQmm {
@@ -658,8 +665,8 @@ pub(crate) fn gather_qmm(
         transpose: options.transpose,
         global_scale: global_scale.is_some(),
     };
-    // Affine gathers have kernels for transposed weights only.
-    let kernel = (options.transpose || quant.mode != QuantMode::Affine)
+    // Grouped affine 4-bit/64 products have kernels for both weight orientations.
+    let kernel = (options.transpose || quant.mode != QuantMode::Affine || grouped_nn)
         && crate::fast::imp::on_gpu(dtype, x.size());
     // With a global scale the primitive runs on the CPU too (its fallback): it refuses the
     // global scale's derivative, as MLX's `GatherQMM`, where the graph would differentiate
@@ -670,6 +677,19 @@ pub(crate) fn gather_qmm(
         op.fallback(&inputs)?.swap_remove(0)
     };
     Ok(out)
+}
+
+/// Select matrices from the flattened batch axes. The batch count remains known when
+/// a matrix axis is empty and cannot be inferred by reshape.
+pub(crate) fn gather_matrices(a: &Array, indices: &Array) -> Result<Array> {
+    let n = a.ndim();
+    let batches = a.dims()[..n - 2].iter().product::<usize>();
+    let shape = [
+        batches as isize,
+        a.dims()[n - 2] as isize,
+        a.dims()[n - 1] as isize,
+    ];
+    crate::indexing::take(&reshape(a, &shape)?, indices, Some(0))
 }
 
 /// The gathered product of [`FastOp::GatherQmm`](crate::fast::imp::FastOp::GatherQmm) as
@@ -683,23 +703,20 @@ pub(crate) fn gather_qmm_graph(
     global_scale: bool,
 ) -> Result<Array> {
     let ops = GatherOperands::split(inputs, quant.mode, global_scale);
-    let rows = |a: &Array, indices: &Array| -> Result<Array> {
-        let nd = a.ndim();
-        let mut shape = vec![-1];
-        shape.extend(a.dims()[nd.saturating_sub(2)..].iter().map(|&d| d as isize));
-        crate::indexing::take(&reshape(a, &shape)?, indices, Some(0))
-    };
     let (x, w, s) = (
-        rows(ops.x, ops.lhs)?,
-        rows(ops.w, ops.rhs)?,
-        rows(ops.scales, ops.rhs)?,
+        gather_matrices(ops.x, ops.lhs)?,
+        gather_matrices(ops.w, ops.rhs)?,
+        gather_matrices(ops.scales, ops.rhs)?,
     );
     let Some(gs) = ops.global_scale else {
-        let b = ops.biases.map(|b| rows(b, ops.rhs)).transpose()?;
+        let b = ops
+            .biases
+            .map(|b| gather_matrices(b, ops.rhs))
+            .transpose()?;
         return quantized_matmul(&x, &w, &s, b.as_ref(), transpose, quant, None);
     };
     let factor = crate::ops::imp::divide(
-        &rows(&expand_dims(&expand_dims(gs, -1)?, -1)?, ops.rhs)?,
+        &gather_matrices(&expand_dims(&expand_dims(gs, -1)?, -1)?, ops.rhs)?,
         crate::fp8::E4M3_MAX * crate::fp8::E2M1_MAX,
     )?;
     let dense = multiply(
@@ -771,7 +788,8 @@ fn gather_indices(
 /// walk every weight batch once).
 fn sorted_offsets(a: &Array, b: &Array, rhs: &Array, sorted: bool) -> Result<Option<Array>> {
     let m = a.dims()[a.ndim() - 2];
-    if !(sorted && m == 1 && a.ndim() == 3 && rhs.ndim() == 1) {
+    // The grouped kernel reads input row i directly. A broadcast input needs its LHS indices.
+    if !(sorted && m == 1 && a.ndim() == 3 && rhs.dims() == [a.dims()[0]]) {
         return Ok(None);
     }
     let groups: usize = b.dims()[..b.ndim() - 2].iter().product();

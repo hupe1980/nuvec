@@ -184,6 +184,41 @@ bench-validate *paths:
 bench-compare base candidate:
     uv run scripts/validate_parity.py --compare {{base}} {{candidate}}
 
+# Measure a fixed adapter workload at a byte budget, or look up a saved report.
+[positional-arguments]
+training-capacity *args:
+    #!/bin/sh
+    for arg in "$@"; do
+        case "$arg" in
+            --select|--select=*|-h|--help) exec python3 scripts/bench_lora.py --capacity "$@" ;;
+        esac
+    done
+    exec uv run --python 3.13 scripts/bench_lora.py --capacity "$@"
+
+# Inspect the published held-out adapter comparison offline, or collect a fresh one.
+[positional-arguments]
+adapter-quality *args:
+    #!/bin/sh
+    if [ "$#" -eq 0 ]; then
+        set -- check site/static/experiments/moe-heldout-adapter-m4-pro.json
+    fi
+    if [ "$1" = collect ]; then
+        for arg in "$@"; do
+            case "$arg" in -h|--help) exec python3 -S scripts/heldout_adapter.py "$@" ;; esac
+        done
+        exec uv run --python 3.13 scripts/heldout_adapter.py "$@"
+    fi
+    exec python3 -S scripts/heldout_adapter.py "$@"
+
+# Inspect the measured Rust completions, rescore them, or run the paired trial.
+[positional-arguments]
+rust-completions *args:
+    #!/bin/sh
+    if [ "$#" -eq 0 ]; then
+        set -- check
+    fi
+    exec python3 -S scripts/rust_completion_quality.py "$@"
+
 # Checkpoint loading (2 GiB safetensors, warm page cache): nuvec vs MLX.
 bench-load:
     uv run scripts/bench_load.py

@@ -1,0 +1,100 @@
+{
+  "protocol": "nuvec-shared-prefix-scores-v1",
+  "confirmation_sha256": "56d9a999466c912f0c6e19750e69c12b0b860a5c8021027b2bc586c263ce15c5",
+  "checkpoint": "mlx-community/gpt-oss-20b-MXFP4-Q8",
+  "snapshot": "773a7da77e569019bb0fd17a554b263738d669a3",
+  "prompt_sha256": "2f6a2b1085f050babbe2f8890ed85bf9300b5be76ca6df4f4edb25880ec3cab3",
+  "prompt_tokens": 921,
+  "shared_generated_prefix_ids": [
+    16,
+    279,
+    3206,
+    7890,
+    290,
+    4733,
+    382,
+    74481,
+    290,
+    2684,
+    2543,
+    1991,
+    4238,
+    13,
+    4569,
+    382,
+    2236,
+    290,
+    3490,
+    382,
+    6085,
+    290
+  ],
+  "release_commit": "84868caebcd2678149647016bc20ca76e832d365",
+  "greedy_parity_example_sha256": "714f008d7e59a7af0990b223e4df5114769af52e590e1c36f7607b66ef7c0844",
+  "greedy_parity_binary_sha256": "b67ba740d31096ab2626ad65a2cd8192950e7808302428f78dce677a9a8aeae4",
+  "greedy_reference_sha256": "0c32ecd31d67d395e8e6420e4667c4aabaa7d83448238e10356a4afecaff7606",
+  "mlx": "0.32.5",
+  "mlx_lm": "0.32.2",
+  "prefill_step_size": 2048,
+  "nuvec": {
+    "case": 0,
+    "step": 22,
+    "logits_dtype": "bfloat16",
+    "logits": [
+      [
+        3422,
+        16.25
+      ],
+      [
+        6508,
+        16.25
+      ]
+    ],
+    "logprobs_dtype": "bfloat16",
+    "logprobs": [
+      [
+        3422,
+        -1.25
+      ],
+      [
+        6508,
+        -1.25
+      ]
+    ]
+  },
+  "mlx_reference": {
+    "step": 22,
+    "logits_dtype": "mlx.core.bfloat16",
+    "logits": [
+      [
+        6508,
+        16.25
+      ],
+      [
+        3422,
+        16.125
+      ]
+    ],
+    "logprobs_dtype": "mlx.core.bfloat16",
+    "logprobs": [
+      [
+        6508,
+        -1.125
+      ],
+      [
+        3422,
+        -1.25
+      ]
+    ]
+  },
+  "verdict": {
+    "prompt_tokens": 921,
+    "matched_tokens": 22,
+    "status": "diverged",
+    "step": 22,
+    "expected": 6508,
+    "observed": 3422,
+    "mlx_margin": 0.125,
+    "nuvec_margin": 0
+  }
+}

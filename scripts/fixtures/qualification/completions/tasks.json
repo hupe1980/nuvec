@@ -1,0 +1,349 @@
+{
+  "schema": 1,
+  "prompt": "Complete the body of this Rust function with one Rust integer expression. Return only that expression, optionally inside one Rust code fence. Use the named u64 arguments, integer literals, ordinary operators, if/else, or primitive integer methods.\n\n{requirement}\n\nfn solve({signature}) -> u64",
+  "max_tokens": 128,
+  "temperature": 0,
+  "enable_thinking": false,
+  "order": "alternate-base-first",
+  "cases": [
+    {
+      "id": "memory-margin",
+      "source": "https://github.com/hupe1980/mrun/blob/c45cfb34b6becb131bc5f3eafc87cf3035055ef0/crates/mrun-engine/src/budget.rs#L97-L101",
+      "arguments": [
+        "physical"
+      ],
+      "requirement": "Return the OS reservation in bytes. Use one eighth of physical memory rounded down, with a floor of 2 GiB and a ceiling of 6 GiB. One GiB is 2 to the power 30 bytes.",
+      "control": "(physical / 8).clamp(2u64 << 30, 6u64 << 30)",
+      "vectors": [
+        [
+          0,
+          2147483648
+        ],
+        [
+          2147483648,
+          2147483648
+        ],
+        [
+          17179869183,
+          2147483648
+        ],
+        [
+          17179869192,
+          2147483649
+        ],
+        [
+          30064771079,
+          3758096384
+        ],
+        [
+          51539607544,
+          6442450943
+        ],
+        [
+          51539607552,
+          6442450944
+        ],
+        [
+          18446744073709551615,
+          6442450944
+        ]
+      ]
+    },
+    {
+      "id": "binding-limit",
+      "source": "https://github.com/hupe1980/mrun/blob/c45cfb34b6becb131bc5f3eafc87cf3035055ef0/crates/mrun-engine/src/budget.rs#L174-L190",
+      "arguments": [
+        "working",
+        "physical",
+        "available"
+      ],
+      "requirement": "Three independently computed memory ceilings are in bytes. Return the index of the smallest: working is 0, physical is 1, available is 2. On a tie return the earliest index.",
+      "control": "if working <= physical && working <= available { 0 } else if physical <= available { 1 } else { 2 }",
+      "vectors": [
+        [
+          1,
+          2,
+          3,
+          0
+        ],
+        [
+          3,
+          1,
+          2,
+          1
+        ],
+        [
+          3,
+          2,
+          1,
+          2
+        ],
+        [
+          2,
+          2,
+          5,
+          0
+        ],
+        [
+          2,
+          5,
+          2,
+          0
+        ],
+        [
+          4,
+          2,
+          2,
+          1
+        ],
+        [
+          0,
+          0,
+          0,
+          0
+        ],
+        [
+          18446744073709551615,
+          18446744073709551615,
+          18446744073709551614,
+          2
+        ]
+      ]
+    },
+    {
+      "id": "upper-midpoint",
+      "source": "https://github.com/hupe1980/mrun/blob/c45cfb34b6becb131bc5f3eafc87cf3035055ef0/crates/mrun-engine/src/budget.rs#L280-L290",
+      "arguments": [
+        "lo",
+        "hi"
+      ],
+      "requirement": "Return the upper midpoint of the inclusive search interval lo..=hi, rounding toward hi. lo is at most hi. The full u64 range is valid, including two equal bounds at the maximum.",
+      "control": "lo + (hi - lo).div_ceil(2)",
+      "vectors": [
+        [
+          0,
+          0,
+          0
+        ],
+        [
+          0,
+          1,
+          1
+        ],
+        [
+          0,
+          2,
+          1
+        ],
+        [
+          8,
+          15,
+          12
+        ],
+        [
+          9,
+          17,
+          13
+        ],
+        [
+          0,
+          18446744073709551615,
+          9223372036854775808
+        ],
+        [
+          18446744073709551613,
+          18446744073709551614,
+          18446744073709551614
+        ],
+        [
+          18446744073709551615,
+          18446744073709551615,
+          18446744073709551615
+        ]
+      ]
+    },
+    {
+      "id": "cache-pages",
+      "source": "https://github.com/hupe1980/nuvec/blob/84868caebcd2678149647016bc20ca76e832d365/crates/nuvec-lm/src/batch.rs#L371-L375",
+      "arguments": [
+        "positions",
+        "block"
+      ],
+      "requirement": "Return the minimum number of cache pages needed for positions items. Each page holds block items and block is positive. Zero positions need zero pages. Handle every u64 value without overflow.",
+      "control": "positions.div_ceil(block)",
+      "vectors": [
+        [
+          0,
+          4,
+          0
+        ],
+        [
+          1,
+          4,
+          1
+        ],
+        [
+          4,
+          4,
+          1
+        ],
+        [
+          5,
+          4,
+          2
+        ],
+        [
+          128,
+          17,
+          8
+        ],
+        [
+          18446744073709551615,
+          1,
+          18446744073709551615
+        ],
+        [
+          18446744073709551615,
+          2,
+          9223372036854775808
+        ],
+        [
+          18446744073709551615,
+          18446744073709551615,
+          1
+        ]
+      ]
+    },
+    {
+      "id": "shard-end",
+      "source": "https://github.com/hupe1980/nuvec/blob/84868caebcd2678149647016bc20ca76e832d365/crates/nuvec-lm/src/model/shard.rs#L33-L44",
+      "arguments": [
+        "base",
+        "length",
+        "ranks",
+        "rank"
+      ],
+      "requirement": "A contiguous segment starts at base and has length items. Split it among ranks workers using proportional integer boundaries (floor). Return the exclusive global end offset for zero-indexed rank. ranks is positive, rank is less than ranks, and every intermediate product and result fits u64.",
+      "control": "base + (rank + 1) * length / ranks",
+      "vectors": [
+        [
+          0,
+          0,
+          1,
+          0,
+          0
+        ],
+        [
+          10,
+          9,
+          3,
+          0,
+          13
+        ],
+        [
+          10,
+          10,
+          3,
+          0,
+          13
+        ],
+        [
+          10,
+          10,
+          3,
+          1,
+          16
+        ],
+        [
+          10,
+          10,
+          3,
+          2,
+          20
+        ],
+        [
+          8,
+          2,
+          4,
+          0,
+          8
+        ],
+        [
+          8,
+          2,
+          4,
+          2,
+          9
+        ],
+        [
+          101,
+          27,
+          5,
+          3,
+          122
+        ]
+      ]
+    },
+    {
+      "id": "draft-room",
+      "source": "https://github.com/hupe1980/nuvec/blob/84868caebcd2678149647016bc20ca76e832d365/crates/nuvec-lm/src/speculative.rs#L1012-L1017",
+      "arguments": [
+        "requested",
+        "rows",
+        "remaining"
+      ],
+      "requirement": "Return the largest allowed speculative draft length. Cap requested by available verification rows and by remaining output tokens; in both limits keep one place for the target token. rows is at least one, remaining may be zero.",
+      "control": "requested.min(rows - 1).min(remaining.saturating_sub(1))",
+      "vectors": [
+        [
+          4,
+          1,
+          9,
+          0
+        ],
+        [
+          3,
+          8,
+          0,
+          0
+        ],
+        [
+          3,
+          8,
+          1,
+          0
+        ],
+        [
+          3,
+          8,
+          3,
+          2
+        ],
+        [
+          7,
+          4,
+          10,
+          3
+        ],
+        [
+          0,
+          10,
+          10,
+          0
+        ],
+        [
+          5,
+          6,
+          6,
+          5
+        ],
+        [
+          18446744073709551615,
+          18446744073709551615,
+          18446744073709551615,
+          18446744073709551614
+        ]
+      ]
+    }
+  ]
+}
