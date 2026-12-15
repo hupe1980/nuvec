@@ -6,6 +6,8 @@ All notable changes to nuvec are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-15
+
 ### Added
 
 - Typed Python package for CPython 3.11+ with lazy arrays, NumPy interoperability, autodiff, graph compilation and local language models.
@@ -853,7 +855,8 @@ The first release: MLX's programming model in pure Rust, with an LLM runtime at 
 - Decode at 0.97–1.04× and prefill at a geometric mean of 1.04× of mlx-lm 0.32.2 across
   seven models on an Apple M4 Pro (`just bench-parity`).
 
-[Unreleased]: https://github.com/hupe1980/nuvec/compare/v0.17.0...HEAD
+[Unreleased]: https://github.com/hupe1980/nuvec/compare/v0.18.0...HEAD
+[0.18.0]: https://github.com/hupe1980/nuvec/compare/v0.17.0...v0.18.0
 [0.17.0]: https://github.com/hupe1980/nuvec/compare/v0.16.0...v0.17.0
 [0.16.0]: https://github.com/hupe1980/nuvec/compare/v0.15.0...v0.16.0
 [0.15.0]: https://github.com/hupe1980/nuvec/compare/v0.14.0...v0.15.0
