@@ -68,7 +68,7 @@ jobs:
       # GPU tests fail instead of skipping when the runner exposes a Metal device.
       - name: Metal device
         run: |
-          if system_profiler SPDisplaysDataType | grep -qE 'Metal (Support|Family):'; then
+          if grep -qE 'Metal (Support|Family):' <<< "$(system_profiler SPDisplaysDataType)"; then
             echo "NUVEC_REQUIRE_GPU=1" >> "${GITHUB_ENV}"
           else
             echo "No Metal device on this runner: GPU numerics verified locally only." >> "${GITHUB_STEP_SUMMARY}"
@@ -130,7 +130,7 @@ jobs:
       # GPU tests fail instead of skipping when the runner exposes a Metal device.
       - name: Metal device
         run: |
-          if system_profiler SPDisplaysDataType | grep -qE 'Metal (Support|Family):'; then
+          if grep -qE 'Metal (Support|Family):' <<< "$(system_profiler SPDisplaysDataType)"; then
             echo "NUVEC_REQUIRE_GPU=1" >> "${GITHUB_ENV}"
           else
             echo "No Metal device on this runner: GPU numerics verified locally only." >> "${GITHUB_STEP_SUMMARY}"
