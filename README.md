@@ -87,7 +87,7 @@ cargo run --release -p nuvec-lm --example generate -- \
 
 After the explicit download, inspection and generation work offline. Inspection reports missing files and the original weight layout. It reads metadata only and cannot predict peak memory. To stream from Rust with the default chat feature, add `nuvec-lm` to your dependencies.
 
-```rust
+```rust,no_run
 use nuvec_lm::{LocalModel, Prompt};
 
 fn main() -> nuvec::Result<()> {
