@@ -43,6 +43,11 @@ pub(crate) fn ranks_vanishing(
         }
         return None;
     }
+    // Run one group at a time. Concurrent groups can launch dozens of Metal
+    // compilers and exhaust a peer deadline before the first transfer.
+    // Ranks within each group still run concurrently.
+    static GROUP: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _group = GROUP.lock().unwrap_or_else(|err| err.into_inner());
     // Free ports are picked before the ranks bind them, so another process can take one in
     // between: such an attempt is repeated with new ports.
     for attempt in 1.. {
@@ -84,7 +89,16 @@ fn run_ranks(
                 .env(CHILD, test)
                 .env("MLX_HOSTFILE", &hostfile)
                 .env("MLX_RANK", rank.to_string())
-                .env("NUVEC_DISTRIBUTED_TIMEOUT", "20")
+                // First-use Metal compilation can stall one rank for over a
+                // minute on machines without a precompiled shader library.
+                .env(
+                    "NUVEC_DISTRIBUTED_TIMEOUT",
+                    if cfg!(target_os = "macos") {
+                        "90"
+                    } else {
+                        "20"
+                    },
+                )
                 .envs(env.iter().copied())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -109,6 +123,10 @@ fn run_ranks(
                 break Some(status);
             }
             if Instant::now() > deadline {
+                // Reading either pipe to EOF blocks while the rank is alive.
+                // Reap it first, retaining None to report the timeout.
+                let _ = child.kill();
+                child.wait().unwrap();
                 break None;
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -127,9 +145,6 @@ fn run_ranks(
             .unwrap()
             .read_to_string(&mut err)
             .unwrap();
-        if status.is_none() {
-            let _ = child.kill();
-        }
         // A killed vanishing rank succeeded if it reached its stop.
         let status = match Some(rank) == vanishing {
             true => out.contains("BITS").then(success),

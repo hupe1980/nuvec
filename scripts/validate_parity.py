@@ -25,7 +25,6 @@ import subprocess
 import sys
 from pathlib import Path
 
-import jsonschema
 from bench_parity import (
     CONC_PROMPT,
     CONC_TOKENS,
@@ -59,6 +58,8 @@ def archive_path(index: Path, relative: str) -> Path:
 
 
 def validate(paths: list[Path]) -> int:
+    import jsonschema
+
     errors = 0
     for path in paths:
         try:
@@ -146,7 +147,7 @@ def require_quick(record: dict, baseline: str) -> None:
                 "memory decode", "memory prefill_2048", "warm model_ready_s",
                 "warm first_token_s", "concurrency 4"}
     threshold = record["settings"]["regression_baseline"]["threshold"]
-    if not REGRESSION <= threshold <= 1:
+    if type(threshold) not in (int, float) or not REGRESSION <= threshold <= 1:
         raise ValueError(f"invalid quick regression threshold {threshold}; minimum is {REGRESSION}")
     settings = record["settings"]
     passes, runs = settings["passes"], settings["runs_per_pass"]
@@ -175,7 +176,8 @@ def require_quick(record: dict, baseline: str) -> None:
             found.add(key)
             for side in ("nuvec", "mlx_lm", "baseline"):
                 values = (cell.get(side) or {}).get("samples", [])
-                if len(values) < minimum[section] or any(not math.isfinite(v) or v <= 0 for v in values):
+                if (not isinstance(values, list) or len(values) < minimum[section]
+                        or any(type(v) not in (int, float) or not math.isfinite(v) or v <= 0 for v in values)):
                     raise ValueError(f"{model['id']}: missing or invalid {side} {key}")
             ratio = cell.get("vs_baseline")
             higher = section in ("decode", "concurrency")
@@ -183,7 +185,7 @@ def require_quick(record: dict, baseline: str) -> None:
             ours = best(cell["nuvec"]["samples"])
             previous = best(cell["baseline"]["samples"])
             measured = ours / previous if higher else previous / ours
-            if ratio != round(measured, 4):
+            if type(ratio) not in (int, float) or ratio != round(measured, 4):
                 raise ValueError(f"{model['id']}: inconsistent or missing ratio for {key}")
             if measured < threshold:
                 regressions.append(f"{model['id']} {key} ({measured:.4f})")
@@ -373,6 +375,9 @@ def require_release(record: dict, numerics: dict, tag: str, baseline: str, root:
     if (numerics.get("mode") != "full" or numerics.get("status") != "passed"
             or numerics.get("fixture_rows") != 336):
         raise ValueError("expected complete passing numerical qualification with all 336 fixture rows")
+    replay = tagged_file(root, candidate_sha, "crates/nuvec-lm/examples/greedy_parity.rs")
+    if hashlib.sha256(replay).hexdigest() != numerics.get("replay_source_sha256"):
+        raise ValueError("greedy replay source digest differs from release")
     fixture = tagged_file(root, candidate_sha, "crates/nuvec-core/tests/fixtures/elementwise.txt")
     if hashlib.sha256(fixture).hexdigest() != numerics.get("fixture_sha256"):
         raise ValueError("numerical fixture digest differs from release")

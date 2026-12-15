@@ -39,9 +39,10 @@ pub use shape::{
 
 pub use compose::{
     CloseOptions, NanToNum, acos, acosh, allclose, array_equal, asin, asinh, atan, atan2, atanh,
-    bitwise_left_shift, bitwise_right_shift, clip, conj, count_nonzero, degrees, divmod, imag,
-    isclose, isfinite, isinf, isnan, isneginf, isposinf, logical_and, logical_not, logical_or,
-    logical_xor, minmax, nan_to_num, positive, radians, real, reciprocal, square, trunc,
+    bitwise_left_shift, bitwise_right_shift, clip, conj, count_nonzero, degrees, divmod,
+    flatnonzero, imag, isclose, isfinite, isinf, isnan, isneginf, isposinf, logical_and,
+    logical_not, logical_or, logical_xor, minmax, nan_to_num, positive, radians, real, reciprocal,
+    square, trunc,
 };
 
 use std::panic::Location;

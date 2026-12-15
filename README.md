@@ -2,7 +2,7 @@
 
 # ⚡ nuvec
 
-**MLX for Rust, written in Rust.** Lazy arrays, composable transforms and Metal kernels for Apple Silicon.
+**Lazy arrays, autodiff and local inference for Rust and Python.**
 
 [![CI](https://github.com/hupe1980/nuvec/actions/workflows/ci.yml/badge.svg)](https://github.com/hupe1980/nuvec/actions/workflows/ci.yml)
 [![Docs](https://img.shields.io/badge/docs-hupe1980.github.io%2Fnuvec-blue)](https://hupe1980.github.io/nuvec)
@@ -10,13 +10,30 @@
 ![Rust 1.99+](https://img.shields.io/badge/rust-1.99%2B-orange)
 ![Apple Silicon](https://img.shields.io/badge/platform-Apple%20Silicon%20%C2%B7%20Metal-black)
 
-[Documentation](https://hupe1980.github.io/nuvec/docs/) · [Getting started](https://hupe1980.github.io/nuvec/docs/getting-started/) · [Benchmarks](https://hupe1980.github.io/nuvec/docs/benchmarks/)
+[Documentation](https://hupe1980.github.io/nuvec/docs/) · [Getting started](https://hupe1980.github.io/nuvec/docs/getting-started/) · [Benchmarks](https://hupe1980.github.io/nuvec/docs/benchmarks/) · [Replay Qwen decode](https://hupe1980.github.io/nuvec/docs/benchmarks/#replay-qwen-hybrid-decode)
 
 </div>
 
-nuvec runs lazy array computations on Apple Silicon. Differentiate and batch functions with `grad` and `vmap`, fuse operations with `compile`, or load a language model with `nuvec-lm`. The Metal backend requires macOS 15 or newer. The core and CPU crates also run on Linux. Rust 1.99 or newer is required.
+nuvec builds computation graphs and runs them on the CPU or Apple Metal. Use `grad` for derivatives, `vmap` for batching and `compile` for fusion. Metal requires Apple Silicon and macOS 15+. Linux uses the CPU.
 
-## Quick start
+## Python quick start
+
+Install with `python -m pip install "nuvec>=0.18"` on CPython 3.11+.
+
+```python
+import nuvec as nv
+
+x = nv.array([1.0, 2.0, 3.0])
+value, gradient = nv.value_and_grad(lambda a: (a * a).sum())(x)
+assert value.item() == 14
+assert gradient.tolist() == [2.0, 4.0, 6.0]
+```
+
+[Python guide](https://hupe1980.github.io/nuvec/docs/python/) · [PyPI](https://pypi.org/project/nuvec/)
+
+## Rust quick start
+
+Use Rust 1.99 or newer.
 
 ```sh
 cargo add nuvec
@@ -36,15 +53,54 @@ fn main() -> Result<()> {
 
 Array operations build a graph. Reading a result with `item()` or `to_vec()` evaluates it and reports shape or dtype errors with the original call site. [Arrays and indexing](https://hupe1980.github.io/nuvec/docs/arrays/)
 
+## Regression and forecasting
+
+Use `linalg::lstsq` for one or more responses. The fit includes numerical rank, singular values and residual sums. For row weights, use Rust’s `linalg::weighted_lstsq` or Python’s `nv.linalg.lstsq(x, y, sample_weight=w)`.
+
+```rust
+use nuvec::{Array, Result, linalg};
+
+fn main() -> Result<()> {
+    let x = Array::from_slice(&[1.0f64, 0.0, 1.0, 1.0, 1.0, 2.0], [3, 2]);
+    let y = Array::from([1.0f64, 3.0, 5.0]);
+    let fit = linalg::lstsq(&x, &y, Default::default())?;
+    assert!(fit.is_full_rank());
+    println!("coefficients {:?}", fit.coefficients.to_vec::<f64>()?);
+    println!("singular values {:?}", fit.singular_values.to_vec::<f64>()?);
+    Ok(())
+}
+```
+
+[Regression and forecasting](https://hupe1980.github.io/nuvec/docs/forecasting/) covers rank tolerance, the tall benchmark and Chronos-2 inference.
+
 ## Models
 
-Use `nuvec-nn` for neural-network layers, optimizers and compiled training steps. Use `nuvec-lm` to generate text from a local checkpoint, batch requests or train a LoRA adapter on quantized experts. [Model guide](https://hupe1980.github.io/nuvec/docs/llm/) · [Adapter training](https://hupe1980.github.io/nuvec/docs/neural-networks/#find-a-training-workload-that-fits)
+Use `nuvec-nn` for neural-network layers, optimizers and compiled training steps. Use `nuvec-lm` to generate text from a local checkpoint, batch requests or train a LoRA adapter on quantized experts. [Model guide](https://hupe1980.github.io/nuvec/docs/llm/) · [Adapter training](https://hupe1980.github.io/nuvec/docs/neural-networks/#find-a-training-workload-that-fits) · [Audit adapter answers](https://hupe1980.github.io/nuvec/docs/neural-networks/#audit-a-three-arm-rust-study)
 
 ```sh
 hf download mlx-community/Qwen3-8B-4bit
 cargo run --release -p nuvec-lm --example generate -- \
+  --model mlx-community/Qwen3-8B-4bit --inspect
+cargo run --release -p nuvec-lm --example generate -- \
   --model mlx-community/Qwen3-8B-4bit --prompt "Write a haiku about Rust"
 ```
+
+After the explicit download, inspection and generation work offline. Inspection reports missing files and the original weight layout. It reads metadata only and cannot predict peak memory. To stream from Rust with the default chat feature, add `nuvec-lm` to your dependencies.
+
+```rust
+use nuvec_lm::{LocalModel, Prompt};
+
+fn main() -> nuvec::Result<()> {
+    let model = LocalModel::open("mlx-community/Qwen3-8B-4bit")?;
+    let stream = model.stream_text(Prompt::Chat("Write a haiku about Rust"), Default::default())?;
+    for chunk in stream {
+        print!("{}", chunk?);
+    }
+    Ok(())
+}
+```
+
+Use `Prompt::Raw` for preformatted input or `model.generate_text` to collect the response. To hide a delimiter, pass `--stop "<END>"` to the generate example. [Stop strings and streaming latency](https://hupe1980.github.io/nuvec/docs/llm/#stop-strings-and-streaming-latency)
 
 ## Building and testing
 
@@ -54,9 +110,9 @@ cd nuvec
 just ci
 ```
 
-Install `just`, `cargo-deny`, `jq` and nightly Miri to run the local CI checks. Rustup selects the pinned compiler. Install Apple's Metal toolchain with `xcodebuild -downloadComponent MetalToolchain` for ahead-of-time kernel compilation. The runtime can compile embedded shaders on first use.
+Install `just`, `cargo-deny`, `jq` and nightly Miri to run the local CI checks. Rustup selects the pinned compiler. Install Apple's Metal toolchain with `xcodebuild -downloadComponent MetalToolchain` for ahead-of-time kernel compilation. Without it, the first GPU operation can spend considerable time compiling embedded shaders. Use `NUVEC_REQUIRE_METALLIB=1` when building to require precompilation. [Check your build mode](https://hupe1980.github.io/nuvec/docs/llm/#first-gpu-request)
 
-The Rust tests replay checked-in MLX fixtures. To regenerate packed AutoAWQ and GPTQ checkpoints, run `just lm-fixtures --only packed`. To compare the numerical fixtures and two cached Qwen checkpoints with the pinned MLX reference, run `just qualify-mlx`. [Testing guide](https://hupe1980.github.io/nuvec/docs/testing/)
+[Testing guide](https://hupe1980.github.io/nuvec/docs/testing/) · [Benchmark guide](https://hupe1980.github.io/nuvec/docs/benchmarks/)
 
 ## API stability
 

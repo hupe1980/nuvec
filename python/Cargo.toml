@@ -1,0 +1,23 @@
+[package]
+name = "nuvec-python"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+description = "Native Python interface to nuvec"
+publish = false
+
+[lib]
+name = "nuvec_python"
+crate-type = ["cdylib"]
+
+[dependencies]
+nuvec = { workspace = true, features = ["accelerate"] }
+nuvec-lm = { path = "../crates/nuvec-lm" }
+numpy = { version = "0.30", features = ["half"] }
+pyo3 = { version = "0.30", features = ["abi3-py311"] }
+
+[lints]
+workspace = true

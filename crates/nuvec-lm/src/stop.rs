@@ -60,29 +60,30 @@ impl Stop {
         tokenizer: &Tokenizer,
         strings: impl IntoIterator<Item = S>,
     ) -> Result<Self> {
-        let strings: Vec<Box<[u8]>> = strings
-            .into_iter()
-            .map(|s| s.as_ref().as_bytes().into())
-            .collect();
         let invalid = |msg: String| Err(Error::InvalidArgument(format!("stop strings: {msg}")));
-        if strings.len() > MAX_STOP_STRINGS {
-            return invalid(format!(
-                "{} strings, at most {MAX_STOP_STRINGS}",
-                strings.len()
-            ));
+        let mut checked = Vec::new();
+        for (i, value) in strings.into_iter().enumerate() {
+            if i == MAX_STOP_STRINGS {
+                return invalid(format!("at most {MAX_STOP_STRINGS} strings"));
+            }
+            let s = value.as_ref();
+            if s.is_empty() {
+                return invalid(format!("string {i} is empty"));
+            }
+            if s.len() > MAX_STOP_BYTES {
+                return invalid(format!("string {i} is longer than {MAX_STOP_BYTES} bytes"));
+            }
+            checked.push(s.as_bytes().into());
         }
-        if let Some(i) = strings.iter().position(|s| s.is_empty()) {
-            return invalid(format!("string {i} is empty"));
-        }
-        if let Some(i) = strings.iter().position(|s| s.len() > MAX_STOP_BYTES) {
-            return invalid(format!("string {i} is longer than {MAX_STOP_BYTES} bytes"));
+        if checked.is_empty() {
+            return Ok(Self::default());
         }
         let bytes = (0..tokenizer.vocab_size() as u32)
             .map(|id| tokenizer.token_bytes(&[id]).into_boxed_slice())
             .collect();
         Ok(Self {
             tokens: Vec::new(),
-            strings,
+            strings: checked,
             table: Some(Arc::new(TokenBytes {
                 bytes,
                 strip: tokenizer.strip_count(),
@@ -189,7 +190,7 @@ impl StopState {
     /// Appends `bytes` and, when `check`, finds the earliest-starting stop string that
     /// ends inside them (ties: the lowest index), as `(index, cut)`.
     fn find(&mut self, stop: &Stop, bytes: &[u8], check: bool) -> Option<(usize, usize)> {
-        if bytes.is_empty() {
+        if stop.strings.is_empty() || bytes.is_empty() {
             return None;
         }
         let old = self.tail.len();
@@ -487,7 +488,17 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(e.contains("string 1 is longer"), "{e}");
-        let many = vec!["s"; MAX_STOP_STRINGS + 1];
+        assert_eq!(
+            Stop::strings(&tokenizer, std::iter::empty::<&str>()).unwrap(),
+            Stop::default()
+        );
+        let many = (0..).map(|i| {
+            assert!(i <= MAX_STOP_STRINGS);
+            "s"
+        });
+        let oversized =
+            std::iter::once(long.as_str()).chain(std::iter::from_fn(|| panic!("read past error")));
+        assert!(Stop::strings(&tokenizer, oversized).is_err());
         assert!(Stop::strings(&tokenizer, many).is_err());
         let a = Stop::strings(&tokenizer, ["\n\n"]).unwrap();
         assert_eq!(a.clone(), a);

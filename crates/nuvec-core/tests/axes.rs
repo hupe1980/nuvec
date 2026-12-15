@@ -189,3 +189,23 @@ fn invalid_shapes_fail_with_invalid_shape() {
     assert!(f.is_failed());
     assert_eq!(f.shape(), [2, 2]);
 }
+
+#[test]
+fn topk_full_axis_is_still_ascending() {
+    let a = array![5, 1, 3];
+    assert_eq!(a.topk(3, -1).to_vec::<i32>().unwrap(), [1, 3, 5]);
+    assert_eq!(a.topk(0, -1).shape(), [0]);
+}
+
+#[test]
+fn fixed_nonzero_positions() {
+    let a = array![[0, 4, 0], [1, 0, 2]];
+    assert_eq!(ops::flatnonzero(&a, 2, -1).to_vec::<i32>().unwrap(), [1, 3]);
+    assert_eq!(
+        ops::flatnonzero(&a.t(), 5, -7).to_vec::<i32>().unwrap(),
+        [1, 2, 5, -7, -7]
+    );
+    assert_eq!(ops::flatnonzero(&a, 0, -1).shape(), [0]);
+    assert!(ops::flatnonzero(&a, -1, 0).check().is_err());
+    assert!(ops::flatnonzero(&a, i32::MAX, 0).check().is_err());
+}

@@ -337,7 +337,7 @@ fn non_negative(k: &str, v: &Json) -> Result<usize> {
 }
 
 /// The ids of an `eos_token_id` entry (an id or a list of ids).
-fn eos_ids(ids: Option<&Json>) -> Result<Vec<u32>> {
+pub(crate) fn eos_ids(ids: Option<&Json>) -> Result<Vec<u32>> {
     let id = |v: &Json| {
         let id = non_negative("eos_token_id", v)?;
         u32::try_from(id).map_err(|_| invalid(format!("`eos_token_id` {id} is too large")))
@@ -582,6 +582,10 @@ impl Config {
             opt_int("head_dim")?.unwrap_or(if gemma { 256 } else { hidden_size / heads }),
         )?;
         let layers = int("num_hidden_layers")?;
+        // Bound config-derived vectors before allocation, including during inspection.
+        if layers > 65_536 {
+            return Err(invalid("num_hidden_layers exceeds 65536"));
+        }
         let layer_types = if granite {
             c.get("layer_types")
                 .and_then(Json::as_array)
@@ -764,7 +768,10 @@ impl Config {
                         ff = (f64::from(m) * ff as f64) as usize;
                     }
                     let multiple = positive("block_multiple_of", int("block_multiple_of")?)?;
-                    ff = ff.div_ceil(multiple) * multiple;
+                    ff = ff
+                        .div_ceil(multiple)
+                        .checked_mul(multiple)
+                        .ok_or_else(|| invalid("rounded feed-forward width overflows"))?;
                 }
                 Some(ff)
             }

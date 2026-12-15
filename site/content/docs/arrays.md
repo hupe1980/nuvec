@@ -129,7 +129,8 @@ Rearranging, as MLX: `flip`, `roll`, `tile`, `pad` (constant, edge, reflect or s
 
   On the GPU these give MLX's bits in every float dtype; the CPU meets MLX's tolerance.
 - Reductions over any axes: `sum`, `prod`, `max`, `min`, `mean`, `argmax`, `argmin`, `all`, `any`, `logsumexp`, `softmax` and `softmax_precise` (MLX's `precise=True`). Axes are an index (`-1`), a list (`[0, 2]`) or `..` for all of them; `sum_keepdims` and the other `*_keepdims` twins keep the reduced axes.
-- Sorting and scans with MLX's kernels: `sort`, `argsort`, `partition`, `argpartition`, `topk`, `cumsum`, `cumprod`, `cummax`, `cummin`, `logcumsumexp`.
+- Sorting and scans with MLX's kernels: `sort`, `argsort`, `partition`, `argpartition`, `topk`, `cumsum`, `cumprod`, `cummax`, `cummin`, `logcumsumexp`. Rust `topk(k, axis)` returns the largest `k` values in ascending order, including when `k` spans the full axis.
+- `ops::flatnonzero(&x, size, fill_value)` returns a lazy int32 array of row-major positions. It keeps the first `size` matches and pads the rest with `fill_value`. Use `ops::count_nonzero(&x, .., false)` to count all matches. Large Metal masks use parallel scans of independent blocks. Each block adds the total count from earlier blocks to preserve row-major order.
 - Statistics and search: `median`, `diff`, `count_nonzero`, `minmax`, `searchsorted`, `unique` (a fixed output size, so nothing is evaluated early).
 - Linear algebra: `matmul` (batched, broadcasting), `addmm`, `gather_mm`, `segmented_mm` (one product per segment of the inner axis), `block_masked_mm`, `tensordot`, `inner`, `outer`, `kron`, `vecdot`, `einsum` (MLX's greedy contraction order; `einsum_path` reports it), `trace`, `matrix_norm` (every vector and matrix norm, the SVD-based ones included).
 - Transforms: `hadamard_transform` (sizes `m · 2^k`, `m` in 1, 12, 20, 28) on MLX's kernels and bits.
@@ -153,7 +154,9 @@ assert_eq!(best.to_vec::<u32>().unwrap(), [1, 2]);
 
 ## Linear algebra
 
-`nuvec::linalg` has MLX's `mx.linalg`, with two differences that favour nuvec:
+For a square or tall f64 design, [`linalg::lstsq`](@/docs/forecasting.md#fit-a-regression) returns coefficients, numerical rank, singular values and residual sums of squares. Call `fit.is_full_rank()` to check whether every column is identified. This diagnostic evaluates its inputs eagerly and rejects traced inputs.
+
+Other decompositions in `nuvec::linalg` follow MLX's `mx.linalg`.
 
 - **Any stream:** the decompositions run on the CPU, also inside a GPU computation. On unified memory the CPU kernels read and write the GPU graph's buffers, so no copy is made; MLX asks for a CPU stream instead.
 - **Gradients:** `inv`, `solve`, `solve_triangular`, `tri_inv`, `cholesky`, `cholesky_inv`, `qr` (square and tall), `eigh`, `eigvalsh`, `svd`, `pinv`, `det`, `slogdet` and the SVD-based norms are differentiable (`grad`, `vjp`, `jvp`, `vmap`); MLX's `inv`, `solve`, `qr`, `svd`, `eigh` and `cholesky` are not. `eigh` and `cholesky` take their input as symmetric. `svd`'s vectors need distinct singular values. `eig` and the LU pivots have no derivative.
@@ -169,10 +172,7 @@ let x = linalg::solve(&a, &array![1.0f32, 2.0]);
 # let _ = (w, v, g, x);
 ```
 
-The kernels are pure Rust (`faer`). With the feature `accelerate`, Apple targets call Accelerate's LAPACK, as MLX does, on the AMX units. On an M4 Pro against MLX's CPU (`scripts/bench_linalg.py`, float32, 64 to 1,024):
-
-- **With `accelerate`:** 0.24–1.03× MLX's time. `solve` is 3–4× faster than MLX's.
-- **Pure Rust:** MLX's speed or faster at 64. At 256 and above, `eigh`, `solve`, `qr` and `svd` take 1.1–1.6× MLX's time, and the BLAS-3-bound `cholesky`, `inv` and `lu` 2–7×.
+The portable backend uses `faer`. It selects bidiagonal QR for SVD to preserve small singular values on deficient designs. This can take longer than divide and conquer for large matrices. With `accelerate`, Apple targets use Accelerate's LAPACK for decompositions and BLAS for large dense f32 projections. Run `uv run scripts/bench_linalg.py` with and without `--accelerate` to compare against MLX on the same host.
 
 ## Convolutions
 

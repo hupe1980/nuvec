@@ -19,14 +19,19 @@
       "description": {{ config.description | json_encode | safe }},
       "url": "{{ config.base_url }}/",
       "codeRepository": "{{ config.extra.repo }}",
-      "programmingLanguage": "Rust",
-      "runtimePlatform": "macOS on Apple Silicon (Metal)",
+      "programmingLanguage": ["Rust", "Python"],
+      "runtimePlatform": ["macOS 15+ on Apple Silicon", "Linux CPU"],
       "license": ["https://opensource.org/licenses/MIT", "https://www.apache.org/licenses/LICENSE-2.0"],
-      "keywords": "Rust, MLX, Metal, Apple Silicon, machine learning, autodiff, LLM inference, GPU arrays"
+      "keywords": "Rust, Python, NumPy, MLX, Metal, Apple Silicon, machine learning, autodiff, LLM inference, GPU arrays"
     },
     {
       "@type": "FAQPage",
       "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "How do I install nuvec?",
+          "acceptedAnswer": { "@type": "Answer", "text": "Run cargo add nuvec for Rust or python -m pip install nuvec for Python." }
+        },
         {
           "@type": "Question",
           "name": "Is nuvec a binding to MLX?",
@@ -54,17 +59,17 @@
   <div class="hero-glow" aria-hidden="true"></div>
   <div class="wrap hero-grid">
     <div>
-      <p class="eyebrow">Pure Rust · Apple Silicon · Metal</p>
-      <h1>MLX for Rust,<br><span class="gradient">written in Rust.</span></h1>
-      <p class="lead">Build with lazy arrays on unified memory, differentiate Rust functions and run language models on the Apple GPU.</p>
+      <p class="eyebrow">Apple Silicon · Metal · Linux CPU</p>
+      <h1>Lazy arrays for<br><span class="gradient">Rust and Python</span></h1>
+      <p class="lead">nuvec is a Rust array library with a Python API. Differentiate functions, fit regressions and run local language models on CPU or Apple Metal.</p>
       <div class="cta">
-        <a class="button primary" href="{{ get_url(path='@/docs/getting-started.md') }}">Get started</a>
-        <a class="button ghost" href="{{ config.extra.repo }}" rel="noopener">★ Star on GitHub</a>
+        <a class="button primary" href="{{ get_url(path='@/docs/getting-started.md') }}">Start with Rust</a>
+        <a class="button ghost" href="{{ get_url(path='@/docs/python.md') }}">Start with Python</a>
       </div>
       <div class="install" aria-label="Install">
         <code><span class="c-prompt">$</span> cargo add nuvec</code>
       </div>
-      <p class="status-pill"><span class="dot" aria-hidden="true"></span>Pre-alpha · the API may change</p>
+      <p class="status-pill"><span class="dot" aria-hidden="true"></span>Rust 1.99+ · CPython 3.11+</p>
     </div>
     <figure class="window" aria-label="Example program">
       <div class="window-bar" aria-hidden="true"><span></span><span></span><span></span><em>main.rs</em></div>
@@ -206,16 +211,17 @@ println!(<span class="s">"{:?}"</span>, p.to_vec::&lt;f32&gt;()?);  <span class=
 <section class="section alt">
   <div class="wrap faq-short">
     <h2 class="section-title">Questions</h2>
+    <details><summary>How do I install nuvec?</summary><p>Run <code>cargo add nuvec</code> for Rust or <code>python -m pip install nuvec</code> for Python.</p></details>
     <details><summary>Is nuvec a binding to MLX?</summary><p>nuvec implements lazy arrays and transforms in Rust and compiles its own Metal kernels, including kernels ported from MLX.</p></details>
-    <details><summary>How fast is it compared to MLX?</summary><p>Throughput depends on the model, prompt length and batch size. The benchmark archive includes matched runs on Apple Silicon. See <a href="{{ get_url(path='@/docs/benchmarks.md') }}">benchmarks</a>.</p></details>
-    <details><summary>Which hardware does it support?</summary><p>Macs with Apple Silicon (M1 or later) on macOS 15 or newer. The core and CPU crates also build and run on Linux.</p></details>
+    <details><summary>How fast is nuvec compared to MLX?</summary><p>Throughput depends on the model, prompt length and batch size. The benchmark archive includes matched runs on Apple Silicon. See <a href="{{ get_url(path='@/docs/benchmarks.md') }}">benchmarks</a>.</p></details>
+    <details><summary>Which hardware does nuvec support?</summary><p>Macs with Apple Silicon (M1 or later) running macOS 15 or newer. The core and CPU crates also build and run on Linux.</p></details>
     <a class="link-arrow" href="{{ get_url(path='@/docs/faq.md') }}">All questions</a>
   </div>
 </section>
 
 <section class="section">
   <div class="wrap final-cta">
-    <h2>Machine learning on your Mac, in Rust.</h2>
+    <h2>Build your first computation</h2>
     <div class="cta">
       <a class="button primary" href="{{ get_url(path='@/docs/getting-started.md') }}">Read the docs</a>
       <a class="button ghost" href="{{ config.extra.repo }}" rel="noopener">View on GitHub</a>

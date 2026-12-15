@@ -5,4 +5,4 @@ sort_by = "weight"
 template = "section.html"
 +++
 
-nuvec is an array and machine-learning framework for Apple Silicon, written in Rust, with the programming model of [MLX](https://github.com/ml-explore/mlx). New here? Start with [Getting started](@/docs/getting-started.md), then read [Arrays](@/docs/arrays.md) and [Transforms](@/docs/transforms.md). The full API reference is on [docs.rs](https://docs.rs/nuvec).
+Run lazy array computations on CPU or Apple Metal. Start with [Rust](@/docs/getting-started.md) or [Python](@/docs/python.md), then explore [arrays](@/docs/arrays.md), [transforms](@/docs/transforms.md) and the [Rust API](https://docs.rs/nuvec).

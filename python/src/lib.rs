@@ -1,0 +1,611 @@
+//! Safe native boundary for the typed nuvec Python package.
+#![forbid(unsafe_code)]
+use numpy::{IntoPyArray, PyReadonlyArray1};
+use nuvec::{Array, DType, Device, Error, Stream, graph, linalg, ops};
+use pyo3::exceptions::{PyMemoryError, PyOSError, PyRuntimeError, PyTypeError, PyValueError};
+use pyo3::prelude::*;
+use std::cell::RefCell;
+
+fn error(e: Error) -> PyErr {
+    match e {
+        Error::InvalidArgument(msg) => PyValueError::new_err(msg),
+        Error::Op { op, kind, .. } => PyValueError::new_err(format!("{op}: {kind}")),
+        Error::OutOfMemory(_) => PyMemoryError::new_err(e.to_string()),
+        Error::Io(msg) => PyOSError::new_err(msg),
+        _ => PyRuntimeError::new_err(e.to_string()),
+    }
+}
+
+fn dtype(name: &str) -> PyResult<DType> {
+    use DType::*;
+    [
+        Bool, U8, U16, U32, U64, I8, I16, I32, I64, F16, F32, F64, Complex64,
+    ]
+    .into_iter()
+    .find(|t| t.name() == name)
+    .ok_or_else(|| PyTypeError::new_err(format!("unsupported nuvec dtype {name}")))
+}
+
+#[pyclass(module = "nuvec._native", frozen)]
+struct Tensor(Array);
+
+fn wrap(a: Array) -> PyResult<Tensor> {
+    a.check().map(Tensor).map_err(error)
+}
+
+fn arrays(xs: Vec<Py<Tensor>>) -> Vec<Array> {
+    xs.iter().map(|t| t.get().0.clone()).collect()
+}
+
+// The Python layer supplies flat, aligned, native-endian NumPy arrays. Import
+// synchronously so lazy operations never depend on mutable Python storage.
+#[pyfunction]
+fn from_numpy(data: &Bound<'_, PyAny>, shape: Vec<i32>, name: &str) -> PyResult<Tensor> {
+    macro_rules! read {
+        ($ty:ty) => {{
+            let input = data.extract::<PyReadonlyArray1<'_, $ty>>()?;
+            let slice = input
+                .as_slice()
+                .map_err(|_| PyValueError::new_err("expected contiguous input"))?;
+            Array::from_slice(slice, &shape)
+        }};
+    }
+    use DType::*;
+    wrap(match dtype(name)? {
+        U8 => read!(u8),
+        U16 => read!(u16),
+        U32 => read!(u32),
+        U64 => read!(u64),
+        I8 => read!(i8),
+        I16 => read!(i16),
+        I32 => read!(i32),
+        I64 => read!(i64),
+        F16 => read!(nuvec::f16),
+        F32 => read!(f32),
+        F64 => read!(f64),
+        Bool => read!(u8).astype(Bool),
+        Complex64 => {
+            let input = data.extract::<PyReadonlyArray1<'_, f32>>()?;
+            let slice = input
+                .as_slice()
+                .map_err(|_| PyValueError::new_err("expected contiguous input"))?;
+            Array::from_slice(slice, [slice.len()])
+                .view(Complex64)
+                .reshape(shape)
+        }
+        _ => return Err(PyTypeError::new_err("unsupported dtype")),
+    })
+}
+
+#[pymethods]
+impl Tensor {
+    #[getter]
+    fn shape(&self) -> Vec<i32> {
+        self.0.shape().to_vec()
+    }
+    #[getter]
+    fn dtype(&self) -> &'static str {
+        self.0.dtype().name()
+    }
+    #[getter]
+    fn evaluated(&self) -> bool {
+        self.0.is_evaluated()
+    }
+    #[getter]
+    fn device(&self) -> &'static str {
+        device_name(self.0.device())
+    }
+    fn eval(&self, py: Python<'_>) -> PyResult<()> {
+        py.detach(|| self.0.eval()).map_err(error)
+    }
+    fn numpy<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        if graph::is_tracer(&self.0) {
+            return Err(PyValueError::new_err(
+                "cannot convert a traced array to NumPy. Use nuvec operations inside transforms",
+            ));
+        }
+        macro_rules! read {
+            ($ty:ty) => {{
+                py.detach(|| self.0.to_vec::<$ty>())
+                    .map_err(error)?
+                    .into_pyarray(py)
+                    .into_any()
+            }};
+        }
+        use DType::*;
+        Ok(match self.0.dtype() {
+            U8 => read!(u8),
+            U16 => read!(u16),
+            U32 => read!(u32),
+            U64 => read!(u64),
+            I8 => read!(i8),
+            I16 => read!(i16),
+            I32 => read!(i32),
+            I64 => read!(i64),
+            F16 => read!(nuvec::f16),
+            F32 => read!(f32),
+            F64 => read!(f64),
+            Bool => read!(bool),
+            Complex64 => py
+                .detach(|| self.0.reshape([-1]).view(F32).to_vec::<f32>())
+                .map_err(error)?
+                .into_pyarray(py)
+                .into_any(),
+            _ => return Err(PyTypeError::new_err("unsupported NumPy dtype")),
+        })
+    }
+    fn astype(&self, name: &str) -> PyResult<Self> {
+        wrap(self.0.astype(dtype(name)?))
+    }
+    fn reshape(&self, shape: Vec<i32>) -> PyResult<Self> {
+        wrap(self.0.reshape(shape))
+    }
+    fn transpose(&self, axes: Vec<i32>) -> PyResult<Self> {
+        wrap(self.0.transpose(axes))
+    }
+    fn broadcast_to(&self, shape: Vec<i32>) -> PyResult<Self> {
+        wrap(self.0.broadcast_to(shape))
+    }
+    fn slice(&self, indices: Vec<(Option<isize>, Option<isize>, isize)>) -> PyResult<Self> {
+        let args = indices
+            .into_iter()
+            .map(|(a, b, c)| graph::SliceArg::new(a, b, c))
+            .collect::<Vec<_>>();
+        graph::slice(&self.0, &args).map(Tensor).map_err(error)
+    }
+    fn unary(&self, op: &str) -> PyResult<Self> {
+        let a = &self.0;
+        wrap(match op {
+            "neg" => a.negative(),
+            "abs" => a.abs(),
+            "exp" => a.exp(),
+            "log" => a.log(),
+            "sqrt" => a.sqrt(),
+            "sin" => a.sin(),
+            "cos" => a.cos(),
+            "tanh" => a.tanh(),
+            "sigmoid" => a.sigmoid(),
+            "log1p" => a.log1p(),
+            "rsqrt" => a.rsqrt(),
+            "erf" => a.erf(),
+            _ => return Err(PyValueError::new_err("unknown unary operation")),
+        })
+    }
+    fn binary(&self, op: &str, other: &Bound<'_, PyAny>, reverse: bool) -> PyResult<Self> {
+        let rhs: nuvec::ScalarOrArray = if let Ok(tensor) = other.cast::<Tensor>() {
+            if op == "matmul" {
+                let b = &tensor.get().0;
+                return wrap(if reverse {
+                    b.matmul(&self.0)
+                } else {
+                    self.0.matmul(b)
+                });
+            }
+            (&tensor.get().0).into()
+        } else if other.is_instance_of::<pyo3::types::PyBool>() {
+            other.extract::<bool>()?.into()
+        } else if other.is_instance_of::<pyo3::types::PyInt>() {
+            nuvec::Scalar::Int(other.extract()?).into()
+        } else {
+            other.extract::<f64>()?.into()
+        };
+        let lhs = (&self.0).into();
+        let (a, b) = if reverse { (rhs, lhs) } else { (lhs, rhs) };
+        wrap(match op {
+            "add" => ops::add(a, b),
+            "sub" => ops::subtract(a, b),
+            "mul" => ops::multiply(a, b),
+            "div" => ops::divide(a, b),
+            "pow" => ops::power(a, b),
+            "max" => ops::maximum(a, b),
+            "min" => ops::minimum(a, b),
+            "eq" => ops::equal(a, b),
+            "ne" => ops::not_equal(a, b),
+            "lt" => ops::less(a, b),
+            "le" => ops::less_equal(a, b),
+            "gt" => ops::greater(a, b),
+            "ge" => ops::greater_equal(a, b),
+            _ => return Err(PyValueError::new_err("unknown binary operation")),
+        })
+    }
+    fn flatnonzero(&self, py: Python<'_>, size: Option<i32>, fill_value: i32) -> PyResult<Self> {
+        let size = match size {
+            Some(size) => size,
+            None => {
+                if graph::is_tracer(&self.0) {
+                    return Err(PyValueError::new_err(
+                        "a traced mask needs a fixed output shape. Pass size= to nv.masked_select, nv.flatnonzero, nv.nonzero or nv.argwhere",
+                    ));
+                }
+                if self.0.size() > i32::MAX as usize {
+                    return Err(PyValueError::new_err(
+                        "flatnonzero: input length must fit int32",
+                    ));
+                }
+                // On CPU the predicate is already in host memory. Compact
+                // directly instead of constructing a second scan and scatter.
+                if self.0.device() == Device::cpu()
+                    && nuvec::default_stream().device == Device::cpu()
+                {
+                    let ids = py
+                        .detach(|| -> nuvec::Result<Array> {
+                            let mask = if self.0.dtype() == DType::Bool {
+                                self.0.clone()
+                            } else {
+                                self.0.not_equal(0)
+                            };
+                            let positions = mask
+                                .to_vec::<bool>()?
+                                .into_iter()
+                                .enumerate()
+                                .filter_map(|(i, keep)| keep.then_some(i as i32))
+                                .collect::<Vec<_>>();
+                            Ok(Array::from(positions))
+                        })
+                        .map_err(error)?;
+                    return wrap(ids);
+                }
+                // Only cardinality crosses the device boundary. Keep the
+                // predicate alive so the following scan reuses its evaluation.
+                py.detach(|| ops::count_nonzero(&self.0, .., false).item::<i32>())
+                    .map_err(error)?
+            }
+        };
+        wrap(ops::flatnonzero(&self.0, size, fill_value))
+    }
+
+    fn coordinates(&self, shape: Vec<i32>) -> PyResult<Vec<Self>> {
+        let valid = self.0.greater_equal(0);
+        let mut flat = self.0.clone();
+        let mut result = Vec::with_capacity(shape.len());
+        for (axis, &n) in shape.iter().enumerate().rev() {
+            if axis == 0 {
+                result.push(wrap(flat.clone())?);
+            } else {
+                // A zero dimension means every position is padding.
+                let width = n.max(1);
+                result.push(wrap(ops::where_(&valid, flat.remainder(width), -1))?);
+                flat = flat.floor_divide(width);
+            }
+        }
+        result.reverse();
+        Ok(result)
+    }
+    fn gather(&self, indices: &Tensor, axis: i32, along: bool) -> PyResult<Self> {
+        wrap(if along {
+            ops::take_along_axis(&self.0, &indices.0, axis)
+        } else {
+            ops::take(&self.0, &indices.0, axis)
+        })
+    }
+    fn ordered(&self, axis: i32, indices: bool) -> PyResult<Self> {
+        wrap(if indices {
+            ops::argsort(&self.0, axis)
+        } else {
+            ops::sort(&self.0, axis)
+        })
+    }
+    fn arg_reduce(&self, maximum: bool, keepdims: bool, axis: Option<i32>) -> PyResult<Self> {
+        fn index(a: &Array, axis: impl nuvec::Axis, maximum: bool, keepdims: bool) -> Array {
+            match (maximum, keepdims) {
+                (true, true) => ops::argmax_keepdims(a, axis),
+                (true, false) => ops::argmax(a, axis),
+                (false, true) => ops::argmin_keepdims(a, axis),
+                (false, false) => ops::argmin(a, axis),
+            }
+        }
+        wrap(match axis {
+            Some(i) => index(&self.0, i, maximum, keepdims),
+            None => index(&self.0, .., maximum, keepdims),
+        })
+    }
+    fn reduce(&self, op: &str, axes: Vec<i32>, keepdims: bool, ddof: i32) -> PyResult<Self> {
+        let a = &self.0;
+        wrap(match (op, keepdims) {
+            ("var", _) => ops::var_with(a, axes, nuvec::VarOptions { ddof, keepdims }),
+            ("std", _) => ops::std_with(a, axes, nuvec::VarOptions { ddof, keepdims }),
+            ("count_nonzero", _) => ops::count_nonzero(a, axes, keepdims),
+            ("sum", false) => a.sum(axes),
+            ("sum", true) => a.sum_keepdims(axes),
+            ("mean", false) => a.mean(axes),
+            ("mean", true) => a.mean_keepdims(axes),
+            ("max", false) => a.max(axes),
+            ("max", true) => a.max_keepdims(axes),
+            ("min", false) => a.min(axes),
+            ("min", true) => a.min_keepdims(axes),
+            ("prod", false) => a.prod(axes),
+            ("prod", true) => a.prod_keepdims(axes),
+            ("softmax", _) => a.softmax(axes),
+            _ => return Err(PyValueError::new_err("unknown reduction")),
+        })
+    }
+}
+
+#[pyfunction]
+fn fill(shape: Vec<i32>, name: &str, ones: bool) -> PyResult<Tensor> {
+    let t = dtype(name)?;
+    wrap(if ones {
+        ops::ones(shape, t)
+    } else {
+        ops::zeros(shape, t)
+    })
+}
+#[pyfunction]
+fn join(xs: Vec<Py<Tensor>>, axis: i32, stack: bool) -> PyResult<Tensor> {
+    let a = arrays(xs);
+    wrap(if stack {
+        ops::stack(&a, axis)
+    } else {
+        ops::concatenate(&a, axis)
+    })
+}
+#[pyfunction]
+fn select(condition: &Tensor, a: &Tensor, b: &Tensor) -> PyResult<Tensor> {
+    wrap(ops::where_(&condition.0, &a.0, &b.0))
+}
+#[pyfunction]
+fn evaluate(py: Python<'_>, xs: Vec<Py<Tensor>>) -> PyResult<()> {
+    let a = arrays(xs);
+    py.detach(|| nuvec::eval(&a)).map_err(error)
+}
+
+#[pyfunction]
+fn lstsq(
+    py: Python<'_>,
+    a: &Tensor,
+    b: &Tensor,
+    rcond: Option<f64>,
+    require_full_rank: bool,
+    weights: Option<&Tensor>,
+) -> PyResult<(Tensor, Tensor, usize, Tensor)> {
+    let fit = py
+        .detach(|| {
+            let options = linalg::LeastSquaresOptions {
+                rcond,
+                require_full_rank,
+            };
+            match weights {
+                Some(w) => linalg::weighted_lstsq(&a.0, &b.0, &w.0, options),
+                None => linalg::lstsq(&a.0, &b.0, options),
+            }
+        })
+        .map_err(error)?;
+    Ok((
+        Tensor(fit.coefficients),
+        Tensor(fit.residuals),
+        fit.rank,
+        Tensor(fit.singular_values),
+    ))
+}
+
+// Re-enter Python only to build the graph. Keep the original callback error
+// and traceback across the Rust transform's Result boundary.
+#[pyfunction]
+fn transform(
+    py: Python<'_>,
+    mode: &str,
+    f: &Bound<'_, PyAny>,
+    inputs: Vec<Py<Tensor>>,
+    axes: Vec<Option<i32>>,
+    out_axis: i32,
+    vectors: Vec<Py<Tensor>>,
+) -> PyResult<Vec<Tensor>> {
+    let xs = arrays(inputs);
+    let exception = RefCell::new(None);
+    let call = |args: &[Array]| {
+        let tensors = args.iter().cloned().map(Tensor).collect::<Vec<_>>();
+        f.call1((tensors,))
+            .and_then(|o| Ok(o.extract::<Py<Tensor>>()?))
+            .map(|x| x.get().0.clone())
+            .map_err(|e| {
+                exception.replace(Some(e));
+                Error::InvalidArgument("callback failed".into())
+            })
+    };
+    let many = |args: &[Array]| call(args).map(|a| vec![a]);
+    let result = match mode {
+        "grad" => {
+            let indices = axes
+                .into_iter()
+                .map(|i| {
+                    i.and_then(|n| usize::try_from(n).ok())
+                        .ok_or_else(|| PyValueError::new_err("argnums must be nonnegative"))
+                })
+                .collect::<PyResult<Vec<_>>>()?;
+            nuvec::value_and_grad_flat(call, &indices)(&xs).map(|(value, mut grads)| {
+                grads.insert(0, value);
+                grads
+            })
+        }
+        "vmap" => nuvec::vmap_flat(many, &axes, &[out_axis])(&xs),
+        "jvp" | "vjp" => {
+            let directions = arrays(vectors);
+            let pair = if mode == "jvp" {
+                nuvec::jvp_flat(many, &xs, &directions)
+            } else {
+                nuvec::vjp_flat(many, &xs, &directions)
+            };
+            pair.map(|(mut a, b)| {
+                a.extend(b);
+                a
+            })
+        }
+        _ => return Err(PyValueError::new_err("unknown transform")),
+    };
+    py.check_signals()?;
+    if let Some(err) = exception.into_inner() {
+        return Err(err);
+    }
+    result.map_err(error)?.into_iter().map(wrap).collect()
+}
+
+fn device_name(device: Device) -> &'static str {
+    if device == Device::cpu() {
+        "cpu"
+    } else {
+        "gpu"
+    }
+}
+#[pyfunction]
+fn current_device() -> &'static str {
+    device_name(nuvec::default_stream().device)
+}
+#[pyfunction]
+fn metal_available() -> bool {
+    nuvec::metal::is_available()
+}
+#[pyfunction]
+fn set_device(name: &str) -> PyResult<()> {
+    let device = match name {
+        "cpu" => Device::cpu(),
+        "gpu" if metal_available() => Device::gpu(0),
+        "gpu" => return Err(PyRuntimeError::new_err("Metal is unavailable on this host")),
+        _ => return Err(PyValueError::new_err("device must be 'cpu' or 'gpu'")),
+    };
+    nuvec::set_default_stream(Stream::default_for(device));
+    Ok(())
+}
+
+#[pymodule]
+fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add("__version__", env!("CARGO_PKG_VERSION"))?;
+    m.add_class::<Tensor>()?;
+    m.add_class::<Model>()?;
+    m.add_class::<Compiled>()?;
+    macro_rules! export {($($f:ident),*)=>{$(m.add_function(wrap_pyfunction!($f,m)?)?;)*}}
+    export!(
+        inspect,
+        from_numpy,
+        fill,
+        join,
+        select,
+        evaluate,
+        transform,
+        lstsq,
+        current_device,
+        metal_available,
+        set_device
+    );
+    Ok(())
+}
+
+#[pyfunction]
+fn inspect(py: Python<'_>, path: &str) -> PyResult<String> {
+    py.detach(|| nuvec_lm::inspect(path).map(|report| report.to_json()))
+        .map_err(error)
+}
+
+#[pyclass(module = "nuvec._native", frozen)]
+struct Model(nuvec_lm::LocalModel);
+
+type Reply = (String, usize, &'static str, Option<f64>, Option<f64>);
+
+#[pymethods]
+impl Model {
+    #[new]
+    fn new(py: Python<'_>, path: &str) -> PyResult<Self> {
+        py.detach(|| nuvec_lm::LocalModel::open(path))
+            .map(Self)
+            .map_err(error)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn generate(
+        &self,
+        py: Python<'_>,
+        prompt: &str,
+        chat: bool,
+        max_tokens: usize,
+        temperature: f32,
+        seed: Option<u64>,
+        stops: Vec<String>,
+        on_text: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Reply> {
+        use nuvec_lm::{FinishReason, GenerateOptions, Prompt, Stop};
+        let mut options = GenerateOptions {
+            max_tokens,
+            seed,
+            ..Default::default()
+        };
+        options.sampler.temperature = temperature;
+        options.validate().map_err(error)?;
+        let prompt = if chat {
+            Prompt::Chat(prompt)
+        } else {
+            Prompt::Raw(prompt)
+        };
+        let mut stream = py
+            .detach(|| {
+                options.stop = Stop::strings(self.0.tokenizer(), stops)?;
+                self.0.stream_text(prompt, options)
+            })
+            .map_err(error)?;
+        let mut text = String::new();
+        while let Some(part) = py.detach(|| stream.next()) {
+            let part = part.map_err(error)?;
+            py.check_signals()?;
+            if let Some(callback) = on_text {
+                callback.call1((&part,))?;
+            }
+            text.push_str(&part);
+        }
+        let reason = match stream.finish_reason() {
+            Some(FinishReason::Length) => "length",
+            Some(FinishReason::EndOfSequence) => "eos",
+            Some(FinishReason::Stop(_)) => "stop",
+            Some(FinishReason::Error(e)) => return Err(error(e.clone())),
+            _ => return Err(PyRuntimeError::new_err("incomplete generation")),
+        };
+        Ok((
+            text,
+            stream.generated_tokens(),
+            reason,
+            stream.first_token_time().map(|d| d.as_secs_f64()),
+            stream.first_text_time().map(|d| d.as_secs_f64()),
+        ))
+    }
+}
+
+// compile_flat traces synchronously on the calling thread. Save any Python
+// exception only until that call returns, including nested compilations.
+thread_local! {
+    static TRACE_ERROR: std::cell::Cell<Option<PyErr>> = const {std::cell::Cell::new(None)};
+}
+
+type Program = dyn Fn(&[Array]) -> nuvec::Result<Vec<Array>> + Send + Sync;
+
+#[pyclass(module = "nuvec._native", frozen)]
+struct Compiled(Box<Program>);
+
+#[pymethods]
+impl Compiled {
+    #[new]
+    fn new(trace: Py<PyAny>) -> Self {
+        Self(Box::new(nuvec::compile_flat(move |xs| {
+            Python::attach(|py| {
+                let inputs = xs.iter().cloned().map(Tensor).collect::<Vec<_>>();
+                let result = trace
+                    .bind(py)
+                    .call1((inputs,))
+                    .and_then(|v| Ok(v.extract::<Py<Tensor>>()?));
+                result.map(|x| vec![x.get().0.clone()]).map_err(|e| {
+                    TRACE_ERROR.set(Some(e));
+                    Error::InvalidArgument("compilation callback failed".into())
+                })
+            })
+        })))
+    }
+
+    fn __call__(&self, inputs: Vec<Py<Tensor>>) -> PyResult<Tensor> {
+        let result = (self.0)(&arrays(inputs));
+        if let Some(err) = TRACE_ERROR.take() {
+            return Err(err);
+        }
+        let mut outputs = result.map_err(error)?;
+        wrap(
+            outputs
+                .pop()
+                .ok_or_else(|| PyRuntimeError::new_err("compiled function returned no value"))?,
+        )
+    }
+}

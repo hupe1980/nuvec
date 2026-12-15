@@ -16,6 +16,12 @@ categories.workspace = true
 [dependencies]
 nuvec.workspace = true
 
+[features]
+accelerate = ["nuvec/accelerate"]
+
+[dev-dependencies]
+sha2.workspace = true
+
 [package.metadata.docs.rs]
 targets = ["aarch64-apple-darwin"]
 

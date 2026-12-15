@@ -6,7 +6,7 @@
 //!   with the feature `accelerate`), also inside a GPU computation: on unified memory the
 //!   kernels read and write the GPU graph's buffers, so a GPU stream needs no copy (MLX asks
 //!   for a CPU stream instead).
-//! - **Gradients:** every function but `eig`, `eigvals` and the LU factors' pivots is
+//! - **Gradients:** all except [`lstsq`], [`weighted_lstsq`], `eig`, `eigvals` and the LU factors' pivots are
 //!   differentiable (`grad`, `vjp`, `jvp`, `vmap`), with the published rules (Giles 2008,
 //!   Murray 2016, Walter and Lehmann 2018, Townsend 2016). MLX's `inv`, `solve`, `qr`,
 //!   `svd`, `eigh` and `cholesky` have none. `eigh` and `cholesky` take the input as
@@ -25,6 +25,9 @@
 //! ```
 
 pub(crate) mod imp;
+mod least_squares;
+
+pub use least_squares::{LeastSquares, LeastSquaresOptions, lstsq, weighted_lstsq};
 
 use std::panic::Location;
 

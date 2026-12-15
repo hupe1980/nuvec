@@ -8,6 +8,8 @@ group = "Libraries"
 
 `nuvec-nn` follows MLX's `mlx.nn` and `mlx.optimizers`. A model is a plain Rust struct of layers with `#[derive(Module)]`: its parameters are named by the field names, as MLX's (`layers.0.weight`), and the core transforms differentiate it directly, returning gradients of the model's own type.
 
+The [Chronos-2 example](@/docs/forecasting.md#forecast-with-chronos-2) combines linear layers, rotary embeddings and attention over time and related series.
+
 ## Modules
 
 ```rust
@@ -213,3 +215,21 @@ Pass `target/my-adapter` directly to the [generation example](@/docs/llm.md#gene
 rustup target add wasm32-unknown-unknown
 just rust-completions check --rescore
 ```
+
+### Audit a three-arm Rust study
+
+Run `just adapter-transfer power 60` before planning training. At 30% discordance, 60 independent tasks give about 14% power per comparison for a ten-point gain. At 320 tasks the estimate rises to 84%. Correlated tasks can make these estimates optimistic.
+
+Use a separately reviewed manifest and SHA-256 values recorded before scoring. Keep the vectors on the evaluator's machine. The checker uses the same Node.js and Rust WebAssembly prerequisites as the six-task evaluation.
+
+```sh
+just adapter-transfer preflight manifest.json --sha256 "$MANIFEST_SHA" \
+  --training training.json --vectors private.json
+just adapter-transfer check manifest.json --sha256 "$MANIFEST_SHA" \
+  --training training.json --vectors private.json \
+  --answers answers.json --answers-sha256 "$ANSWERS_SHA"
+```
+
+The manifest holds `cases` and the file hashes `training_sha256`, `vectors_sha256` and `scorer_sha256` for the training inventory, private vectors and `scripts/rust_completion_quality.py`. Each inventory entry has an ID, a near-duplicate group, a requirement, an author, a source and a license. Cases add a family, argument names, a correct expression and a deliberately wrong expression. The [test fixture](https://github.com/hupe1980/nuvec/blob/main/scripts/test_adapter_transfer.py) shows the JSON fields. Private vectors map each case ID to rows of unsigned 64-bit inputs followed by the expected output.
+
+The answer file binds `manifest_sha256` to an `observations` array. Include exactly one record with `id`, `arm`, `text` and `status` for each case and arm (`base`, `source`, `task`). The checker independently reproduces each status (`correct`, `wrong-result`, `empty`, `unsupported`, `trap` or `timeout`) before computing paired results. Review authorship, rights, near duplicates and training settings separately. The synthetic checks establish no adapter quality result.

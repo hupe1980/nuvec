@@ -16,7 +16,11 @@ Run `just qualify-mlx --fixture-only` for the CPU and Metal numerical checks. Th
 
 ## Reference models
 
+Start with `just qualify-mlx --preflight`. It checks the MLX version header, 16 hash chunks per row, and all 56 distinct operations for each device and dtype. It also checks the frozen prompt lengths, cached revisions, tokenizer files and indexed shard names and reports disk space, swap use and offline Metal compiler availability. It skips compilation and inference. An `inputs-ready` result covers file presence and metadata. It cannot certify weight contents or numerical agreement.
+
 Run `just qualify-mlx` with Qwen3-8B-4bit and Qwen3.5-9B-4bit in your Hugging Face cache to compare 256 greedy tokens on each of eight frozen prompts per checkpoint. For another cached checkpoint, use `just parity-tokens MODEL`.
+
+Each run prints a fresh path under `.qualification/`. Use `--out PATH` to choose another unused file. Each completed Rust prompt updates the report atomically. After an interruption, inspect `phase` and `greedy[].cases`. Retry with a fresh file. The release validator requires a full passing run and checks the Rust replay source against the selected tag.
 
 ### Packed AutoAWQ and GPTQ checkpoints
 

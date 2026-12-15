@@ -44,6 +44,7 @@ mod memory;
 pub use error::{GpuError, Result};
 pub use info::{DeviceInfo, NaxReason, NaxStatus, physical_memory};
 pub use memory::{MemoryStats, allocation_size, mapping_size, page_size};
+pub use nuvec_kernels::{MODE as METALLIB_MODE, MetallibMode};
 
 #[cfg(target_os = "macos")]
 mod metal;

@@ -167,13 +167,23 @@ test-large:
 # Parity record: nuvec-lm vs mlx-lm and vs the previous release (exit 4 on a confirmed
 # regression). `--tier smoke` ~10 min, quick (default) ~45 min, `--tier full` hours.
 bench-parity *args:
-    uv run scripts/bench_parity.py {{args}}
+    uv run --python 3.13 scripts/bench_parity.py {{args}}
+
+# Collect a focused Qwen replay or verify it offline without loading model weights.
+[positional-arguments]
+hybrid-decode *args:
+    #!/bin/sh
+    if [ "$#" -eq 0 ]; then set -- --help; fi
+    if [ "$1" = collect ]; then
+        exec uv run --python 3.13 scripts/hybrid_decode.py "$@"
+    fi
+    exec python3 -S scripts/hybrid_decode.py "$@"
 
 # Greedy tokens against mlx-lm's on a cached checkpoint: mlx-lm's reference
 # (`scripts/greedy_reference.py`), then `examples/greedy_parity` (identical prompts, or the
 # first differing step with both engines' margins).
 parity-tokens model="mlx-community/Qwen3-8B-4bit" tokens="256":
-    uv run scripts/greedy_reference.py {{model}} --tokens {{tokens}} --out target/parity/$(basename {{model}}).json
+    uv run --python 3.13 scripts/greedy_reference.py {{model}} --tokens {{tokens}} --out target/parity/$(basename {{model}}).json
     cargo run --release -q -p nuvec-lm --example greedy_parity -- --model {{model}} --reference target/parity/$(basename {{model}}).json
 
 # Validates the committed benchmark records (default: everything under site/static/benchmarks).
@@ -209,6 +219,13 @@ adapter-quality *args:
         exec uv run --python 3.13 scripts/heldout_adapter.py "$@"
     fi
     exec python3 -S scripts/heldout_adapter.py "$@"
+
+# Plan a paired study or independently check its frozen inputs and answers.
+[positional-arguments]
+adapter-transfer *args:
+    #!/bin/sh
+    if [ "$#" -eq 0 ]; then set -- --help; fi
+    exec python3 -S scripts/adapter_transfer.py "$@"
 
 # Inspect the measured Rust completions, rescore them, or run the paired trial.
 [positional-arguments]
@@ -312,6 +329,8 @@ layering:
     nuvec-nn -> nuvec
     nuvec-lm -> nuvec
     nuvec-lm -> nuvec-nn
+    nuvec-python -> nuvec
+    nuvec-python -> nuvec-lm
     '
     edges=$(cargo metadata --format-version 1 --no-deps | jq -r '
         .packages[] | .name as $from | .dependencies[]
@@ -431,8 +450,10 @@ ci:
     NUVEC_REQUIRE_GPU=1 just fmt-check lint test doc miri deny metallib-check metal-check nax-check internal-paths layering api-hygiene no-hand-visits notices docs-rs docs-claims portable-check
 
 # Compare the current MLX reference with nuvec on a physical Apple GPU.
+[positional-arguments]
 qualify-mlx *args:
-    uv run --python 3.13 scripts/qualify_mlx.py {{args}}
+    #!/bin/sh
+    exec uv run --python 3.13 scripts/qualify_mlx.py "$@"
 
 # Benchmark sparse latent attention against its dense reference.
 bench-sparse-mla *args:
@@ -445,3 +466,7 @@ bench-exact-verify *args:
 # Exercise quantized paged KV capacity, memory and throughput against dense pages.
 bench-paged-quantized-kv *args:
     uv run scripts/bench_paged_quantized_kv.py {{args}}
+
+# Build the Python wheel, check annotations and test the installed package.
+python:
+    scripts/python-check.sh

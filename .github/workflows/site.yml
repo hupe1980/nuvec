@@ -17,6 +17,10 @@ on:
       - "scripts/bench_lora.py"
       - "scripts/bench_parity.py"
       - "scripts/bench_routed_backward.py"
+      - "scripts/chronos2.py"
+      - "scripts/test_chronos2.py"
+      - "scripts/measure_process.py"
+      - "crates/nuvec-nn/examples/chronos2.rs"
       - "scripts/confirm_decode.py"
       - "scripts/confirm_warm_load.py"
       - "scripts/fixtures/qualification/**"
@@ -27,6 +31,10 @@ on:
       - "scripts/test_attention_product_cost.py"
       - "scripts/rust_completion_quality.py"
       - "scripts/test_rust_completion_quality.py"
+      - "scripts/adapter_transfer.py"
+      - "scripts/test_adapter_transfer.py"
+      - "scripts/hybrid_decode.py"
+      - "scripts/test_hybrid_decode.py"
       - "scripts/test_first_prefix_cost.py"
       - "scripts/test_first_token_stages.py"
       - "scripts/test_heldout_adapter.py"
@@ -80,12 +88,14 @@ jobs:
           python3 scripts/test_attention_workspace.py
           python3 scripts/test_routed_backward.py
           python3 scripts/test_confirm_decode.py
+          uv run --python 3.12 --with numpy==2.5.5 scripts/test_chronos2.py
           python3 scripts/test_decode_layers.py
           python3 scripts/test_first_token_stages.py
           python3 scripts/test_first_prefix_cost.py
           python3 scripts/test_heldout_adapter.py
           python3 scripts/test_attention_product_cost.py
           python3 scripts/test_rust_completion_quality.py
+          PYTHONPATH=scripts python3 -m unittest test_adapter_transfer test_hybrid_decode
           just rust-completions check --rescore
           python3 -S scripts/fixtures/qualification/completions/mlx_oracle.py site/static/experiments/moe-rust-completions-mlx-m4-pro.json --rescore
           python3 scripts/test_bench_exact_verify.py

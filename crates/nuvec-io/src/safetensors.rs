@@ -193,6 +193,9 @@ fn parse_header(json_bytes: &[u8], start: usize, file_len: usize) -> Result<Head
     let mut ranges = Vec::new();
     let mut names = BTreeSet::new();
     for (name, entry) in entries {
+        if !names.insert(name.clone()) {
+            return Err(invalid(format!("duplicate tensor `{name}`")));
+        }
         if name == "__metadata__" {
             match entry {
                 Json::Null => {}
@@ -201,20 +204,23 @@ fn parse_header(json_bytes: &[u8], start: usize, file_len: usize) -> Result<Head
                         let Json::Str(s) = v else {
                             return Err(invalid("metadata values must be strings"));
                         };
-                        metadata.insert(k, s);
+                        if metadata.insert(k, s).is_some() {
+                            return Err(invalid("duplicate metadata key"));
+                        }
                     }
                 }
                 _ => return Err(invalid("`__metadata__` must be an object")),
             }
             continue;
         }
-        // A repeated name would tile the data and then silently replace the first tensor.
-        if !names.insert(name.clone()) {
-            return Err(invalid(format!("duplicate tensor `{name}`")));
-        }
-        let Json::Object(fields) = entry else {
+        let Json::Object(mut fields) = entry else {
             return Err(invalid(format!("entry `{name}` must be an object")));
         };
+        // Usually three fields. Check uniqueness without allocating per tensor.
+        fields.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        if fields.windows(2).any(|p| p[0].0 == p[1].0) {
+            return Err(invalid(format!("duplicate field in {name}")));
+        }
         let field = |key: &str| fields.iter().find(|(k, _)| k == key).map(|(_, v)| v);
         let dtype = match field("dtype") {
             Some(Json::Str(d)) => {
@@ -272,11 +278,19 @@ fn parse_header(json_bytes: &[u8], start: usize, file_len: usize) -> Result<Head
 /// Reads and validates a file's header with ordinary reads (nothing is mapped), returning
 /// it and the file's length.
 fn read_header(path: &Path) -> Result<(Header, usize)> {
-    use std::io::Read;
     let io = |e: std::io::Error| Error::Io(format!("{}: {e}", path.display()));
     let mut file = std::fs::File::open(path).map_err(io)?;
     let file_len = usize::try_from(file.metadata().map_err(io)?.len())
         .map_err(|_| Error::Io(format!("{}: too large", path.display())))?;
+    header_from(&mut file, path, file_len)
+}
+
+fn header_from(
+    file: &mut impl std::io::Read,
+    path: &Path,
+    file_len: usize,
+) -> Result<(Header, usize)> {
+    let io = |e: std::io::Error| Error::Io(format!("{}: {e}", path.display()));
     let mut size = [0u8; 8];
     file.read_exact(&mut size).map_err(|_| {
         invalid(format!(
@@ -444,7 +458,11 @@ pub struct TensorInfo {
 pub fn safetensors_tensors(path: impl AsRef<Path>) -> Result<Vec<TensorInfo>> {
     let path = path.as_ref();
     let (header, _) = read_header(path)?;
-    Ok(header
+    Ok(tensor_info(header))
+}
+
+fn tensor_info(header: Header) -> Vec<TensorInfo> {
+    header
         .ranges
         .into_iter()
         .filter(|(_, _, name, _, _)| !name.starts_with(PAD))
@@ -454,7 +472,18 @@ pub fn safetensors_tensors(path: impl AsRef<Path>) -> Result<Vec<TensorInfo>> {
             shape,
             bytes: end - begin,
         })
-        .collect())
+        .collect()
+}
+
+/// Lists all original tensors and estimates the filtered load footprint in one
+/// header read. No tensor data is read or mapped. Padding is excluded.
+pub fn safetensors_layout(
+    path: impl AsRef<Path>,
+    keep: impl Fn(&str) -> bool,
+) -> Result<(Vec<TensorInfo>, Footprint)> {
+    let (header, len) = read_header(path.as_ref())?;
+    let footprint = Footprint::of(&header, len, &|name| !name.starts_with(PAD) && keep(name));
+    Ok((tensor_info(header), footprint))
 }
 
 /// Loads a safetensors file. The tensors are views of the memory-mapped file or, if they
@@ -896,6 +925,19 @@ pub fn save_safetensors_async(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn header_access_stops_before_payload() {
+        let header = br#"{"x":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#;
+        let mut file = (header.len() as u64).to_le_bytes().to_vec();
+        file.extend(header);
+        let boundary = file.len();
+        file.extend([1, 2, 3, 4]);
+        let mut reader = std::io::Cursor::new(&file);
+        super::header_from(&mut reader, std::path::Path::new("fixture"), file.len()).unwrap();
+        assert_eq!(reader.position() as usize, boundary);
+        assert!(super::header_end(100_000_001u64.to_le_bytes(), usize::MAX).is_err());
+    }
+
     use super::*;
 
     #[test]

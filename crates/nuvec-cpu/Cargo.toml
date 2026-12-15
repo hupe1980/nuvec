@@ -20,8 +20,7 @@ half.workspace = true
 rayon.workspace = true
 
 [features]
-# LAPACK from Apple's Accelerate (system framework, AMX units) for the decompositions on
-# Apple targets; the pure-Rust path (`faer`) otherwise.
+# Apple's LAPACK and dense f32 linear projections. Pure Rust on other targets.
 accelerate = []
 
 [package.metadata.docs.rs]

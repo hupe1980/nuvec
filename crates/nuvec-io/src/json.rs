@@ -343,7 +343,7 @@ pub fn parse(bytes: &[u8]) -> Result<Json> {
 }
 
 /// `s` as a JSON string literal.
-pub(crate) fn quote(s: &str) -> String {
+pub fn quote(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     for c in s.chars() {

@@ -1,0 +1,837 @@
+"""Exercise the installed wheel and compare with independent NumPy results."""
+
+import itertools
+import shutil
+from concurrent.futures import ThreadPoolExecutor
+from importlib.metadata import version
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+import nuvec as nv
+
+
+@pytest.fixture(autouse=True)
+def cpu():
+    with nv.device("cpu"):
+        yield
+
+
+def test_installation():
+    assert nv.__version__ == version("nuvec")
+    assert Path(nv.__file__).with_name("py.typed").exists()
+    assert nv.current_device() == "cpu"
+    assert nv.array(1.0).dtype == np.float32
+    assert nv.array(1).dtype == np.int32
+    assert nv.array(2**42).item() == 2**42
+    assert nv.array(0.5).shape == ()
+    assert nv.array(np.float64(0.5)).dtype == np.float64
+
+
+@pytest.mark.parametrize(
+    "dtype",
+    [
+        "bool",
+        "int8",
+        "int16",
+        "int32",
+        "int64",
+        "uint8",
+        "uint16",
+        "uint32",
+        "uint64",
+        "float16",
+        "float32",
+        "float64",
+        "complex64",
+    ],
+)
+def test_round_trip(dtype):
+    a = np.arange(12).reshape(3, 4).astype(dtype)
+    if dtype == "complex64":
+        a += 2j
+    for view in (a, a.T, a[:, ::-1], a[:0], a[0, 0], a.astype(a.dtype.newbyteorder(">"))):
+        x = nv.asarray(view)
+        assert nv.asarray(x) is x
+        assert x.dtype == a.dtype and x.shape == view.shape and x.nbytes == view.nbytes
+        np.testing.assert_array_equal(x.numpy(), view)
+    x = nv.array(a)
+    out = np.asarray(x)
+    a[:] = 0
+    assert out.any()
+    out[:] = 0
+    assert np.asarray(x).any()
+    with pytest.raises(ValueError, match="copy"):
+        x.__array__(copy=False)
+
+
+def test_lazy_views_and_broadcast():
+    a = np.arange(24, dtype=np.float32).reshape(2, 3, 4)
+    x = nv.array(a)
+    y = (x + 1) * 2
+    assert "lazy" in repr(y) and not y.is_evaluated
+    nv.eval(y, x)
+    assert y.is_evaluated
+    for key in [(None, ..., 1), (..., -1), (-1, None, 1, slice(None, None, -1)), (0, 0, 0), ()]:
+        np.testing.assert_array_equal(x[key], a[key])
+    for start, stop, step in itertools.product(
+        (None, -9, -1, 0, 3, 8), (None, -9, -1, 0, 3, 8), (-2, -1, 1, 2)
+    ):
+        s = slice(start, stop, step)
+        np.testing.assert_array_equal(x[..., s], a[..., s])
+    np.testing.assert_array_equal(x.T, a.T)
+    np.testing.assert_array_equal(x.reshape(-1, 4), a.reshape(-1, 4))
+    np.testing.assert_array_equal(nv.where(x < 8, x, 0), np.where(a < 8, a, 0))
+    np.testing.assert_array_equal(nv.broadcast_to(x[0], x.shape), np.broadcast_to(a[0], a.shape))
+    np.testing.assert_array_equal(nv.stack([x[0], x[1]]), a)
+    np.testing.assert_array_equal(nv.concatenate([x, x]), np.concatenate([a, a]))
+    np.testing.assert_allclose((x @ x.transpose(0, 2, 1)).numpy(), a @ a.transpose(0, 2, 1))
+    for op in ("sum", "mean", "max", "min", "prod"):
+        np.testing.assert_allclose(
+            getattr(nv, op)(x, (0, -1), True),
+            getattr(np, op)(a, axis=(0, -1), keepdims=True),
+            rtol=1e-5,
+        )
+    np.testing.assert_allclose(nv.softmax(x).sum(-1), np.ones((2, 3)), atol=1e-6)
+
+
+def test_transform_composition():
+    x = nv.array([1.0, 2.0, 3.0])
+    f = lambda a: (a * a).sum()
+    assert nv.grad(f)(x).tolist() == [2, 4, 6]
+    assert nv.grad(lambda z: nv.grad(f)(z).sum())(x).tolist() == [2, 2, 2]
+    value, (dx, dy) = nv.value_and_grad(lambda a, b: (a * b).sum(), argnums=(0, 1))(x, x + 1)
+    assert value.item() == 20 and dx.tolist() == [2, 3, 4] and dy.tolist() == [1, 2, 3]
+    assert nv.vmap(nv.grad(f))(nv.stack([x, x])).tolist() == [[2, 4, 6]] * 2
+    assert nv.vmap(lambda a, b: a + b, in_axes=(0, None))(x, x).shape == (3, 3)
+    assert nv.jvp(f, [x], [nv.ones(3)])[1].item() == 12
+    assert nv.vjp(f, [x], nv.array(2.0))[1][0].tolist() == [4, 8, 12]
+    assert nv.grad(lambda a: a[::-1].sum())(x).tolist() == [1, 1, 1]
+    np.testing.assert_allclose(nv.grad(lambda a: nv.sin(a).sum())(x), np.cos(x.numpy()), atol=1e-6)
+
+
+def test_errors_and_reuse():
+    x = nv.ones(3)
+    with pytest.raises(ValueError, match="matmul"):
+        x @ nv.ones(2)
+    with pytest.raises(IndexError):
+        x[3]
+    with pytest.raises(ValueError):
+        x[::0]
+    with pytest.raises(TypeError):
+        nv.array(["text"])
+    with pytest.raises(ValueError, match="ambiguous"):
+        bool(x)
+    with pytest.raises(ValueError):
+        nv.grad(lambda a: a)(x)
+    with pytest.raises(ValueError, match="traced"):
+        nv.grad(lambda a: nv.array(np.asarray(a).sum()))(x)
+    with pytest.raises(TypeError, match="returning"):
+        nv.grad(lambda a: 3.0)(x)
+
+    def fail(_):
+        raise LookupError("original callback")
+
+    with pytest.raises(LookupError, match="original callback"):
+        nv.grad(fail)(x)
+    assert nv.grad(lambda a: a.sum())(x).tolist() == [1, 1, 1]
+    with pytest.raises(ValueError), nv.device("bad"):
+        pass
+    assert nv.current_device() == "cpu"
+
+
+@pytest.mark.parametrize("rhs", [1, 3])
+@pytest.mark.parametrize("duplicate", [True, False])
+def test_fit(rhs, duplicate):
+    rng = np.random.default_rng(42)
+    a = rng.normal(size=(1024, 6))
+    if duplicate:
+        a[:, 1] = a[:, 2]
+    y = rng.normal(size=(1024, rhs)) if rhs > 1 else rng.normal(size=1024)
+    x, _r, rank, s = np.linalg.lstsq(a, y, rcond=None)
+    fit = nv.linalg.lstsq(a, y)
+    assert fit.rank == rank and fit.is_full_rank != duplicate
+    np.testing.assert_allclose(fit.coefficients, x, atol=1e-12)
+    np.testing.assert_allclose(fit.singular_values, s, atol=1e-12)
+    np.testing.assert_allclose(fit.residuals, np.atleast_1d(((y - a @ x) ** 2).sum(axis=0)))
+    if duplicate:
+        with pytest.raises(ValueError, match="numerical rank"):
+            nv.linalg.lstsq(a, y, require_full_rank=True)
+
+
+def test_threads():
+    x = nv.arange(64, dtype=nv.float32)
+    y = x * x
+    with ThreadPoolExecutor(4) as pool:
+        assert all(
+            np.array_equal(a, np.arange(64) ** 2) for a in pool.map(lambda _: y.numpy(), range(16))
+        )
+
+
+def test_devices():
+    if not nv.metal_available():
+        with pytest.raises(RuntimeError, match="Metal"), nv.device("gpu"):
+            pass
+        return
+    with nv.device("gpu"):
+        x = nv.array([1.0, 2.0, 3.0])
+        y = nv.grad(lambda a: (a * a).sum())(x)
+        assert y.device == "gpu" and y.tolist() == [2, 4, 6]
+    assert nv.current_device() == "cpu"
+
+
+def test_lm(tmp_path):
+    base = Path(__file__).resolve().parents[2] / "crates/nuvec-lm/tests/fixtures/qwen3_f32"
+    for file in ("config.json", "model.safetensors"):
+        shutil.copy(base / file, tmp_path / file)
+    assert nv.lm.inspect(tmp_path).text == "Missing"
+    (tmp_path / "tokenizer.json").write_text(
+        '{"pre_tokenizer":{"type":"ByteLevel"},"model":{"type":"BPE","vocab":{"a":3,"b":27,"Ċ":77},"merges":[]}}'
+    )
+    (tmp_path / "chat_template.jinja").write_text("a")
+    assert nv.lm.inspect(tmp_path).text == "Ready"
+    model = nv.lm.LocalModel(tmp_path)
+    chunks = []
+    reply = model.generate("hi", chat=True, max_tokens=1, on_text=chunks.append)
+    assert reply.text == "b" and chunks == ["b"] and reply.finish_reason == "length"
+    assert reply.first_text_time >= reply.first_token_time >= 0
+    hidden = model.generate("a", stop="b", max_tokens=1)
+    assert (
+        hidden.generated_tokens == 1
+        and hidden.text == ""
+        and hidden.finish_reason == "stop"
+        and hidden.first_text_time is None
+    )
+    with pytest.raises(ValueError, match="64"):
+        model.generate("a", stop=itertools.repeat("end"))
+
+    def fail(_):
+        raise LookupError("cancel")
+
+    with pytest.raises(LookupError, match="cancel"):
+        model.generate("a", on_text=fail)
+    assert model.generate("a", max_tokens=1).text == "b"
+
+
+def test_compile_and_weak_scalars():
+    calls = []
+
+    @nv.compile
+    def loss(a):
+        calls.append(a.shape)
+        return ((a - 2) ** 2).sum()
+
+    assert loss(nv.ones(5)).item() == 5
+    assert loss(nv.zeros(5)).item() == 20
+    assert calls == [(5,)]
+    assert loss(nv.ones(2)).item() == 2 and len(calls) == 2
+    assert nv.grad(loss)(nv.ones(3)).tolist() == [-2, -2, -2]
+
+    def fail(_):
+        raise LookupError("compile error")
+
+    with pytest.raises(LookupError, match="compile error"):
+        nv.compile(fail)(nv.ones(2))
+    assert (2.0 * nv.ones(2, nv.float16)).dtype == np.float16
+    assert (2 - nv.ones(2, nv.int8)).dtype == np.int8
+    with pytest.raises(ValueError):
+        nv.ones(2, nv.int8) + 300
+
+
+def test_range_bounds_and_strict_cutoff():
+    assert nv.arange(2**33, 2**33 + 2).tolist() == [2**33, 2**33 + 1]
+    with pytest.raises(ValueError, match="step"):
+        nv.arange(1, 2, 0)
+    x = nv.array([[1.0, 0.0], [0.0, 0.001]])
+    fit = nv.linalg.lstsq(x, [1.0, 1.0], rcond=0.01)
+    assert fit.rank == 1 and fit.residuals.item() == 1.0
+    with pytest.raises(ValueError, match="rcond"):
+        nv.linalg.lstsq(x, [1.0, 1.0], rcond=-1)
+    with pytest.raises(TypeError, match="real"):
+        nv.linalg.lstsq(x, [1j, 1.0])
+
+
+def test_numpy_dispatch():
+    a = np.arange(6, dtype=np.float32).reshape(2, 3)
+    x = nv.array(a) + 1
+    for op in (np.sin, np.cos, np.square, np.negative, np.absolute, np.sqrt):
+        y = op(x)
+        assert isinstance(y, nv.Array) and not y.is_evaluated
+        np.testing.assert_allclose(y, op(a + 1), atol=1e-6)
+    for op in (np.add, np.multiply, np.subtract, np.divide, np.less, np.maximum):
+        y = op(a, x)
+        assert isinstance(y, nv.Array)
+        np.testing.assert_allclose(y, op(a, a + 1))
+    for op in (np.sum, np.max, np.min, np.mean, np.prod):
+        np.testing.assert_allclose(op(x, axis=-1, keepdims=True), op(a + 1, axis=-1, keepdims=True))
+    np.testing.assert_allclose(np.add.reduce(x), (a + 1).sum(axis=0))
+    np.testing.assert_allclose(nv.grad(lambda z: np.sum(np.sin(z)))(x), np.cos(a + 1), atol=1e-6)
+    dest = np.zeros_like(a)
+    for fn in (
+        lambda: np.sin(x, out=dest),
+        lambda: np.add.at(x, 0, 1),
+        lambda: np.sin(x, where=a > 0),
+    ):
+        with pytest.raises(TypeError):
+            fn()
+    assert not dest.any()
+
+
+def test_statistics():
+    a = np.array([[3, 1, 3], [4, 4, 2]], dtype=np.float32)
+    x = nv.array(a)
+    for axis in (None, 0, -1):
+        for op, ref in ((nv.argmax, np.argmax), (nv.argmin, np.argmin)):
+            result = op(x, axis=axis, keepdims=True)
+            assert result.dtype == nv.uint32
+            np.testing.assert_array_equal(result, ref(a, axis=axis, keepdims=True))
+            np.testing.assert_array_equal(ref(x, axis=axis), ref(a, axis=axis))
+    for axis in (None, 0, -1, (0, 1)):
+        for op, ref in ((nv.var, np.var), (nv.std, np.std)):
+            result = op(x, axis=axis, ddof=1, keepdims=True)
+            np.testing.assert_allclose(result, ref(a, axis=axis, ddof=1, keepdims=True), rtol=1e-6)
+            np.testing.assert_allclose(ref(x, axis=axis), ref(a, axis=axis), rtol=1e-6)
+    with pytest.raises(ValueError):
+        x.argmax(axis=2)
+    with pytest.raises(ValueError):
+        x.var(axis=(1, 1))
+    np.testing.assert_allclose(nv.grad(nv.var)(x), 2 * (a - a.mean()) / a.size, atol=1e-6)
+
+
+def test_reductions_never_retry_on_host():
+    x = nv.arange(4.0) + 1
+    dest = np.array(12, dtype=np.int64)
+    for op in (np.argmax, np.argmin, np.sum, np.mean, np.std, np.var):
+        with pytest.raises(ValueError, match="immutable"):
+            op(x, out=dest)
+        assert not x.is_evaluated and dest.item() == 12
+    scalar = nv.array(5.0)
+    for op in (np.sum, np.max, np.min, np.prod, np.argmax, np.argmin):
+        for axis in (0, -1):
+            assert op(scalar, axis=axis).item() == op(np.array(5.0), axis=axis)
+
+
+@pytest.mark.parametrize("device", ["cpu", "gpu"])
+def test_numpy_device_parity(device):
+    if device == "gpu" and not nv.metal_available():
+        pytest.skip("Metal unavailable")
+    a = np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float32)
+    b = a.T
+    with nv.device(device):
+        x = nv.array(a)
+        for f in (
+            np.negative,
+            np.absolute,
+            np.exp,
+            np.log,
+            np.sqrt,
+            np.sin,
+            np.cos,
+            np.tanh,
+            np.log1p,
+            np.square,
+        ):
+            np.testing.assert_allclose(f(x), f(a), atol=1e-6)
+        for f in (
+            np.add,
+            np.subtract,
+            np.multiply,
+            np.divide,
+            np.power,
+            np.maximum,
+            np.minimum,
+            np.matmul,
+            np.equal,
+            np.not_equal,
+            np.less,
+            np.less_equal,
+            np.greater,
+            np.greater_equal,
+        ):
+            for left, right, expected in [(x, b, f(a, b)), (b, x, f(b, a))]:
+                result = f(left, right)
+                assert isinstance(result, nv.Array)
+                np.testing.assert_allclose(result, expected, atol=1e-6)
+        for f in (np.add, np.multiply, np.minimum, np.maximum):
+            np.testing.assert_allclose(f.reduce(x), f.reduce(a))
+        for f in (np.std, np.argmax, np.var, np.argmin):
+            np.testing.assert_allclose(f(x, axis=1), f(a, axis=1))
+
+
+@pytest.mark.parametrize("device", ["cpu", "gpu"])
+def test_shape_dispatch(device):
+    if device == "gpu" and not nv.metal_available():
+        pytest.skip("Metal unavailable")
+    a = np.arange(24, dtype=np.float32).reshape(2, 1, 3, 4)
+    with nv.device(device):
+        for fn in (
+            lambda z: np.reshape(z, (6, -1)),
+            lambda z: np.transpose(z, (3, 2, 0, 1)),
+            lambda z: np.ravel(z.T),
+            lambda z: np.expand_dims(z, (-1, 0)),
+            lambda z: np.squeeze(z, 1),
+            lambda z: np.swapaxes(z, 0, -1),
+            lambda z: np.moveaxis(z, (0, 3), (-1, 1)),
+            lambda z: np.stack((a, z), axis=-1),
+            lambda z: np.concatenate([z, a], axis=None),
+            lambda z: np.broadcast_to(z, (2, 2, 3, 4)),
+            lambda z: np.where(a > 5, z, 0),
+        ):
+            x = nv.array(a) + 1
+            y = fn(x)
+            assert isinstance(y, nv.Array) and not x.is_evaluated
+            np.testing.assert_array_equal(y, fn(a + 1))
+        empty = nv.ones((0, 1, 2))
+        assert empty.squeeze().expand_dims(-1).shape == (0, 2, 1)
+        assert nv.ravel(empty).shape == (0,)
+        assert np.shape(empty) == (0, 1, 2) and np.ndim(empty) == 3 and np.size(empty, 1) == 1
+
+
+def test_shape_validation():
+    x = nv.ones((2, 1, 3)) + 1
+    for fn in (
+        lambda: nv.squeeze(x, 0),
+        lambda: x.moveaxis((0, -3), (0, 1)),
+        lambda: x.moveaxis((0, 1), 0),
+        lambda: x.expand_dims((0, -5)),
+        lambda: nv.swapaxes(x, 0, 3),
+        lambda: nv.transpose(x, (0, 0, 1)),
+    ):
+        with pytest.raises(ValueError):
+            fn()
+    assert not x.is_evaluated
+
+
+def test_function_dispatch_boundaries():
+    x = nv.arange(6.0) + 1
+    dest = np.full((2, 6), 7.0)
+    with pytest.raises(TypeError):
+        np.stack([x, x], out=dest)
+    with pytest.raises(TypeError):
+        np.sum(x, 0, np.float64)
+    with pytest.raises(TypeError):
+        np.median(x)
+    with pytest.raises(ValueError):
+        np.reshape(x, (2, 3), order="F")
+    assert not x.is_evaluated and (dest == 7).all()
+    host = np.ones(6, dtype=np.float32)
+    result = np.stack([x, host])
+    host.fill(5)
+    np.testing.assert_array_equal(result[1], np.ones(6))
+    assert np.sum(x, 0, None, None, True).shape == (1,)
+    assert np.var(x, 0, None, None, 1, True).shape == (1,)
+    assert np.max(x, 0, None, True).shape == (1,)
+
+
+def test_numpy_shape_transforms():
+    def loss(a):
+        batch = np.reshape(a, (2, 3))
+        return np.sum(np.square(np.stack([batch, batch])))
+
+    x = nv.arange(6.0)
+    np.testing.assert_allclose(nv.grad(loss)(x), np.arange(6.0) * 4)
+    run = nv.compile(loss)
+    assert run(x).item() == 110 and run(x + 1).item() == 182
+
+
+def test_numpy_dispatch_defaults_and_foreign_override():
+    class Foreign:
+        def __array_function__(self, func, types, args, kwargs):
+            return "foreign"
+
+    x = nv.array(3.0)
+    assert np.squeeze(x, axis=0).shape == ()
+    assert np.squeeze(x, axis=-1).shape == ()
+    assert np.broadcast_to(x, (2,), subok=False).shape == (2,)
+    assert np.stack([x, x], out=None, dtype=None).shape == (2,)
+    assert np.stack([x, Foreign()]) == "foreign"
+    with pytest.raises(ValueError, match="immutable"):
+        np.argmax(np.arange(3), out=x)
+
+
+@pytest.mark.parametrize("device", ["cpu", "gpu"])
+def test_selection(device):
+    if device == "gpu" and not nv.metal_available():
+        pytest.skip("Metal unavailable")
+    with nv.device(device):
+        a = np.arange(24, dtype=np.float32).reshape(2, 3, 4)
+        x = nv.array(a)
+        for key in (
+            [1, 0, 1],
+            (slice(None), [-1, 0], slice(None, None, -1)),
+            (None, ..., [[2, 0], [1, 1]]),
+            np.array([0], dtype=np.uint64),
+            [],
+        ):
+            np.testing.assert_array_equal(x[key], a[key])
+        np.testing.assert_array_equal(np.take(x, [[-2, 0]]), np.take(a, [[-2, 0]]))
+        np.testing.assert_array_equal(nv.take(x, 0, axis=-2), a[:, 0])
+        idx = np.array([[[1, 0]]])
+        np.testing.assert_array_equal(
+            np.take_along_axis(x, idx, axis=-1), np.take_along_axis(a, idx, axis=-1)
+        )
+        v = np.array([[3.0, 2.0, 3.0, 1.0], [2.0, np.nan, 2.0, 3.0]], dtype=np.float32)
+        z = nv.array(v) + 0
+        order = np.argsort(z, kind="stable")
+        values = z.take_along_axis(order, mode="clip")
+        assert not z.is_evaluated and not order.is_evaluated
+        np.testing.assert_array_equal(order, np.argsort(v, kind="stable"))
+        np.testing.assert_array_equal(values, np.sort(v))
+        np.testing.assert_array_equal(np.sort(z, axis=None), np.sort(v, axis=None))
+        np.testing.assert_array_equal(nv.sort(z, 0), np.sort(v, axis=0))
+        g = nv.grad(lambda t: t[[1, 1, 0]].sum())(nv.arange(4.0))
+        assert g.tolist() == [1, 2, 0, 0]
+
+
+def test_selection_bounds():
+    x = nv.arange(4.0) + 1
+    for indices in ([4], [-5], np.array([2**64 - 1], dtype=np.uint64)):
+        with pytest.raises(IndexError):
+            x.take(indices)
+    for indices in ([True, False], [1.2], nv.array([0, 2])):
+        with pytest.raises(TypeError):
+            x.take(indices)
+    with pytest.raises(IndexError):
+        x[[0], [1]]
+    with pytest.raises(IndexError):
+        nv.ones((0, 2)).take([0], 0)
+    assert nv.ones((0, 2)).take([], 0).shape == (0, 2)
+    with pytest.raises(ValueError):
+        x.take([1], mode="wrap")
+    assert not x.is_evaluated
+
+
+def test_selection_dispatch():
+    x = nv.arange(4.0) + 1
+    dest = np.zeros(2, dtype=np.float32)
+    with pytest.raises(ValueError):
+        np.take(x, [0, 1], out=dest)
+    with pytest.raises(TypeError):
+        np.sort(x, kind="heapsort")
+    assert not x.is_evaluated and not dest.any()
+    idx = np.array([-1, 1])
+    y = x[idx]
+    idx[:] = 0
+    assert y.tolist() == [4, 2]
+    pick = nv.compile(lambda a, i: np.take(a, i, mode="clip"))
+    assert pick(x, nv.array([-1, 8, 2])).tolist() == [1, 4, 3]
+    assert pick(x, nv.array([2, 0, 1])).tolist() == [3, 1, 2]
+    assert x.take(nv.array(np.array([2**64 - 1], np.uint64)), mode="clip").item() == 4
+
+
+@pytest.mark.parametrize("device", ["cpu", "gpu"])
+def test_advanced_indexing(device):
+    if device == "gpu" and not nv.metal_available():
+        pytest.skip("Metal unavailable")
+    a = np.arange(24, dtype=np.float32).reshape(2, 3, 4)
+    with nv.device(device):
+        for key in (
+            True,
+            False,
+            np.bool_(True),
+            np.array(False),
+            [False, True],
+            a > 9,
+            a[..., 0] % 8 == 0,
+            np.zeros_like(a, dtype=bool),
+            np.zeros((2, 0), dtype=bool),
+            ([1, 0], [0, -1]),
+            ([[0], [1]], [1, 0, 2], slice(None, None, -1)),
+            (slice(None), [2, 0], [1, -1]),
+            np.ix_([1, 0], [2, 1], [-1, 0, 2]),
+            (slice(None), [2, 0], ..., [1, 0]),
+            (1, slice(None), [3, 0]),
+            ([0, 1], None, slice(None), [1, 2]),
+            (None, ..., [True, False, True, False]),
+            ([True, False], [2, 1]),
+            (np.array(1), None, [2, 0]),
+            (False, ..., None),
+            (True, [1, 0], True),
+            (slice(None), [True, False, True], [False, True, False, True]),
+        ):
+            x = nv.array(a) + 1
+            y = x[key]
+            assert not x.is_evaluated
+            np.testing.assert_array_equal(y, (a + 1)[key], err_msg=str(key))
+        assert nv.ones((0, 3))[[], []].shape == (0,)
+        assert nv.array(3)[True].tolist() == [3]
+
+
+def test_advanced_validation():
+    x = nv.ones((2, 3)) + 1
+    for key in (
+        [True],
+        np.ones((2, 4), bool),
+        ([0, 1], [0, 1, 2]),
+        (np.array([2**64 - 1], dtype=np.uint64), [0]),
+        ([0], [-4]),
+        (0, 0, [0]),
+    ):
+        with pytest.raises(IndexError):
+            x[key]
+    assert not x.is_evaluated
+
+
+def test_index_ownership():
+    x = nv.arange(6.0).reshape(2, 3) + 1
+    mask = x > 2
+    for key in ([mask], (slice(None), mask)):
+        with pytest.raises(TypeError, match="host"):
+            x[key]
+    with pytest.raises(TypeError, match="host"):
+        x.take([mask])
+    assert not mask.is_evaluated and not x.is_evaluated
+    rows = np.array([True, False])
+    cols = np.array([2, 0])
+    y = x[rows, cols]
+    rows[:] = False
+    cols[:] = 1
+    assert y.tolist() == [3.0, 1.0]
+
+
+def test_advanced_transforms():
+    x = nv.arange(6.0).reshape(2, 3)
+
+    def loss(a):
+        return a[[1, 0, 1], [2, 1, 2]].sum()
+
+    assert nv.grad(loss)(x).tolist() == [[0, 1, 0], [0, 0, 2]]
+    mask = np.array([[True, False, True], [False, True, False]])
+    assert nv.grad(lambda z: z[mask].sum())(x).tolist() == mask.tolist()
+    run = nv.compile(lambda z: z[mask])
+    assert run(x).tolist() == [0, 2, 4]
+    assert run(x + 1).tolist() == [1, 3, 5]
+
+
+def test_outer_index_graph(monkeypatch):
+    x = nv.broadcast_to(nv.array([1.0]), (4096, 4096)) + 1
+    i = np.arange(4096, dtype=np.int32)
+
+    def forbid_grid(*args, **kwargs):
+        raise AssertionError("outer indexing must not materialize a host grid")
+
+    monkeypatch.setattr(np, "ravel_multi_index", forbid_grid)
+    y = x[np.ix_(i, i)]
+    assert y.shape == (4096, 4096) and not x.is_evaluated and not y.is_evaluated
+
+
+@pytest.mark.parametrize("device", ["cpu", "gpu"])
+def test_device_masks(device):
+    if device == "gpu" and not nv.metal_available():
+        pytest.skip("Metal unavailable")
+    with nv.device(device):
+        a = np.array([[0, -3, 0], [1, 0, 7]], dtype=np.float32)
+        for size in (0, 1, 3, 6, 9):
+            x = (nv.array(a) + 0).T
+            m = x != 0
+            ids = nv.flatnonzero(m, size=size, fill_value=-7)
+            picked = x.masked_select(m, size=size, fill_value=12)
+            assert not x.is_evaluated and not m.is_evaluated
+            assert ids.dtype == nv.int32 and picked.dtype == x.dtype
+            assert ids.tolist() == ([1, 2, 5] + [-7] * size)[:size]
+            assert picked.tolist() == ([1, -3, 7] + [12] * size)[:size]
+        for axis in (None, 0, -1, (0, 1)):
+            np.testing.assert_array_equal(
+                np.count_nonzero(x, axis=axis, keepdims=True),
+                np.count_nonzero(a.T, axis=axis, keepdims=True),
+            )
+        assert x.count_nonzero().item() == 3
+        assert nv.flatnonzero(nv.zeros(4), size=3).tolist() == [-1] * 3
+        assert nv.flatnonzero(nv.array([0.0, np.nan, np.inf]), size=2).tolist() == [1, 2]
+        assert nv.flatnonzero(nv.array(1), size=2).tolist() == [0, -1]
+        assert nv.masked_select(x, nv.array([True, False]), size=4).tolist() == [0, -3, 0, 0]
+        assert nv.masked_select(
+            nv.zeros((0, 3)), nv.array(True), size=2, fill_value=8
+        ).tolist() == [8, 8]
+        assert nv.flatnonzero(nv.ones(8193), size=2).tolist() == [0, 1]
+
+
+def test_mask_grad_and_compile():
+    x = nv.array([2.0, -3.0, 4.0, 5.0])
+
+    def select(a):
+        return nv.masked_select(a, a > 0, size=2, fill_value=-9)
+
+    run = nv.compile(select)
+    assert run(x).tolist() == [2, 4]
+    assert run(-x).tolist() == [3, -9]
+    assert nv.grad(lambda a: select(a).sum())(x).tolist() == [1, 0, 1, 0]
+    assert nv.grad(lambda a: select(a).sum())(-x).tolist() == [0, 1, 0, 0]
+    assert nv.grad(lambda a: select(a).sum())(-nv.ones(4)).tolist() == [0] * 4
+
+
+def test_mask_validation():
+    x = nv.arange(4.0) + 1
+    for size in (-1, 2**31 - 1, 2**31):
+        with pytest.raises(ValueError, match="size"):
+            nv.flatnonzero(x, size=size)
+    with pytest.raises(TypeError, match="boolean"):
+        nv.masked_select(x, x, size=3)
+    with pytest.raises(ValueError):
+        nv.masked_select(x, nv.array([True, False]), size=2)
+    with pytest.raises(TypeError):
+        nv.masked_select(x, x > 0, size=True)
+    with pytest.raises(TypeError):
+        nv.masked_select(x, x > 0, size=1, fill_value=[1, 2])
+    assert not x.is_evaluated
+
+
+def test_mask_host_snapshot_and_padding():
+    x = nv.array([2.0, -3.0, float("nan")])
+    host = np.array([True, False, False])
+    y = x.masked_select(host, size=3)
+    host[:] = False
+    assert y.tolist() == [2, 0, 0]
+    grad = nv.grad(lambda a: a.masked_select(a > 0, size=3).sum())
+    assert grad(x).tolist() == [1, 0, 0]
+    assert grad(nv.zeros(0)).tolist() == []
+    assert x.masked_select([False, True, False], size=2, fill_value=8).tolist() == [-3, 8]
+
+
+@pytest.mark.parametrize("device", ["cpu", "gpu"])
+def test_mask_batches(device):
+    if device == "gpu" and not nv.metal_available():
+        pytest.skip("Metal unavailable")
+    with nv.device(device):
+        x = nv.array([[1.0, -2.0, 4.0], [-1.0, 4.0, 3.0]])
+
+        def pick(row):
+            return row.masked_select(row > 0, size=3, fill_value=-1)
+
+        assert nv.vmap(pick)(x).tolist() == [[1, 4, -1], [4, 3, -1]]
+        assert nv.vmap(nv.grad(lambda a: pick(a).sum()))(x).tolist() == [[1, 0, 1], [0, 1, 1]]
+        assert nv.jvp(pick, [x[0]], [nv.ones(3)])[1].tolist() == [1, 1, 0]
+
+
+@pytest.mark.parametrize("device", ["cpu", "gpu"])
+def test_exact_device_selection(device):
+    if device == "gpu" and not nv.metal_available():
+        pytest.skip("Metal unavailable")
+    with nv.device(device):
+        a = np.arange(24, dtype=np.float32).reshape(2, 3, 4)
+        x = nv.array(a)
+        for mask in (
+            np.array(True),
+            np.array(False),
+            np.array([True, False]),
+            a[..., 0] > 4,
+            a % 3 == 1,
+            a < 0,
+        ):
+            np.testing.assert_array_equal(x[nv.array(mask)], a[mask])
+        np.testing.assert_array_equal(x.T[x.T > 12], a.T[a.T > 12])
+        assert x.masked_select(x > 21).tolist() == [22, 23]
+        assert nv.masked_select(x, [True, False, False, False]).tolist() == [0, 4, 8, 12, 16, 20]
+        for host in (a.T, a > 30, a % 4 == 0, np.zeros((2, 0, 3)), np.array([0.0, np.nan, -1.0])):
+            y = nv.array(host)
+            np.testing.assert_array_equal(np.flatnonzero(y), np.flatnonzero(host))
+            np.testing.assert_array_equal(np.argwhere(y), np.argwhere(host))
+            for indices in (np.nonzero(y), np.where(y), nv.nonzero(y)):
+                for got, want in zip(indices, np.nonzero(host), strict=True):
+                    np.testing.assert_array_equal(got, want)
+        for scalar in (False, True):
+            assert nv.argwhere(nv.array(scalar)).shape == (int(scalar), 0)
+        assert nv.argwhere(nv.zeros((2, 0)), size=2).tolist() == [[-1, -1], [-1, -1]]
+
+
+def test_exact_readback_boundary():
+    x = nv.arange(6.0) + 1
+    mask = nv.arange(3.0) > 0
+    with pytest.raises(IndexError, match="shape"):
+        x[mask]
+    assert not x.is_evaluated and not mask.is_evaluated
+    y = x.reshape(3, 2)[mask]
+    assert y.shape == (2, 2) and not x.is_evaluated
+    assert y.tolist() == [[3, 4], [5, 6]]
+    with pytest.raises(ValueError, match="scalar"):
+        nv.nonzero(nv.array(1))
+    with pytest.raises(TypeError, match="host"):
+        x[nv.array([1, 2])]
+
+
+def test_coordinate_transforms():
+    x = nv.array([[0, 1], [2, 0]])
+    for fn in (lambda a: a[a > 0], lambda a: a.masked_select(a > 0), np.argwhere, np.flatnonzero):
+        with pytest.raises(ValueError, match="size="):
+            nv.compile(fn)(x)
+    run = nv.compile(lambda a: nv.argwhere(a, size=3))
+    assert run(x).tolist() == [[0, 1], [1, 0], [-1, -1]]
+    assert run(x + 1).tolist() == [[0, 0], [0, 1], [1, 0]]
+    mask = nv.array([True, False])
+    assert nv.grad(lambda a: a[mask].sum())(nv.ones((2, 2))).tolist() == [[1, 1], [0, 0]]
+
+
+@pytest.mark.parametrize("device", ["cpu", "gpu"])
+def test_large_mask_boundaries(device):
+    if device == "gpu" and not nv.metal_available():
+        pytest.skip("Metal unavailable")
+    with nv.device(device):
+        for n in (32767, 32768, 32769, 65535, 65536, 65537, 131091):
+            host = np.arange(n, dtype=np.int32)
+            for mask in (host % 17 == 0, host >= n - 2, host < n):
+                x = nv.array(mask)
+                expected = np.flatnonzero(mask)
+                for k in (3, len(expected) + 2):
+                    ids = x.flatnonzero(size=k, fill_value=-9)
+                    want = np.full(k, -9, dtype=np.int32)
+                    want[: len(expected)] = expected[:k]
+                    np.testing.assert_array_equal(ids, want)
+        a = np.arange(65537, dtype=np.float32)
+        reverse = nv.array(a)[::-1]
+        np.testing.assert_array_equal(reverse[reverse < 17], a[:17][::-1])
+        batch = nv.stack([reverse, -reverse])
+        pick_rows = nv.vmap(lambda row: row.masked_select(row > 65532, size=3, fill_value=-1))
+        assert pick_rows(batch).tolist() == [[65536, 65535, 65534], [-1, -1, -1]]
+        x = nv.array(a)
+
+        def pick(t):
+            return t.masked_select(t > 65532, size=3, fill_value=-1)
+
+        run = nv.compile(pick)
+        assert run(x).tolist() == [65533, 65534, 65535]
+        assert run(-x).tolist() == [-1, -1, -1]
+        grad = nv.grad(lambda t: pick(t).sum())(x)
+        expected = np.zeros_like(a)
+        expected[65533:65536] = 1
+        np.testing.assert_array_equal(grad, expected)
+
+
+@pytest.mark.parametrize("cols", [None, 3])
+def test_sample_weight(cols):
+    rng = np.random.default_rng(42)
+    a = rng.normal(size=(52, 4))
+    b = rng.normal(size=52 if cols is None else (52, cols))
+    w = rng.uniform(size=52)
+    w[::3] = 0
+    scale = np.sqrt(w)
+    x, rss, rank, s = np.linalg.lstsq(a * scale[:, None], (b.T * scale).T, rcond=None)
+    fit = nv.linalg.lstsq(a, b, sample_weight=nv.asarray(w[::-1])[::-1])
+    assert fit.rank == rank
+    for actual, expected in zip(
+        (fit.coefficients, fit.residuals, fit.singular_values), (x, rss, s)
+    ):
+        np.testing.assert_allclose(actual, expected, atol=1e-12)
+
+
+def test_weight_validation():
+    for w in (1, [[1], [1]], [1], [-1, 1], [np.nan, 0], [1, np.inf], [0, 0]):
+        with pytest.raises(ValueError, match="weight"):
+            nv.linalg.lstsq([[1], [1]], [1, 2], sample_weight=w)
+    with pytest.raises(TypeError, match="real"):
+        nv.linalg.lstsq([[1]], [1], sample_weight=[1j])
+    with pytest.raises(ValueError, match="finite"):
+        nv.linalg.lstsq([[1], [np.inf]], [1, 2], sample_weight=[1, 0])
+
+
+def test_lstsq_consumes_provider_once():
+    class Source:
+        calls = 0
+
+        def __array__(self, dtype=None, copy=None):
+            self.calls += 1
+            assert self.calls == 1
+            return np.array([1.0, 3.0], dtype=dtype)
+
+    fit = nv.linalg.lstsq([[1], [1]], Source(), sample_weight=Source())
+    assert fit.coefficients.item() == pytest.approx(2.5)

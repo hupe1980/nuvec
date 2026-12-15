@@ -1,5 +1,5 @@
 +++
-title = "FAQ"
+title = "Frequently asked questions"
 description = "Frequently asked questions about nuvec: how it relates to MLX, mlx-rs, Candle and Burn, why arrays and not tensors, hardware support, Python, stability and licensing."
 weight = 150
 [extra]
@@ -32,7 +32,7 @@ Apple Silicon (M1 or later) with macOS 15 or newer. Wired memory needs a Metal 3
 
 ## Can I use it from Python?
 
-No; nuvec is a Rust library. The `nuvec` name on PyPI is reserved.
+Yes. Install with `python -m pip install "nuvec>=0.18"` on CPython 3.11+. The [Python guide](@/docs/python.md) covers NumPy, gradients and local inference.
 
 ## Can I train models?
 
@@ -40,7 +40,7 @@ Use `nuvec-nn` to define layers and optimizers and `compile_mut` to compile a tr
 
 ## Is the API stable?
 
-No. nuvec is pre-alpha (0.x): minor versions may break the API; patch versions only add to it. Semantic versioning covers every item reachable through `nuvec::` paths, and `nuvec-lm`; the other crates make no promise when depended on directly, so depend on `nuvec`. Changes are listed in the [changelog](https://github.com/hupe1980/nuvec/blob/main/CHANGELOG.md).
+Before 1.0, minor releases may break the API. Semantic versioning covers `nuvec` and `nuvec-lm`. Use the `nuvec` facade for stable paths. [Changelog](https://github.com/hupe1980/nuvec/blob/main/CHANGELOG.md)
 
 ## What is the license?
 

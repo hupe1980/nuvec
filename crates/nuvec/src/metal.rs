@@ -6,7 +6,7 @@ use std::path::Path;
 
 use nuvec_gpu::Device;
 
-pub use nuvec_gpu::{DeviceInfo, NaxReason, NaxStatus};
+pub use nuvec_gpu::{DeviceInfo, METALLIB_MODE, MetallibMode, NaxReason, NaxStatus};
 
 use crate::{Error, Result};
 

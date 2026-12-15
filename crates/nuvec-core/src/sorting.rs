@@ -71,11 +71,11 @@ pub(crate) fn topk(a: &Array, k: usize, axis: Option<isize>) -> Result<Array> {
             "topk: k = {k} exceeds the axis length {n}"
         )));
     }
+    let sorted = single(Primitive::Sort { axis }, a)?;
     if k == n {
-        return Ok(a);
+        return Ok(sorted);
     }
-    let sorted = single(Primitive::Sort { axis }, a.clone())?;
-    let mut args = vec![SliceArg::full(); a.ndim()];
+    let mut args = vec![SliceArg::full(); sorted.ndim()];
     args[axis] = SliceArg::new(Some((n - k) as isize), None, 1);
     slice(&sorted, &args)
 }

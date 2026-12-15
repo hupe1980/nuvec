@@ -119,7 +119,7 @@ gates() {
 serve() {
     # E1: the noise floor. The 0.5.0 concurrency cells are one sample each, with swap in use.
     for i in 1 2 3 4 5; do
-        step serve "conc-$i" uv run scripts/bench_parity.py mlx-community/Qwen3-0.6B-4bit mlx-community/Qwen3-8B-4bit mlx-community/Qwen3.6-35B-A3B-4bit mlx-community/Qwen3-30B-A3B-4bit \
+        step serve "conc-$i" uv run --python 3.13 scripts/bench_parity.py mlx-community/Qwen3-0.6B-4bit mlx-community/Qwen3-8B-4bit mlx-community/Qwen3.6-35B-A3B-4bit mlx-community/Qwen3-30B-A3B-4bit \
             --sections concurrency --concurrency 1,4,8 --no-baseline --quiet --allow-dirty --out "$OUT/serve/conc-$i.json"
     done
     # E2/E3: the paged-path tax (Batcher at 1 request vs generate) and per-kernel shares.
@@ -171,7 +171,7 @@ decode() {
 }
 
 record() {
-    step record parity uv run scripts/bench_parity.py --tier quick --no-baseline --allow-dirty --out "$OUT/record/record.json"
+    step record parity uv run --python 3.13 scripts/bench_parity.py --tier quick --no-baseline --allow-dirty --out "$OUT/record/record.json"
 }
 
 caffeinate -dimsu -w $$ &

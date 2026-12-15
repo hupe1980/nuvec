@@ -1,4 +1,4 @@
-//! Matrix multiplication over strided operands, backed by the pure-Rust `gemm` crate.
+//! Matrix multiplication over strided operands, using `gemm` or optional Accelerate.
 
 use std::fmt;
 
@@ -98,6 +98,78 @@ pub trait Gemm: Copy + Default + sealed::Sealed + 'static {
     );
 }
 
+// Dense linear layers store weights as [outputs, inputs]. Let Accelerate
+// consume them directly. Keep small, broadcast and reversed products in Rust.
+#[cfg(all(feature = "accelerate", target_vendor = "apple", not(miri)))]
+// Safety: each view must be in bounds for its declared shape and dst must
+// have room for m*n outputs, as required by Gemm::gemm.
+unsafe fn linear_sgemm(
+    m: usize,
+    n: usize,
+    k: usize,
+    a: MatView<'_, f32>,
+    b: MatView<'_, f32>,
+    dst: &mut [f32],
+) -> bool {
+    if n < 128
+        || k < 128
+        || a.col_stride != 1
+        || b.row_stride != 1
+        || a.row_stride != k as isize
+        || b.col_stride != k as isize
+    {
+        return false;
+    }
+    let (Ok(m), Ok(n), Ok(k)) = (i32::try_from(m), i32::try_from(n), i32::try_from(k)) else {
+        return false;
+    };
+    #[link(name = "Accelerate", kind = "framework")]
+    unsafe extern "C" {
+        #[link_name = "cblas_sgemm$NEWLAPACK"]
+        fn sgemm(
+            order: i32,
+            trans_a: i32,
+            trans_b: i32,
+            m: i32,
+            n: i32,
+            k: i32,
+            alpha: f32,
+            a: *const f32,
+            lda: i32,
+            b: *const f32,
+            ldb: i32,
+            beta: f32,
+            c: *mut f32,
+            ldc: i32,
+        );
+    }
+    const ROW_MAJOR: i32 = 101;
+    const NO_TRANSPOSE: i32 = 111;
+    const TRANSPOSE: i32 = 112;
+    // SAFETY: matmul checked both view extents and the m*n output.
+    // The stride checks above give two dense row-major matrices, m*k and
+    // n*k. CBLAS applies the transpose to the latter. beta=0 overwrites dst.
+    unsafe {
+        sgemm(
+            ROW_MAJOR,
+            NO_TRANSPOSE,
+            TRANSPOSE,
+            m,
+            n,
+            k,
+            1.,
+            a.data.as_ptr().wrapping_offset(a.offset),
+            k,
+            b.data.as_ptr().wrapping_offset(b.offset),
+            k,
+            0.,
+            dst.as_mut_ptr(),
+            n,
+        );
+    }
+    true
+}
+
 macro_rules! impl_gemm {
     ($t:ty, $g:ty, $mul_add:expr, $one:expr $(, $few:ident)?) => {
         impl sealed::Sealed for $t {}
@@ -119,6 +191,11 @@ macro_rules! impl_gemm {
                 // Up to `EXACT_ROWS` rows: each row's bits independent of the others.
                 $(if m <= crate::$few::EXACT_ROWS {
                     crate::$few::rows(m, n, k, a, b, dst);
+                    return;
+                }
+                #[cfg(all(feature = "accelerate", target_vendor = "apple"))]
+                // SAFETY: identical bounds to the enclosing Gemm::gemm call.
+                if unsafe { linear_sgemm(m, n, k, a, b, dst) } {
                     return;
                 })?
                 let lhs = a.data.as_ptr().wrapping_offset(a.offset).cast::<$g>();
@@ -276,6 +353,30 @@ fn naive<T: Gemm>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dense_projection_with_offset_matches_reference() {
+        let (m, n, k) = (crate::EXACT_ROWS + 1, 129, 131);
+        let x: Vec<_> = (0..m * k + 3).map(|i| (i % 17) as f32 - 8.).collect();
+        let w: Vec<_> = (0..n * k + 5).map(|i| (i % 13) as f32 - 6.).collect();
+        let a = MatView {
+            data: &x,
+            offset: 3,
+            row_stride: k as isize,
+            col_stride: 1,
+        };
+        let b = MatView {
+            data: &w,
+            offset: 5,
+            row_stride: 1,
+            col_stride: k as isize,
+        };
+        let mut actual = vec![f32::NAN; m * n];
+        let mut expected = vec![0.; m * n];
+        matmul(m, n, k, a, b, &mut actual).unwrap();
+        naive(m, n, k, a, b, &mut expected);
+        assert_eq!(actual, expected);
+    }
 
     #[test]
     fn matches_naive_on_strided_operands() {

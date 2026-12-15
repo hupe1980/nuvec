@@ -11,24 +11,25 @@
 //! and stderr includes one `GENERATE` JSON record after successful completion.
 
 use std::collections::HashSet;
-use std::io::{Read, Write};
+use std::io::{IsTerminal, Read, Write};
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::Instant;
 
 use nuvec::io::json::{self, Json};
-use nuvec_lm::chat::{self, ChatTemplate, RenderOptions};
-use nuvec_lm::{
-    GenerateOptions, KvQuant, StreamDecoder, TokenizerConfig, WiredLimit, generate, load,
-};
+use nuvec_lm::chat::{self, RenderOptions};
+use nuvec_lm::stop::{MAX_STOP_BYTES, MAX_STOP_STRINGS};
+use nuvec_lm::{GenerateOptions, KvQuant, LocalModel, Readiness, Stop, inspect};
 use nuvec_nn::Module;
 
 const HELP: &str = "\
 Usage: generate [--model DIR_OR_CACHED_REPO] [--adapter-path DIR] [--prompt TEXT|-]
 
 Generate greedily by default. Omit --adapter-path to use the base model.
+  --inspect                   Check local metadata, print JSON and exit (only with --model)
   --adapter-path DIR          Load adapter_config.json and adapters.safetensors
   --raw-output                Stream exact text on stdout, emit GENERATE JSON on stderr
+  --stop TEXT                 Hide a literal stop string (repeatable, use --stop=--marker for flags)
   --max-tokens N              Maximum generated tokens (default 256)
   --temp N --top-p N --min-p N --top-k N
                               Sampling settings (default 0, greedy)
@@ -57,6 +58,8 @@ fn number<T: FromStr>(flag: &str, value: &str) -> nuvec::Result<T> {
 
 struct Command {
     model: String,
+    inspect: bool,
+    require_template: bool,
     adapter: Option<PathBuf>,
     prompt: String,
     system: Option<String>,
@@ -64,12 +67,15 @@ struct Command {
     template_args: RenderOptions,
     ignore_template: bool,
     raw: bool,
+    stops: Vec<String>,
     generation: GenerateOptions,
 }
 
 impl Command {
     fn parse(mut args: impl Iterator<Item = String>) -> nuvec::Result<Option<Self>> {
         let mut cmd = Self {
+            inspect: false,
+            require_template: false,
             model: "mlx-community/Qwen3-8B-4bit".into(),
             adapter: None,
             prompt: "Hello".into(),
@@ -78,12 +84,19 @@ impl Command {
             template_args: RenderOptions::new(),
             ignore_template: false,
             raw: false,
+            stops: Vec::new(),
             generation: GenerateOptions::default(),
         };
         let mut kv = KvQuant::default();
         let mut seen = HashSet::new();
         while let Some(flag) = args.next() {
-            if !seen.insert(flag.clone()) {
+            let inline_stop = flag.strip_prefix("--stop=");
+            let flag = if inline_stop.is_some() {
+                "--stop"
+            } else {
+                flag.as_str()
+            };
+            if !seen.insert(flag.to_owned()) && flag != "--stop" {
                 return Err(invalid(format!("duplicate option {flag}")));
             }
             let mut value = || {
@@ -91,8 +104,24 @@ impl Command {
                     .filter(|s| !s.starts_with("--") && s != "-h")
                     .ok_or_else(|| invalid(format!("{flag} needs a value")))
             };
-            match flag.as_str() {
+            match flag {
                 "--help" | "-h" => return Ok(None),
+                "--inspect" => cmd.inspect = true,
+                "--stop" => {
+                    let stop = match inline_stop {
+                        Some(s) => s.to_owned(),
+                        None => value()?,
+                    };
+                    if cmd.stops.len() == MAX_STOP_STRINGS {
+                        return Err(invalid(format!("at most {MAX_STOP_STRINGS} --stop values")));
+                    }
+                    if stop.is_empty() || stop.len() > MAX_STOP_BYTES {
+                        return Err(invalid(format!(
+                            "--stop requires 1 to {MAX_STOP_BYTES} bytes"
+                        )));
+                    }
+                    cmd.stops.push(stop);
+                }
                 "--model" => cmd.model = value()?,
                 "--adapter-path" => {
                     let path = value()?;
@@ -114,17 +143,32 @@ impl Command {
                         cmd.template_args = cmd.template_args.arg(k, v);
                     }
                 }
-                "--max-tokens" => cmd.generation.max_tokens = number(&flag, &value()?)?,
-                "--temp" => cmd.generation.sampler.temperature = number(&flag, &value()?)?,
-                "--top-p" => cmd.generation.sampler.top_p = number(&flag, &value()?)?,
-                "--min-p" => cmd.generation.sampler.min_p = number(&flag, &value()?)?,
-                "--top-k" => cmd.generation.sampler.top_k = number(&flag, &value()?)?,
-                "--kv-bits" => kv.bits = number(&flag, &value()?)?,
-                "--kv-group-size" => kv.group_size = number(&flag, &value()?)?,
-                "--quantized-kv-start" => kv.start = number(&flag, &value()?)?,
+                "--max-tokens" => cmd.generation.max_tokens = number(flag, &value()?)?,
+                "--temp" => cmd.generation.sampler.temperature = number(flag, &value()?)?,
+                "--top-p" => cmd.generation.sampler.top_p = number(flag, &value()?)?,
+                "--min-p" => cmd.generation.sampler.min_p = number(flag, &value()?)?,
+                "--top-k" => cmd.generation.sampler.top_k = number(flag, &value()?)?,
+                "--kv-bits" => kv.bits = number(flag, &value()?)?,
+                "--kv-group-size" => kv.group_size = number(flag, &value()?)?,
+                "--quantized-kv-start" => kv.start = number(flag, &value()?)?,
                 "--kv-rotate" => kv.rotate = true,
                 _ => return Err(invalid(format!("unknown option {flag:?}; see --help"))),
             }
+        }
+        if cmd.inspect
+            && seen
+                .iter()
+                .any(|f| !matches!(f.as_str(), "--inspect" | "--model"))
+        {
+            return Err(invalid("--inspect accepts only --model"));
+        }
+        cmd.require_template = cmd.system.is_some()
+            || cmd.prefill.is_some()
+            || seen.contains("--chat-template-config");
+        if cmd.ignore_template && cmd.require_template {
+            return Err(invalid(
+                "--ignore-chat-template conflicts with chat options",
+            ));
         }
         if seen.contains("--kv-bits") {
             cmd.generation.kv_quant = Some(kv);
@@ -139,17 +183,36 @@ impl Command {
     }
 }
 
-fn main() -> nuvec::Result<()> {
+fn main() -> nuvec::Result<std::process::ExitCode> {
+    use std::process::ExitCode;
     let Some(cmd) = Command::parse(std::env::args().skip(1))? else {
         println!("{HELP}");
-        return Ok(());
+        return Ok(ExitCode::SUCCESS);
     };
+    if cmd.inspect {
+        let report = inspect(&cmd.model)?;
+        writeln!(std::io::stdout().lock(), "{}", report.to_json()).map_err(io_error)?;
+        return Ok(if report.text == Readiness::Ready {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(2)
+        });
+    }
+    if !cmd.raw
+        && std::io::stderr().is_terminal()
+        && nuvec::metal::METALLIB_MODE == nuvec::metal::MetallibMode::RuntimeSource
+    {
+        eprintln!(
+            "This build compiles Metal shaders on first GPU use. For faster startup, install the Metal toolchain and rebuild with NUVEC_REQUIRE_METALLIB=1."
+        );
+    }
     run(
         cmd,
         std::io::stdin().lock(),
         std::io::stdout().lock(),
         std::io::stderr().lock(),
-    )
+    )?;
+    Ok(ExitCode::SUCCESS)
 }
 
 fn run(
@@ -171,50 +234,46 @@ fn run(
         prompt.clear();
         input.read_to_string(&mut prompt).map_err(io_error)?;
     }
-    let (mut model, tokenizer) = load(&cmd.model)?;
+    let mut model = LocalModel::open(&cmd.model)?;
     if let Some(dir) = cmd.adapter {
-        nuvec_lm::lora::load_adapters(dir, &mut model)?;
-        model.train(false);
+        nuvec_lm::lora::load_adapters(dir, model.model_mut())?;
+        model.model_mut().train(false);
     }
     let template = if cmd.ignore_template {
         None
     } else {
-        let config = TokenizerConfig::from_dir(nuvec_lm::resolve(&cmd.model)?)?;
-        if config.templates.is_empty() {
-            None
-        } else {
-            Some(ChatTemplate::from_config(&config)?)
-        }
+        model.template()?
     };
+    if cmd.require_template && template.is_none() {
+        return Err(invalid("chat options require a checkpoint template"));
+    }
     let ids = chat::prompt_ids(
-        template.as_ref(),
-        &tokenizer,
+        template,
+        model.tokenizer(),
         &prompt,
         cmd.system.as_deref(),
         cmd.prefill.as_deref(),
         cmd.template_args,
     )?;
 
+    let mut generation = cmd.generation;
+    generation.stop = Stop::strings(model.tokenizer(), cmd.stops)?;
     if !cmd.raw {
         writeln!(out, "==========").map_err(io_error)?;
     }
-    let _wired = WiredLimit::new();
     let start = Instant::now();
-    let mut generation = generate(&model, &ids, cmd.generation)?;
-    let first = generation.next().transpose()?;
-    let prompt_seconds = start.elapsed().as_secs_f64();
-    let decode_start = Instant::now();
-    let mut decoder = StreamDecoder::default();
-    let mut count = 0usize;
-    for id in first.into_iter().map(Ok).chain(generation) {
-        count += 1;
-        write!(out, "{}", decoder.push(&tokenizer, id?)).map_err(io_error)?;
+    let mut stream = model.stream_ids(&ids, generation)?;
+    for chunk in stream.by_ref() {
+        write!(out, "{}", chunk?).map_err(io_error)?;
         out.flush().map_err(io_error)?;
     }
-    write!(out, "{}", decoder.finish()).map_err(io_error)?;
     out.flush().map_err(io_error)?;
-    let decode_seconds = decode_start.elapsed().as_secs_f64();
+    let count = stream.generated_tokens();
     let generation_seconds = start.elapsed().as_secs_f64();
+    let prompt_seconds = stream
+        .first_token_time()
+        .map_or(generation_seconds, |d| d.as_secs_f64());
+    let decode_seconds = (generation_seconds - prompt_seconds).max(f64::EPSILON);
     let peak = nuvec::metal::is_available().then(|| nuvec::memory::stats().peak);
     if cmd.raw {
         let peak_json = peak.map_or_else(|| "null".into(), |n| n.to_string());
@@ -262,7 +321,22 @@ mod tests {
     #[test]
     fn arguments_are_checked_before_loading() {
         assert!(parse(&["--help"]).unwrap().is_none());
+        let long = "秘密".repeat(MAX_STOP_BYTES / 6 + 1);
+        let err = parse(&["--stop", &long]).err().unwrap().to_string();
+        assert!(err.contains("bytes") && !err.contains("秘密"));
+        let mut flags = ["--stop", "x"].repeat(MAX_STOP_STRINGS);
+        assert!(parse(&flags).is_ok());
+        flags.extend(["--stop", "y"]);
+        assert!(parse(&flags).is_err());
         for (flags, message) in [
+            (vec!["--stop", ""], "bytes"),
+            (vec!["--stop", "--raw-output"], "needs a value"),
+            (vec!["--inspect", "--stop=--private"], "only"),
+            (vec!["--inspect", "--raw-output"], "only"),
+            (
+                vec!["--ignore-chat-template", "--system-prompt", "abc"],
+                "conflicts",
+            ),
             (vec!["--adapter-path"], "needs a value"),
             (vec!["--adapter-path", "--raw-output"], "needs a value"),
             (vec!["--adapter-path", ""], "needs a directory"),
@@ -335,6 +409,47 @@ mod tests {
                 );
                 assert!(stats.get("generation_seconds").unwrap().as_f64().unwrap() > 0.0);
             }
+            let cmd = parse(&[
+                "--model",
+                dir.to_str().unwrap(),
+                "--prompt",
+                "a",
+                "--max-tokens",
+                "1",
+                "--raw-output",
+                "--stop=--private",
+                "--stop",
+                "b",
+            ])
+            .unwrap()
+            .unwrap();
+            let (mut text, mut stats) = (Vec::new(), Vec::new());
+            run(cmd, std::io::empty(), &mut text, &mut stats).unwrap();
+            assert!(text.is_empty());
+            let stats = String::from_utf8(stats).unwrap();
+            assert!(!stats.contains("private"));
+            let report = json::parse(stats.strip_prefix("GENERATE ").unwrap().as_bytes()).unwrap();
+            assert_eq!(
+                report.get("generated_tokens").and_then(Json::as_i64),
+                Some(1)
+            );
+            // A closed output pipe must not produce success metrics.
+            let cmd = parse(&[
+                "--model",
+                dir.to_str().unwrap(),
+                "--prompt",
+                "a",
+                "--max-tokens",
+                "1",
+                "--raw-output",
+            ])
+            .unwrap()
+            .unwrap();
+            let mut stats = Vec::new();
+            let mut closed = [0u8; 0];
+            let failure = run(cmd, std::io::empty(), closed.as_mut_slice(), &mut stats);
+            assert!(matches!(failure, Err(nuvec::Error::Io(_))));
+            assert!(stats.is_empty());
             let (result, text, stats) = cli(None, false);
             result.unwrap();
             assert!(text.starts_with("==========\nb\n==========\nPrompt: 1 tokens, "));

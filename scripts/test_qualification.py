@@ -8,6 +8,7 @@ import copy
 import io
 import itertools
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -19,7 +20,18 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from bench_parity import BENCH_DIR, QUICK_MODELS, REPEATS, ROOT, Runner, markdown, run_model, summary, warm_load_orders
+import qualify_mlx as qualification
+from bench_parity import (
+    BENCH_DIR,
+    QUICK_MODELS,
+    REPEATS,
+    ROOT,
+    Runner,
+    markdown,
+    run_model,
+    summary,
+    warm_load_orders,
+)
 from confirm_warm_load import measured_peers
 from release_evidence import digest, previous_release, release_commit, replay_driver
 from validate_parity import (
@@ -59,6 +71,113 @@ def quick():
 
 
 class QualificationTests(unittest.TestCase):
+    def test_fixture_rows(self):
+        raw = (ROOT / qualification.FIXTURE).read_bytes()
+        self.assertEqual(qualification.fixture_rows(raw, "0.32.5"), 336)
+        lines = raw.splitlines()
+        for bad, reason in [
+            (raw.replace(b"mlx=0.32.5", b"mlx=0.32.4"), "expected MLX"),
+            (raw.replace(lines[2], lines[1]), "duplicate"),
+            (b"\n".join(lines[:-1]), "incomplete"),
+            (raw.replace(b"gpu float16 abs ", b"gpu float16 typo "), "inconsistent"),
+            (raw.replace(lines[1].split()[3], str(2**64).encode()), "invalid"),
+            (raw + b"bad row", "invalid"),
+        ]:
+            with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, reason):
+                qualification.fixture_rows(bad, "0.32.5")
+
+    def test_interrupted_numerics(self):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(qualification, "ROOT", Path(tmp)),
+        ):
+            dest = qualification.report_path(None, False)
+            self.assertNotEqual(dest, qualification.report_path(None, False))
+            self.assertEqual(dest.parent.parent, Path(tmp) / ".qualification")
+            report = {"status": "running", "phase": "replay", "greedy": [{"cases": []}]}
+            row = {"prompt_tokens": 24, "matched_tokens": 256, "status": "pass"}
+            worker = [
+                sys.executable,
+                "-c",
+                f"print({json.dumps(row)!r}); raise SystemExit(4)",
+            ]
+            with (
+                redirect_stdout(io.StringIO()),
+                self.assertRaises(subprocess.CalledProcessError),
+            ):
+                qualification.stream_cases(worker, tmp, os.environ, report, dest)
+            before = dest.read_bytes()
+            self.assertEqual(json.loads(before)["greedy"][0]["cases"], [row])
+            self.assertEqual(json.loads(before)["status"], "running")
+            with self.assertRaises(FileExistsError):
+                qualification.report_path(dest, True)
+            self.assertEqual(dest.read_bytes(), before)
+
+    def test_frozen_model_inputs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            with (
+                patch.object(qualification, "snapshot", return_value=None),
+                self.assertRaisesRegex(ValueError, "missing or redirected"),
+            ):
+                qualification.prepare_models(ROOT, directory)
+            with (
+                patch.object(qualification, "snapshot", return_value=directory),
+                self.assertRaisesRegex(ValueError, "redirected"),
+            ):
+                qualification.prepare_models(ROOT, directory)
+
+            def cached(model, revision):
+                path = directory / revision
+                path.mkdir(exist_ok=True)
+                for file in (
+                    "config.json",
+                    "tokenizer.json",
+                    "tokenizer_config.json",
+                    "model.safetensors",
+                ):
+                    (path / file).write_text("{}")
+                (path / "model.safetensors.index.json").write_text(
+                    json.dumps({"weight_map": {"w": "model.safetensors"}})
+                )
+                return path
+
+            with patch.object(qualification, "snapshot", side_effect=cached):
+                inputs = qualification.prepare_models(ROOT, directory)
+            self.assertEqual(len(inputs), 2)
+            inputs[0][-1].joinpath("model.safetensors").unlink()
+            with (
+                patch.object(qualification, "snapshot", return_value=inputs[0][-1]),
+                self.assertRaisesRegex(ValueError, "shards"),
+            ):
+                qualification.prepare_models(ROOT, directory)
+            for name, frozen, corpus, path in inputs:
+                self.assertEqual(path.name, corpus["snapshot"])
+                self.assertEqual(
+                    frozen.read_bytes(),
+                    (ROOT / qualification.PROMPTS / f"{name}.json").read_bytes(),
+                )
+
+    def test_reference_prompt_substitution(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            corpus = {"model": "qwen", "cases": [{"prompt": [1]}]}
+            checkpoint = work / "revision"
+            reference = {
+                "snapshot": "revision",
+                "cases": [{"prompt": [2], "tokens": [1] * 256}],
+            }
+            (work / "qwen.json").write_text(json.dumps(reference))
+            inputs = [("qwen", work / "corpus", corpus, checkpoint)]
+            with (
+                patch("qualify_mlx.subprocess.run"),
+                patch("qualify_mlx.stream_cases") as run,
+                redirect_stdout(io.StringIO()),
+                self.assertRaisesRegex(ValueError, "reference differs"),
+            ):
+                qualification.check_models(work, {}, ROOT, {}, inputs, work / "report.json")
+                run.assert_not_called()
+
     def test_published_working_numerics_replays_the_tagged_corpora(self):
         tagged = json.loads(next((BENCH_DIR / "0.16.0/numerics").glob("*.json")).read_bytes())
         for name in ("working-numerics-m4-pro.json", "grouped-runtime-numerics-m4-pro.json"):
@@ -79,12 +198,14 @@ class QualificationTests(unittest.TestCase):
             working.write_bytes(b"working executable")
             tag.write_bytes(b"historical executable")
             commit = "a" * 40
-            candidate = dict(dirty=True, commit=commit, build="cargo-release-default",
-                             binary_sha256=digest(working))
-            baseline = dict(ref="v0.16.0", commit=commit, binary_sha256=digest(tag))
-            with patch("confirm_warm_load.parity.build", return_value=(tag, "")) as build:
-                with self.assertRaisesRegex(ValueError, "candidate executable differs"):
-                    measured_peers(candidate, baseline, tag)
+            candidate = {"dirty": True, "commit": commit, "build": "cargo-release-default",
+                             "binary_sha256": digest(working)}
+            baseline = {"ref": "v0.16.0", "commit": commit, "binary_sha256": digest(tag)}
+            with (
+                patch("confirm_warm_load.parity.build", return_value=(tag, "")) as build,
+                self.assertRaisesRegex(ValueError, "candidate executable differs"),
+            ):
+                measured_peers(candidate, baseline, tag)
                 build.assert_not_called()
                 with self.assertRaisesRegex(ValueError, "supply --working-binary"):
                     measured_peers(candidate, baseline, None)
@@ -98,9 +219,11 @@ class QualificationTests(unittest.TestCase):
                     measured_peers({**candidate, "dirty": False}, baseline, working)
                 with self.assertRaisesRegex(ValueError, "measured working-tree"):
                     measured_peers({**candidate, "build": "unverified"}, baseline, working)
-                with patch("confirm_warm_load.release_commit", return_value="b" * 40):
-                    with self.assertRaisesRegex(ValueError, "historical release control"):
-                        measured_peers(candidate, baseline, working)
+                with (
+                    patch("confirm_warm_load.release_commit", return_value="b" * 40),
+                    self.assertRaisesRegex(ValueError, "historical release control"),
+                ):
+                    measured_peers(candidate, baseline, working)
                 with self.assertRaisesRegex(ValueError, "clean peers must be distinct"):
                     measured_peers({**candidate, "dirty": False}, baseline, None)
 
@@ -111,8 +234,8 @@ class QualificationTests(unittest.TestCase):
             runner = Runner(args, root / "candidate", "", root / "control", "@old")
             runner.work = root
             def measure(seconds):
-                row = dict(total_tokens=128, wall_s=seconds, decode_tokens=124,
-                           decode_wall_s=seconds, matches_solo=True)
+                row = {"total_tokens": 128, "wall_s": seconds, "decode_tokens": 124,
+                           "decode_wall_s": seconds, "matches_solo": True}
                 return [row], 2048, None
             model = ("fixture/model", "dense", [], ["concurrency"], [2048], [4])
             with patch("bench_parity.snapshot", return_value=root), patch.object(
@@ -144,7 +267,7 @@ class QualificationTests(unittest.TestCase):
             runner = Runner(args, root / "candidate", "", root / "control", "@old")
             runner.work = root
             model = ("fixture/model", "dense", [], ["load"], [2048], [])
-            result = ([dict(model_ready_s=1.0, first_token_s=2.0)], 2048, None)
+            result = ([{"model_ready_s": 1.0, "first_token_s": 2.0}], 2048, None)
             with patch("bench_parity.snapshot", return_value=root), patch.object(
                     runner, "child", return_value=result) as child, patch(
                     "bench_parity.subprocess.run", return_value=SimpleNamespace(returncode=0)) as purge:
@@ -187,9 +310,11 @@ class QualificationTests(unittest.TestCase):
                 replay_driver("f" * 64, tmp)
             with self.assertRaisesRegex(ValueError, "invalid"):
                 replay_driver("../other", tmp)
-            with patch("release_evidence.gzip.decompress", return_value=b"changed worker"):
-                with self.assertRaisesRegex(ValueError, "digest differs"):
-                    replay_driver(expected, tmp)
+            with (
+                patch("release_evidence.gzip.decompress", return_value=b"changed worker"),
+                self.assertRaisesRegex(ValueError, "digest differs"),
+            ):
+                replay_driver(expected, tmp)
 
     def test_archived_candidate_and_release_tags(self):
         path = BENCH_DIR / "qualification/m4-pro-mlx-0.32.5-quick.json"
@@ -220,7 +345,8 @@ class QualificationTests(unittest.TestCase):
             git("init", "--quiet")
             git("commit", "--allow-empty", "-m", "previous")
             git("tag", "v0.15.0")
-            for source in [ROOT / "scripts/qualify_mlx.py", *sorted((ROOT / "scripts/fixtures/qualification").glob("*.json")),
+            replay = ROOT / "crates/nuvec-lm/examples/greedy_parity.rs"
+            for source in [ROOT / "scripts/qualify_mlx.py", replay, *sorted((ROOT / "scripts/fixtures/qualification").glob("*.json")),
                            ROOT / "crates/nuvec-core/tests/fixtures/elementwise.txt"]:
                 dest = root / source.relative_to(ROOT)
                 dest.parent.mkdir(parents=True, exist_ok=True)
@@ -242,7 +368,7 @@ class QualificationTests(unittest.TestCase):
                 for row in model["decode"] + model["ttft"]["legacy"]:
                     row["prompt_tokens"]["baseline"] = row["prompt_tokens"]["nuvec"]
                     row["prompt_sha256"] = dict.fromkeys(("nuvec", "mlx_lm", "baseline"), "a" * 64)
-            numerical.update(environment=copy.deepcopy(env), mode="full", driver_sha256=dict.fromkeys(
+            numerical.update(replay_source_sha256=digest(replay), environment=copy.deepcopy(env), mode="full", driver_sha256=dict.fromkeys(
                 ("qualify_mlx.py", "greedy_reference.py", "elementwise_fixtures.py",
                  "bench_parity.py", "release_evidence.py"), "a" * 64))
             require_release(record, numerical, tag, prior, root)
@@ -251,6 +377,9 @@ class QualificationTests(unittest.TestCase):
                     (tag, "perf", ["environment", "nuvec", "commit"], "c" * 40),
                     (tag, "perf", ["settings", "regression_baseline", "commit"], env["nuvec"]["commit"]),
                     (tag, "numeric", ["mode"], "fixtures"),
+                    (tag, "numeric", ["status"], "running"),
+                    (tag, "numeric", ["replay_source_sha256"], "0" * 64),
+                    (tag, "numeric", ["greedy", 0, "snapshot"], "b" * 40),
                     (tag, "numeric", ["environment", "chip"], "a different chip"),
                     (tag, "numeric", ["greedy", 0, "corpus_sha256"], "d" * 64),
                     (tag, "numeric", ["fixture_sha256"], "d" * 64),
@@ -356,6 +485,9 @@ class QualificationTests(unittest.TestCase):
             lambda r: r["models"][0]["decode"][0]["tok_s"].pop("baseline"),
             lambda r: r["models"][0]["memory"]["load"]["peak_bytes"].update(vs_baseline=0.5),
             lambda r: r["settings"]["regression_baseline"].update(threshold=0.5),
+            lambda r: r["settings"]["regression_baseline"].update(threshold=True),
+            lambda r: r["models"][0]["decode"][0]["tok_s"].update(vs_baseline=True),
+            lambda r: r["models"][0]["decode"][0]["tok_s"]["nuvec"].update(samples=[True] * 4),
             lambda r: r["models"][0]["decode"][0]["tok_s"].update(vs_baseline=1.1),
             lambda r: r["models"][0]["concurrency"][0].update(nuvec_matches_solo=None),
         ):

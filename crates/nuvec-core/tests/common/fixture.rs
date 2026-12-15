@@ -1144,13 +1144,8 @@ fn epsilon(dtype: DType) -> f64 {
 }
 
 /// The allowed absolute error per element for `case`, given the expected values.
-fn tolerance(case: &Case, expected: &Tensor, e: f64) -> f64 {
+fn tolerance(case: &Case, expected: &Tensor, op: &str, input_scale: f64, e: f64) -> f64 {
     let eps = epsilon(expected.dtype);
-    // A vmap case is as exact as the operation it batches.
-    let op = match case.op.as_str() {
-        "vmap" => case.params["fn"].as_str(),
-        op => op,
-    };
     match op {
         // Normal samples go through erfinv's logarithm, whose last bits differ between
         // implementations; bits and uniform samples are exact.
@@ -1213,10 +1208,7 @@ fn tolerance(case: &Case, expected: &Tensor, e: f64) -> f64 {
         // and magnitude (well-conditioned inputs).
         op if op.starts_with("linalg_") => {
             let n = case.inputs[0].shape.iter().rev().take(2).product::<usize>() as f64;
-            let scale = values(&case.inputs[0])
-                .iter()
-                .fold(1.0f64, |m, &(re, _)| m.max(re.abs()));
-            4.0 * (n + 4.0) * eps * scale.max(e.abs())
+            4.0 * (n + 4.0) * eps * input_scale.max(e.abs())
         }
         "matrix_norm" => {
             let k = case.inputs[0].shape.iter().product::<usize>() as f64;
@@ -1373,14 +1365,39 @@ pub fn compare(case: &Case, got: &Tensor, expected: &Tensor) -> std::result::Res
             None => Ok(()),
         };
     }
-    // Products' tolerances bound the inputs, not the element: computed once.
+    // A vmap case uses the operation it batches. Compute input-only bounds once
+    // per output tensor. Rescanning both operands for each element is quadratic.
     let op = match case.op.as_str() {
         "vmap" => case.params["fn"].as_str(),
         op => op,
     };
-    let fixed = matches!(op, "quantized_matmul" | "matmul" | "addmm" | "gather_mm")
-        .then(|| tolerance(case, expected, 0.0));
-    let tol = |e: f64| fixed.unwrap_or_else(|| tolerance(case, expected, e));
+    let input_scale = if op.starts_with("linalg_") {
+        values(&case.inputs[0])
+            .iter()
+            .fold(1.0f64, |m, &(re, _)| m.max(re.abs()))
+    } else {
+        1.0
+    };
+    let input_only = matches!(
+        op,
+        "quantized_matmul"
+            | "matmul"
+            | "addmm"
+            | "gather_mm"
+            | "dequantize"
+            | "hadamard_transform"
+            | "conv1d"
+            | "conv2d"
+            | "conv3d"
+            | "conv_general"
+            | "conv_transpose1d"
+            | "conv_transpose2d"
+            | "conv_transpose3d"
+            | "convolve"
+    ) || (op == "einsum" && case.inputs.len() > 2);
+    let evaluate = |e| tolerance(case, expected, op, input_scale, e);
+    let fixed = input_only.then(|| evaluate(0.0));
+    let tol = |e| fixed.unwrap_or_else(|| evaluate(e));
     for (i, (g, e)) in values(got).iter().zip(values(expected)).enumerate() {
         let ok = close(g.0, e.0, tol(e.0)) && close(g.1, e.1, tol(e.1));
         if !ok {

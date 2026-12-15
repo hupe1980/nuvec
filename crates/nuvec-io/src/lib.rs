@@ -23,7 +23,8 @@ pub use npy::{load_npy, save_npy};
 pub use safetensors::{
     Footprint, SafeTensors, SaveHandle, TensorInfo, align_safetensors, load_safetensors,
     load_safetensors_cached, load_safetensors_filtered, safetensors_footprint,
-    safetensors_footprint_filtered, safetensors_tensors, save_safetensors, save_safetensors_async,
+    safetensors_footprint_filtered, safetensors_layout, safetensors_tensors, save_safetensors,
+    save_safetensors_async,
 };
 pub use tree::{load_into, save};
 

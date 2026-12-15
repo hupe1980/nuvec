@@ -54,6 +54,18 @@ __pycache__/
 *.pyc
 /site/public
 
-# Feedback notes for downstream projects (handed over, not part of nuvec).
+# Local feedback for external projects.
 /FEEDBACK*.md
 .env
+
+# Local qualification evidence survives Cargo cleanup.
+/.qualification/
+
+# Local Python builds and tooling
+/python/dist/
+/python/.venv/
+/python/nuvec/_native*.so
+/python/nuvec/_native*.pyd
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/

@@ -1,7 +1,7 @@
 //! Dense decompositions, inverses and solves of one matrix (`faer`), in MLX's conventions.
 //!
-//! Every function takes a row-major `m × n` matrix and writes row-major outputs; batching is
-//! the caller's (one call per matrix). Errors are messages for the caller to wrap.
+//! Inputs and outputs are row-major except for the column-major scratch inputs
+//! to [`lstsq`]. The caller handles batching and wraps error messages.
 
 use faer::linalg::solvers::{DenseSolveCore, Solve};
 use faer::{Mat, MatRef, Par, Side};
@@ -109,29 +109,35 @@ fn svd_faer<T: Real>(
     uv: Option<(&mut [T], &mut [T])>,
     s: &mut [T],
 ) -> Result<(), String> {
-    threads(m.max(n));
-    let a = view(a, m, n);
-    match uv {
-        None => {
-            let v = a.singular_values().map_err(|e| format!("{e:?}"))?;
-            s.copy_from_slice(&v);
-        }
-        Some((u, vt)) => {
-            let f = a.svd().map_err(|e| format!("{e:?}"))?;
-            write(f.U(), u);
-            let v = f.V();
-            for i in 0..n {
-                for j in 0..n {
-                    vt[i * n + j] = v[(j, i)];
-                }
-            }
-            let d = f.S().column_vector();
-            for (i, x) in s.iter_mut().enumerate() {
-                *x = d[i];
-            }
-        }
-    }
-    Ok(())
+    use faer::diag::DiagMut;
+    use faer::dyn_stack::{MemBuffer, MemStack};
+    use faer::linalg::svd::{ComputeSvdVectors, SvdParams, svd, svd_scratch};
+    use faer::{MatMut, Spec};
+
+    // In faer 0.24.4 divide-and-conquer can turn a null singular value
+    // into a spurious 1e-3. Use bidiagonal QR for consistent numerical rank.
+    let mut params = Spec::<SvdParams, T>::default();
+    params.recursion_threshold = usize::MAX;
+    let par = par(m.max(n));
+    let (u, v, vectors) = match uv {
+        None => (None, None, ComputeSvdVectors::No),
+        Some((u, vt)) => (
+            Some(MatMut::from_row_major_slice_mut(u, m, m)),
+            Some(MatMut::from_column_major_slice_mut(vt, n, n)),
+            ComputeSvdVectors::Full,
+        ),
+    };
+    let scratch = svd_scratch::<T>(m, n, vectors, vectors, par, params);
+    svd(
+        view(a, m, n),
+        DiagMut::from_slice_mut(s),
+        u,
+        v,
+        par,
+        MemStack::new(&mut MemBuffer::new(scratch)),
+        params,
+    )
+    .map_err(|e| format!("{e:?}"))
 }
 
 /// The eigenvalues (ascending) and, with `v`, the eigenvectors (columns) of the symmetric
@@ -379,6 +385,245 @@ pub fn solve_triangular<T: Real>(a: &[T], n: usize, upper: bool, b: &[T], k: usi
         faer::linalg::triangular_solve::solve_lower_triangular_in_place(a, x.as_mut(), par(n));
     }
     write(x.as_ref(), out);
+}
+
+/// Result of a single compact least-squares factorization.
+pub struct LeastSquares {
+    /// Number of singular values above the relative cutoff.
+    pub rank: usize,
+    /// Row-major minimum-norm solution.
+    pub coefficients: Vec<f64>,
+    /// Residual sums of squares, one per response.
+    pub residuals: Vec<f64>,
+    /// Singular values of the design in descending order.
+    pub singular_values: Vec<f64>,
+}
+
+// A sum can be representable even when every individual square rounds
+// to zero. Accumulate tiny terms in units of the smallest normal f64
+// across both the QR tail and discarded singular directions.
+#[derive(Default)]
+struct ResidualSum {
+    normal: f64,
+    tiny: f64,
+}
+
+impl ResidualSum {
+    fn add(&mut self, value: f64) {
+        if value.abs() < f64::MIN_POSITIVE.sqrt() {
+            self.tiny += (value * 2.0_f64.powi(511)).powi(2);
+        } else {
+            self.normal += value * value;
+        }
+    }
+
+    fn finish(self) -> f64 {
+        self.tiny.mul_add(f64::MIN_POSITIVE, self.normal)
+    }
+}
+
+/// Least squares with column-major mutable inputs A (m×n) and B (m×k).
+/// Both inputs are scratch and must be finite. Supply the largest absolute
+/// design entry collected during packing as `max`.
+pub fn lstsq(
+    a: &mut [f64],
+    b: &mut [f64],
+    m: usize,
+    n: usize,
+    k: usize,
+    rcond: f64,
+    max: f64,
+) -> Result<LeastSquares, String> {
+    if m < n
+        || n == 0
+        || k == 0
+        || m > i32::MAX as usize
+        || k > i32::MAX as usize
+        || m.checked_mul(n) != Some(a.len())
+        || m.checked_mul(k) != Some(b.len())
+    {
+        return Err("invalid least squares dimensions".into());
+    }
+    if max == 0.0 {
+        let residuals: Vec<f64> = b
+            .chunks_exact(m)
+            .map(|col| {
+                let mut rss = ResidualSum::default();
+                for &x in col {
+                    rss.add(x);
+                }
+                rss.finish()
+            })
+            .collect();
+        if residuals.iter().any(|r| !r.is_finite()) {
+            return Err("nonfinite least squares residual".into());
+        }
+        return Ok(LeastSquares {
+            rank: 0,
+            coefficients: vec![0.0; n * k],
+            residuals,
+            singular_values: vec![0.0; n],
+        });
+    }
+    // Scale extreme designs before QR. In particular, faer's pivoted QR
+    // multiplies by a reciprocal norm that can overflow on subnormals.
+    let scale = if !(1e-150..=1e150).contains(&max) {
+        for x in a.iter_mut() {
+            *x /= max;
+        }
+        max
+    } else {
+        1.0
+    };
+    // Keep reflector updates in range even when responses have very
+    // different units. Exact powers of two preserve the significand.
+    let mut scales = vec![1.0; k];
+    for (column, factor) in b.chunks_exact_mut(m).zip(&mut scales) {
+        let peak = column.iter().fold(0.0_f64, |v, x| v.max(x.abs()));
+        // Preserve tiny fitted components when the largest value is
+        // itself a residual with a representable square.
+        if peak > f64::MAX.sqrt() {
+            // Leave headroom for reflector updates without underflowing
+            // residuals as small as 2^-553 (up to i32::MAX rows).
+            *factor = 2.0_f64.powi(448);
+        } else if peak > 0.0 && peak < 1e-150 {
+            *factor = 2.0_f64.powi(-512);
+        } else {
+            continue;
+        }
+        for x in column {
+            *x /= *factor;
+        }
+    }
+    #[cfg(all(feature = "accelerate", target_vendor = "apple"))]
+    let permutation = {
+        lapack::qr_apply(a, b, m as i32, n as i32, k as i32)?;
+        0..n
+    };
+    #[cfg(not(all(feature = "accelerate", target_vendor = "apple")))]
+    let permutation = {
+        let mut perm: Vec<usize> = (0..n).collect();
+        qr_apply(a, b, m, n, k, &mut perm);
+        perm.into_iter()
+    };
+
+    // Copy only the triangular factor, restoring the original column order
+    // if the backend pivoted. The singular values of this n×n matrix are A's.
+    let mut r = vec![0.0; n * n];
+    for (j, col) in permutation.enumerate() {
+        for i in 0..=j {
+            r[i * n + col] = a[j * m + i];
+        }
+    }
+    if r.iter().any(|x| !x.is_finite()) {
+        return Err("QR overflow".into());
+    }
+    let mut s = vec![0.0; n];
+    let mut u = vec![0.0; n * n];
+    let mut vt = vec![0.0; n * n];
+    svd(&r, n, n, Some((&mut u, &mut vt)), &mut s)?;
+    let cutoff = rcond * s[0];
+    let rank = s.partition_point(|&value| value > cutoff);
+    let mut coefficients = vec![0.0; n * k];
+    let mut residuals = vec![0.0; k];
+    for (j, column) in b.chunks_exact(m).enumerate() {
+        // Orthogonality splits RSS into the transformed tail and the
+        // discarded singular directions. Avoid subtracting two large norms.
+        let (head, tail) = column.split_at(n);
+        let factor = scales[j];
+        // For a large design, z / σ can overflow before we restore the
+        // design units. Fold the downscaling into the divisor instead.
+        // Leave factors below one until after projection to avoid making
+        // an already large singular value overflow.
+        let (divisor_scale, output_scale) = if scale > 1.0 {
+            (scale / factor.max(1.0), factor.min(1.0))
+        } else {
+            (1.0, factor / scale)
+        };
+        let mut rss = ResidualSum::default();
+        for &x in tail {
+            rss.add(x * factor);
+        }
+        for i in 0..n {
+            let z: f64 = head
+                .iter()
+                .zip(u[i..].iter().step_by(n))
+                .map(|(x, y)| x * y)
+                .sum();
+            if i < rank {
+                let weight = z / (s[i] * divisor_scale);
+                for (out, v) in coefficients[j..].iter_mut().step_by(k).zip(&vt[i * n..]) {
+                    *out += weight * v;
+                }
+            } else {
+                rss.add(z * factor);
+            }
+        }
+        residuals[j] = rss.finish();
+        for x in coefficients[j..].iter_mut().step_by(k) {
+            // Dividing by a subnormal scale can overflow its reciprocal.
+            *x = if output_scale.is_normal() {
+                *x * output_scale
+            } else {
+                *x * factor / scale
+            };
+        }
+    }
+    for value in &mut s {
+        *value *= scale;
+    }
+    if coefficients
+        .iter()
+        .chain(&residuals)
+        .chain(&s)
+        .any(|x| !x.is_finite())
+    {
+        return Err("nonfinite least squares solution".into());
+    }
+    Ok(LeastSquares {
+        rank,
+        coefficients,
+        residuals,
+        singular_values: s,
+    })
+}
+
+#[cfg(not(all(feature = "accelerate", target_vendor = "apple")))]
+fn qr_apply(a: &mut [f64], b: &mut [f64], m: usize, n: usize, k: usize, perm: &mut [usize]) {
+    use faer::dyn_stack::{MemBuffer, MemStack};
+    use faer::linalg::{householder, qr::col_pivoting::factor};
+    use faer::{Conj, MatMut};
+
+    // The pivoted factorization avoids faer's unpivoted QR rank threshold.
+    let mut a = MatMut::from_column_major_slice_mut(a, m, n);
+    let b = MatMut::from_column_major_slice_mut(b, m, k);
+    let par = par(n);
+    let block = faer::linalg::qr::no_pivoting::factor::recommended_block_size::<f64>(m, n);
+    let mut h = Mat::zeros(block, n);
+    let mut inv = vec![0; n];
+    let qr = factor::qr_in_place_scratch::<usize, f64>(m, n, block, par, Default::default());
+    let apply =
+        householder::apply_block_householder_sequence_transpose_on_the_left_in_place_scratch::<f64>(
+            m, block, k,
+        );
+    let mut scratch = MemBuffer::new(qr.or(apply));
+    factor::qr_in_place(
+        a.as_mut(),
+        h.as_mut(),
+        perm,
+        &mut inv,
+        par,
+        MemStack::new(&mut scratch),
+        Default::default(),
+    );
+    householder::apply_block_householder_sequence_transpose_on_the_left_in_place_with_conj(
+        a.as_ref(),
+        h.as_ref(),
+        Conj::No,
+        b,
+        par,
+        MemStack::new(&mut scratch),
+    );
 }
 
 #[cfg(test)]

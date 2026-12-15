@@ -1,10 +1,12 @@
 +++
-title = "Getting started"
+title = "Getting started with Rust"
 description = "Install nuvec, run your first lazy array computation on the Apple GPU, take a gradient and generate text with an mlx-community model."
 weight = 10
 [extra]
 group = "Start"
 +++
+
+For Python installation, NumPy examples and automatic differentiation, see the [Python guide](@/docs/python.md).
 
 ## Requirements
 

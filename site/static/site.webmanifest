@@ -1,7 +1,7 @@
 {
   "name": "nuvec",
   "short_name": "nuvec",
-  "description": "MLX for Rust, written in Rust: lazy arrays, autodiff and Metal kernels on Apple Silicon.",
+  "description": "Lazy arrays, autodiff and local inference for Rust and Python on CPU and Apple Metal.",
   "start_url": "/nuvec/",
   "display": "standalone",
   "background_color": "#0a0b10",

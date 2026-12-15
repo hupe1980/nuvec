@@ -1706,6 +1706,7 @@ mod engine_surface {
         let _: u64 = memory::physical_memory();
         memory::clear_cache();
         memory::reset_peak_memory();
+        let _: metal::MetallibMode = metal::METALLIB_MODE;
         let _: bool = metal::is_available();
         let info: Option<&'static DeviceInfo> = metal::device_info();
         if let Some(info) = info {

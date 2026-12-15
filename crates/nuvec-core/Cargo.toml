@@ -21,7 +21,7 @@ half.workspace = true
 smallvec.workspace = true
 
 [features]
-# Accelerate's LAPACK for `linalg` on Apple targets (AMX); the pure-Rust `faer` otherwise.
+# Apple's LAPACK and dense f32 linear projections. Pure Rust on other targets.
 accelerate = ["nuvec-cpu/accelerate"]
 
 [dev-dependencies]
@@ -89,4 +89,8 @@ harness = false
 
 [[bench]]
 name = "attention_vjp"
+harness = false
+
+[[bench]]
+name = "lstsq"
 harness = false

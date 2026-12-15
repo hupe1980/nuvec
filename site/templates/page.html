@@ -13,7 +13,6 @@
       "description": {{ page.description | default(value=config.description) | json_encode | safe }},
       "url": "{{ page.permalink }}",
       "inLanguage": "en",
-      "proficiencyLevel": "Expert",
       "about": { "@type": "SoftwareSourceCode", "name": "nuvec", "codeRepository": "{{ config.extra.repo }}" },
       "isPartOf": { "@type": "WebSite", "name": "nuvec", "url": "{{ config.base_url }}/" }
     },

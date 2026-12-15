@@ -528,7 +528,12 @@ fn peer_exits(g: Group) {
 
 #[test]
 fn a_peer_that_exits_fails_the_others() {
-    ranks("a_peer_that_exits_fails_the_others", 3, peer_exits);
+    common::ranks_with(
+        "a_peer_that_exits_fails_the_others",
+        3,
+        &[("NUVEC_DISTRIBUTED_TIMEOUT", "20")],
+        peer_exits,
+    );
 }
 
 /// Without a hostfile the group is this process alone, and every collective the identity.

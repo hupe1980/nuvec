@@ -1,0 +1,81 @@
+name: Python
+on:
+  pull_request:
+    paths: &inputs ["python/**", "crates/**", "Cargo.toml", "Cargo.lock", "scripts/python-check.sh", ".github/workflows/python.yml", ".github/workflows/release.yml"]
+  push:
+    branches: [main]
+    paths: *inputs
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  MACOSX_DEPLOYMENT_TARGET: "15.0"
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - run: scripts/python-check.sh
+
+  wheel:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest, ubuntu-24.04-arm]
+        python: ["3.11", "3.15t"]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Precompile Metal shaders
+        if: runner.os == 'macOS'
+        run: |
+          xcrun metal --version || xcodebuild -downloadComponent MetalToolchain
+          echo "NUVEC_REQUIRE_METALLIB=1" >> "$GITHUB_ENV"
+      - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        with:
+          command: build
+          manylinux: auto
+          maturin-version: "v1.16.0"
+          rust-toolchain: "1.99.0"
+          args: --release --locked -m python/Cargo.toml --out dist -i python${{ matrix.python }}
+      - name: Test installed wheel
+        run: |
+          python -m pip install --only-binary=:all: dist/*.whl pytest
+          python -m pytest -q python/tests
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: python-wheel-${{ matrix.os }}-${{ matrix.python }}
+          path: dist/*.whl
+          if-no-files-found: error
+
+  sdist:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.15"
+      - run: |
+          python -m pip install "maturin>=1.16,<2" pytest
+          maturin sdist -m python/Cargo.toml --out dist
+          python -m pip install dist/*.tar.gz
+          python -m pytest -q python/tests
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: python-sdist
+          path: dist/*.tar.gz
+          if-no-files-found: error

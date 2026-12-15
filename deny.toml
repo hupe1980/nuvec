@@ -60,6 +60,15 @@ deny = [
 include-workspace = true
 executables = "deny"
 allow-build-scripts = [
+    # Python extension only. PyO3 detects the interpreter ABI and emits CPython
+    # link and cfg flags. rust-numpy reuses those cfgs. No C sources are built.
+    { crate = "pyo3" },
+    { crate = "pyo3-ffi" },
+    { crate = "pyo3-macros-backend" },
+    { crate = "numpy" },
+    # Interpreter target and SIMD cfg probes, generated Rust target metadata.
+    { crate = "target-lexicon" },
+    { crate = "matrixmultiply" },
     # Compiles the crate's own .metal sources with Apple's system toolchain (xcrun).
     { crate = "nuvec-kernels" },
     # Compiler version/cfg probes only, no native code (via `half`'s dependency tree).

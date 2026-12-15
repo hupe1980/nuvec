@@ -1,6 +1,6 @@
 [package]
 name = "nuvec"
-description = "Pure-Rust MLX for Apple Silicon: lazy arrays on unified memory, composable transforms and Metal kernels"
+description = "Lazy arrays, automatic differentiation and Metal kernels for Apple Silicon with a portable CPU backend"
 exclude.workspace = true
 version.workspace = true
 edition.workspace = true
@@ -22,7 +22,7 @@ nuvec-io.workspace = true
 nuvec-macros.workspace = true
 
 [features]
-# Accelerate's LAPACK for `linalg` on Apple targets (AMX); the pure-Rust `faer` otherwise.
+# Apple's LAPACK and dense f32 linear projections. Pure Rust on other targets.
 accelerate = ["nuvec-core/accelerate"]
 # The experimental JACCL backend of `distributed` (RDMA over Thunderbolt 5).
 jaccl = ["nuvec-distributed/jaccl"]

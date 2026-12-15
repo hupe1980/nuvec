@@ -6,6 +6,7 @@ use std::panic::Location;
 use super::{arrays_of, imp, isize_axes, resolve_pair};
 use crate::axes::Axes;
 use crate::scalar::ScalarOrArray;
+use crate::transforms::IntoResult;
 use crate::{Array, Category, DType, Result, at_least_float};
 
 /// The tolerances of [`isclose`] and [`allclose`] (MLX's defaults: `rtol = 1e-5`,
@@ -446,6 +447,79 @@ pub fn array_equal(a: &Array, b: &Array, equal_nan: bool) -> Array {
 pub fn clip(a: &Array, min: impl Into<ScalarOrArray>, max: impl Into<ScalarOrArray>) -> Array {
     let lower = super::maximum(a, min);
     super::minimum(&lower, max)
+}
+
+// A contiguous Metal scan assigns one threadgroup per row. Split long
+// predicates into independent rows, then add the exclusive scan of row counts.
+// Construct positions from two short ranges instead of a host array of length n.
+fn selection_offsets(mask: &Array, n: i32) -> (Array, Array) {
+    const WIDTH: i32 = 2048;
+    let exclusive = crate::ScanOptions {
+        exclusive: true,
+        ..Default::default()
+    };
+    // Small rows do not amortize the extra reduction. The last partial
+    // block must also fit the signed shape limit after rounding up.
+    if crate::default_stream().device.kind != crate::DeviceKind::Gpu
+        || !(16 * WIDTH..=i32::MAX - (WIDTH - 1)).contains(&n)
+    {
+        return (mask.cumsum_with(0, exclusive), super::arange(0, n, 1));
+    }
+    let rows = (n - 1) / WIDTH + 1;
+    let padded = rows * WIDTH;
+    let blocks = if padded == n {
+        mask.clone()
+    } else {
+        super::concatenate(&[mask.clone(), super::zeros([padded - n], DType::Bool)], 0)
+    }
+    .reshape([rows, WIDTH]);
+    let offsets = blocks.sum_keepdims(1).cumsum_with(0, exclusive);
+    let ranks = blocks.cumsum_with(1, exclusive).add(offsets);
+    let starts = super::arange(0, padded, WIDTH).reshape([rows, 1]);
+    let positions = starts.add(super::arange(0, WIDTH, 1));
+    let trim = |x: Array| x.reshape([padded]).i(..n);
+    (trim(ranks), trim(positions))
+}
+
+/// Flat int32 positions of nonzero values in row-major order, without host readback.
+///
+/// Keep the first `size` positions and pad unused slots with `fill_value`.
+/// The input length must fit int32. Reserve one additional slot for discarded writes.
+///
+/// ```
+/// use nuvec_core::{array, ops};
+/// let ids = ops::flatnonzero(&array![0, 3, 0, 7], 3, -1);
+/// assert_eq!(ids.to_vec::<i32>().unwrap(), [1, 3, -1]);
+/// ```
+#[track_caller]
+pub fn flatnonzero(a: &Array, size: i32, fill_value: i32) -> Array {
+    sticky1("flatnonzero", a, || {
+        if !(0..i32::MAX).contains(&size) {
+            return Err(crate::Error::InvalidArgument(
+                "flatnonzero: size must be nonnegative and below i32::MAX".into(),
+            ));
+        }
+        let n = i32::try_from(a.size()).map_err(|_| {
+            crate::Error::InvalidArgument("flatnonzero: input length must fit int32".into())
+        })?;
+        if size == 0 || n == 0 {
+            return super::full([size], fill_value).into_result();
+        }
+        let flat = a.stop_gradient().reshape([n]);
+        let mask = if flat.dtype() == DType::Bool {
+            flat
+        } else {
+            flat.not_equal(0)
+        };
+        let (rank, positions) = selection_offsets(&mask, n);
+        // Every retained write has a unique destination. Duplicate writes go
+        // only to the extra slot, whose value is never returned.
+        let slots = super::where_(&mask, rank.minimum(size), size);
+        super::full([size + 1], fill_value)
+            .put_along_axis(&slots, positions, 0)
+            .i(..size)
+            .into_result()
+    })
 }
 
 /// The number of non-zero elements over `axes`, as int32 (MLX's `count_nonzero`).

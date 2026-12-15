@@ -30,6 +30,7 @@ lapack! {
     "dgetri$NEWLAPACK" => fn dgetri(n: *const Int, a: *mut f64, lda: *const Int, ipiv: *const Int, work: *mut f64, lwork: *const Int, info: *mut Int);
     "sgeqrf$NEWLAPACK" => fn sgeqrf(m: *const Int, n: *const Int, a: *mut f32, lda: *const Int, tau: *mut f32, work: *mut f32, lwork: *const Int, info: *mut Int);
     "dgeqrf$NEWLAPACK" => fn dgeqrf(m: *const Int, n: *const Int, a: *mut f64, lda: *const Int, tau: *mut f64, work: *mut f64, lwork: *const Int, info: *mut Int);
+    "dormqr$NEWLAPACK" => fn dormqr(side: *const c_char, trans: *const c_char, m: *const Int, n: *const Int, k: *const Int, a: *const f64, lda: *const Int, tau: *const f64, c: *mut f64, ldc: *const Int, work: *mut f64, lwork: *const Int, info: *mut Int);
     "sorgqr$NEWLAPACK" => fn sorgqr(m: *const Int, n: *const Int, k: *const Int, a: *mut f32, lda: *const Int, tau: *const f32, work: *mut f32, lwork: *const Int, info: *mut Int);
     "dorgqr$NEWLAPACK" => fn dorgqr(m: *const Int, n: *const Int, k: *const Int, a: *mut f64, lda: *const Int, tau: *const f64, work: *mut f64, lwork: *const Int, info: *mut Int);
     "sgesdd$NEWLAPACK" => fn sgesdd(jobz: *const c_char, m: *const Int, n: *const Int, a: *mut f32, lda: *const Int, s: *mut f32, u: *mut f32, ldu: *const Int, vt: *mut f32, ldvt: *const Int, work: *mut f32, lwork: *const Int, iwork: *mut Int, info: *mut Int);
@@ -369,7 +370,7 @@ pub(crate) fn cholesky_in_place<T: Lapack>(
 pub(crate) fn inv_in_place<T: Lapack>(out: &mut [T], n: usize) {
     let mut ipiv = vec![0; n.max(1)];
     T::getrf(n as Int, n as Int, out, &mut ipiv);
-    let lwork = query::<T>(|w| T::getri(n as Int, &mut out.to_vec(), &ipiv, w));
+    let lwork = query::<T>(|w| T::getri(n as Int, out, &ipiv, w));
     let mut work = vec![T::default(); lwork];
     T::getri(n as Int, out, &ipiv, &mut work);
 }
@@ -399,7 +400,8 @@ pub(crate) fn qr<T: Lapack>(a: &[T], m: usize, n: usize, q: &mut [T], r: &mut [T
     let k = m.min(n);
     let mut cm = transpose(a, m, n);
     let mut tau = vec![T::default(); k.max(1)];
-    let lwork = query::<T>(|w| T::geqrf(m as Int, n as Int, &mut cm.clone(), &mut tau.clone(), w));
+    // Workspace queries only write work[0]. A tall design can be much larger than work.
+    let lwork = query::<T>(|w| T::geqrf(m as Int, n as Int, &mut cm, &mut tau, w));
     let mut work = vec![T::default(); lwork];
     T::geqrf(m as Int, n as Int, &mut cm, &mut tau, &mut work);
     for i in 0..k {
@@ -407,11 +409,11 @@ pub(crate) fn qr<T: Lapack>(a: &[T], m: usize, n: usize, q: &mut [T], r: &mut [T
             r[i * n + j] = if j >= i { cm[j * m + i] } else { T::default() };
         }
     }
-    // Q: the first k columns (column-major m × k, lda = m).
-    let mut qm = cm[..m * k].to_vec();
-    let lwork = query::<T>(|w| T::orgqr(m as Int, k as Int, k as Int, &mut qm.clone(), &tau, w));
+    // R is saved. Form Q over the reflectors in the first k columns.
+    let qm = &mut cm[..m * k];
+    let lwork = query::<T>(|w| T::orgqr(m as Int, k as Int, k as Int, qm, &tau, w));
     let mut work = vec![T::default(); lwork];
-    T::orgqr(m as Int, k as Int, k as Int, &mut qm, &tau, &mut work);
+    T::orgqr(m as Int, k as Int, k as Int, qm, &tau, &mut work);
     for i in 0..m {
         for j in 0..k {
             q[i * k + j] = qm[j * m + i];
@@ -439,14 +441,14 @@ pub(crate) fn svd<T: Lapack>(
                     b'A',
                     mm,
                     nn,
-                    &mut buf.clone(),
-                    &mut s.to_vec(),
-                    &mut vt.to_vec(),
+                    &mut buf,
+                    s,
+                    vt,
                     mm.max(1),
-                    &mut u.to_vec(),
+                    u,
                     nn.max(1),
                     w,
-                    &mut iwork.clone(),
+                    &mut iwork,
                 )
             });
             let mut work = vec![T::default(); lwork];
@@ -468,17 +470,7 @@ pub(crate) fn svd<T: Lapack>(
             let (mut du, mut dv) = (vec![T::default(); 1], vec![T::default(); 1]);
             let lwork = query::<T>(|w| {
                 T::gesdd(
-                    b'N',
-                    mm,
-                    nn,
-                    &mut buf.clone(),
-                    &mut s.to_vec(),
-                    &mut du.clone(),
-                    1,
-                    &mut dv.clone(),
-                    1,
-                    w,
-                    &mut iwork.clone(),
+                    b'N', mm, nn, &mut buf, s, &mut du, 1, &mut dv, 1, w, &mut iwork,
                 )
             });
             let mut work = vec![T::default(); lwork];
@@ -509,15 +501,7 @@ pub(crate) fn eigh<T: Lapack>(
     let mut wq = [T::default(); 1];
     wq[0] = T::NEG_ONE;
     let mut iq = [0; 1];
-    T::syevd(
-        jobz,
-        uplo,
-        n as Int,
-        &mut buf.clone(),
-        &mut w.to_vec(),
-        &mut wq,
-        &mut iq,
-    );
+    T::syevd(jobz, uplo, n as Int, &mut buf, w, &mut wq, &mut iq);
     let mut work = vec![T::default(); wq[0].to_usize().max(1)];
     let mut iwork = vec![0; iq[0].max(1) as usize];
     let info = T::syevd(jobz, uplo, n as Int, &mut buf, w, &mut work, &mut iwork);
@@ -550,4 +534,51 @@ pub(crate) fn solve<T: Lapack>(a: &[T], n: usize, b: &[T], k: usize, out: &mut [
             out[i * k + j] = x[j * n + i];
         }
     }
+}
+
+/// Factor the column-major design in place and overwrite b with Qᵀ b.
+pub(crate) fn qr_apply(a: &mut [f64], b: &mut [f64], m: Int, n: Int, k: Int) -> Result<(), String> {
+    let mut tau = vec![0.0; n as usize];
+    let mut work = vec![-1.0];
+    for query in [true, false] {
+        let info = f64::geqrf(m, n, a, &mut tau, &mut work);
+        if info != 0 {
+            return Err(format!("dgeqrf failed with info={info}"));
+        }
+        if query {
+            work.resize(work[0] as usize, 0.0);
+        }
+    }
+
+    for query in [true, false] {
+        let lwork = if query { -1 } else { work.len() as Int };
+        let mut info = 0;
+        // SAFETY: lstsq checked m >= n > 0, k > 0 and lengths m*n, m*k.
+        // tau holds n reflectors. A query only writes work[0]; otherwise
+        // lwork is the actual buffer length in f64 elements.
+        unsafe {
+            dormqr(
+                &(b'L' as c_char),
+                &(b'T' as c_char),
+                &m,
+                &k,
+                &n,
+                a.as_ptr(),
+                &m,
+                tau.as_ptr(),
+                b.as_mut_ptr(),
+                &m,
+                work.as_mut_ptr(),
+                &lwork,
+                &mut info,
+            );
+        }
+        if info != 0 {
+            return Err(format!("dormqr failed with info={info}"));
+        }
+        if query {
+            work.resize(work[0] as usize, 0.0);
+        }
+    }
+    Ok(())
 }

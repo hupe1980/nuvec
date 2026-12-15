@@ -1,6 +1,6 @@
 //! A pure-Rust array framework for Apple Silicon in the spirit of
 //! [MLX](https://github.com/ml-explore/mlx): lazy n-dimensional arrays (tensors) on unified
-//! memory and composable function transforms, with no bindings to any C/C++ library.
+//! memory and composable function transforms. The optional `accelerate` feature uses Apple’s system BLAS and LAPACK.
 //!
 //! ```
 //! use nuvec::prelude::*;
@@ -168,7 +168,7 @@
 //! captures, safetensors I/O and the attention plan. The pinned items are listed in this
 //! crate's `tests/api_surface.rs`.
 //!
-//! **Status:** pre-alpha: the API may change between releases.
+//! Before 1.0, minor releases may change the API.
 
 #![forbid(unsafe_code)]
 

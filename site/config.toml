@@ -1,6 +1,6 @@
 base_url = "https://hupe1980.github.io/nuvec"
-title = "nuvec — MLX for Rust: lazy arrays, autodiff and Metal kernels on Apple Silicon"
-description = "Lazy arrays, automatic differentiation and Metal kernels in Rust for Apple Silicon. Train models or run language inference from Hugging Face checkpoints."
+title = "nuvec — Rust and Python arrays, autodiff and Apple Metal"
+description = "Build lazy arrays, differentiate functions and run local language models in Rust or Python. Use Apple Metal on Apple Silicon or run on CPU with Linux."
 default_language = "en"
 compile_sass = true
 minify_html = true
@@ -30,4 +30,4 @@ index_format = "elasticlunr_json"
 [extra]
 repo = "https://github.com/hupe1980/nuvec"
 docs_rs = "https://docs.rs/nuvec"
-tagline = "MLX for Rust, written in Rust."
+tagline = "Lazy arrays and autodiff for Rust and Python."

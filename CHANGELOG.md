@@ -6,6 +6,25 @@ All notable changes to nuvec are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Typed Python package for CPython 3.11+ with lazy arrays, NumPy interoperability, autodiff, graph compilation and local language models.
+- Rank-aware and weighted least squares for one or more responses in Rust and Python. Inspect rank, singular values and residuals or reject deficient fits.
+- Exact and fixed-size mask selection with parallel scans on Metal. Fixed-size results work inside compiled functions.
+- Inspect local checkpoints with `nuvec_lm::inspect` or `generate --inspect`. Stream or collect text with `LocalModel`, use multiple stop strings and measure time to first visible text.
+- `nuvec::metal::METALLIB_MODE` reports how shaders were built without initializing the device.
+- Chronos-2 example with raw CPU and Metal quantiles checked against the official pipeline.
+
+### Changed
+
+- Accelerate QR reuses the packed design for Q. Large dense CPU projections with transposed weights can use Accelerate.
+- Numerical and decode checks preserve partial results and verify model, prompt and executable identities.
+
+### Fixed
+
+- `topk` returns ascending values when selecting the entire axis.
+- Least squares preserves small residuals at extreme scales. Portable SVD uses bidiagonal QR for dependent columns, which can cost more on large matrices.
+
 ## [0.17.0] - 2026-12-05
 
 ### Added

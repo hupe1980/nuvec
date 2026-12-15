@@ -22,12 +22,12 @@ group = "Libraries"
 | Granite 4 | `granitemoehybrid` | Mamba-2 and attention layers (RoPE or none), experts with a shared MLP or dense MLPs, embedding, residual, attention and logit multipliers; no paged `Batcher` or tensor parallelism |
 | LFM2 | `lfm2`, `lfm2_moe` | gated short convolutions and attention with q/k norms; LFM2-MoE's dense first layers and sigmoid-routed experts (a bias chooses them); no paged `Batcher` or tensor parallelism |
 
-`load` takes a directory or a Hugging Face repository id found in the local cache; nothing is downloaded.
+`load` accepts a directory or a Hugging Face repository ID and works offline. For an ID, `resolve` prefers the cached `refs/main` snapshot if it contains `config.json`. Otherwise it selects the most recently modified snapshot with that file. A partial snapshot can still lack the tokenizer or weights. Pass an explicit snapshot directory to pin a revision.
 
 - **mlx-community checkpoints:** affine, MXFP4, MXFP8 and NVFP4, with per-layer modes.
 - **Original Hugging Face checkpoints:** fused or per-expert MoE weights and multimodal wrappers; AutoAWQ (4-bit) and GPTQ (4- and 8-bit) are converted at load to MLX's affine layout.
 - **Not loaded directly:** Hugging Face MXFP4 (except gpt-oss's originals), FP8, compressed-tensors and ModelOpt checkpoints; convert them with `mlx_lm.convert` first.
-- **Memory:** aligned checkpoints (files nuvec writes are) are memory-mapped without a copy, and only the pages of the tensors the model keeps are mapped: the vision and multi-token-prediction weights it drops are neither mapped, wired nor counted. mlx-community checkpoints have unpadded headers and are read once, in parallel, skipping the weights the language model does not use (as mlx-lm).
+- **Memory** depends on file alignment. The loader maps aligned files and by default copies selected tensors from misaligned files. It filters vision and audio weights before loading. Multi-token prediction weights can be read even when the model later discards them. The loader builds the prediction head when the configuration enables it and `mtp.fc.weight` is present.
 - **Aligned cache:** with `NUVEC_ALIGNED_CACHE=<dir>`, a misaligned checkpoint is copied once into `<dir>` with every tensor at a 256-byte boundary (`nuvec::io::align_safetensors`). Every later load maps that copy without a copy, at the cost of a second copy on disk. The copy is rebuilt when the source's size or modification time changes, and nuvec does not evict copies.
 - Loading runs nothing through the model; `Model::warm_up` builds its kernels ahead of a first request.
 
@@ -37,29 +37,81 @@ Nuvec routes each token to the selected experts and uses their packed weights di
 
 LoRA on a routed expert learns one pair of factors per expert and keeps the original weights frozen. Default LoRA targets include the last selected blocks’ attention, router and expert projections where present. To adapt only Qwen3 MoE’s routed gate, set `lora_parameters.keys` to `["mlp.switch_mlp.gate_proj"]` in the training config. The independent training fixtures cover full-precision and affine four-bit experts. For attention-only DoRA, select ordinary attention projections explicitly. Expert DoRA and tensor-parallel sharding of attached routed adapters are unsupported. [mlx-lm adapter layout](https://github.com/ml-explore/mlx-lm/blob/v0.32.2/mlx_lm/tuner/lora.py)
 
+## Inspect a local checkpoint
+
+```sh
+cargo run --quiet --release -p nuvec-lm --example generate -- \
+  --model mlx-community/Qwen3.5-9B-4bit --inspect
+```
+
+The example writes one versioned JSON object to stdout. Exit 0 means the model and tokenizer passed structural checks. Exit 2 means the report contains findings. Exit 1 indicates an execution or I/O error. Combine `--inspect` only with `--model`.
+
+For example, a partial cache with a missing `tokenizer.json` can report `model: Ready` and `text: Missing`. Restore the matching tokenizer or pass the complete revision directory to `--model`. A missing indexed shard names the file to restore. For unindexed shards, `Unknown` means completeness cannot be determined. If two fallback snapshots have the same modification time, the lexicographically first revision wins.
+
+In Rust, `nuvec_lm::inspect(source)?` returns the same report. It reads local metadata and tensor headers, skips unrelated adapters and never builds an aligned cache. The inspector accepts refs up to 4 KiB, configurations up to 4 MiB, and index and tokenizer metadata up to 64 MiB each. Use a stable snapshot. A report cannot authenticate payloads, validate every layer shape or guarantee that a request fits.
+
+| Field | Interpretation |
+|---|---|
+| `bytes` | Selected logical tensor bytes in the original files |
+| `mapped` | Original-layout page ranges mapped for selected tensors |
+| `copied` | Original-layout bytes copied by the ordinary reader |
+| `files`, `issues`, `warnings` | Per-shard breakdown, suggested repairs and conversion caveats |
+
+Totals cover successfully inspected files. Runtime conversion, KV state and workspaces can change memory use. Inspection is optional. Opening a model does not repeat the inspection.
+
+## First GPU request
+
+Check `nuvec::metal::METALLIB_MODE` without initializing the device. `MetallibMode::RuntimeSource` means the first GPU operation can spend considerable time compiling shaders. `Precompiled` means the binary contains the compiled library. `Unavailable` means the target has no Metal support. Inspecting local metadata does not require shader compilation.
+
+For frequent short-lived commands on macOS, install the Metal toolchain and require the compiled library when building. The environment flag turns fallback into a build error.
+
+```sh
+xcodebuild -downloadComponent MetalToolchain
+xcrun metal --version
+NUVEC_REQUIRE_METALLIB=1 cargo build --release -p nuvec-lm --example generate
+```
+
+Measure first use separately from warmed throughput. Keep a loaded `LocalModel` around across requests.
+
 ## Generating
 
 ```rust,no_run
-use nuvec_lm::chat::{self, ChatTemplate, RenderOptions};
-use nuvec_lm::{GenerateOptions, Sampler, StreamDecoder, generate, load};
+use nuvec_lm::{GenerateOptions, LocalModel, Prompt, Stop};
 
 # fn main() -> nuvec::Result<()> {
-let (model, tokenizer) = load("mlx-community/Qwen3-8B-4bit")?;
-let template = ChatTemplate::from_dir(nuvec_lm::resolve("mlx-community/Qwen3-8B-4bit")?)?;
-// mlx_lm.generate's prompt: the template over a user message, with a generation prompt.
-let prompt = chat::prompt_ids(Some(&template), &tokenizer, "What is unified memory?", None, None, RenderOptions::new())?;
+let model = LocalModel::open("mlx-community/Qwen3-8B-4bit")?;
 let options = GenerateOptions {
-    max_tokens: 256,
-    sampler: Sampler { temperature: 0.7, top_p: 0.9, ..Default::default() },
+    max_tokens: 96,
+    stop: Stop::strings(model.tokenizer(), ["<END>", "###"])?,
     ..Default::default()
 };
-let mut out = StreamDecoder::default();
-for id in generate(&model, &prompt, options)? {
-    print!("{}", out.push(&tokenizer, id?));
+let mut output = model.stream_text(Prompt::Chat("What is unified memory?"), options)?;
+for chunk in output.by_ref() {
+    print!("{}", chunk?);
 }
+eprintln!("{:?} after {} tokens", output.finish_reason(), output.generated_tokens());
 # Ok(())
 # }
 ```
+
+`Prompt::Chat` requires the default `chat` feature and a usable template. `Prompt::Raw` works without default features. The CLI automatically uses a template when present. It rejects chat options with `--ignore-chat-template` or a missing template. Use `stream_ids` for a pre-tokenized conversation.
+
+Chunks contain nonempty UTF-8 text. A stop sequence can span tokens. The stream withholds possible prefixes and counts emitted IDs even if a string stop hides their text. Exhaust the iterator for the final reason. Dropping it abandons the request and leaves the model reusable. For a buffered result, `model.generate_text(prompt, options)?` returns `text`, `generated_tokens` and `finish_reason`. Use `nuvec_lm::generate` directly for individual IDs or cache access.
+
+### Stop strings and streaming latency
+
+Repeat `--stop` to end a response at any of several literal delimiters. The CLI preserves backslashes in stop strings. Use `--stop=--marker` for option-like text.
+
+```sh
+cargo run --release -p nuvec-lm --example generate -- \
+  --model "$MODEL" --prompt "Name one planet" --stop "." --stop "<END>" --raw-output
+```
+
+Supply up to 64 strings of 1–1024 UTF-8 bytes each. In Rust, build them with the same tokenizer as the model and clone the resulting `Stop` across requests to share the vocabulary table. With the default minimum token count, the first token that completes a match ends generation. If several matches complete in that token, the earliest starting position wins, then list order. The matched text and any trailing bytes in that token stay hidden.
+
+`output.first_token_time()` measures the first token readback. `output.first_text_time()` measures when the iterator returns its first visible fragment, even if it arrives during the final flush. Both start after prompt encoding and include time between polls. A stop at byte zero can yield a token count of one and `None` for first text.
+
+### Generation options
 
 - **End of sequence:** generation stops at the model's end-of-sequence ids (those of `config.json` and `generation_config.json`, as mlx-lm) without yielding them, or at `max_tokens`. `Generation::finish_reason()` says which ended it. With `ignore_eos`, they are ordinary tokens, as in vLLM, and generation runs to `max_tokens` or a stop.
 - **Samplers:** greedy (temperature 0, the default), temperature, top-p, min-p and top-k, with mlx-lm's filters chained in mlx-lm's order. Settings are checked when generation starts (`Sampler::validate`). With `GenerateOptions::seed`, sampled tokens are reproducible, also when batched with other requests.

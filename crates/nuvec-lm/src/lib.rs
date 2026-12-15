@@ -4,8 +4,7 @@
 //!   DeltaNet and attention, dense or mixture-of-experts), gpt-oss, Gemma 4 (text), Granite 4
 //!   (Mamba-2 and attention) and LFM2 and LFM2-MoE (short convolutions and attention), from Hugging Face
 //!   or MLX checkpoints, including MLX's quantized ones. Aligned files are
-//!   memory-mapped without a copy; mlx-community checkpoints (unpadded headers) are read
-//!   once at load, in parallel.
+//!   memory-mapped without a copy. By default, misaligned files are copied at load.
 //! - **Tokenizer:** BPE read from `tokenizer.json`: byte-level (GPT-2, Llama 3, Qwen 2/3/3.5,
 //!   gpt-oss's o200k, Mistral's Tekken and others with their split patterns) and
 //!   SentencePiece-style with byte fallback (Gemma, Llama 2, Mistral v0.1–v0.3).
@@ -23,15 +22,17 @@
 //!   [`lora`] replaces projections by path with LoRA layers and reads and writes mlx-lm's
 //!   adapter directories; [`tuner`] trains on mlx-lm's text, chat and completion data.
 //!
+//! Use [inspect] to diagnose a partial checkpoint before loading its weights. For
+//! individual tokens and KV cache access, use [generate()] directly.
+//!
 //! ```no_run
-//! use nuvec_lm::{GenerateOptions, generate, load};
+//! use nuvec_lm::{GenerateOptions, LocalModel, Prompt};
 //!
 //! # fn main() -> nuvec::Result<()> {
-//! let (model, tokenizer) = load("mlx-community/Qwen3-8B-4bit")?;
-//! let prompt = tokenizer.encode("The capital of France is");
+//! let model = LocalModel::open("mlx-community/Qwen3-8B-4bit")?;
 //! let options = GenerateOptions { max_tokens: 8, ..Default::default() };
-//! let ids = generate(&model, &prompt, options)?.collect::<nuvec::Result<Vec<u32>>>()?;
-//! println!("{}", tokenizer.decode(&ids));
+//! let answer = model.generate_text(Prompt::Raw("The capital of France is"), options)?;
+//! println!("{}", answer.text);
 //! # Ok(())
 //! # }
 //! ```
@@ -71,6 +72,8 @@ pub mod batch;
 #[cfg(feature = "chat")]
 pub mod chat;
 pub mod config;
+mod inspection;
+pub use inspection::{CheckpointReport, Finding, Readiness, Selection, Shard, inspect};
 pub mod deepseek_v41;
 pub mod dflash;
 pub mod generate;
@@ -84,7 +87,9 @@ pub mod sparse_mla;
 pub mod speculative;
 pub mod stop;
 mod suffix;
+mod text;
 pub mod tokenizer;
+pub use text::{Completion, LocalModel, Prompt, TextGeneration};
 mod tokenizer_config;
 pub mod tuner;
 
@@ -126,48 +131,34 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// The directory of `model`: a path, or a Hugging Face repository id (`org/name`) found
 /// in the local cache (`$HF_HUB_CACHE`, else `$HF_HOME/hub`, else
 /// `~/.cache/huggingface/hub`, as `huggingface_hub`): the snapshot `refs/main` names if it
-/// has a `config.json`, else the most recently modified complete one. Nothing is
-/// downloaded.
+/// has a `config.json`, otherwise the most recently modified snapshot with that file.
+/// Resolution does not check the tokenizer or weights. Nothing is downloaded.
 pub fn resolve(model: &str) -> Result<PathBuf> {
-    let path = Path::new(model);
-    if path.is_dir() {
-        return Ok(path.to_owned());
-    }
-    let hub = std::env::var_os("HF_HUB_CACHE")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HF_HOME").map(|h| PathBuf::from(h).join("hub")))
-        .or_else(|| {
-            std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache/huggingface/hub"))
-        })
-        .ok_or_else(|| Error::InvalidArgument("no Hugging Face cache directory".into()))?;
-    let repo = hub.join(format!("models--{}", model.replace('/', "--")));
-    let missing = || {
-        Error::InvalidArgument(format!(
-            "{model}: not a directory and not in the Hugging Face cache at {}",
-            hub.display()
-        ))
-    };
-    if let Ok(revision) = std::fs::read_to_string(repo.join("refs/main")) {
-        let snapshot = repo.join("snapshots").join(revision.trim());
-        if snapshot.join("config.json").exists() {
-            return Ok(snapshot);
+    Ok(inspection::select_checkpoint(model)?.0)
+}
+
+fn model_files(dir: &Path) -> Result<Vec<PathBuf>> {
+    let io = |e| Error::Io(format!("{}: {e}", dir.display()));
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(dir).map_err(io)? {
+        let path = entry.map_err(io)?.path();
+        if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("model") && n.ends_with(".safetensors"))
+        {
+            files.push(path);
         }
     }
-    // Caches filled without a ref (copied, or downloaded by revision).
-    std::fs::read_dir(repo.join("snapshots"))
-        .map_err(|_| missing())?
-        .filter_map(|e| e.ok())
-        .filter(|e| e.path().join("config.json").exists())
-        .max_by_key(|e| e.metadata().and_then(|m| m.modified()).ok())
-        .map(|e| e.path())
-        .ok_or_else(missing)
+    files.sort();
+    Ok(files)
 }
 
 /// Loads a model and its tokenizer from a directory with `config.json`,
 /// `tokenizer.json` and `model*.safetensors` files (see [`resolve`] for `model`).
 ///
-/// Aligned weight files are memory-mapped without a copy; mlx-community checkpoints
-/// (unpadded headers) are copied once. A linear or embedding layer is quantized when
+/// Aligned weight files are memory-mapped without a copy. By default, selected tensors
+/// in misaligned files are copied at load. A linear or embedding layer is quantized when
 /// the checkpoint has its `scales` (as mlx-lm).
 pub fn load(model: &str) -> Result<(Model, Tokenizer)> {
     let dir = resolve(model)?;
@@ -221,7 +212,7 @@ fn dropped(name: &str, config: &Config) -> bool {
 }
 
 /// mlx-lm's `sanitize` of hybrid and multimodal checkpoints: the language model's weights
-/// under their text-model names (vision and multi-token-prediction weights dropped) and, in
+/// under their text-model names (vision and audio weights dropped) and, in
 /// Hugging Face checkpoints (convolutions stored `[C, 1, K]`), the convolutions as
 /// `[C, K, 1]` and the zero-centred norm weights plus one.
 fn sanitize(weights: BTreeMap<String, Array>, config: &Config) -> Result<BTreeMap<String, Array>> {
@@ -500,17 +491,7 @@ pub(crate) type StagePlan<'a> =
 /// [`load_model`], or with `stage`, only that stage's tensors (the others stay unloaded).
 pub(crate) fn load_model_with(dir: &Path, stage: Option<StagePlan<'_>>) -> Result<Model> {
     let (mut config, tie_set) = Config::read(&dir.join("config.json"))?;
-    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
-        .map_err(|e| Error::InvalidArgument(format!("{}: {e}", dir.display())))?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        // `model*.safetensors`, as mlx-lm (shards included).
-        .filter(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with("model") && n.ends_with(".safetensors"))
-        })
-        .collect();
-    files.sort();
+    let files = model_files(dir)?;
     if files.is_empty() {
         return Err(Error::InvalidArgument(format!(
             "{}: no model*.safetensors files",
