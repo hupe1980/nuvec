@@ -155,7 +155,7 @@ fn arrays_of_2_32_elements_run_on_the_gpu() {
             ("softmax", "nuvec_softmax_looped_bfloat16"),
             ("attention", "nuvec_gemm_nt_bfloat16"),
             ("attention", "nuvec_select_16_g3"),
-            ("attention", "nuvec_softmax_looped_bfloat16"),
+            ("attention", "nuvec_softmax_precise_looped_bfloat16"),
         ] {
             let ran = stdout.lines().any(|l| {
                 l.strip_prefix(&format!("@@{case} "))
