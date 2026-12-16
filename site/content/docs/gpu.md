@@ -29,7 +29,7 @@ Linux uses the CPU by default. Rust and [Python](@/docs/python.md#how-do-i-run-p
 
 To build, use CUDA Toolkit 13.2+ (13.3+ for Hopper), libclang and a compatible driver. The GPU must support compute capability 8.0 or later and concurrent managed access. Once installed, default float32 projections require only the NVIDIA driver for PTX compilation. Keep `tileiras` available for TF32 or explicit tile overrides. Enable `features = ["cuda"]` on your `nuvec` dependency.
 
-```rust
+```rust,no_run
 use nuvec::{Array, Device, Result, with_stream};
 
 fn main() -> Result<()> {
