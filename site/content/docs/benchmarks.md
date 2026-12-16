@@ -10,7 +10,7 @@ For tall regression and raw quantile forecasts see [Regression and forecasting](
 
 ## Chronos-2 input embedding
 
-With the source wheel, NumPy, safetensors and Python 3.11+ installed, run the residual projection on 208 masked time-series patches. Supply the [pinned checkpoint](@/docs/forecasting.md) from Amazon's Chronos-2 revision `29ec3766d36d6f73f0696f85560a422f50e8498c`.
+With nuvec, NumPy, safetensors and Python 3.11+ installed, run the residual projection on 208 masked time-series patches. Supply the [pinned checkpoint](@/docs/forecasting.md) from Amazon's Chronos-2 revision `29ec3766d36d6f73f0696f85560a422f50e8498c`.
 
 ```sh
 python scripts/chronos_patch.py cpu /path/to/model.safetensors

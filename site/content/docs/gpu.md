@@ -8,7 +8,7 @@ group = "GPU"
 
 ## Which backend is selected?
 
-Source builds expose `nuvec::device_report()`. The entries are always CPU, Metal and CUDA in that order.
+Call `nuvec::device_report()` to check backend availability. The entries are always CPU, Metal and CUDA in that order.
 
 ```rust
 for device in nuvec::device_report() {
@@ -138,7 +138,7 @@ The memory and profiling controls below apply to Metal.
 
 ## Can I check a graph before submitting it?
 
-In a source build, use `let pending = nuvec::schedule(&outputs);` followed by `pending.validate()?;`. The check borrows the schedule. You can then call `pending.eval()?;` or `pending.async_eval()?;`. Both paths enforce CUDA constraints even if you skip the optional check. CPU and Metal report recorded errors only. [Python example](@/docs/python.md#how-can-i-check-a-graph-without-running-it)
+Use `let pending = nuvec::schedule(&outputs);` followed by `pending.validate()?;`. The check borrows the schedule. You can then call `pending.eval()?;` or `pending.async_eval()?;`. Both paths enforce CUDA constraints even if you skip the optional check. CPU and Metal report recorded errors only. [Python example](@/docs/python.md#how-can-i-check-a-graph-without-running-it)
 
 ## How work reaches the GPU
 

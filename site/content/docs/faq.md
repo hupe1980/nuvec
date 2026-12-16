@@ -1,6 +1,6 @@
 +++
 title = "Frequently asked questions"
-description = "Frequently asked questions about nuvec: how it relates to MLX, mlx-rs, Candle and Burn, why arrays and not tensors, hardware support, Python, stability and licensing."
+description = "Compare nuvec with MLX, Candle and Burn. Check hardware requirements, Python support, training options and licensing."
 weight = 150
 [extra]
 group = "Project"
@@ -16,7 +16,7 @@ nuvec implements lazy arrays and transforms in Rust. It reaches Metal through Ap
 
 ## And with Candle or Burn?
 
-[Candle](https://github.com/huggingface/candle) is an eager tensor library; [Burn](https://github.com/tracel-ai/burn) is a portable deep-learning framework whose kernels are generated for many backends. nuvec targets one platform — Apple Silicon — and MLX's model: lazy evaluation, composable `grad`/`vmap`/`compile`, and MLX's hand-tuned Metal kernels.
+[Candle](https://github.com/huggingface/candle) uses eager tensors. [Burn](https://github.com/tracel-ai/burn) provides a deep learning framework with interchangeable backends. nuvec builds lazy arrays and combines function transforms such as `grad`, `vmap` and `compile`.
 
 ## Why `Array` and not `Tensor`?
 
@@ -24,15 +24,19 @@ nuvec follows MLX, JAX and NumPy, where gradients come from transforming functio
 
 ## How fast is it?
 
-Throughput depends on the checkpoint, prompt length and batch size. The benchmark archive includes matched MLX and Nuvec runs with exact hardware and model revisions. [Measurements and reproduction](@/docs/benchmarks.md)
+Throughput depends on the checkpoint, prompt length and batch size. The benchmark archive includes matched MLX and nuvec runs with exact hardware and model revisions. [Measurements and reproduction](@/docs/benchmarks.md)
 
 ## Which Macs are supported?
 
-Apple Silicon (M1 or later) with macOS 15 or newer. Wired memory needs a Metal 3 GPU (all Apple Silicon Macs on macOS 15). The core and CPU crates also build and run on Linux.
+Apple Silicon (M1 or later) with macOS 15 or newer.
+
+## Does nuvec run on Linux?
+
+Yes. Rust and Python use the CPU by default. [Experimental CUDA builds](@/docs/gpu.md#does-nuvec-support-cuda) support selected float32 operations on NVIDIA GPUs. Check available devices with `python -m nuvec` or `nuvec::device_report()`.
 
 ## Can I use it from Python?
 
-Yes. Install with `python -m pip install "nuvec>=0.18"` on CPython 3.11+. The [Python guide](@/docs/python.md) covers NumPy, gradients and local inference.
+Yes. Install with `python -m pip install "nuvec>=0.19"` on CPython 3.11+. The [Python guide](@/docs/python.md) covers NumPy, gradients and local inference.
 
 ## Can I train models?
 

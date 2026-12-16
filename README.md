@@ -16,15 +16,11 @@
 
 nuvec builds computation graphs and runs them on the CPU or Apple Metal. Use `grad` for derivatives, `vmap` for batching and `compile` for fusion. Metal requires Apple Silicon and macOS 15+. Linux defaults to CPU.
 
-[Experimental CUDA](https://hupe1980.github.io/nuvec/docs/gpu/#does-nuvec-support-cuda) supports Rust and [Python source builds](https://hupe1980.github.io/nuvec/docs/python/#how-do-i-run-python-on-cuda). Matrix products use full f32 by default and handle partial tiles. On x86_64 Linux with glibc 2.28+, the [private `+cu13` wheel](https://hupe1980.github.io/nuvec/docs/python/#how-do-i-switch-between-cpu-and-cuda-wheels) needs only the NVIDIA driver for default projections.
-
-[Reuse weights](https://hupe1980.github.io/nuvec/docs/gpu/#how-do-i-avoid-repeated-cuda-transfers) · [Inspect allocations](https://hupe1980.github.io/nuvec/docs/gpu/#how-much-cuda-memory-is-my-graph-using) · [Profile a forecast](https://hupe1980.github.io/nuvec/docs/benchmarks/#where-does-a-cuda-forecast-spend-time)
-
-Python source builds include [ReLU](https://hupe1980.github.io/nuvec/docs/python/#how-do-i-apply-relu), [SiLU and SwiGLU](https://hupe1980.github.io/nuvec/docs/python/#how-do-i-use-swiglu) for feed-forward blocks on CPU, Metal and experimental CUDA.
+[Experimental CUDA](https://hupe1980.github.io/nuvec/docs/gpu/#does-nuvec-support-cuda) supports selected float32 operations on Linux. Use the Rust `cuda` feature or [build a private Python wheel](https://hupe1980.github.io/nuvec/docs/python/#how-do-i-run-python-on-cuda).
 
 ## Python quick start
 
-Install with `python -m pip install "nuvec>=0.18"` on CPython 3.11+.
+Install with `python -m pip install "nuvec>=0.19"` on CPython 3.11+.
 
 ```python
 import nuvec as nv
@@ -35,9 +31,9 @@ assert value.item() == 14
 assert gradient.tolist() == [2.0, 4.0, 6.0]
 ```
 
-For source builds, [check the installed wheel](https://hupe1980.github.io/nuvec/docs/python/#how-do-i-check-an-installed-wheel) with `python -m nuvec`.
+[Check the installed wheel](https://hupe1980.github.io/nuvec/docs/python/#how-do-i-check-an-installed-wheel) with `python -m nuvec`.
 
-[Python guide](https://hupe1980.github.io/nuvec/docs/python/) · [Compile a loss and gradients in source builds](https://hupe1980.github.io/nuvec/docs/python/#how-do-i-compile-a-loss-and-its-gradients) · [PyPI](https://pypi.org/project/nuvec/)
+[Python guide](https://hupe1980.github.io/nuvec/docs/python/) · [Compile a loss and gradients](https://hupe1980.github.io/nuvec/docs/python/#how-do-i-compile-a-loss-and-its-gradients) · [PyPI](https://pypi.org/project/nuvec/)
 
 ## Rust quick start
 
@@ -112,9 +108,9 @@ Use `Prompt::Raw` for preformatted input or `model.generate_text` to collect the
 
 ## Which device will run my arrays?
 
-In a source build, use `nuvec::device_report()` in Rust or `nuvec.device_report()` in Python. Check readiness before selecting a backend. A failed Python selection leaves the current device active. [Diagnose GPU errors](https://hupe1980.github.io/nuvec/docs/python/#why-is-my-gpu-unavailable). In Python, select a ready backend with [`nv.device(report.backend)`](https://hupe1980.github.io/nuvec/docs/python/#how-do-i-select-a-device). [Device guide](https://hupe1980.github.io/nuvec/docs/gpu/#which-backend-is-selected)
+Use `nuvec::device_report()` in Rust or `nuvec.device_report()` in Python. Check readiness before selecting a backend. A failed Python selection leaves the current device active. [Diagnose GPU errors](https://hupe1980.github.io/nuvec/docs/python/#why-is-my-gpu-unavailable). In Python, select a ready backend with [`nv.device(report.backend)`](https://hupe1980.github.io/nuvec/docs/python/#how-do-i-select-a-device). [Device guide](https://hupe1980.github.io/nuvec/docs/gpu/#which-backend-is-selected)
 
-Check a pending computation without starting it with `nuvec::schedule(&outputs).validate()?` or `nv.validate(*outputs)` in a source build. [Graph checks and explicit reads](https://hupe1980.github.io/nuvec/docs/python/#how-can-i-check-a-graph-without-running-it)
+Check a pending computation without starting it with `nuvec::schedule(&outputs).validate()?` or `nv.validate(*outputs)`. [Graph checks and explicit reads](https://hupe1980.github.io/nuvec/docs/python/#how-can-i-check-a-graph-without-running-it)
 
 ## Building and testing
 

@@ -16,7 +16,7 @@ For stable tags, `release.yml` passes the tag to the same job. Cargo publication
 To rehearse locally, put each workflow artifact in a separate subdirectory of `producers/`. Install the pinned tooling first or use a populated uv cache.
 
 ```sh
-uv run --offline --python 3.13 scripts/python_release.py --tag v0.18.0 --artifacts producers
+uv run --offline --python 3.13 scripts/python_release.py --tag v0.19.0 --artifacts producers
 ```
 
 Replace the example tag with the exact stable tag. Restore missing producers or rebuild incorrect artifacts. Never rename private builds to satisfy the gate. If Cargo already succeeded, check registry state before retrying only failed jobs.

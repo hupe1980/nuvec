@@ -20,7 +20,7 @@
       "url": "{{ config.base_url }}/",
       "codeRepository": "{{ config.extra.repo }}",
       "programmingLanguage": ["Rust", "Python"],
-      "runtimePlatform": ["macOS 15+ on Apple Silicon", "Linux CPU"],
+      "runtimePlatform": ["macOS 15+ on Apple Silicon", "Linux CPU", "Linux CUDA (experimental)"],
       "license": ["https://opensource.org/licenses/MIT", "https://www.apache.org/licenses/LICENSE-2.0"],
       "keywords": "Rust, Python, NumPy, MLX, Metal, Apple Silicon, machine learning, autodiff, LLM inference, GPU arrays"
     },
@@ -35,7 +35,7 @@
         {
           "@type": "Question",
           "name": "Is nuvec a binding to MLX?",
-          "acceptedAnswer": { "@type": "Answer", "text": "nuvec implements lazy arrays and transforms in Rust and compiles its own Metal kernels, including kernels ported from MLX." }
+          "acceptedAnswer": { "@type": "Answer", "text": "No. nuvec implements lazy arrays and transforms in Rust and compiles its own Metal kernels, including kernels ported from MLX." }
         },
         {
           "@type": "Question",
@@ -45,12 +45,12 @@
         {
           "@type": "Question",
           "name": "Can I check a graph before running it?",
-          "acceptedAnswer": { "@type": "Answer", "text": "Source builds provide Scheduled::validate() in Rust and nv.validate() in Python. They check recorded errors and pending CUDA constraints without starting execution." }
+          "acceptedAnswer": { "@type": "Answer", "text": "Yes. Scheduled::validate() in Rust and nv.validate() in Python check recorded errors and pending CUDA constraints without starting execution." }
         },
         {
           "@type": "Question",
           "name": "Which hardware does nuvec support?",
-          "acceptedAnswer": { "@type": "Answer", "text": "nuvec runs on CPU and supports Metal on Apple Silicon with macOS 15+. Linux defaults to CPU. Experimental CUDA source builds support float32 projections, RMS normalization and unmasked attention. On x86_64 Linux with glibc 2.28+ and an NVIDIA driver, the private Python wheel runs the Chronos-2 forecast example." }
+          "acceptedAnswer": { "@type": "Answer", "text": "nuvec runs on CPU. Apple Silicon Macs with macOS 15+ also support Metal. Linux uses CPU by default. Experimental NVIDIA CUDA support requires the Rust cuda feature or a private Python wheel." }
         }
       ]
     }
@@ -71,8 +71,11 @@
         <a class="button primary" href="{{ get_url(path='@/docs/getting-started.md') }}">Start with Rust</a>
         <a class="button ghost" href="{{ get_url(path='@/docs/python.md') }}">Start with Python</a>
       </div>
-      <div class="install" aria-label="Install">
+      <div class="install" aria-label="Install with Cargo">
         <code><span class="c-prompt">$</span> cargo add nuvec</code>
+      </div>
+      <div class="install" aria-label="Install with pip">
+        <code><span class="c-prompt">$</span> python -m pip install nuvec</code>
       </div>
       <p class="status-pill"><span class="dot" aria-hidden="true"></span>Rust 1.99+ · CPython 3.11+</p>
     </div>
@@ -217,10 +220,10 @@ println!(<span class="s">"{:?}"</span>, p.to_vec::&lt;f32&gt;()?);  <span class=
   <div class="wrap faq-short">
     <h2 class="section-title">Questions</h2>
     <details><summary>How do I install nuvec?</summary><p>Run <code>cargo add nuvec</code> for Rust or <code>python -m pip install nuvec</code> for Python.</p></details>
-    <details><summary>Is nuvec a binding to MLX?</summary><p>nuvec implements lazy arrays and transforms in Rust and compiles its own Metal kernels, including kernels ported from MLX.</p></details>
+    <details><summary>Is nuvec a binding to MLX?</summary><p>No. nuvec implements lazy arrays and transforms in Rust and compiles its own Metal kernels, including kernels ported from MLX.</p></details>
     <details><summary>How fast is nuvec compared to MLX?</summary><p>Throughput depends on the model, prompt length and batch size. The benchmark archive includes matched runs on Apple Silicon. See <a href="{{ get_url(path='@/docs/benchmarks.md') }}">benchmarks</a>.</p></details>
-    <details><summary>Can I check a graph before running it?</summary><p>Source builds provide Scheduled::validate() in Rust and nv.validate() in Python. They check recorded errors and pending CUDA constraints without starting execution. <a href="{{ get_url(path='@/docs/python.md') }}#how-can-i-check-a-graph-without-running-it">See an example</a>.</p></details>
-    <details><summary>Which hardware does nuvec support?</summary><p>nuvec runs on CPU and supports Metal on Apple Silicon with macOS 15+. Linux defaults to CPU. Experimental CUDA source builds support float32 projections, RMS normalization and unmasked attention. On x86_64 Linux with glibc 2.28+ and an NVIDIA driver, the private Python wheel runs the Chronos-2 forecast example. <a href="{{ get_url(path='@/docs/python.md') }}#how-do-i-check-an-installed-wheel">Check your wheel</a>.</p></details>
+    <details><summary>Can I check a graph before running it?</summary><p>Yes. Scheduled::validate() in Rust and nv.validate() in Python check recorded errors and pending CUDA constraints without starting execution. <a href="{{ get_url(path='@/docs/python.md') }}#how-can-i-check-a-graph-without-running-it">See an example</a>.</p></details>
+    <details><summary>Which hardware does nuvec support?</summary><p>nuvec runs on CPU. Apple Silicon Macs with macOS 15+ also support Metal. Linux uses CPU by default. Experimental NVIDIA CUDA support requires the Rust cuda feature or a private Python wheel. <a href="{{ get_url(path='@/docs/python.md') }}#how-do-i-check-an-installed-wheel">Check your wheel</a>.</p></details>
     <a class="link-arrow" href="{{ get_url(path='@/docs/faq.md') }}">All questions</a>
   </div>
 </section>

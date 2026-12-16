@@ -71,7 +71,7 @@ The solver applies QR reflectors to the responses and factors only the small tri
 
 ## Forecast with Chronos-2
 
-The fixed example runs all 12 encoder blocks and predicts 21 quantiles. Use Rust for CPU or Metal, or a Python source wheel for CPU, Metal or experimental CUDA.
+The fixed example runs all 12 encoder blocks and predicts 21 quantiles. Use Rust for CPU or Metal, or the standard Python wheel for CPU or Metal. Experimental CUDA requires a private wheel.
 
 From a checkout, run the comparison with [uv](https://docs.astral.sh/uv/). The first run downloads the official [amazon/chronos-2 checkpoint](https://huggingface.co/amazon/chronos-2/tree/29ec3766d36d6f73f0696f85560a422f50e8498c) and Python reference dependencies. The Rust example itself reads local safetensors weights and uses no Python.
 
@@ -90,7 +90,7 @@ cargo run --release -p nuvec-nn --example chronos2 -- model.safetensors metal pr
 
 ### How do I check a Python wheel?
 
-Install NumPy and safetensors alongside the [source wheel](@/docs/python.md#how-do-i-run-python-on-cuda). Pass that environment’s Python interpreter to the comparison. The official pipeline runs separately on CPU. Use a fresh output directory.
+Install NumPy and safetensors alongside [nuvec](@/docs/python.md#how-do-i-install-nuvec-for-python). Pass that environment’s Python interpreter to the comparison. The official pipeline runs separately on CPU. Use a fresh output directory.
 
 ```sh
 uv run scripts/chronos2.py --wheel-python .venv/bin/python --devices cuda --output .qualification/wheel-forecast

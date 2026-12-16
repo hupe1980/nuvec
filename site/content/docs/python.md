@@ -1,6 +1,6 @@
 +++
 title = "Python API and NumPy interoperability"
-description = "Use lazy arrays, automatic differentiation, least squares and offline language models from Python."
+description = "Install nuvec for Python, convert NumPy arrays, compile gradients and fit least squares models. Check CPU, Metal and experimental CUDA support."
 weight = 11
 [extra]
 group = "Start"
@@ -11,7 +11,7 @@ group = "Start"
 Use CPython 3.11+ and NumPy 1.26+. The standard Python package runs on the CPU on Linux and supports Metal on Apple Silicon with macOS 15+.
 
 ```sh
-python -m pip install "nuvec>=0.18"
+python -m pip install "nuvec>=0.19"
 python -c 'import nuvec as nv; print(nv.__version__, nv.current_device())'
 ```
 
@@ -19,7 +19,7 @@ To build from source, install Rust 1.99+ and run `python -m pip install ./python
 
 ## How do I check an installed wheel?
 
-With a wheel built from this checkout, use the same Python interpreter as your application. Run the first command to see the version, selected device and recovery hints. Add `--check` to execute a small float32 matrix product on exactly one backend.
+Use the same Python interpreter as your application. Run the first command to see the version, selected device and recovery hints. Add `--check` to execute a small float32 matrix product on exactly one backend.
 
 ```sh
 python -m nuvec
@@ -37,11 +37,11 @@ For CI, `--json` returns `version`, `devices` and `check`. The device list descr
 | `unavailable` | 1 | Read the matching device’s `status` and `action`. [Diagnose GPU errors](#why-is-my-gpu-unavailable). |
 | `failed` | 1 | The device reported ready but the product failed. Try the [matrix example](#how-do-i-run-a-cuda-matrix-product) on that backend. |
 
-Invalid options exit with code 2. If the interpreter cannot find `nuvec.__main__`, check `python -m pip show nuvec` and install a wheel built from this checkout.
+Invalid options exit with code 2. If the interpreter cannot find `nuvec.__main__`, check `python -m pip show nuvec` and upgrade with `python -m pip install -U nuvec`.
 
 ## How do I select a device?
 
-In a source build, use `nv.current_device()` for the current thread and `x.device` for an existing array. The same names work in `nv.device()`. This example runs on every ready backend.
+Use `nv.current_device()` for the current thread and `x.device` for an existing array. The same names work in `nv.device()`. This example runs on every ready backend.
 
 ```python
 import nuvec as nv
@@ -69,17 +69,17 @@ The private wheel targets x86_64 Linux with glibc 2.28+ (`getconf GNU_LIBC_VERSI
 
 ### How do I switch between CPU and CUDA wheels?
 
-Both wheels install `nuvec`. The private CUDA 13 build adds `+cu13` to the version, for example `0.18.0+cu13`. Install one trusted local wheel and verify the backend in the same environment.
+Both wheels install `nuvec`. The private CUDA 13 build adds `+cu13` to the version, for example `0.19.0+cu13`. Install one trusted local wheel and verify the backend in the same environment.
 
 ```sh
 python -m pip install target/cuda-wheels/nuvec-*+cu13-*.whl
 python -m nuvec --check cuda
 ```
 
-To switch back, install the standard Linux wheel by path. A version requirement such as `nuvec==0.18.0` also matches `0.18.0+cu13`. If you only need a CPU calculation, use `with nv.device("cpu"):` without reinstalling.
+To switch back, install the standard Linux wheel by path. A version requirement such as `nuvec==0.19.0` also matches `0.19.0+cu13`. If you only need a CPU calculation, use `with nv.device("cpu"):` without reinstalling.
 
 ```sh
-python -m pip install /path/to/standard/nuvec-0.18.0-*.whl
+python -m pip install /path/to/standard/nuvec-0.19.0-*.whl
 python -m nuvec --check cpu
 ```
 
@@ -133,7 +133,7 @@ A cache hit reuses the traced operations. It still computes the new values. Use 
 
 ## How do I run bidirectional attention?
 
-In source builds, pass queries, keys and values in `(batch, heads, length, features)` order. Each query attends to every key in its head. Keys and values must have the same length. The default score scale is `1 / sqrt(features)`. Pass `scale=1.0` for unscaled dot products.
+Pass queries, keys and values in `(batch, heads, length, features)` order. Each query attends to every key in its head. Keys and values must have the same length. The default score scale is `1 / sqrt(features)`. Pass `scale=1.0` for unscaled dot products.
 
 ```python
 import numpy as np
@@ -149,7 +149,7 @@ The Python function is unmasked. CUDA requires float32, equal head counts and 64
 
 ## How do I normalize token embeddings?
 
-In source builds, `nv.rms_norm` divides each row by `sqrt(mean(x²) + eps)` along the last axis. The optional weight scales each feature after normalization. Use a vector matching the last dimension on the same device.
+`nv.rms_norm` divides each row by `sqrt(mean(x²) + eps)` along the last axis. The optional weight scales each feature after normalization. Use a vector matching the last dimension on the same device.
 
 ```python
 import nuvec as nv
@@ -164,7 +164,7 @@ The default epsilon is `1e-6`. CUDA supports float32 forward execution. Use CPU 
 
 ## How do I apply ReLU?
 
-In a source build, `nv.relu(x)` is shorthand for `nv.maximum(x, 0.0)`. It preserves NaNs. Use `nv.maximum(x, floor)` for a different threshold, including a broadcastable array.
+`nv.relu(x)` is shorthand for `nv.maximum(x, 0.0)`. It preserves NaNs. Use `nv.maximum(x, floor)` for a different threshold, including a broadcastable array.
 
 ```python
 import nuvec as nv
@@ -205,7 +205,7 @@ For example, if CUDA reports `not_built` on a Mac with Metal active, keep using 
 
 ## How can I check a graph without running it?
 
-In a source build, call `nv.validate(*outputs)`. It checks recorded errors and pending CUDA constraints without starting the computation. A ready CUDA device can still reject an operation, dtype or reduction axis. CPU and Metal check recorded errors only. Allocation and execution can still fail later.
+Call `nv.validate(*outputs)`. It checks recorded errors and pending CUDA constraints without starting the computation. A ready CUDA device can still reject an operation, dtype or reduction axis. CPU and Metal check recorded errors only. Allocation and execution can still fail later.
 
 ```python
 import numpy as np
@@ -262,7 +262,7 @@ Compile pure functions. The runtime can reuse a traced graph for the same input 
 
 ## How do I compile a loss and its gradients?
 
-In a source build, wrap `nv.value_and_grad` in `nv.compile`. The compiled call returns lazy arrays. Evaluate the outputs together to share the graph.
+Wrap `nv.value_and_grad` in `nv.compile`. The compiled call returns lazy arrays. Evaluate the outputs together to share the graph.
 
 ```python
 import nuvec as nv
@@ -281,11 +281,11 @@ with nv.device("cpu"):
     assert dw.tolist() == x.tolist()
 ```
 
-Return an array or a nonempty plain tuple of arrays, nested up to 32 levels. If an error names `output[1][0]`, inspect the first element of the second result. Replace lists with tuples and move Python metadata outside the compiled function. The 0.18.0 wheel accepts a single compiled array. On that wheel, call `nv.value_and_grad(loss)` directly.
+Return an array or a nonempty plain tuple of arrays, nested up to 32 levels. If an error names `output[1][0]`, inspect the first element of the second result. Replace lists with tuples and move Python metadata outside the compiled function.
 
 ## Why does my function trace again?
 
-Source builds expose `cache_info()` on each compiled function. Changing a shape, dtype or default stream can require a new trace. Changing array values alone reuses a matching signature.
+Call `cache_info()` on the compiled function. Changing a shape, dtype or default stream can require a new trace. Changing array values alone reuses a matching signature.
 
 ```python
 import nuvec as nv
@@ -304,7 +304,7 @@ assert info.currsize == info.maxsize == 2
 
 The default keeps 64 signatures per function and evicts the least recently used. A capacity of zero disables retention. A miss counts even when tracing fails. Calls inside an active transform with tracer inputs bypass the cache. Reading the counters leaves pending work alone.
 
-If misses and evictions rise together, compare the same inputs with a larger capacity and check process memory. Count entries separately from bytes. From a checkout with the source wheel installed, run `python python/benchmarks/compile_cache.py --device cpu --shapes 65 --capacity 64` and repeat with capacity 65. The timer includes evaluation and excludes NumPy export.
+If misses and evictions rise together, compare the same inputs with a larger capacity and check process memory. Count entries separately from bytes. From a checkout with nuvec installed, run `python python/benchmarks/compile_cache.py --device cpu --shapes 65 --capacity 64` and repeat with capacity 65. The timer includes evaluation and excludes NumPy export.
 
 ## Move data across the NumPy boundary
 

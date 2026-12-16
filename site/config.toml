@@ -1,6 +1,6 @@
 base_url = "https://hupe1980.github.io/nuvec"
 title = "nuvec — Rust and Python arrays, autodiff and Apple Metal"
-description = "Build lazy arrays, differentiate functions and run local language models in Rust or Python. Use Apple Metal on Apple Silicon or run on CPU with Linux."
+description = "nuvec is a Rust and Python library for lazy arrays, automatic differentiation and local inference on CPU and Apple Metal. Includes NumPy support."
 default_language = "en"
 compile_sass = true
 minify_html = true
