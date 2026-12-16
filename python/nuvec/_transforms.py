@@ -2,7 +2,7 @@
 
 from collections.abc import Callable, Sequence
 from functools import wraps
-from typing import overload
+from typing import NamedTuple, Protocol, TypeVar, cast, overload
 
 from . import _native
 from ._array import Array, asarray
@@ -101,25 +101,104 @@ def vjp(
     return value, tuple(grads)
 
 
-def compile(fn: Function) -> Function:
-    """Cache a pure array function by input signature and stream.
+class CacheInfo(NamedTuple):
+    """Signature lookups, displacements and retained entries for one function."""
 
-    Python side effects occur at trace time. Pass changing values as arguments.
+    hits: int
+    misses: int
+    evictions: int
+    currsize: int
+    maxsize: int
+
+
+_R_co = TypeVar("_R_co", bound=Array | tuple[object, ...], covariant=True)
+
+
+class Compiled(Protocol[_R_co]):
+    """A compiled positional array function with an independent trace cache."""
+
+    def __call__(self, *args: Array) -> _R_co: ...
+    def cache_info(self) -> CacheInfo: ...
+
+
+class _Decorator(Protocol):
+    def __call__(self, fn: Callable[..., _R_co], /) -> Compiled[_R_co]: ...
+
+
+def _flatten(result: object) -> tuple[list[_native.Tensor], list[int]]:
+    if isinstance(result, Array):
+        return [result._tensor], []
+    leaves: list[_native.Tensor] = []
+    layout: list[int] = []
+
+    stack = [(result, "output", 0)]
+    while stack:
+        value, path, depth = stack.pop()
+        if isinstance(value, Array):
+            layout.append(0)
+            leaves.append(value._tensor)
+        elif type(value) is tuple and value:
+            if depth >= 32:
+                raise TypeError(f"compile {path} exceeds 32 tuple levels")
+            layout.append(len(value))
+            for i in reversed(range(len(value))):
+                stack.append((value[i], f"{path}[{i}]", depth + 1))
+        else:
+            raise TypeError(
+                f"compile {path} must be a nuvec.Array or a nonempty plain tuple, got {type(value).__name__}"
+            )
+    return leaves, layout
+
+
+def _restore(outputs: list[_native.Tensor], layout: list[int]) -> object:
+    # Reverse preorder builds children before their parent, without recursive closures.
+    stack: list[object] = []
+    for size in reversed(layout):
+        if size == 0:
+            stack.append(Array._wrap(outputs.pop()))
+        else:
+            stack.append(tuple(stack.pop() for _ in range(size)))
+    return stack.pop()
+
+
+@overload
+def compile(fn: Callable[..., _R_co], *, cache_capacity: int = 64) -> Compiled[_R_co]: ...
+@overload
+def compile(fn: None = None, *, cache_capacity: int = 64) -> _Decorator: ...
+def compile(
+    fn: Callable[..., _R_co] | None = None, *, cache_capacity: int = 64
+) -> Compiled[_R_co] | _Decorator:
+    """Compile a pure function returning an array or nested nonempty tuples of arrays.
+
+    Pass changing values as arguments. Python side effects occur at trace time.
+    Set cache_capacity to zero to trace every call. Read cache_info() for reuse.
     """
+    import sys
     import weakref
 
-    def trace(args: list[_native.Tensor]) -> _native.Tensor:
-        result = fn(*(Array._wrap(a) for a in args))
-        if not isinstance(result, Array):
-            raise TypeError("compile expects a function returning one nuvec.Array")
-        return result._tensor
+    if type(cache_capacity) is not int:
+        raise TypeError("cache_capacity must be an integer")
+    if not 0 <= cache_capacity <= sys.maxsize:
+        raise ValueError(f"cache_capacity must be between 0 and {sys.maxsize}")
+    if fn is None:
+        return lambda func: compile(func, cache_capacity=cache_capacity)
+
+    def trace(args: list[_native.Tensor]) -> tuple[list[_native.Tensor], list[int]]:
+        return _flatten(fn(*(Array._wrap(a) for a in args)))
 
     # Python owns the callback, so even recursive closures remain visible to GC.
-    program = _native.Compiled(weakref.proxy(trace))
+    program = _native.Compiled(weakref.proxy(trace), cache_capacity)
 
     @wraps(fn)
-    def wrapped(*args: Array) -> Array:
+    def wrapped(*args: Array) -> _R_co:
         _ = trace
-        return Array._wrap(program([asarray(a)._tensor for a in args]))
+        result = program([asarray(a)._tensor for a in args])
+        if isinstance(result, _native.Tensor):
+            return cast(_R_co, Array._wrap(result))
+        return cast(_R_co, _restore(*result))
 
-    return wrapped
+    def cache_info() -> CacheInfo:
+        return CacheInfo(*program.cache_info())
+
+    wrapped.cache_info = cache_info  # type: ignore[attr-defined]
+    return cast(Compiled[_R_co], wrapped)

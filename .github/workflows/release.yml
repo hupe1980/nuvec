@@ -4,7 +4,7 @@ name: release
 # pre-release):
 #   1. the tag, the workspace version and CHANGELOG.md must agree;
 #   2. the tagged commit must have passed CI;
-#   3. the pinned API surface and semver checks pass;
+#   3. the API, semver and stable distribution checks pass;
 #   4. every crate is published to crates.io, in dependency order;
 #   5. stable tags publish the tested Python artifacts via PyPI Trusted Publishing;
 #   6. a GitHub release is created with the changelog's notes.
@@ -97,12 +97,31 @@ jobs:
   python:
     needs: check
     uses: ./.github/workflows/python.yml
+    with:
+      release_tag: ${{ github.ref_name }}
     permissions:
       contents: read
 
+  distributions:
+    name: Require Python approval before Cargo publication
+    needs: [check, python]
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - env:
+          PRERELEASE: ${{ needs.check.outputs.prerelease }}
+          ARTIFACT: ${{ needs.python.outputs.artifact }}
+          DIGEST: ${{ needs.python.outputs.digest }}
+        run: |
+          if [[ "$PRERELEASE" == true ]]; then exit 0; fi
+          if [[ ! "$ARTIFACT" =~ ^[1-9][0-9]*$ || ! "$DIGEST" =~ ^[a-f0-9]{64}$ ]]; then
+            echo "Missing Python approval. Check the distribution job before publishing." >&2
+            exit 1
+          fi
+
   publish:
     name: Publish to crates.io
-    needs: [check, api, python]
+    needs: [check, api, python, distributions]
     # Packages are verified by building them; the Metal toolchain is optional (the shader
     # sources are embedded when it is missing).
     runs-on: macos-latest
@@ -121,7 +140,7 @@ jobs:
 
   pypi:
     name: Publish Python distributions
-    needs: [check, python, publish]
+    needs: [check, python, publish, distributions]
     if: needs.check.outputs.prerelease == 'false'
     runs-on: ubuntu-latest
     environment:
@@ -132,27 +151,38 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: python-*
+          artifact-ids: ${{ needs.python.outputs.artifact }}
           merge-multiple: true
-          path: dist
-      - name: Require this tag's six wheels and source archive
+          path: approved
+      - name: Verify approved bytes
+        env:
+          EXPECTED: ${{ needs.python.outputs.digest }}
         run: |
           python3 - <<'PYTHON'
-          import os
+          import hashlib, json, os
           from pathlib import Path
-          dist = Path("dist")
-          prefix = "nuvec-" + os.environ["GITHUB_REF_NAME"].removeprefix("v")
-          expected = {dist / f"{prefix}.tar.gz"}
-          for abi in ("cp311-abi3", "cp315-cp315t"):
-              for platform in ("macosx_15_0_arm64", "manylinux*x86_64", "manylinux*aarch64"):
-                  wheel, = dist.glob(f"{prefix}-{abi}-{platform}.whl")
-                  expected.add(wheel)
-          if set(dist.iterdir()) != expected or not all(p.is_file() for p in expected):
-              raise SystemExit("unexpected or incomplete Python distributions")
+          raw = Path("approved/inventory.json").read_bytes()
+          if hashlib.sha256(raw).hexdigest() != os.environ["EXPECTED"]:
+              raise SystemExit("Unapproved inventory. Restore the verified release bundle.")
+          inventory = json.loads(raw)
+          files = inventory["files"]
+          dist = Path("approved/dist")
+          if inventory["tag"] != os.environ["GITHUB_REF_NAME"] or len(files) != 7:
+              raise SystemExit("Wrong release inventory. Check the stable tag.")
+          changed = set(files) ^ {p.name for p in dist.iterdir()}
+          if changed:
+              raise SystemExit(f"Restore the approved artifact set. Differences: {sorted(changed)}")
+          for name, info in files.items():
+              path = dist / name
+              if path.is_symlink() or not path.is_file() or path.stat().st_size != info["size"]:
+                  raise SystemExit(f"Restore the approved file: {name}")
+              with path.open("rb") as stream:
+                  if hashlib.file_digest(stream, "sha256").hexdigest() != info["sha256"]:
+                      raise SystemExit(f"Restore the approved bytes: {name}")
           PYTHON
       - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
-          packages-dir: dist
+          packages-dir: approved/dist
 
   github-release:
     name: GitHub release

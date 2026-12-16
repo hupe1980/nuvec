@@ -157,7 +157,12 @@
             "type": "string"
           }
         },
+        "probe_binary_sha256": {
+          "description": "SHA-256 of the compiled prompt probe used by the measured session.",
+          "$ref": "#/$defs/sha256"
+        },
         "probe_sha256": {
+          "description": "SHA-256 of the Rust prompt probe source.",
           "$ref": "#/$defs/sha256"
         }
       }

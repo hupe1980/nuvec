@@ -148,12 +148,16 @@ impl Device {
     /// The system's default Metal device, or `None` if there is none (for example in some
     /// virtual machines).
     pub fn system_default() -> Option<Device> {
-        autoreleasepool(|_| Self::create())
+        autoreleasepool(|_| Self::create()).ok().flatten()
     }
 
-    fn create() -> Option<Device> {
-        let device = MTLCreateSystemDefaultDevice()?;
-        let queue = device.newCommandQueue()?;
+    fn create() -> Result<Option<Device>> {
+        let Some(device) = MTLCreateSystemDefaultDevice() else {
+            return Ok(None);
+        };
+        let queue = device.newCommandQueue().ok_or_else(|| {
+            GpuError::CommandBuffer("could not create the Metal command queue".into())
+        })?;
         let architecture = device.architecture().name().to_string();
         let (generation, class) = parse_architecture(&architecture);
         let info = DeviceInfo {
@@ -197,7 +201,7 @@ impl Device {
                 .name("nuvec-residency".into())
                 .spawn(refresh);
         }
-        Some(Device {
+        Ok(Some(Device {
             inner: Arc::new(Inner {
                 device,
                 queue,
@@ -210,14 +214,22 @@ impl Device {
                 pool,
                 in_flight: InFlight::default(),
             }),
-        })
+        }))
     }
 
     /// The process-wide default device, created on first use: one allocator, kernel cache
     /// and queue shared by everything that uses the GPU.
     pub fn shared() -> Option<&'static Device> {
-        static SHARED: OnceLock<Option<Device>> = OnceLock::new();
-        SHARED.get_or_init(Device::system_default).as_ref()
+        Self::try_shared().ok().flatten()
+    }
+
+    /// Distinguish a missing device from a failure to initialize its queue.
+    pub fn try_shared() -> std::result::Result<Option<&'static Device>, &'static GpuError> {
+        static SHARED: OnceLock<Result<Option<Device>>> = OnceLock::new();
+        SHARED
+            .get_or_init(|| autoreleasepool(|_| Self::create()))
+            .as_ref()
+            .map(Option::as_ref)
     }
 
     /// Memory use and limits of this device's allocator.

@@ -235,6 +235,7 @@ fn checked_output(y: Array) -> Result<Array> {
 }
 
 fn main() -> Result<()> {
+    let setup = Instant::now();
     let mut args: Vec<_> = std::env::args().skip(1).collect();
     let controls = args.last().is_some_and(|s| s == "--controls");
     if controls {
@@ -265,11 +266,12 @@ fn main() -> Result<()> {
     let model = Model(io::load_safetensors(&args[0])?.tensors);
     let run = || checked_output(model.predict(fixture(Case::Baseline))?);
     let mut output = run()?;
+    let setup_ns = setup.elapsed().as_nanos();
     let start = Instant::now();
     for _ in 0..iterations {
         output = run()?;
     }
-    let ms = start.elapsed().as_secs_f64() * 1000. / f64::from(iterations);
+    let elapsed_ns = start.elapsed().as_nanos();
     File::create_new(&args[2])?;
     io::save_npy(&args[2], &output)?;
     // Reuse the checkpoint and Metal pipelines for both untimed controls.
@@ -281,7 +283,7 @@ fn main() -> Result<()> {
             io::save_npy(path, &prediction)?;
         }
     }
-    println!("ms_per_batch={ms:.6}");
+    println!("{elapsed_ns} {setup_ns} {}", env!("CARGO_PKG_VERSION"));
     Ok(())
 }
 

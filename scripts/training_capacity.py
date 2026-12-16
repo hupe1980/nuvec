@@ -63,7 +63,7 @@ def assess(cell):
         return None
     if sorted(t["number"] for t in trials) != list(TRIALS):
         return None
-    rates = [sum(t["tokens_per_step"][1:]) / sum(t["seconds"][1:]) for t in trials]
+    rates = [sum(t["tokens_per_step"][1:]) / math.fsum(t["seconds"][1:]) for t in trials]
     if not all(math.isfinite(rate) and rate > 0 for rate in rates):
         return None
     return {"length": cell["length"], "checkpoint": cell["checkpoint"],

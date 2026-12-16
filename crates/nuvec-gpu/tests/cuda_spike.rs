@@ -1,5 +1,4 @@
-//! The CUDA backend on a real GPU: generated element-wise and reduction kernels and the Tile
-//! GEMM against CPU references (`scripts/cuda_remote.py`).
+//! Hardware differential tests for the CUDA runtime, generated PTX and cuTile.
 
 #![cfg(all(feature = "cuda", target_os = "linux"))]
 
@@ -49,7 +48,7 @@ fn round(dtype: DType, x: f32) -> f32 {
 
 fn upload(d: &'static Device, dtype: DType, v: &[f32]) -> Buffer {
     let mut b = Buffer::new(d, v.len() * dtype.size()).unwrap();
-    let bytes = b.as_mut_slice();
+    let bytes = b.zeroed_mut().unwrap();
     for (i, &x) in v.iter().enumerate() {
         match dtype {
             DType::F32 => bytes[4 * i..4 * i + 4].copy_from_slice(&x.to_le_bytes()),
@@ -64,7 +63,8 @@ fn upload(d: &'static Device, dtype: DType, v: &[f32]) -> Buffer {
 
 fn download(d: &'static Device, dtype: DType, b: &Buffer) -> Vec<f32> {
     d.synchronize().unwrap();
-    let bytes = b.as_slice();
+    // SAFETY: callers download fully written output buffers after the fence above.
+    let bytes = unsafe { b.as_slice() };
     (0..b.len() / dtype.size())
         .map(|i| match dtype {
             DType::F32 => f32::from_le_bytes(bytes[4 * i..4 * i + 4].try_into().unwrap()),
@@ -78,9 +78,18 @@ fn download(d: &'static Device, dtype: DType, b: &Buffer) -> Vec<f32> {
 
 fn reference(op: Op, a: f32, b: f32) -> f32 {
     match op {
+        Op::Copy => a,
         Op::Add => a + b,
         Op::Mul => a * b,
+        Op::Maximum => {
+            if a.is_nan() || b.is_nan() {
+                f32::NAN
+            } else {
+                a.max(b)
+            }
+        }
         Op::Exp => a.exp(),
+        Op::Sigmoid => (1.0 / (1.0 + (-f64::from(a)).exp())) as f32,
     }
 }
 
@@ -105,7 +114,7 @@ fn elementwise_matches_the_cpu() {
     let Some(d) = device() else { return };
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
     for dtype in DTYPES {
-        for op in [Op::Add, Op::Mul, Op::Exp] {
+        for op in [Op::Add, Op::Mul, Op::Maximum, Op::Exp, Op::Sigmoid] {
             for n in [1usize, 255, 1000, (1 << 20) + 3] {
                 let a: Vec<f32> = (0..n).map(|_| round(dtype, rng.next() * 20.0)).collect();
                 let b: Vec<f32> = (0..n).map(|_| round(dtype, rng.next())).collect();
@@ -129,8 +138,9 @@ fn elementwise_matches_the_cpu() {
                 // 2 ulps of f32 (then rounded to the type).
                 let ulps = match (op, dtype) {
                     (Op::Exp, DType::F32) => 2.0,
+                    (Op::Sigmoid, DType::F32) => 3.0,
                     // One rounding boundary of the half type apart, at most.
-                    (Op::Exp, _) => 1.0,
+                    (Op::Exp | Op::Sigmoid, _) => 1.0,
                     _ => 0.0,
                 };
                 for i in 0..n {
@@ -351,5 +361,227 @@ fn tile_gemm_matches_the_cpu() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn invalid_views_fail_before_dispatch() {
+    let Some(d) = device() else { return };
+    let ty = DType::F32;
+    let x = upload(d, ty, &[1., 2., 3., 4.]);
+    let mut out = Buffer::new(d, 16).unwrap();
+    let view = View {
+        buffer: &x,
+        offset: 0,
+        strides: &[-1],
+    };
+    for _ in 0..8 {
+        assert!(kernels::elementwise_strided(d, Op::Exp, ty, &mut out, &[view], &[4]).is_err());
+        assert!(
+            kernels::elementwise(
+                d,
+                Op::Exp,
+                ty,
+                &mut out,
+                &[View {
+                    offset: usize::MAX,
+                    ..view
+                }],
+                1
+            )
+            .is_err()
+        );
+        assert!(kernels::row_sum(d, ty, &mut out, &x, 3, 2).is_err());
+        assert!(tile::gemm(d, ty, &mut out, &x, &x, (2, 2, 3)).is_err());
+    }
+    assert!(Buffer::new(d, usize::MAX).is_err());
+    kernels::elementwise_strided(
+        d,
+        Op::Add,
+        ty,
+        &mut out,
+        &[
+            View { offset: 3, ..view },
+            View {
+                strides: &[0],
+                ..view
+            },
+        ],
+        &[4],
+    )
+    .unwrap();
+    assert_eq!(download(d, ty, &out), [5., 4., 3., 2.]);
+}
+
+#[test]
+fn projection_bias_and_row_sum_match_the_cpu() {
+    let Some(d) = device() else { return };
+    let ty = DType::F32;
+    for (m, k, n) in [(257, 129, 65), (4096, 1024, 256)] {
+        let data = |len: usize, salt: usize| -> Vec<f32> {
+            (0..len)
+                .map(|i| (((i * 37 + salt) % 257) as f32 - 128.) / 128.)
+                .collect()
+        };
+        let (x, w, bias) = (data(m * k, 1), data(k * n, 7), data(n, 13));
+        let (a, b, c) = (upload(d, ty, &x), upload(d, ty, &w), upload(d, ty, &bias));
+        let mut product = Buffer::new(d, m * n * ty.size()).unwrap();
+        let mut shifted = Buffer::new(d, m * n * ty.size()).unwrap();
+        let mut sums = Buffer::new(d, m * ty.size()).unwrap();
+        tile::gemm(d, ty, &mut product, &a, &b, (m, n, k)).unwrap();
+        kernels::elementwise_strided(
+            d,
+            Op::Add,
+            ty,
+            &mut shifted,
+            &[
+                View {
+                    buffer: &product,
+                    offset: 0,
+                    strides: &[n as i32, 1],
+                },
+                View {
+                    buffer: &c,
+                    offset: 0,
+                    strides: &[0, 1],
+                },
+            ],
+            &[m, n],
+        )
+        .unwrap();
+        kernels::row_sum(d, ty, &mut sums, &shifted, n, m).unwrap();
+        let got = download(d, ty, &sums);
+        for (row, &actual) in got.iter().enumerate() {
+            let mut reference = 0.;
+            for col in 0..n {
+                let mut dot = 0.;
+                for inner in 0..k {
+                    dot += f64::from(x[row * k + inner]) * f64::from(w[inner * n + col]);
+                }
+                reference += dot + f64::from(bias[col]);
+            }
+            assert!(
+                (f64::from(actual) - reference).abs() <= 1e-3 + 2e-4 * reference.abs(),
+                "row {row}: {actual} vs {reference}"
+            );
+        }
+    }
+}
+
+#[test]
+fn full_precision_gemm_reuses_tiles() {
+    let Some(d) = device() else { return };
+    if tile::F32Mode::current() != tile::F32Mode::F32 {
+        return;
+    }
+    for (m, n, k) in [
+        (1, 1, 1),
+        (3, 11, 17),
+        (31, 33, 7),
+        (32, 32, 8),
+        (33, 31, 9),
+        (65, 67, 129),
+        (64, 64, 8),
+        (128, 192, 24),
+        (192, 64, 256),
+        (64, 128, 1024),
+        (36, 512, 1024),
+    ] {
+        check_product(d, m, n, k, 3);
+    }
+}
+
+#[test]
+fn patch_projection_row_tails() {
+    let Some(d) = device() else { return };
+    if tile::F32Mode::current() == tile::F32Mode::F32 {
+        for m in [40, 168, 208] {
+            check_product(d, m, 768, 3072, 1);
+        }
+    }
+}
+
+fn check_product(d: &'static Device, m: usize, n: usize, k: usize, repeats: usize) {
+    let ty = DType::F32;
+    let mut random = Rng(0x162);
+
+    let a: Vec<_> = (0..m * k).map(|_| random.next()).collect();
+    let b: Vec<_> = (0..k * n).map(|_| random.next()).collect();
+    let x = upload(d, ty, &a);
+    let y = upload(d, ty, &b);
+    let mut short = Buffer::new(d, m * n * 4 - 1).unwrap();
+    assert!(tile::gemm(d, ty, &mut short, &x, &y, (m, n, k)).is_err());
+    let mut out = Buffer::new(d, m * n * 4).unwrap();
+    for _ in 0..repeats {
+        tile::gemm(d, ty, &mut out, &x, &y, (m, n, k)).unwrap();
+        let got = download(d, ty, &out);
+        for (i, &v) in got.iter().enumerate() {
+            let expected = (0..k).fold(0.0_f32, |acc, p| {
+                a[(i / n) * k + p].mul_add(b[p * n + i % n], acc)
+            });
+            assert_eq!(v.to_bits(), expected.to_bits(), "{m}x{n}x{k} at {i}");
+        }
+    }
+}
+
+#[test]
+fn encoder_input_bounds() {
+    let Some(d) = device() else { return };
+    let x = upload(d, DType::F32, &[1., -1., 1., -1.]);
+    let view = View {
+        buffer: &x,
+        offset: 1,
+        strides: &[2, -1],
+    };
+    let mut joined = upload(d, DType::F32, &[9.; 6]);
+    assert!(kernels::copy_rows(d, &mut joined, view, &[2, 2], (2, 2, 3)).is_err());
+    let invalid = View { offset: 0, ..view };
+    assert!(kernels::copy_rows(d, &mut joined, invalid, &[2, 2], (1, 2, 3)).is_err());
+    kernels::copy_rows(d, &mut joined, view, &[2, 2], (1, 2, 3)).unwrap();
+    assert_eq!(download(d, DType::F32, &joined), [9., -1., 1., 9., -1., 1.]);
+
+    let weight = upload(d, DType::F32, &[2., 3.]);
+    let mut short = Buffer::new(d, 15).unwrap();
+    assert!(kernels::rms_norm(d, &mut short, &x, &weight, false, (2, 2), 0.).is_err());
+    assert!(kernels::rms_norm(d, &mut joined, &short, &weight, false, (2, 2), 0.).is_err());
+    assert!(kernels::rms_norm(d, &mut joined, &x, &weight, false, (1, 4), 0.).is_err());
+    kernels::rms_norm(d, &mut joined, &x, &weight, false, (2, 2), 0.).unwrap();
+    assert_eq!(
+        download(d, DType::F32, &joined),
+        [2., -3., 2., -3., -1., 1.]
+    );
+}
+
+#[test]
+fn attention_bounds() {
+    let Some(d) = device() else { return };
+    let q = upload(d, DType::F32, &[1.; 3 * 64]);
+    let k = upload(d, DType::F32, &[1.; 2 * 64]);
+    let mut values = [3.; 2 * 64];
+    values[64..].fill(5.);
+    let v = upload(d, DType::F32, &values);
+    let mut out = Buffer::new(d, 3 * 64 * 4).unwrap();
+    let mut short = Buffer::new(d, 2 * 64 * 4 - 1).unwrap();
+    let shape = (1, 1, 3, 2);
+    for operands in [[&short, &k, &v], [&q, &short, &v], [&q, &k, &short]] {
+        assert!(kernels::attention(d, &mut out, operands, shape, 1.).is_err());
+    }
+    let inputs = [&q, &k, &v];
+    assert!(kernels::attention(d, &mut short, inputs, shape, 1.).is_err());
+    for invalid in [(0, 1, 3, 2), (1, 1, 3, 0), (usize::MAX, 2, 3, 2)] {
+        assert!(kernels::attention(d, &mut out, inputs, invalid, 1.).is_err());
+    }
+    kernels::attention(d, &mut out, inputs, shape, 1.).unwrap();
+    assert_eq!(download(d, DType::F32, &out), [4.; 3 * 64]);
+
+    // Each batch and head carries a different value. Adjacent output rows
+    // must cycle through heads before advancing time.
+    let q = upload(d, DType::F32, &[1.; 12 * 64]);
+    let tags: Vec<_> = (0..4).flat_map(|i| [i as f32; 64]).collect();
+    let v = upload(d, DType::F32, &tags);
+    let mut out = Buffer::new(d, 12 * 64 * 4).unwrap();
+    kernels::attention(d, &mut out, [&q, &v, &v], (2, 2, 3, 1), 1.).unwrap();
+    for (i, row) in download(d, DType::F32, &out).chunks_exact(64).enumerate() {
+        assert_eq!(row, [(i / 6 * 2 + i % 2) as f32; 64]);
     }
 }

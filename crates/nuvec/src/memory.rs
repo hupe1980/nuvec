@@ -1,13 +1,48 @@
 //! Memory statistics and limits (MLX's `mx.get_active_memory`, `mx.set_memory_limit`, …),
 //! in bytes, of the shared Metal device's allocator. Without a Metal device the
 //! statistics are zero and setting a limit returns 0 and changes nothing, as MLX's CPU
-//! build.
+//! build. For CUDA, use [`cuda_stats`] in a CUDA scope.
 
 use nuvec_gpu::Device;
 
 pub use nuvec_gpu::MemoryStats;
 
 use crate::{Error, Result};
+
+/// Process-wide counters for nuvec on CUDA device zero.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CudaStats {
+    /// Rounded bytes in live managed allocations.
+    pub active_bytes: usize,
+    /// High water mark of active bytes since allocator creation or reset.
+    pub peak_bytes: usize,
+    /// Bytes in free blocks retained for reuse.
+    pub cached_bytes: usize,
+    /// Successful requests for new driver allocations.
+    pub system_allocations: u64,
+    /// Kernel launches including packing kernels, excluding driver memory transfers.
+    pub kernel_launches: u64,
+}
+
+/// Read counters without evaluating graphs or synchronizing. Returns `None`
+/// outside a CUDA scope. Concurrent activity can occur between counter reads.
+/// Managed bytes do not measure physical GPU residency.
+pub fn cuda_stats() -> Option<CudaStats> {
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    if crate::default_stream().device.kind == crate::DeviceKind::Cuda {
+        let device = nuvec_gpu::cuda::Device::shared().ok()?;
+        let stats = device.memory();
+        return Some(CudaStats {
+            active_bytes: stats.active,
+            peak_bytes: stats.peak,
+            cached_bytes: stats.cache,
+            system_allocations: stats.system_allocations,
+            kernel_launches: device.kernel_launches(),
+        });
+    }
+    None
+}
 
 fn device() -> Option<&'static Device> {
     Device::shared()

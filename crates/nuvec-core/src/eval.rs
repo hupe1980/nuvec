@@ -16,8 +16,8 @@ use crate::{Array, DeviceKind, Error, Result, view};
 /// model, or a borrowed view such as `&(&loss, &grads)`, which evaluates both without
 /// cloning either.
 ///
-/// Nodes on the GPU stream run as Metal kernels where one exists, and on the CPU (over the
-/// same unified memory) otherwise. Returns the first error among `arrays`. Errors are
+/// Nodes on the Metal stream run as Metal kernels where one exists, and on the CPU (over the
+/// same unified memory) otherwise. Explicit CUDA rejects unsupported graphs. Errors are
 /// sticky: a failed array, and anything computed from it, fails with the same error on
 /// every later evaluation or readback.
 ///
@@ -33,11 +33,11 @@ pub fn eval<T: Leaves + ?Sized>(tree: &T) -> Result<()> {
 }
 
 /// Starts evaluating the leaves of `tree` (any [`Leaves`] value, as [`eval`]) and returns
-/// without waiting for GPU work: reading the arrays
+/// without waiting for Metal work: reading the arrays
 /// (or evaluating them) later waits for exactly the work they need. As in MLX, use it to
 /// overlap building the next computation with the GPU running this one.
 ///
-/// CPU work runs on the calling thread before this returns. Errors are sticky: an error
+/// CPU and experimental CUDA work complete before this returns. Errors are sticky: an error
 /// already known is returned; a GPU error is reported by the first read or evaluation of
 /// an affected array. Submission blocks while too many command buffers are in flight.
 ///
@@ -106,9 +106,23 @@ impl Scheduled {
         &self.arrays
     }
 
+    /// Checks recorded output errors and pending CUDA constraints without
+    /// executing the graph. CPU and Metal check recorded errors only.
+    /// Later allocation or execution can still fail.
+    pub fn validate(&self) -> Result<()> {
+        if let Some(err) = self.arrays.iter().find_map(Array::slot_error) {
+            return Err(err);
+        }
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        crate::cuda::validate(&self.order)?;
+        Ok(())
+    }
+
     /// Starts evaluating the arrays without waiting for GPU work, as [`async_eval`].
     pub fn async_eval(self) -> Result<()> {
         let arrays = self.arrays.clone();
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        crate::cuda::validate(&self.order)?;
         self.submit().commit();
         match arrays.iter().find_map(Array::slot_error) {
             Some(err) => Err(err),
@@ -120,6 +134,8 @@ impl Scheduled {
     pub fn eval(self) -> Result<()> {
         let arrays = self.arrays.clone();
         // Errors are reported through the arrays' slots below.
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        crate::cuda::validate(&self.order)?;
         let _ = self.submit().flush();
         wait(&arrays)
     }
@@ -721,6 +737,11 @@ fn compute(
         return Ok((views, pending));
     }
     let device = node.stream.device;
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    if device.kind == DeviceKind::Cuda {
+        return crate::cuda::compute(primitive, &operands, &node.outputs[0])
+            .map(|data| (vec![data], false));
+    }
     if device.kind != DeviceKind::Cpu {
         if !gpu.available(device) {
             return Err(Error::UnsupportedDevice(device));
@@ -794,6 +815,8 @@ fn view_outputs(primitive: &Primitive, operands: &[Operand<'_>]) -> Result<Optio
 
 /// Computing primitives on the CPU.
 fn cpu(primitive: &Primitive, operands: &[Operand<'_>]) -> Result<Vec<Data>> {
+    #[cfg(all(test, feature = "cuda", target_os = "linux"))]
+    crate::cuda::tests::CPU_CALLS.set(crate::cuda::tests::CPU_CALLS.get() + 1);
     let new = |buffer| Ok(vec![Data::new(buffer)]);
     match primitive {
         Primitive::Unary(op) => new(kernels::unary(*op, operands[0])?),

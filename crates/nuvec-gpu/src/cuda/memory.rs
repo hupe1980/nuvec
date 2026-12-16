@@ -1,7 +1,7 @@
 //! Managed memory (`cuMemAllocManaged`) through a size-class cache, as MLX's CUDA
 //! allocator sizes its blocks (powers of two below 16 KiB, then 16 KiB pages). The host
-//! reads and writes the same bytes (after the stream is synchronised), so CPU kernels need no
-//! copies; the driver migrates pages, and a prefetch moves them to the GPU before kernels.
+//! can read completed results directly. Slice uploads copy on the device stream and wait
+//! before returning the host borrow. The driver manages page migration.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, PoisonError};
@@ -83,9 +83,12 @@ impl Pool {
     }
 
     fn alloc(&self, len: usize) -> Result<(sys::CUdeviceptr, usize)> {
+        if len > isize::MAX as usize {
+            return Err(CudaError::OutOfMemory(len));
+        }
         let size = rounded(len);
         let mut s = self.lock();
-        if s.stats.active + size > s.stats.memory_limit {
+        if size > s.stats.memory_limit.saturating_sub(s.stats.active) {
             return Err(CudaError::OutOfMemory(len));
         }
         let ptr = match s.free.get_mut(&size).and_then(Vec::pop) {
@@ -94,6 +97,11 @@ impl Pool {
                 p
             }
             None => {
+                let remaining = s.stats.memory_limit - s.stats.active - size;
+                let excess = s.stats.cache.saturating_sub(remaining);
+                if excess > 0 {
+                    Self::release(&mut s, excess);
+                }
                 let mut p: sys::CUdeviceptr = 0;
                 // SAFETY: an out-parameter and a positive size; global attachment makes the
                 // memory accessible from every stream and the host.
@@ -134,7 +142,11 @@ impl Pool {
         s.stats.active -= size;
         s.stats.cache += size;
         s.free.entry(size).or_default().push(ptr);
-        let excess = s.stats.cache.saturating_sub(s.stats.cache_limit);
+        let limit = s
+            .stats
+            .cache_limit
+            .min(s.stats.memory_limit.saturating_sub(s.stats.active));
+        let excess = s.stats.cache.saturating_sub(limit);
         if excess > 0 {
             Self::release(&mut s, excess);
         }
@@ -163,7 +175,16 @@ impl Pool {
     }
 
     pub(crate) fn set_memory_limit(&self, bytes: usize) -> usize {
-        std::mem::replace(&mut self.lock().stats.memory_limit, bytes)
+        let mut s = self.lock();
+        let old = std::mem::replace(&mut s.stats.memory_limit, bytes);
+        let excess = s
+            .stats
+            .cache
+            .saturating_sub(bytes.saturating_sub(s.stats.active));
+        if excess > 0 {
+            Self::release(&mut s, excess);
+        }
+        old
     }
 
     pub(crate) fn set_cache_limit(&self, bytes: usize) -> usize {
@@ -233,19 +254,84 @@ impl Buffer {
         self.len == 0
     }
 
-    /// The bytes, for the host. The caller must have synchronised the stream after any GPU
-    /// work that writes them.
-    pub fn as_slice(&self) -> &[u8] {
-        // SAFETY: managed memory is host-accessible at the same address; `len` bytes were
-        // allocated; GPU writes are complete when the caller synchronised (documented).
+    /// Read initialised bytes on the host.
+    ///
+    /// # Safety
+    /// All bytes must be initialised and GPU writes must have completed.
+    pub unsafe fn as_slice(&self) -> &[u8] {
+        // SAFETY: managed memory is host-accessible and the caller guarantees
+        // initialisation and completion for the whole allocation.
         unsafe { std::slice::from_raw_parts(self.ptr as *const u8, self.len) }
     }
 
-    /// The bytes, writable from the host (same precondition as [`Self::as_slice`], and no
-    /// GPU work may read them until the host is done).
-    pub fn as_mut_slice(&mut self) -> &mut [u8] {
-        // SAFETY: as in `as_slice`, and `&mut self` makes the host access exclusive.
-        unsafe { std::slice::from_raw_parts_mut(self.ptr as *mut u8, self.len) }
+    /// Copy a contiguous range into owned host storage. Offset and count are in elements.
+    ///
+    /// # Safety
+    /// The requested range must contain initialized values valid for `T`.
+    /// All writes must have completed and no writer may race this read.
+    pub unsafe fn read_to_vec<T: Copy>(&self, offset: usize, count: usize) -> Result<Vec<T>> {
+        let (start, bytes) = crate::cuda_bounds::readback(self.len, offset, count, size_of::<T>())
+            .ok_or_else(|| CudaError::InvalidArgument("CUDA read exceeds storage".into()))?;
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        self.device
+            .device
+            .bind_to_thread()
+            .map_err(super::error::driver("cuCtxSetCurrent"))?;
+        let mut host = Vec::<T>::new();
+        host.try_reserve_exact(count)
+            .map_err(|_| CudaError::OutOfMemory(bytes))?;
+        // SAFETY: the source is complete and in bounds. The reservation covers
+        // exactly the requested bytes or more. DtoH completes before returning.
+        check("cuMemcpyDtoH", unsafe {
+            sys::cuMemcpyDtoH_v2(host.as_mut_ptr().cast(), self.ptr + start as u64, bytes)
+        })?;
+        // SAFETY: a successful copy initialized count valid values of T.
+        unsafe { host.set_len(count) };
+        Ok(host)
+    }
+
+    /// Replace the entire allocation from a borrowed host slice.
+    /// The copy is ordered after any previous stream use of this cached block.
+    pub fn copy_from_host(&mut self, src: &[u8]) -> Result<()> {
+        if src.len() != self.len {
+            return Err(CudaError::InvalidArgument(format!(
+                "CUDA upload expected {} bytes, got {}",
+                self.len,
+                src.len()
+            )));
+        }
+        if src.is_empty() {
+            return Ok(());
+        }
+        self.device
+            .device
+            .bind_to_thread()
+            .map_err(super::error::driver("cuCtxSetCurrent"))?;
+        // SAFETY: the source is initialized, the exclusive destination has the same
+        // extent, and both borrows remain live until this stream has completed.
+        check("cuMemcpyHtoDAsync", unsafe {
+            sys::cuMemcpyHtoDAsync_v2(
+                self.ptr,
+                src.as_ptr().cast(),
+                src.len(),
+                self.device.stream.cu_stream(),
+            )
+        })?;
+        self.device.synchronize()
+    }
+
+    /// Wait for prior uses, including cached block reuse, and initialise the
+    /// entire allocation before exposing writable bytes to the host.
+    pub fn zeroed_mut(&mut self) -> Result<&mut [u8]> {
+        self.device.synchronize()?;
+        let ptr = self.ptr as *mut u8;
+        // SAFETY: the managed allocation covers len bytes. The device stream
+        // is drained and the mutable borrow excludes any new use.
+        unsafe { ptr.write_bytes(0, self.len) };
+        // SAFETY: every byte is now initialised and exclusively borrowed.
+        Ok(unsafe { std::slice::from_raw_parts_mut(ptr, self.len) })
     }
 
     /// Asks the driver to move the pages to the GPU ahead of kernels (a hint; ordered on the

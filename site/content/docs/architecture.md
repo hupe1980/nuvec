@@ -6,6 +6,10 @@ weight = 140
 group = "Project"
 +++
 
+## Device selection
+
+Rust `nuvec::device_report()` and Python `nuvec.device_report()` return CPU, Metal and CUDA in that order. A report can initialize a compiled runtime without creating arrays or changing the current stream. Build support, runtime readiness and thread selection are separate. A failed Python selection preserves the active device. See [GPU diagnostics](@/docs/python.md#why-is-my-gpu-unavailable).
+
 ## Crates
 
 | Crate | Responsibility |
@@ -29,6 +33,12 @@ group = "Project"
 An `Array` points to a node holding a **primitive** (what to compute), its inputs, and one slot per output. Primitives form a closed Rust `enum`, so every rule — output shapes, derivatives, batching, fusion, GPU and CPU evaluation — is an exhaustive `match`: adding a primitive without a rule does not compile.
 
 Promotion and broadcasting happen in the operations layer, which inserts explicit conversion and broadcast nodes, so primitives always see operands of equal shape and dtype. Views are primitives too, sharing their input's buffer.
+
+## Device selection
+
+The thread’s active stream selects the backend for new operations. Rust and Python share the same [device report](@/docs/gpu.md#which-backend-is-selected). It may initialize a compiled backend without submitting tensor work.
+
+[Explicit CUDA](@/docs/gpu.md#does-nuvec-support-cuda) checks pending operations before dispatch. A borrowed f32 slice uploads directly into managed storage on the device stream. Views share that storage. Matrix products and row sums pack noncontiguous inputs on the device when needed. The aligned SM 8.6 f32 kernel accumulates two 4 × 4 patches per thread in registers and shares input tiles across 128 threads. The general f32 kernel assigns four rows to each warp and zero-fills missing lanes in shared memory. Neither kernel allocates a global scratch buffer. Each compute node waits for completion before publishing its output, including during `async_eval`. The command buffer behavior below applies to Metal.
 
 ## Evaluation
 

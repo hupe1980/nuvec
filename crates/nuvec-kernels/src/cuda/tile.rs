@@ -22,7 +22,7 @@ pub mod kernels {
         let part_y = y.partition(const_shape![BK, BN]);
         let pid: (i32, i32, i32) = get_tile_block_id();
         let mut acc: Tile<f32, { [BM, BN] }> = constant(0.0f32, const_shape![BM, BN]);
-        for i in 0i32..((K + BK - 1) / BK) {
+        for i in 0i32..((K - 1) / BK + 1) {
             let a: Tile<E, { [BM, BK] }> = part_x.load([pid.0, i]);
             let b: Tile<E, { [BK, BN] }> = part_y.load([i, pid.1]);
             acc = mma(a, b, acc);

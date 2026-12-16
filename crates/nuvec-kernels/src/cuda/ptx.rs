@@ -1,8 +1,9 @@
 //! PTX that nuvec generates (kernels in Rust, no CUDA C): element-wise
 //! kernels and row reductions, for sm_80 and newer. Half types load to f32, compute in f32
 //! and round to nearest even on store, so an f16/bf16 add or multiply is the IEEE result.
-//! Transcendentals use range reduction and polynomials, not the hardware approximations.
+//! Elementwise transcendentals use polynomial approximations. Online attention uses PTX ex2.
 
+pub use super::attention::ATTENTION64;
 use std::fmt::Write;
 
 /// An element type of the generated kernels.
@@ -37,28 +38,37 @@ impl DType {
 /// An element-wise operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Op {
+    /// Pack a view into a contiguous buffer.
+    Copy,
     /// `a + b`.
     Add,
     /// `a · b`.
     Mul,
+    /// Elementwise maximum, propagating either NaN.
+    Maximum,
     /// `eᵃ`.
     Exp,
+    /// Logistic sigmoid, evaluated without positive exponential overflow.
+    Sigmoid,
 }
 
 impl Op {
     /// Its operand count.
     pub fn arity(self) -> usize {
         match self {
-            Self::Add | Self::Mul => 2,
-            Self::Exp => 1,
+            Self::Add | Self::Mul | Self::Maximum => 2,
+            Self::Copy | Self::Exp | Self::Sigmoid => 1,
         }
     }
 
     fn name(self) -> &'static str {
         match self {
+            Self::Copy => "copy",
             Self::Add => "add",
             Self::Mul => "mul",
+            Self::Maximum => "maximum",
             Self::Exp => "exp",
+            Self::Sigmoid => "sigmoid",
         }
     }
 }
@@ -264,7 +274,27 @@ impl Builder {
                 self.i(format!("{m}.rn.f32 {y}, {}, {}", args[0], args[1]));
                 y
             }
+            Op::Maximum => {
+                let y = self.f();
+                self.i(format!("max.NaN.f32 {y}, {}, {}", args[0], args[1]));
+                y
+            }
+            Op::Copy => args[0].clone(),
             Op::Exp => self.exp(&args[0]),
+            Op::Sigmoid => {
+                // For negative x use t / (1 + t), otherwise 1 / (1 + t).
+                // t = exp(-abs(x)) keeps representable negative tails.
+                let x = &args[0];
+                let (z, neg, denom, y) = (self.f(), self.p(), self.f(), self.f());
+                self.i(format!("abs.f32 {z}, {x}"));
+                self.i(format!("neg.f32 {z}, {z}"));
+                let t = self.exp(&z);
+                self.i(format!("add.rn.f32 {denom}, {t}, 0f3F800000"));
+                self.i(format!("setp.lt.f32 {neg}, {x}, 0f00000000"));
+                self.i(format!("selp.f32 {y}, {t}, 0f3F800000, {neg}"));
+                self.i(format!("div.rn.f32 {y}, {y}, {denom}"));
+                y
+            }
         }
     }
 }
@@ -275,9 +305,20 @@ impl Builder {
 /// broadcasts, negative walks backwards; the base pointer is the view's first element):
 /// parameters `(out, in…, n, shape[8], strides₀[8], …)`, all 32-bit.
 pub fn elementwise(op: Op, dtype: DType, dims: Option<usize>) -> Kernel {
+    generate_elementwise(op, dtype, dims, false)
+}
+
+/// Strided f32 copy into rows of a wider output. The last two parameters are
+/// the number of columns to copy and the output pitch, both in elements.
+pub fn copy_rows(dims: usize) -> Kernel {
+    generate_elementwise(Op::Copy, DType::F32, Some(dims), true)
+}
+
+fn generate_elementwise(op: Op, dtype: DType, dims: Option<usize>, pitched: bool) -> Kernel {
     let arity = op.arity();
     let layout = dims.map_or_else(|| "c".to_string(), |d| format!("s{d}"));
-    let name = format!("nuvec_{}_{}_{layout}", op.name(), dtype.name());
+    let operation = if pitched { "copy_rows" } else { op.name() };
+    let name = format!("nuvec_{operation}_{}_{layout}", dtype.name());
     let mut params = vec![".param .u64 out".to_string()];
     params.extend((0..arity).map(|k| format!(".param .u64 in{k}")));
     params.push(".param .u32 n".into());
@@ -286,6 +327,9 @@ pub fn elementwise(op: Op, dtype: DType, dims: Option<usize>) -> Kernel {
         params.extend(
             (0..arity).map(|k| format!(".param .align 4 .b8 strides{k}[{}]", 4 * MAX_DIMS)),
         );
+    }
+    if pitched {
+        params.extend([".param .u32 width".into(), ".param .u32 pitch".into()]);
     }
     let mut b = Builder::default();
     let i = b.thread_index();
@@ -342,6 +386,14 @@ pub fn elementwise(op: Op, dtype: DType, dims: Option<usize>) -> Kernel {
         })
         .collect();
     let y = b.apply(op, &args);
+    if pitched {
+        let (width, gap, row) = (b.r(), b.r(), b.r());
+        b.i(format!("ld.param.u32 {width}, [width]"));
+        b.i(format!("ld.param.u32 {gap}, [pitch]"));
+        b.i(format!("sub.u32 {gap}, {gap}, {width}"));
+        b.i(format!("div.u32 {row}, {i}, {width}"));
+        b.i(format!("mad.lo.u32 {i}, {row}, {gap}, {i}"));
+    }
     let addr = b.address(&out, &i, dtype.size());
     b.store(dtype, &addr, &y);
     b.at(&done);
@@ -360,14 +412,33 @@ pub const ROW_THREADS: u32 = 256;
 /// with shuffles, and the first warp reduces the warps' sums; the result is rounded to
 /// `dtype`. Rows of a few elements leave most of the block idle.
 pub fn row_sum(dtype: DType) -> Kernel {
-    let name = format!("nuvec_row_sum_{}", dtype.name());
-    let params = [
+    reduce_rows(dtype, false)
+}
+
+/// One block per row. Parameters after the row-sum ABI are a weight pointer,
+/// weight stride (0 for a scalar unit weight) and f32 epsilon.
+pub fn rms_norm() -> Kernel {
+    reduce_rows(DType::F32, true)
+}
+
+fn reduce_rows(dtype: DType, rms: bool) -> Kernel {
+    let op = if rms { "rms_norm" } else { "row_sum" };
+    let name = format!("nuvec_{op}_{}", dtype.name());
+    let mut params = vec![
         ".param .u64 out".to_string(),
         ".param .u64 in0".into(),
         ".param .u32 len".into(),
         ".param .u32 rows".into(),
     ];
-    let shared = format!(".shared .align 4 .f32 warp_sums[{}];", ROW_THREADS / 32);
+    let mut shared = format!(".shared .align 4 .f32 warp_sums[{}];", ROW_THREADS / 32);
+    if rms {
+        params.extend([
+            ".param .u64 weights".into(),
+            ".param .u32 wstep".into(),
+            ".param .f32 epsilon".into(),
+        ]);
+        shared.push_str("\n.shared .align 4 .f32 inv_rms;");
+    }
     let mut b = Builder::default();
     let (row, tid, len) = (b.r(), b.r(), b.r());
     b.i(format!("mov.u32 {row}, %ctaid.x"));
@@ -394,7 +465,11 @@ pub fn row_sum(dtype: DType) -> Kernel {
     b.i(format!("mul.wide.u32 {wide}, {j}, {}", dtype.size()));
     b.i(format!("add.s64 {addr}, {base}, {wide}"));
     let v = b.load(dtype, &addr);
-    b.i(format!("add.f32 {acc}, {acc}, {v}"));
+    if rms {
+        b.i(format!("fma.rn.f32 {acc}, {v}, {v}, {acc}"));
+    } else {
+        b.i(format!("add.f32 {acc}, {acc}, {v}"));
+    }
     b.i(format!("add.u32 {j}, {j}, {ROW_THREADS}"));
     b.i(format!("bra {top}"));
     b.at(&end);
@@ -428,10 +503,46 @@ pub fn row_sum(dtype: DType) -> Kernel {
     let (not_first, oaddr, owide) = (b.p(), b.rd(), b.rd());
     b.i(format!("setp.ne.u32 {not_first}, {lane}, 0"));
     b.i(format!("@{not_first} bra {skip}"));
-    b.i(format!("mul.wide.u32 {owide}, {row}, {}", dtype.size()));
-    b.i(format!("add.s64 {oaddr}, {out}, {owide}"));
-    b.store(dtype, &oaddr, &total);
-    b.at(&skip);
+    if rms {
+        let (scale, eps, width) = (b.f(), b.f(), b.f());
+        b.i(format!("ld.param.f32 {eps}, [epsilon]"));
+        b.i(format!("cvt.rn.f32.u32 {width}, {len}"));
+        b.i(format!("div.rn.f32 {total}, {total}, {width}"));
+        b.i(format!("add.rn.f32 {total}, {total}, {eps}"));
+        b.i(format!("sqrt.rn.f32 {total}, {total}"));
+        b.i(format!("div.rn.f32 {scale}, 0f3F800000, {total}"));
+        b.i(format!("st.shared.f32 [inv_rms], {scale}"));
+        b.at(&skip);
+        b.i("bar.sync 0");
+        b.i(format!("ld.shared.f32 {scale}, [inv_rms]"));
+        let (weights, step, index) = (b.rd(), b.r(), b.r());
+        b.i(format!("ld.param.u64 {weights}, [weights]"));
+        b.i(format!("cvta.to.global.u64 {weights}, {weights}"));
+        b.i(format!("ld.param.u32 {step}, [wstep]"));
+        b.i(format!("add.s64 {oaddr}, {out}, {start}"));
+        b.i(format!("mov.u32 {j}, {tid}"));
+        let (write, done) = (b.label(), b.label());
+        b.at(&write);
+        b.i(format!("setp.ge.u32 {stop}, {j}, {len}"));
+        b.i(format!("@{stop} bra {done}"));
+        let xaddr = b.address(&base, &j, 4);
+        let x = b.load(dtype, &xaddr);
+        b.i(format!("mul.lo.u32 {index}, {j}, {step}"));
+        let waddr = b.address(&weights, &index, 4);
+        let w = b.load(dtype, &waddr);
+        b.i(format!("mul.rn.f32 {x}, {x}, {scale}"));
+        b.i(format!("mul.rn.f32 {x}, {x}, {w}"));
+        let dst = b.address(&oaddr, &j, 4);
+        b.store(dtype, &dst, &x);
+        b.i(format!("add.u32 {j}, {j}, {ROW_THREADS}"));
+        b.i(format!("bra {write}"));
+        b.at(&done);
+    } else {
+        b.i(format!("mul.wide.u32 {owide}, {row}, {}", dtype.size()));
+        b.i(format!("add.s64 {oaddr}, {out}, {owide}"));
+        b.store(dtype, &oaddr, &total);
+        b.at(&skip);
+    }
     b.i("ret");
     Kernel {
         ptx: b.finish(&name, &params, Some(&shared)),
@@ -444,11 +555,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn encoder_input_kernels() {
+        let copy = copy_rows(3);
+        assert!(copy.ptx.contains(".param .u32 pitch"));
+        assert_ne!(copy.name, elementwise(Op::Copy, DType::F32, Some(3)).name);
+        let norm = rms_norm();
+        assert_eq!(norm.ptx.matches("bar.sync").count(), 2);
+        assert!(norm.ptx.contains("sqrt.rn.f32"));
+        assert_ne!(norm.name, row_sum(DType::F32).name);
+    }
+
+    #[test]
     fn kernels_are_well_formed() {
-        for op in [Op::Add, Op::Mul, Op::Exp] {
+        for op in [
+            Op::Copy,
+            Op::Add,
+            Op::Mul,
+            Op::Maximum,
+            Op::Exp,
+            Op::Sigmoid,
+        ] {
             for dtype in [DType::F32, DType::F16, DType::BF16] {
                 for dims in [None, Some(1), Some(4)] {
                     let k = elementwise(op, dtype, dims);
+                    if op == Op::Maximum {
+                        assert_eq!(op.arity(), 2);
+                        assert!(k.ptx.contains("max.NaN.f32"));
+                    }
                     assert!(k.ptx.contains(&format!(".visible .entry {}(", k.name)));
                     assert_eq!(k.ptx.matches('{').count(), k.ptx.matches('}').count());
                 }

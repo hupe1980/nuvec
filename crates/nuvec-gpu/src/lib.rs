@@ -1,5 +1,9 @@
-//! Metal backend: device discovery, kernel library and pipelines, shared buffers, and
-//! command encoding with minimal barriers.
+//! Metal and experimental Linux CUDA runtimes for nuvec.
+//!
+//! The Linux `cuda` feature provides managed storage, generated PTX and cuTile
+//! kernels. Use `nuvec::Device::cuda(0)` for array execution.
+//!
+//! ## Metal
 //!
 //! ```no_run
 //! # #[cfg(target_os = "macos")]
@@ -31,12 +35,14 @@
 //!
 //! Requires macOS 15 or later (Metal 3.2, as the kernel library is built).
 //!
-//! Arrays evaluated on the GPU (`nuvec-core`) use the process-wide [`Device::shared`]; its
+//! Arrays evaluated on Metal (`nuvec-core`) use the process-wide [`Device::shared`]; its
 //! allocator's limits and statistics are set and read there.
 //!
 //! **Stability:** no promise when this crate is depended on directly; depend on `nuvec`,
 //! whose re-exports are semver-tracked.
 
+#[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
+mod cuda_bounds;
 mod error;
 mod info;
 mod memory;
@@ -59,6 +65,10 @@ mod stub;
 
 #[cfg(all(feature = "cuda", target_os = "linux"))]
 pub mod cuda;
+
+/// Whether this build includes the low-level Linux CUDA kernels.
+pub const CUDA_COMPILED: bool = cfg!(all(feature = "cuda", target_os = "linux"));
+
 #[cfg(not(target_os = "macos"))]
 pub use stub::{Device, profile};
 

@@ -1,54 +1,56 @@
 #!/usr/bin/env python3
-"""Runs commands on a RunPod NVIDIA GPU against this working tree (the CUDA backend's
+"""Runs commands on a RunPod NVIDIA GPU against the current Git commit (the CUDA backend's
 hardware gate: nuvec's maintainer machine is a Mac).
 
     scripts/cuda_remote.py up [--gpu ampere|hopper|"<type>,<type>"] [--secure]
-    scripts/cuda_remote.py sync                 # rsync the working tree (no target/)
+    scripts/cuda_remote.py sync                 # sync committed build inputs and scripts
     scripts/cuda_remote.py run -- <command>     # in the synced tree, streamed
     scripts/cuda_remote.py ssh                  # print the ssh command
     scripts/cuda_remote.py down                 # terminate the pod
     scripts/cuda_remote.py session --gpu ... -- <command>   # up, sync, run, down
 
 The API key comes from RUNPOD_API_KEY (or a `.env` file at the repository root) and is
-never printed. The pod's id and address are kept in target/cuda-remote/pod.json; an
-ephemeral SSH key in target/cuda-remote/. `session` always terminates the pod, also when
-the command fails or is interrupted.
+never printed. State lives under .qualification/cuda-remote. Session cleanup verifies
+termination. After a hard interruption, check the dashboard and retry `down`.
+Startup waits up to 480 seconds after allocation. Use --ready-timeout to change this.
+Commit changes before syncing. Sync omits unrelated core and LM binary test fixtures. NUVEC_REMOTE_SRC may point to another Git checkout.
 """
 
 import argparse
 import base64
+import fcntl
 import json
 import os
 import shlex
+import signal
 import subprocess
 import sys
+import tempfile
 import time
-import urllib.error
 import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-STATE = ROOT / "target" / "cuda-remote"
-API = "https://rest.runpod.io/v1"
+STATE = ROOT / ".qualification" / "cuda-remote"
 GRAPHQL = "https://api.runpod.io/graphql"
 IMAGE = "nvidia/cuda:13.2.0-devel-ubuntu24.04"
 REMOTE = "/workspace/nuvec"
-# Any Ampere card (sm_86), cheapest first.
-AMPERE = ",".join([
-    "NVIDIA GeForce RTX 3090", "NVIDIA RTX A5000", "NVIDIA RTX A4000", "NVIDIA A40",
-    "NVIDIA RTX A6000", "NVIDIA GeForce RTX 3090 Ti",
-])
+# Ampere cards (sm_86). Prices vary by host and cloud.
+AMPERE = (
+    "NVIDIA GeForce RTX 3090,NVIDIA RTX A5000,NVIDIA RTX A4000,NVIDIA A40,"
+    "NVIDIA RTX A6000,NVIDIA GeForce RTX 3090 Ti"
+)
 HOPPER = "NVIDIA H100 PCIe,NVIDIA H100 80GB HBM3,NVIDIA H100 NVL"
 # The tree to sync: this repository, or NUVEC_REMOTE_SRC.
 SRC = Path(os.environ.get("NUVEC_REMOTE_SRC", ROOT)).resolve()
 # The container installs sshd and the build tools, then waits; RunPod injects PUBLIC_KEY.
 START = (
-    "set -e; export DEBIAN_FRONTEND=noninteractive; apt-get update -qq; "
-    "apt-get install -y -qq openssh-server rsync curl git clang libclang-dev build-essential "
+    "set -eo pipefail; export DEBIAN_FRONTEND=noninteractive; apt-get -o Acquire::Retries=3 update -qq; "
+    "apt-get -o Acquire::Retries=3 install -y -qq openssh-server rsync curl git clang libclang-dev build-essential "
     "pkg-config python3 python3-venv >/dev/null; mkdir -p /root/.ssh /run/sshd; "
     'echo "$PUBLIC_KEY" >> /root/.ssh/authorized_keys; chmod 700 /root/.ssh; '
     "chmod 600 /root/.ssh/authorized_keys; /usr/sbin/sshd; "
-    "curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.99.0 "
+    "curl --retry 3 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.99.0 "
     ">/dev/null; "
     # A driver older than CUDA 13 (R580) runs the image's toolkit through the forward-
     # compatibility libraries (data-center GPUs).
@@ -79,27 +81,7 @@ def key() -> str:
     return k
 
 
-def api(method: str, path: str, body=None):
-    req = urllib.request.Request(
-        API + path,
-        method=method,
-        data=None if body is None else json.dumps(body).encode(),
-        headers={
-            "Authorization": f"Bearer {key()}",
-            "Content-Type": "application/json",
-            # Python's default agent is refused by RunPod's edge (Cloudflare 1010).
-            "User-Agent": "nuvec-cuda-remote/1",
-        },
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=60) as r:
-            text = r.read().decode()
-            return json.loads(text) if text else None
-    except urllib.error.HTTPError as e:
-        sys.exit(f"RunPod {method} {path}: HTTP {e.code}: {e.read().decode()[:500]}")
-
-
-def graphql(query: str, variables: dict) -> dict:
+def graphql(query: str, variables: dict, *, timeout: float = 60) -> dict:
     req = urllib.request.Request(
         GRAPHQL,
         data=json.dumps({"query": query, "variables": variables}).encode(),
@@ -109,7 +91,7 @@ def graphql(query: str, variables: dict) -> dict:
             "User-Agent": "nuvec-cuda-remote/1",
         },
     )
-    with urllib.request.urlopen(req, timeout=60) as r:
+    with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.loads(r.read().decode())
 
 
@@ -120,7 +102,9 @@ def state() -> dict:
 
 def save(s: dict) -> None:
     STATE.mkdir(parents=True, exist_ok=True)
-    (STATE / "pod.json").write_text(json.dumps(s, indent=2))
+    tmp = STATE / "pod.tmp"
+    tmp.write_text(json.dumps(s, indent=2))
+    tmp.replace(STATE / "pod.json")
 
 
 def ssh_key() -> Path:
@@ -128,7 +112,18 @@ def ssh_key() -> Path:
     if not k.exists():
         STATE.mkdir(parents=True, exist_ok=True)
         subprocess.run(
-            ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "nuvec-cuda-remote", "-f", str(k)],
+            [
+                "ssh-keygen",
+                "-q",
+                "-t",
+                "ed25519",
+                "-N",
+                "",
+                "-C",
+                "nuvec-cuda-remote",
+                "-f",
+                str(k),
+            ],
             check=True,
         )
     return k
@@ -136,24 +131,35 @@ def ssh_key() -> Path:
 
 def ssh_args(s: dict) -> list[str]:
     return [
-        "ssh", "-i", str(ssh_key()), "-p", str(s["port"]),
-        "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
-        "-o", "LogLevel=ERROR", "-o", "ServerAliveInterval=30", f"root@{s['ip']}",
+        "ssh",
+        "-i",
+        str(ssh_key()),
+        "-p",
+        str(s["port"]),
+        "-o",
+        "StrictHostKeyChecking=accept-new",
+        "-o",
+        f"UserKnownHostsFile={STATE / 'hosts'}",
+        "-o",
+        "IdentitiesOnly=yes",
+        "-o",
+        "ForwardAgent=no",
+        "-o",
+        "ConnectTimeout=12",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "LogLevel=ERROR",
+        "-o",
+        "ServerAliveInterval=30",
+        f"root@{s['ip']}",
     ]
 
 
-def up(gpu: str, secure: bool, attempts: int = 3) -> dict:
-    """A ready pod; a host that does not start its container within 8 minutes (an image pull
-    that stalls) is terminated and another one is tried."""
-    for attempt in range(1, attempts + 1):
-        s = up_once(gpu, secure)
-        if s:
-            return s
-        print(f"attempt {attempt}: the container did not start; trying another host", flush=True)
-    sys.exit(f"no pod became ready after {attempts} attempts")
-
-
-def up_once(gpu: str, secure: bool) -> dict | None:
+def up(gpu: str, secure: bool, ready_timeout: int = 480) -> dict:
+    """Allocate at most one pod. The caller owns cleanup if startup fails."""
+    if ready_timeout <= 0:
+        raise ValueError("ready timeout must be positive")
     gpu = {"ampere": AMPERE, "hopper": HOPPER}.get(gpu, gpu)
     if state().get("id"):
         sys.exit(f"a pod is recorded already ({state()['id']}); run `down` first")
@@ -161,95 +167,212 @@ def up_once(gpu: str, secure: bool) -> dict | None:
     script = base64.b64encode(START.encode()).decode()
     pod, errors = None, []
     for g in [g.strip() for g in gpu.split(",")]:
-        r = graphql(DEPLOY, {"input": {
-            "name": "nuvec-cuda",
-            "imageName": IMAGE,
-            "gpuTypeId": g,
-            "gpuCount": 1,
-            "cloudType": "SECURE" if secure else "ALL",
-            "containerDiskInGb": 60,
-            "volumeInGb": 0,
-            "minVcpuCount": 4,
-            "minMemoryInGb": 16,
-            "ports": "22/tcp",
-            "supportPublicIp": True,
-            "env": [{"key": "PUBLIC_KEY", "value": pub}, {"key": "NUVEC_START", "value": script}],
-            "dockerArgs": "bash -c 'echo $NUVEC_START | base64 -d | bash'",
-        }})
+        r = graphql(
+            DEPLOY,
+            {
+                "input": {
+                    "name": "nuvec-cuda",
+                    "imageName": IMAGE,
+                    "gpuTypeId": g,
+                    "gpuCount": 1,
+                    "cloudType": "SECURE" if secure else "ALL",
+                    "containerDiskInGb": 60,
+                    "volumeInGb": 0,
+                    "minVcpuCount": 4,
+                    "minMemoryInGb": 16,
+                    "ports": "22/tcp",
+                    "supportPublicIp": True,
+                    "env": [
+                        {"key": "PUBLIC_KEY", "value": pub},
+                        {"key": "NUVEC_START", "value": script},
+                    ],
+                    "dockerArgs": "bash -c 'echo $NUVEC_START | base64 -d | bash'",
+                }
+            },
+        )
         pod = (r.get("data") or {}).get("podFindAndDeployOnDemand")
         if pod:
             break
-        errors.append(f"{g}: {(r.get('errors') or [{}])[0].get('message', r)}")
+        errors.append(f"{g}: deployment refused")
     if not pod:
         sys.exit("no pod available:\n  " + "\n  ".join(errors))
-    s = {"id": pod["id"], "gpu": pod["machine"]["gpuDisplayName"], "cost": pod["costPerHr"]}
+    if not pod.get("id"):
+        sys.exit("Missing pod ID. Check the RunPod dashboard before retrying.")
+    s = {
+        "id": pod["id"],
+        "gpu": (pod.get("machine") or {}).get("gpuDisplayName", g),
+        "cost": pod.get("costPerHr"),
+    }
     save(s)
-    print(f"pod {s['id']} created ({s['gpu']}, ${s['cost']}/h); waiting for ssh", flush=True)
-    started = time.time()
-    deadline = started + 1200
-    while time.time() < deadline:
-        p = (graphql(STATUS, {"id": s["id"]}).get("data") or {}).get("pod") or {}
-        if p.get("runtime") is None and time.time() - started > 480:
-            down()
-            return None
-        ports = ((p.get("runtime") or {}).get("ports")) or []
-        ssh = next((x for x in ports if x["privatePort"] == 22 and x["isIpPublic"]), None)
-        if ssh:
+    if r.get("errors") or s["cost"] is None:
+        sys.exit("Incomplete allocation response. Stopping startup.")
+    print(
+        f"pod {s['id']} created ({s['gpu']}, ${s['cost']}/h); waiting for ssh",
+        flush=True,
+    )
+    deadline = time.monotonic() + ready_timeout
+    while (remaining := deadline - time.monotonic()) > 0:
+        response = graphql(STATUS, {"id": s["id"]}, timeout=min(remaining, 60))
+        if response.get("errors"):
+            sys.exit("Cannot check RunPod startup status.")
+        pod = (response.get("data") or {}).get("pod") or {}
+        ports = (pod.get("runtime") or {}).get("ports") or []
+        ssh = next(
+            (x for x in ports if x["privatePort"] == 22 and x["isIpPublic"]), None
+        )
+        remaining = deadline - time.monotonic()
+        if ssh and remaining > 0:
             s.update(ip=ssh["ip"], port=ssh["publicPort"])
             save(s)
-            ok = subprocess.run(
-                ssh_args(s) + ["test -f /root/.ready"], capture_output=True
-            ).returncode == 0
-            if ok:
-                drv = subprocess.run(ssh_args(s) + ["cat /root/.nuvec_env"], capture_output=True, text=True).stdout
-                print(f"ready: {s['ip']}:{s['port']}\n{drv.strip()}", flush=True)
-                return s
-        time.sleep(10)
-    down()
-    return None
+            try:
+                probe = subprocess.run(
+                    ssh_args(s) + ["test -f /root/.ready"],
+                    check=False,
+                    capture_output=True,
+                    timeout=min(remaining, 15),
+                )
+            except subprocess.TimeoutExpired:
+                pass
+            else:
+                if probe.returncode == 0 and time.monotonic() < deadline:
+                    print("CUDA host ready", flush=True)
+                    return s
+        time.sleep(max(0, min(10, deadline - time.monotonic())))
+    sys.exit(f"CUDA host was not ready within {ready_timeout} seconds.")
+
+
+def export_sources(dest: Path) -> None:
+    """Export a fixed commit. Never traverse the local working tree for uploads."""
+    paths = [
+        "Cargo.toml",
+        "Cargo.lock",
+        "rust-toolchain.toml",
+        "crates",
+        "python",
+        "README.md",
+        "LICENSE-MIT",
+        "LICENSE-APACHE",
+        "THIRD_PARTY_NOTICES",
+        "scripts/cuda_spike.sh",
+        "scripts/bench_cuda.py",
+        ":(exclude)crates/nuvec-core/tests/fixtures/*.bin",
+        ":(exclude)crates/nuvec-lm/tests/fixtures/*.safetensors",
+    ]
+    revision = subprocess.check_output(
+        ["git", "-C", SRC, "rev-parse", "HEAD"], text=True
+    ).strip()
+    # Export optional benchmarks and their local imports from the same commit.
+    optional = [
+        "scripts/cuda_projection.py",
+        "scripts/chronos_patch.py",
+        "scripts/chronos_forecast.py",
+        "scripts/chronos2.py",
+        "scripts/chronos_evidence.py",
+        "scripts/chronos_profile.py",
+        "scripts/measure_process.py",
+    ]
+    present = subprocess.check_output(
+        ["git", "-C", SRC, "ls-tree", "--name-only", revision, *optional], text=True
+    ).splitlines()
+    paths.extend(name for name in optional if name in present)
+    print(f"syncing {revision}", flush=True)
+    with tempfile.TemporaryFile() as archive:
+        subprocess.run(
+            ["git", "-C", SRC, "archive", revision, *paths], stdout=archive, check=True
+        )
+        archive.seek(0)
+        subprocess.run(["tar", "-xf", "-", "-C", dest], stdin=archive, check=True)
 
 
 def sync() -> None:
     s = state()
-    ssh = " ".join(shlex.quote(a) for a in ssh_args(s)[:-1])
     subprocess.run(ssh_args(s) + [f"mkdir -p {REMOTE}"], check=True)
-    subprocess.run(
-        [
-            "rsync", "-az", "--delete", "-e", ssh,
-            "--exclude", "target/", "--exclude", ".env", "--exclude", ".git/",
-            "--exclude", "site/public/", "--exclude", "*.safetensors.part",
-            f"{SRC}/", f"root@{s['ip']}:{REMOTE}/",
-        ],
-        check=True,
-    )
+    ssh = shlex.join(ssh_args(s)[:-1])
+    with tempfile.TemporaryDirectory() as tmp:
+        export_sources(Path(tmp))
+        subprocess.run(
+            [
+                "rsync",
+                "-az",
+                "--delete",
+                "--safe-links",
+                "-e",
+                ssh,
+                "--exclude",
+                "/target/",
+                "--exclude",
+                ".env*",
+                "--exclude",
+                "*.pem",
+                f"{tmp}/",
+                f"root@{s['ip']}:{REMOTE}/",
+            ],
+            check=True,
+        )
 
 
 def run(cmd: list[str]) -> int:
     s = state()
     line = (
-        f"source /root/.cargo/env; source /root/.nuvec_env; cd {REMOTE}; "
-        "export CUDA_HOME=/usr/local/cuda; "
-    ) + " ".join(
-        shlex.quote(c) for c in cmd
-    )
-    return subprocess.run(ssh_args(s) + [line]).returncode
+        f"set -e; source /root/.cargo/env; source /root/.nuvec_env; cd {REMOTE}; "
+        "export CUDA_HOME=/usr/local/cuda PATH=/usr/local/cuda/bin:$PATH; "
+    ) + " ".join(shlex.quote(c) for c in cmd)
+    return subprocess.run(ssh_args(s) + [line], check=False).returncode
+
+
+def present(pod_id: str) -> bool:
+    result = graphql("query { myself { pods { id } } }", {})
+    if result.get("errors"):
+        raise RuntimeError(
+            "Cannot verify RunPod state. Check the dashboard and retry down."
+        )
+    return any(p["id"] == pod_id for p in result["data"]["myself"]["pods"])
 
 
 def down() -> None:
-    s = state()
-    if s.get("id"):
-        api("DELETE", f"/pods/{s['id']}")
-        print(f"pod {s['id']} terminated", flush=True)
-    (STATE / "pod.json").unlink(missing_ok=True)
+    pod_id = state().get("id")
+    if not pod_id:
+        return
+    if present(pod_id):
+        graphql(
+            "mutation($input: PodTerminateInput!) { podTerminate(input: $input) }",
+            {"input": {"podId": pod_id}},
+        )
+        for _ in range(5):
+            if not present(pod_id):
+                break
+            time.sleep(2)
+        else:
+            sys.exit("Termination unconfirmed. Check the dashboard and retry down.")
+    for name in ("hosts", "id_ed25519", "id_ed25519.pub", "pod.json"):
+        (STATE / name).unlink(missing_ok=True)
+    print("pod termination confirmed", flush=True)
+
+
+def terminate(_signal, _frame):
+    raise SystemExit(128 + signal.SIGTERM)
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser()
+    ap = argparse.ArgumentParser(
+        description="Paid RunPod host. Sync exports committed build inputs from HEAD."
+    )
     sub = ap.add_subparsers(dest="cmd", required=True)
     for name in ("up", "session"):
         p = sub.add_parser(name)
-        p.add_argument("--gpu", default=AMPERE, help="GPU types, comma-separated (any one)")
-        p.add_argument("--secure", action="store_true", help="secure cloud (default community)")
+        p.add_argument(
+            "--gpu", default=AMPERE, help="GPU types, comma-separated (any one)"
+        )
+        p.add_argument(
+            "--secure", action="store_true", help="secure cloud (default community)"
+        )
+        p.add_argument(
+            "--ready-timeout",
+            type=int,
+            default=480,
+            metavar="SECONDS",
+            help="wait for a usable host after allocation (default 480, no replacement pod)",
+        )
         if name == "session":
             p.add_argument("command", nargs=argparse.REMAINDER)
     sub.add_parser("sync")
@@ -258,27 +381,52 @@ def main() -> None:
     sub.add_parser("ssh")
     sub.add_parser("down")
     a = ap.parse_args()
-    strip = lambda c: c[1:] if c and c[0] == "--" else c
-    if a.cmd == "up":
-        up(a.gpu, a.secure)
-    elif a.cmd == "sync":
+    if a.cmd in ("sync", "run", "ssh") and not state().get("port"):
+        ap.error("no SSH endpoint recorded. Start a pod with up first.")
+    if a.cmd in ("session", "run"):
+        if a.command[:1] == ["--"]:
+            a.command = a.command[1:]
+        if not a.command:
+            ap.error("provide a command after --")
+    if a.cmd in ("up", "session") and a.ready_timeout <= 0:
+        ap.error("--ready-timeout must be a positive number of seconds")
+    if a.cmd in ("up", "session") and state().get("id"):
+        ap.error("a pod is already recorded. Use run or down.")
+    if a.cmd == "sync":
         sync()
     elif a.cmd == "run":
-        sys.exit(run(strip(a.command)))
+        sys.exit(run(a.command))
     elif a.cmd == "ssh":
         print(" ".join(shlex.quote(x) for x in ssh_args(state())))
     elif a.cmd == "down":
         down()
     else:
-        code = 1
+        previous = signal.signal(signal.SIGTERM, terminate)
+        keep = False
         try:
-            up(a.gpu, a.secure)
+            up(a.gpu, a.secure, a.ready_timeout)
+            if a.cmd == "up":
+                keep = True
+                return
             sync()
-            code = run(strip(a.command))
+            code = run(a.command)
         finally:
-            down()
+            try:
+                if not keep:
+                    down()
+            finally:
+                signal.signal(signal.SIGTERM, previous)
         sys.exit(code)
 
 
 if __name__ == "__main__":
-    main()
+    legacy = ROOT / "target" / "cuda-remote"
+    if (legacy / "pod.json").exists():
+        STATE = legacy
+    STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (STATE / "lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            sys.exit("another CUDA remote command is active")
+        main()

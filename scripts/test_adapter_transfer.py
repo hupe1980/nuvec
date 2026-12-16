@@ -1,4 +1,4 @@
-"""Small exact controls for the proposed adapter comparison."""
+"""Small exact controls for the paired adapter comparison."""
 
 import hashlib
 import json
@@ -24,6 +24,16 @@ from test_rust_completion_quality import wasm_available
 
 
 class Paired(unittest.TestCase):
+    def test_pilot(self):
+        from adapter_transfer import pilot
+
+        report = pilot()
+        self.assertEqual(report["cases"], 60)
+        for counts in report["outcomes"].values():
+            self.assertEqual(sum(counts.values()), 60)
+        for pair in report["task_vs_control"].values():
+            self.assertEqual(pair["wins"] + pair["losses"] + pair["ties"], 60)
+
     def test_exact(self):
         self.assertEqual(exact(0, 0), 1)
         self.assertEqual(exact(4, 4), 1)
@@ -120,6 +130,86 @@ class Audit(unittest.TestCase):
             ).hexdigest(),
         }
         self.vectors = {str(i): [[1, i + 1], [2, i + 2]] for i in range(60)}
+
+    def test_public_examples(self):
+        from adapter_examples import examples
+
+        tasks = examples()
+        self.assertEqual(len(tasks), 60)
+        self.assertEqual(len({t["requirement"] for t in tasks.values()}), 60)
+        self.assertEqual(len({t["control"] for t in tasks.values()}), 60)
+        self.assertEqual(len({t["family"] for t in tasks.values()}), 6)
+        self.assertEqual(
+            len({tuple(row[-1] for row in t["vectors"]) for t in tasks.values()}), 60
+        )
+        for task in tasks.values():
+            self.assertNotEqual(task["control"], task["wrong"])
+            self.assertEqual(len(task["vectors"]), 20)
+            self.assertTrue(any(row[-1] for row in task["vectors"]))
+            self.assertTrue(expression(task["control"], task))
+            self.assertTrue(
+                all(
+                    type(x) is int and 0 <= x < 2**64
+                    for row in task["vectors"]
+                    for x in row
+                )
+            )
+
+    def test_public_overlap(self):
+        from adapter_examples import examples
+
+        key, example = next(iter(examples().items()))
+        cases = self.manifest["cases"]
+        for field, value in [("id", key), ("requirement", example["requirement"])]:
+            changed = dict(cases[0], **{field: "  " + value.upper()})
+            with self.assertRaisesRegex(ValueError, "overlap"):
+                prepare(
+                    dict(self.manifest, cases=[changed, *cases[1:]]),
+                    self.training,
+                    self.vectors,
+                )
+        rows = [
+            {"id": k, "family": f, "base": True, "source": False, "task": True}
+            for k, f in [(key, "one"), ("other", "two")]
+        ]
+        with self.assertRaisesRegex(ValueError, "overlap"):
+            compare(rows)
+
+    def test_renamed_public_vectors(self):
+        from adapter_examples import examples
+
+        example = next(iter(examples().values()))
+        self.manifest["cases"][0]["arguments"] = example["arguments"]
+        self.vectors["0"] = list(reversed(example["vectors"]))
+        with self.assertRaisesRegex(ValueError, "public vectors"):
+            prepare(self.manifest, self.training, self.vectors)
+
+    def test_family_aliases(self):
+        for first, second in [(1, "1"), ("Bits", " bits  ")]:
+            rows = [
+                {"id": str(i), "family": f, "base": True, "source": False, "task": True}
+                for i, f in enumerate([first, second])
+            ]
+            with self.assertRaisesRegex(ValueError, "ungrouped"):
+                compare(rows)
+
+    def test_missing_tools(self):
+        for name in ("rustc", "node"):
+            with (
+                patch(
+                    "adapter_transfer.outcome",
+                    side_effect=FileNotFoundError(2, "missing", name),
+                ),
+                self.assertRaisesRegex(RuntimeError, f"Missing {name}.*PATH"),
+            ):
+                controls({"probe": {"control": "1", "wrong": "0"}})
+
+    def test_control_diagnostic(self):
+        with (
+            patch("adapter_transfer.outcome", return_value="unsupported"),
+            self.assertRaisesRegex(ValueError, "wasm32-unknown-unknown"),
+        ):
+            controls({"probe": {"control": "1", "wrong": "0"}})
 
     def test_split(self):
         cases = self.manifest["cases"]
@@ -224,6 +314,22 @@ class Audit(unittest.TestCase):
                 self.assertEqual(audit(args)["cases"], 60)
                 run.assert_called_once()
                 run.reset_mock()
+                case = self.manifest["cases"][0]
+                for key in ("id", "requirement"):
+                    row = {
+                        "id": "other",
+                        "requirement": "other",
+                        key: " " + case[key].upper(),
+                    }
+                    with (
+                        patch(
+                            "adapter_transfer.pilot_record",
+                            return_value={"rows": [row]},
+                        ),
+                        self.assertRaisesRegex(ValueError, "public pilot"),
+                    ):
+                        audit(args)
+                run.assert_not_called()
                 write(args.vectors, {})
                 with self.assertRaisesRegex(ValueError, "vectors digest"):
                     audit(args)

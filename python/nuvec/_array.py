@@ -7,15 +7,30 @@ import math
 import operator
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any, Self
 
 import numpy as np
 from numpy.typing import DTypeLike, NDArray
 
 from . import _native
+from ._device import BackendName
 
 Shape = int | Sequence[int]
 Axis = int | Sequence[int] | None
+
+
+_guard_reads = ContextVar("nuvec_guard_host_reads", default=False)
+
+
+@contextmanager
+def guard_host_reads() -> Iterator[None]:
+    """Reject implicit NumPy conversion and scalar truth tests in this context."""
+    token = _guard_reads.set(True)
+    try:
+        yield
+    finally:
+        _guard_reads.reset(token)
 
 
 def _dims(shape: Shape) -> tuple[int, ...]:
@@ -151,7 +166,7 @@ class Array:
         return self.size * self.dtype.itemsize
 
     @property
-    def device(self) -> str:
+    def device(self) -> BackendName:
         return self._tensor.device
 
     @property
@@ -176,7 +191,9 @@ class Array:
     def __bool__(self) -> bool:
         if self.size != 1:
             raise ValueError("truth value of an array with zero or multiple elements is ambiguous")
-        return bool(self.item())
+        if _guard_reads.get():
+            raise RuntimeError("implicit truth test blocked. Use bool(x.item()) explicitly.")
+        return bool(self.numpy().item())
 
     def eval(self) -> Self:
         """Evaluate this graph and return the same array."""
@@ -189,7 +206,9 @@ class Array:
 
     def __array__(self, dtype: DTypeLike | None = None, copy: bool | None = None) -> NDArray[Any]:
         if copy is False:
-            raise ValueError("nuvec requires a copy for NumPy export. Use np.asarray(x).")
+            raise ValueError("nuvec requires a copy for NumPy export. Use x.numpy().")
+        if _guard_reads.get():
+            raise RuntimeError("implicit NumPy conversion blocked. Use x.numpy() explicitly.")
         result = self.numpy()
         return result if dtype is None else result.astype(dtype, copy=False)
 
@@ -825,20 +844,16 @@ def softmax(x: Array, axis: Axis = -1) -> Array:
     return x._reduce("softmax", axis, False)
 
 
+def validate(*arrays: Array) -> None:
+    """Check recorded errors and pending CUDA constraints without evaluating."""
+    if not builtins.all(isinstance(x, Array) for x in arrays):
+        raise TypeError("validate expects nuvec arrays")
+    _native.validate([x._tensor for x in arrays])
+
+
 def eval(*arrays: Array) -> None:
     """Evaluate multiple results together, sharing their common subgraphs."""
     _native.evaluate([x._tensor for x in arrays])
-
-
-@contextmanager
-def device(name: str) -> Iterator[None]:
-    """Record new operations on 'cpu' or 'gpu' on this thread until the block exits."""
-    previous = _native.current_device()
-    _native.set_device(name)
-    try:
-        yield
-    finally:
-        _native.set_device(previous)
 
 
 def exp(x: Array) -> Array:
@@ -865,12 +880,43 @@ def tanh(x: Array) -> Array:
     return Array._wrap(x._tensor.unary("tanh"))
 
 
+def relu(x: Array) -> Array:
+    """Return max(x, 0) elementwise, preserving NaNs."""
+    return maximum(x, 0.0)
+
+
 def sigmoid(x: Array) -> Array:
     return Array._wrap(x._tensor.unary("sigmoid"))
 
 
+def silu(x: Array) -> Array:
+    """Apply the sigmoid linear unit, x * sigmoid(x)."""
+    return x * sigmoid(x)
+
+
+def swiglu(gate: Array, x: Array) -> Array:
+    """Gate x with silu(gate), broadcasting compatible shapes."""
+    return silu(gate) * x
+
+
 def log1p(x: Array) -> Array:
     return Array._wrap(x._tensor.unary("log1p"))
+
+
+def scaled_dot_product_attention(
+    q: Array, k: Array, v: Array, *, scale: float | None = None
+) -> Array:
+    """Bidirectional attention on (batch, heads, length, features), without a mask."""
+    if scale is None:
+        if q.ndim != 4 or q.shape[-1] == 0:
+            raise ValueError("attention requires 4-D queries with a positive head width")
+        scale = 1.0 / math.sqrt(q.shape[-1])
+    return Array._wrap(q._tensor.attention(k._tensor, v._tensor, scale))
+
+
+def rms_norm(x: Array, weight: Array | None = None, *, eps: float = 1e-6) -> Array:
+    """Normalize the last axis by sqrt(mean(x²) + eps), then apply optional 1-D weights."""
+    return Array._wrap(x._tensor.rms_norm(None if weight is None else weight._tensor, eps))
 
 
 def rsqrt(x: Array) -> Array:

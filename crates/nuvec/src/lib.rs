@@ -81,7 +81,7 @@
 //!   normalisation, RoPE, sort, scan), MLX-compatible affine [quantization](Array::quantize) and
 //!   custom kernels from source ([`fast::MetalKernel`]).
 //! - **Indexing** as MLX's `x[...]` ([`Array::i`]) and functional updates ([`Array::at`]).
-//! - **Evaluation** on the GPU by default, submitted asynchronously ([`async_eval`],
+//! - **Evaluation** on Metal when available, submitted asynchronously ([`async_eval`],
 //!   [`schedule`]), or on the CPU; memory limits and wired memory in [`memory`], device
 //!   facts in [`metal`].
 //! - **I/O** ([`io`]): safetensors and npy, memory-mapped without a copy.
@@ -90,6 +90,11 @@
 //! ([`set_default_stream`] changes it per thread). Several threads may evaluate arrays that
 //! share work. A transform (`grad`, `vmap`, `compile`, …) traces on the calling thread:
 //! evaluating its tracers on another thread inside it (rayon, say) is unsupported.
+//!
+//! On Linux the optional `cuda` feature enables experimental f32 projections.
+//! Check [`device_report`] and create inputs and operations together inside
+//! [`with_stream`] using [`Device::cuda`] at ordinal zero. CUDA evaluation waits
+//! for each compute node and rejects unsupported graphs.
 //!
 //! The crate root holds the types, [`array!`], evaluation, transforms and streams; the
 //! operations are [`Array`] methods with their free-function mirrors in [`ops`];
@@ -178,14 +183,15 @@ pub use nuvec_core::tree::{
     LeafKind, Leaves, LoadMode, Param, Static, Tree, TreeDef, Visit, VisitMut, Visitor, VisitorMut,
 };
 pub use nuvec_core::{
-    Array, ArrayIndex, At, Axes, Axis, Category, Complex64, CustomFunction, CustomFunctionFlat,
-    DType, Device, DeviceKind, Element, Ellipsis, Error, GatherQmm, GradOutput, InAxes, InAxis,
-    IntoResult, IntoShape, NewAxis, OpErrorKind, OutAxes, QqmmWeight, Quant, QuantMode, Quantized,
-    Result, Scalar, ScalarOperand, ScalarOrArray, ScanOptions, Scheduled, Step, Stepped, Stream,
-    VarOptions, Vmap, array, async_eval, at_least_float, bf16, checkpoint, checkpoint_flat,
-    custom_function, custom_function_flat, default_device, default_stream, eval, f16, grad,
-    grad_flat, jvp, jvp_flat, promote_types, schedule, set_default_stream, value_and_grad,
-    value_and_grad_flat, vjp, vjp_flat, vmap, vmap_flat, with_stream,
+    Array, ArrayIndex, At, Axes, Axis, BackendStatus, Category, Complex64, CustomFunction,
+    CustomFunctionFlat, DType, Device, DeviceKind, DeviceReport, Element, Ellipsis, Error,
+    GatherQmm, GradOutput, InAxes, InAxis, IntoResult, IntoShape, NewAxis, OpErrorKind, OutAxes,
+    QqmmWeight, Quant, QuantMode, Quantized, Result, Scalar, ScalarOperand, ScalarOrArray,
+    ScanOptions, Scheduled, Step, Stepped, Stream, VarOptions, Vmap, array, async_eval,
+    at_least_float, bf16, checkpoint, checkpoint_flat, custom_function, custom_function_flat,
+    default_device, default_stream, device_report, eval, f16, grad, grad_flat, jvp, jvp_flat,
+    promote_types, schedule, set_default_stream, value_and_grad, value_and_grad_flat, vjp,
+    vjp_flat, vmap, vmap_flat, with_stream,
 };
 pub use nuvec_core::{
     ROW_INDEPENDENT_ROWS, fast, graph, linalg, ops, random, row_exact, speculative, tree,

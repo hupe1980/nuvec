@@ -166,8 +166,9 @@ test-large:
 
 # Parity record: nuvec-lm vs mlx-lm and vs the previous release (exit 4 on a confirmed
 # regression). `--tier smoke` ~10 min, quick (default) ~45 min, `--tier full` hours.
+[positional-arguments]
 bench-parity *args:
-    uv run --python 3.13 scripts/bench_parity.py {{args}}
+    uv run --python 3.13 scripts/bench_parity.py "$@"
 
 # Collect a focused Qwen replay or verify it offline without loading model weights.
 [positional-arguments]
@@ -187,8 +188,9 @@ parity-tokens model="mlx-community/Qwen3-8B-4bit" tokens="256":
     cargo run --release -q -p nuvec-lm --example greedy_parity -- --model {{model}} --reference target/parity/$(basename {{model}}).json
 
 # Validates the committed benchmark records (default: everything under site/static/benchmarks).
+[positional-arguments]
 bench-validate *paths:
-    uv run scripts/validate_parity.py {{paths}}
+    uv run scripts/validate_parity.py "$@"
 
 # Compares two parity records: fails if a nuvec / mlx-lm ratio fell by more than 2%.
 bench-compare base candidate:
@@ -220,7 +222,7 @@ adapter-quality *args:
     fi
     exec python3 -S scripts/heldout_adapter.py "$@"
 
-# Plan a paired study or independently check its frozen inputs and answers.
+# Run public scorer controls, plan a paired study or check frozen answers.
 [positional-arguments]
 adapter-transfer *args:
     #!/bin/sh
@@ -470,3 +472,8 @@ bench-paged-quantized-kv *args:
 # Build the Python wheel, check annotations and test the installed package.
 python:
     scripts/python-check.sh
+
+# RunPod CUDA qualification (paid). Sync uses the current commit.
+[positional-arguments]
+cuda-remote *args:
+    @python3 scripts/cuda_remote.py "$@"

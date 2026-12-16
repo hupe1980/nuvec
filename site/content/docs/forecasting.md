@@ -1,6 +1,6 @@
 +++
 title = "Regression and forecasting"
-description = "Fit a tall f64 design, reject unidentified regressions and check Chronos-2 quantile forecasts on CPU and Metal."
+description = "Fit a tall f64 design, reject unidentified regressions and check Chronos-2 quantile forecasts on CPU, Metal and CUDA."
 weight = 85
 [extra]
 group = "Libraries"
@@ -71,6 +71,8 @@ The solver applies QR reflectors to the responses and factors only the small tri
 
 ## Forecast with Chronos-2
 
+The fixed example runs all 12 encoder blocks and predicts 21 quantiles. Use Rust for CPU or Metal, or a Python source wheel for CPU, Metal or experimental CUDA.
+
 From a checkout, run the comparison with [uv](https://docs.astral.sh/uv/). The first run downloads the official [amazon/chronos-2 checkpoint](https://huggingface.co/amazon/chronos-2/tree/29ec3766d36d6f73f0696f85560a422f50e8498c) and Python reference dependencies. The Rust example itself reads local safetensors weights and uses no Python.
 
 ```sh
@@ -86,7 +88,66 @@ On Apple targets, `--accelerate` enables CPU BLAS for dense linear projections. 
 cargo run --release -p nuvec-nn --example chronos2 -- model.safetensors metal predictions.npy
 ```
 
-The [example](https://github.com/hupe1980/nuvec/blob/main/crates/nuvec-nn/examples/chronos2.rs) implements one fixed FP32 workload. Each of two independent groups contains one target and its temperature series. The last 672 history intervals end at the December 30 cutoff. Six consecutive target samples are masked inside a patch. The synthetic weather path uses the unscaled temperature (10 × t) and is assumed known at release. The second target adds one radian to the phase of the sine wave. No future target is visible.
+### How do I check a Python wheel?
+
+Install NumPy and safetensors alongside the [source wheel](@/docs/python.md#how-do-i-run-python-on-cuda). Pass that environment’s Python interpreter to the comparison. The official pipeline runs separately on CPU. Use a fresh output directory.
+
+```sh
+uv run scripts/chronos2.py --wheel-python .venv/bin/python --devices cuda --output .qualification/wheel-forecast
+uv run --offline scripts/chronos2.py --check .qualification/wheel-forecast
+```
+
+On Apple Silicon, use `--devices cpu metal`. The wheel determines the build features. Reserve `--accelerate` for Rust builds. A CUDA run writes `wheel-cuda.npy`, two control arrays and `wheel-cuda.stats.json`. The counters bracket the timed requests after warmup. Keep the process records and CUDA stats with the raw files. Schema 2 binds each worker’s raw files, timing boundary, binary digest and hardware to its own run ID. The checker recomputes launch and allocation deltas. Use one visible GPU and ensure `nvidia-smi` is available.
+
+```sh
+python scripts/chronos2.py --check .qualification/wheel-forecast --require-evidence
+```
+
+This offline check needs NumPy. It verifies internal consistency. It cannot authenticate the recorded machine or prove the origin of the files. Omit `--require-evidence` to replay schema 1 numerical results.
+
+To inspect hidden states with a local checkpoint, run the wheel directly. The optional trace exports each block in a separate pass after timing.
+
+```sh
+mkdir -p .qualification/trace
+.venv/bin/python scripts/chronos_forecast.py cuda model.safetensors .qualification/trace --trace
+```
+
+The [stage benchmark](@/docs/benchmarks.md#how-do-i-check-group-isolation) isolates embedding, attention and the first block.
+
+### How do I forecast my own delivery window?
+
+Run from the checkout with `PYTHONPATH=scripts`, an installed wheel, NumPy, safetensors and the pinned local checkpoint. This example keeps weights on the selected device across calls.
+
+```python
+from pathlib import Path
+import nuvec as nv
+from chronos_forecast import example_batch, forecast, load
+
+batch = example_batch()
+with nv.device("cpu"), nv.guard_host_reads():
+    model = load(nv, Path("model.safetensors"))
+    result = forecast(model, batch, levels=(0.95, 0.50, 0.05))
+
+print(result.ids, result.delivery_starts[0])
+print(result.delivery.shape)  # (2, 3, 96)
+upper = result.delivery[0, 0]  # first group, requested 0.95
+```
+
+Replace `example_batch()` with a `Batch` from the same module. Keep both rows in `ids` order and supply UTC interval starts at 15-minute spacing.
+
+| Field | Contract |
+|---|---|
+| `ids`, `release`, `delivery_start` | Two distinct names, the cutoff and a start exactly 14 hours later |
+| `history_starts`, `target`, `past_temperature` | 672 starts ending 15 minutes before release and two float32 arrays shaped (2, 672) |
+| `future_starts`, `future_temperature`, `weather_issued` | 152 starts from release, a float32 array shaped (2, 152) and an issue time no later than release |
+
+Only target history may contain NaNs. Each 16-step history patch needs an observation. A zero-scale error means a history channel is constant. Check the feed before retrying. The example never substitutes new weather or fills missing targets.
+
+`result.raw` preserves all 21 levels and 152 intervals. `result.delivery` skips the first 56 intervals and follows the requested level order. Use `result.raw_levels` and `result.levels` to identify each axis.
+
+### Which intervals and quantiles are checked?
+
+The [Rust example](https://github.com/hupe1980/nuvec/blob/main/crates/nuvec-nn/examples/chronos2.rs) and wheel use one fixed FP32 workload. Each of two independent groups contains one target and its temperature series. The last 672 history intervals end at the December 30 cutoff. Six consecutive target samples are masked inside a patch. The synthetic weather path uses the unscaled temperature (10 × t) and is assumed known at release. The second target adds one radian to the phase of the sine wave. No future target is visible.
 
 Predict the entire 152-step horizon before selecting delivery. The first 56 intervals bridge the gap to midnight. The last 96 cover December 31. The raw shape is `[2, 1, 21, 152]` in group, target, level and time order.
 
@@ -124,7 +185,7 @@ The original fit has squared residual sum 17431.0560162. With constant weather t
 
 ### Raw forecasts
 
-The run used `chronos-forecasting` 2.3.2 and PyTorch 2.15.0 on CPU with four Torch threads. After one warm-up, each process timed ten batches of two series through FP32 readback. The Rust timing includes generating the synthetic fixture and constructing the graph. The Python timing starts with prepared inputs. Both exclude model loading, output files and the two extra validation runs.
+The run used `chronos-forecasting` 2.3.2 and PyTorch 2.15.0 on CPU with four Torch threads. After one warm-up, each process timed ten batches of two series through FP32 readback. The Rust timing includes generating the synthetic fixture and constructing the graph. The official pipeline starts with prepared inputs. The nuvec wheel includes fixture generation and host preprocessing. Both exclude model loading, output files and the two extra validation runs.
 
 | Engine | Mean ms per batch | Series/s | Peak MB |
 |---|---:|---:|---:|

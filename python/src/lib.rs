@@ -93,7 +93,7 @@ impl Tensor {
     }
     #[getter]
     fn device(&self) -> &'static str {
-        device_name(self.0.device())
+        self.0.device().backend()
     }
     fn eval(&self, py: Python<'_>) -> PyResult<()> {
         py.detach(|| self.0.eval()).map_err(error)
@@ -152,6 +152,19 @@ impl Tensor {
             .map(|(a, b, c)| graph::SliceArg::new(a, b, c))
             .collect::<Vec<_>>();
         graph::slice(&self.0, &args).map(Tensor).map_err(error)
+    }
+    #[pyo3(signature = (weight, eps))]
+    fn rms_norm(&self, weight: Option<&Tensor>, eps: f32) -> PyResult<Self> {
+        wrap(nuvec::fast::rms_norm(&self.0, weight.map(|w| &w.0), eps))
+    }
+    fn attention(&self, k: &Tensor, v: &Tensor, scale: f32) -> PyResult<Self> {
+        wrap(nuvec::fast::scaled_dot_product_attention(
+            &self.0,
+            &k.0,
+            &v.0,
+            scale,
+            &Default::default(),
+        ))
     }
     fn unary(&self, op: &str) -> PyResult<Self> {
         let a = &self.0;
@@ -344,6 +357,12 @@ fn select(condition: &Tensor, a: &Tensor, b: &Tensor) -> PyResult<Tensor> {
     wrap(ops::where_(&condition.0, &a.0, &b.0))
 }
 #[pyfunction]
+fn validate(py: Python<'_>, xs: Vec<Py<Tensor>>) -> PyResult<()> {
+    let a = arrays(xs);
+    py.detach(|| nuvec::schedule(&a).validate()).map_err(error)
+}
+
+#[pyfunction]
 fn evaluate(py: Python<'_>, xs: Vec<Py<Tensor>>) -> PyResult<()> {
     let a = arrays(xs);
     py.detach(|| nuvec::eval(&a)).map_err(error)
@@ -439,16 +458,48 @@ fn transform(
     result.map_err(error)?.into_iter().map(wrap).collect()
 }
 
-fn device_name(device: Device) -> &'static str {
-    if device == Device::cpu() {
-        "cpu"
-    } else {
-        "gpu"
-    }
+type BackendRow = (
+    &'static str,
+    bool,
+    bool,
+    bool,
+    &'static str,
+    Option<&'static str>,
+);
+
+#[pyfunction]
+fn device_report() -> Vec<BackendRow> {
+    nuvec::device_report()
+        .into_iter()
+        .map(|r| {
+            (
+                r.backend,
+                r.compiled(),
+                r.array_support(),
+                r.selected,
+                r.status.code(),
+                r.action(),
+            )
+        })
+        .collect()
 }
+
+#[pyfunction]
+fn cuda_stats() -> Option<(usize, usize, usize, u64, u64)> {
+    nuvec::memory::cuda_stats().map(|s| {
+        (
+            s.active_bytes,
+            s.peak_bytes,
+            s.cached_bytes,
+            s.system_allocations,
+            s.kernel_launches,
+        )
+    })
+}
+
 #[pyfunction]
 fn current_device() -> &'static str {
-    device_name(nuvec::default_stream().device)
+    nuvec::default_stream().device.backend()
 }
 #[pyfunction]
 fn metal_available() -> bool {
@@ -458,12 +509,46 @@ fn metal_available() -> bool {
 fn set_device(name: &str) -> PyResult<()> {
     let device = match name {
         "cpu" => Device::cpu(),
-        "gpu" if metal_available() => Device::gpu(0),
-        "gpu" => return Err(PyRuntimeError::new_err("Metal is unavailable on this host")),
-        _ => return Err(PyValueError::new_err("device must be 'cpu' or 'gpu'")),
+        "metal" | "cuda" => {
+            let report = if name == "metal" {
+                nuvec::DeviceReport::metal()
+            } else {
+                nuvec::DeviceReport::cuda()
+            };
+            if let Some(action) = report.action() {
+                let label = if name == "metal" { "Metal" } else { "CUDA" };
+                return Err(PyRuntimeError::new_err(format!(
+                    "{label} is unavailable ({}). Still using '{}'. {action}",
+                    report.status.code(),
+                    current_device()
+                )));
+            }
+            if name == "metal" {
+                Device::gpu(0)
+            } else {
+                Device::cuda(0).map_err(error)?
+            }
+        }
+        "gpu" => {
+            return Err(PyValueError::new_err(
+                "use 'metal' for the Apple GPU instead of 'gpu'",
+            ));
+        }
+        _ => {
+            return Err(PyValueError::new_err(
+                "device must be 'cpu', 'metal' or 'cuda'",
+            ));
+        }
     };
     nuvec::set_default_stream(Stream::default_for(device));
     Ok(())
+}
+
+/// Process-wide Metal counters for the installed-wheel benchmark.
+#[pyfunction]
+fn metal_allocator() -> (u64, usize) {
+    let stats = nuvec::memory::stats();
+    (stats.system_allocations, stats.peak_with_mapped)
 }
 
 #[pymodule]
@@ -479,10 +564,14 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
         fill,
         join,
         select,
+        validate,
         evaluate,
         transform,
         lstsq,
+        device_report,
+        cuda_stats,
         current_device,
+        metal_allocator,
         metal_available,
         set_device
     );
@@ -572,40 +661,57 @@ thread_local! {
     static TRACE_ERROR: std::cell::Cell<Option<PyErr>> = const {std::cell::Cell::new(None)};
 }
 
-type Program = dyn Fn(&[Array]) -> nuvec::Result<Vec<Array>> + Send + Sync;
+// A preorder sequence of tuple lengths (zero denotes a tensor). The empty
+// layout is the single-tensor fast path. No Python objects live in the cache.
+type Layout = Vec<usize>;
+type Trace = Box<dyn Fn(&[Array]) -> nuvec::Result<(Vec<Array>, Layout)> + Send + Sync>;
 
 #[pyclass(module = "nuvec._native", frozen)]
-struct Compiled(Box<Program>);
+struct Compiled(nuvec::compile::FlatProgram<Trace, Layout>);
 
 #[pymethods]
 impl Compiled {
     #[new]
-    fn new(trace: Py<PyAny>) -> Self {
-        Self(Box::new(nuvec::compile_flat(move |xs| {
+    fn new(trace: Py<PyAny>, capacity: usize) -> Self {
+        let callback: Trace = Box::new(move |xs| {
             Python::attach(|py| {
                 let inputs = xs.iter().cloned().map(Tensor).collect::<Vec<_>>();
                 let result = trace
                     .bind(py)
                     .call1((inputs,))
-                    .and_then(|v| Ok(v.extract::<Py<Tensor>>()?));
-                result.map(|x| vec![x.get().0.clone()]).map_err(|e| {
-                    TRACE_ERROR.set(Some(e));
-                    Error::InvalidArgument("compilation callback failed".into())
-                })
+                    .and_then(|v| v.extract::<(Vec<Py<Tensor>>, Layout)>());
+                result
+                    .map(|(xs, layout)| (arrays(xs), layout))
+                    .map_err(|e| {
+                        TRACE_ERROR.set(Some(e));
+                        Error::InvalidArgument("compilation callback failed".into())
+                    })
             })
-        })))
+        });
+        Self(nuvec::compile::FlatProgram::new(
+            nuvec::compile::Options::default().cache_capacity(capacity),
+            callback,
+        ))
     }
 
-    fn __call__(&self, inputs: Vec<Py<Tensor>>) -> PyResult<Tensor> {
-        let result = (self.0)(&arrays(inputs));
+    fn cache_info(&self) -> (u64, u64, u64, usize, usize) {
+        let c = self.0.cache_info();
+        (c.hits, c.misses, c.evictions, c.currsize, c.maxsize)
+    }
+
+    fn __call__(&self, py: Python<'_>, inputs: Vec<Py<Tensor>>) -> PyResult<Py<PyAny>> {
+        let result = self.0.call(&arrays(inputs));
         if let Some(err) = TRACE_ERROR.take() {
             return Err(err);
         }
-        let mut outputs = result.map_err(error)?;
-        wrap(
-            outputs
-                .pop()
-                .ok_or_else(|| PyRuntimeError::new_err("compiled function returned no value"))?,
-        )
+        let (mut outputs, layout) = result.map_err(error)?;
+        if layout.is_empty() && outputs.len() == 1 {
+            return Ok(Py::new(py, wrap(outputs.remove(0))?)?.into_any());
+        }
+        let tensors = outputs
+            .into_iter()
+            .map(wrap)
+            .collect::<PyResult<Vec<_>>>()?;
+        Ok((tensors, layout).into_pyobject(py)?.unbind().into_any())
     }
 }

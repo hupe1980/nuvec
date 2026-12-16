@@ -1,0 +1,113 @@
+.version 8.0
+.target sm_80
+.address_size 64
+
+// A block owns 32 rows and 32 columns. Each warp owns four rows,
+// eight rows apart. Its lanes read consecutive B values and store consecutive C.
+.visible .entry nuvec_guarded_sgemm(
+    .param .u64 out_ptr, .param .u64 a_ptr, .param .u64 b_ptr,
+    .param .u32 cols, .param .u32 depth, .param .u32 rows
+)
+.reqntid 256, 1, 1
+{
+    .shared .align 16 .b8 tiles[2048];
+    .reg .u32 tid, bid, m, n, k, row, col, warp, lane, base, i, j, idx, sa, sb, ra, rb;
+    .reg .u64 x, y, z, addr, stride;
+    .reg .pred valid, inside, more;
+    .reg .f32 a, b, c<4>;
+    ld.param.u64 x, [a_ptr];
+    ld.param.u64 y, [b_ptr];
+    ld.param.u64 z, [out_ptr];
+    ld.param.u32 n, [cols];
+    ld.param.u32 k, [depth];
+    ld.param.u32 m, [rows];
+    mov.u32 tid, %tid.x;
+    mov.u32 bid, %ctaid.x;
+    add.u32 i, n, 31;
+    shr.u32 i, i, 5;
+    div.u32 row, bid, i;
+    rem.u32 col, bid, i;
+    shl.b32 row, row, 5;
+    shl.b32 col, col, 5;
+    shr.u32 warp, tid, 5;
+    and.b32 lane, tid, 31;
+    add.u32 col, col, lane;
+    setp.lt.u32 inside, col, n;
+    mov.u32 i, tiles;
+    mad.lo.u32 sa, tid, 4, i;
+    add.u32 sb, sa, 1024;
+    mov.u32 base, 0;
+    mov.f32 c0, 0f00000000;
+    mov.f32 c1, 0f00000000;
+    mov.f32 c2, 0f00000000;
+    mov.f32 c3, 0f00000000;
+TILE:
+    // Each thread stages one A and one B element. No early exit at edges.
+    shr.u32 i, tid, 3;
+    add.u32 i, i, row;
+    and.b32 j, tid, 7;
+    add.u32 j, j, base;
+    setp.lt.u32 valid, i, m;
+    setp.lt.and.u32 valid, j, k, valid;
+    mad.lo.u32 idx, i, k, j;
+    mul.wide.u32 addr, idx, 4;
+    add.u64 addr, x, addr;
+    mov.f32 a, 0f00000000;
+    @valid ld.global.f32 a, [addr];
+    st.shared.f32 [sa], a;
+    add.u32 i, base, warp;
+    setp.lt.and.u32 valid, i, k, inside;
+    mad.lo.u32 idx, i, n, col;
+    mul.wide.u32 addr, idx, 4;
+    add.u64 addr, y, addr;
+    mov.f32 b, 0f00000000;
+    @valid ld.global.f32 b, [addr];
+    st.shared.f32 [sb], b;
+    bar.sync 0;
+
+    mov.u32 i, tiles;
+    mad.lo.u32 ra, warp, 32, i;
+    add.u32 i, i, 1024;
+    mad.lo.u32 rb, lane, 4, i;
+    mov.u32 j, 0;
+DOT:
+    ld.shared.f32 b, [rb];
+    ld.shared.f32 a, [ra];
+    fma.rn.f32 c0, a, b, c0;
+    ld.shared.f32 a, [ra+256];
+    fma.rn.f32 c1, a, b, c1;
+    ld.shared.f32 a, [ra+512];
+    fma.rn.f32 c2, a, b, c2;
+    ld.shared.f32 a, [ra+768];
+    fma.rn.f32 c3, a, b, c3;
+    add.u32 ra, ra, 4;
+    add.u32 rb, rb, 128;
+    add.u32 j, j, 1;
+    setp.lt.u32 more, j, 8;
+    @more bra DOT;
+    bar.sync 0;
+    add.u32 base, base, 8;
+    setp.lt.u32 more, base, k;
+    @more bra TILE;
+
+    add.u32 i, row, warp;
+    mad.lo.u32 idx, i, n, col;
+    mul.wide.u32 addr, idx, 4;
+    add.u64 addr, z, addr;
+    mul.wide.u32 stride, n, 32;
+    setp.lt.and.u32 valid, i, m, inside;
+    @valid st.global.f32 [addr], c0;
+    add.u32 i, i, 8;
+    add.u64 addr, addr, stride;
+    setp.lt.and.u32 valid, i, m, inside;
+    @valid st.global.f32 [addr], c1;
+    add.u32 i, i, 8;
+    add.u64 addr, addr, stride;
+    setp.lt.and.u32 valid, i, m, inside;
+    @valid st.global.f32 [addr], c2;
+    add.u32 i, i, 8;
+    add.u64 addr, addr, stride;
+    setp.lt.and.u32 valid, i, m, inside;
+    @valid st.global.f32 [addr], c3;
+    ret;
+}

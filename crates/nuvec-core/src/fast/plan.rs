@@ -13,6 +13,8 @@ use crate::{DType, Error, Result};
 pub(crate) enum Target {
     /// No fused kernel: the composition.
     Cpu,
+    #[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
+    Cuda,
     /// A Metal GPU of this class letter (`'g'` when unknown).
     Gpu {
         /// MLX's class letter (`d`, `s`, `g`, …).
@@ -515,6 +517,35 @@ pub(crate) fn plan(key: &RouteKey) -> Result<Plan> {
     let class = match key.target {
         Target::Gpu { class } => Some(class),
         Target::Cpu => None,
+        #[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
+        Target::Cuda => {
+            if key.dtype != DType::F32
+                || key.d != 64
+                || key.dv != 64
+                || key.hq != key.hkv
+                || key.mask != MaskKind::None
+                || key.sinks
+                || key.window.is_some()
+            {
+                return Err(Error::InvalidArgument("CUDA attention requires unmasked f32 inputs with equal head counts and width 64".into()));
+            }
+            if key
+                .b
+                .saturating_mul(key.hq)
+                .saturating_mul(key.lq.max(key.lk))
+                > i32::MAX as usize / 64
+            {
+                return Err(Error::InvalidArgument(
+                    "CUDA attention exceeds indexing limits".into(),
+                ));
+            }
+            return Ok(Plan {
+                route: Route::Tiled,
+                scratch: 0,
+                max_intermediate: 0,
+                capped: false,
+            });
+        }
     };
     if let Some(class) = class
         && key.lq <= 8
@@ -587,4 +618,47 @@ pub(crate) fn plan(key: &RouteKey) -> Result<Plan> {
         return Ok(tiled(true));
     }
     Ok(composed(rows, true))
+}
+
+#[test]
+fn cuda_attention_plan() {
+    let key = RouteKey {
+        b: 4,
+        hq: 12,
+        hkv: 12,
+        lq: 53,
+        lk: 53,
+        d: 64,
+        dv: 64,
+        dtype: DType::F32,
+        mask: MaskKind::None,
+        bool_mask: false,
+        sinks: false,
+        window: None,
+        cap: Some(1),
+        target: Target::Cuda,
+    };
+    let p = plan(&key).unwrap();
+    assert_eq!(p.route, Route::Tiled);
+    assert_eq!((p.max_intermediate, p.scratch), (0, 0));
+    for unsupported in [
+        RouteKey { d: 32, ..key },
+        RouteKey { dv: 32, ..key },
+        RouteKey { hkv: 1, ..key },
+        RouteKey {
+            mask: MaskKind::Causal,
+            ..key
+        },
+        RouteKey { sinks: true, ..key },
+        RouteKey {
+            lk: usize::MAX,
+            ..key
+        },
+        RouteKey {
+            dtype: DType::F16,
+            ..key
+        },
+    ] {
+        assert!(plan(&unsupported).is_err());
+    }
 }

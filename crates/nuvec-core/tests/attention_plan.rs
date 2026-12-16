@@ -696,6 +696,16 @@ fn invalid_options_are_rejected_by_plan_and_op() {
     invalid(fast::AttentionOptions::default().mask(&bad_mask));
     let bad_sinks = ops::zeros([3], DType::F16);
     invalid(fast::AttentionOptions::causal().sinks(&bad_sinks));
+    assert!(
+        fast::plan_attention(
+            &[i32::MAX; 4],
+            &[i32::MAX; 4],
+            &[i32::MAX; 4],
+            DType::F32,
+            &Default::default()
+        )
+        .is_err()
+    );
     assert!(fast::plan_attention(&[1, 4, 16], &ks, &ks, DType::F16, &Default::default()).is_err());
     assert!(fast::plan_attention(&qs, &ks, &ks, DType::I32, &Default::default()).is_err());
 }

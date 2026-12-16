@@ -11,7 +11,7 @@ import numpy as np
 import nuvec as nv
 
 parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument("device", choices=["cpu", "gpu"])
+parser.add_argument("device", choices=["cpu", "metal"])
 parser.add_argument(
     "--mode",
     choices=["fixed", "exact", "host"],

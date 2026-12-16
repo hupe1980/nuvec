@@ -545,7 +545,7 @@ pub enum AttentionKernel {
         /// Dispatches (groups of query rows with one configuration).
         dispatches: i32,
     },
-    /// MLX's tiled (steel) attention kernel: no scores are materialised.
+    /// Metal tiled or CUDA warp attention. Neither materializes a score matrix.
     Tiled,
     /// The composition: `softmax(scale · q kᵀ + mask) v` from matrix products.
     Composed,
@@ -635,7 +635,11 @@ pub fn plan_attention(
 ///
 /// # Routing
 ///
-/// [`plan_attention`] decides, and reports, how the call runs. On the GPU, up to 8 queries
+/// [`plan_attention`] reports how the call runs. CUDA supports unmasked f32 forward
+/// attention with equal head counts and width 64, without sinks. One warp processes
+/// each query with online softmax. Noncontiguous inputs may need dense copies.
+///
+/// On Metal, up to 8 queries
 /// use MLX's vector kernels, more use its tiled kernel or the composition (as MLX: the
 /// composition is faster for some head sizes and shapes); the CPU runs the composition.
 /// At head size 512, causal prefill of 1,024 queries or more in half precision (no array
@@ -644,7 +648,7 @@ pub fn plan_attention(
 /// for bit MLX's result, one block's scores live). A window narrows the keys of every
 /// composition block and is skipped inside the vector and tiled kernels.
 ///
-/// **The serial rule.** With 2 to 8 queries (speculative verification), each query row
+/// **The Metal serial rule.** With 2 to 8 queries (speculative verification), each query row
 /// takes the configuration (passes, key partitions, kernel variant) of the same row run
 /// alone as one query over its causal key prefix, and rows with equal configurations share
 /// a dispatch. So each row's result equals, bit for bit, the one-query call over its

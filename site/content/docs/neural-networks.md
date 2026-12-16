@@ -216,6 +216,23 @@ rustup target add wasm32-unknown-unknown
 just rust-completions check --rescore
 ```
 
+### How do I test the Rust scorer without a model?
+
+From a checkout with Python 3.11+, Node.js, Rust and just installed, run the public controls on CPU. After installing the Rust target, the self-test works offline.
+
+```sh
+rustup target add wasm32-unknown-unknown
+just adapter-transfer self-test
+```
+
+The scorer checks 60 Rust expressions against 1,200 input and expected-output rows. It also checks that a different, valid expression from the same family gives a wrong result for each case. Success prints JSON with `"scope": "public-regression"` and `"controls": "passed"`. The counts measure scorer coverage. No model is loaded or trained.
+
+### Did instruction training improve Rust answers?
+
+On 60 machine-authored tasks, the instruction adapter passed 20. Both the base model and the source-trained adapter passed 18. The two extra passes came from packing problems. Excluding that family erased the gain. This small study provides no basis for changing the training recipe.
+
+Run `just adapter-transfer pilot` to recount the [first attempts and paired results](/nuvec/experiments/moe-adapter-transfer-pilot-m4-pro.json) offline. The command checks the recorded table. Rescoring generated expressions requires the private inputs. New evaluations must exclude these prompts.
+
 ### Audit a three-arm Rust study
 
 Run `just adapter-transfer power 60` before planning training. At 30% discordance, 60 independent tasks give about 14% power per comparison for a ten-point gain. At 320 tasks the estimate rises to 84%. Correlated tasks can make these estimates optimistic.
@@ -232,4 +249,4 @@ just adapter-transfer check manifest.json --sha256 "$MANIFEST_SHA" \
 
 The manifest holds `cases` and the file hashes `training_sha256`, `vectors_sha256` and `scorer_sha256` for the training inventory, private vectors and `scripts/rust_completion_quality.py`. Each inventory entry has an ID, a near-duplicate group, a requirement, an author, a source and a license. Cases add a family, argument names, a correct expression and a deliberately wrong expression. The [test fixture](https://github.com/hupe1980/nuvec/blob/main/scripts/test_adapter_transfer.py) shows the JSON fields. Private vectors map each case ID to rows of unsigned 64-bit inputs followed by the expected output.
 
-The answer file binds `manifest_sha256` to an `observations` array. Include exactly one record with `id`, `arm`, `text` and `status` for each case and arm (`base`, `source`, `task`). The checker independently reproduces each status (`correct`, `wrong-result`, `empty`, `unsupported`, `trap` or `timeout`) before computing paired results. Review authorship, rights, near duplicates and training settings separately. The synthetic checks establish no adapter quality result.
+The answer file binds `manifest_sha256` to an `observations` array. Include exactly one record with `id`, `arm`, `text` and `status` for each case and arm (`base`, `source`, `task`). The checker independently reproduces each status (`correct`, `wrong-result`, `empty`, `unsupported`, `trap` or `timeout`) before computing paired results. Preflight rejects public self-test IDs, matching prompts after case and whitespace normalization, and complete public vector sets even when reordered. Review authorship, rights, paraphrases, partial overlap and training settings separately. The synthetic checks establish no adapter quality result.

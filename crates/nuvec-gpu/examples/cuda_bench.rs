@@ -1,4 +1,4 @@
-//! CUDA measurements as JSON lines: element-wise bandwidth, a row reduction, and Tile GEMM
+//! CUDA measurements as JSON lines: element-wise bandwidth, a row reduction, and GEMM
 //! throughput. `scripts/bench_cuda.py` measures MLX on the same shapes.
 
 #[cfg(not(target_os = "linux"))]
@@ -35,7 +35,7 @@ mod imp {
     fn filled(d: &'static Device, bytes: usize) -> Buffer {
         let mut b = Buffer::new(d, bytes).unwrap();
         // Small values in every dtype (0x3c00 = 1.0 in f16 pairs; also a sane f32/bf16).
-        for (i, x) in b.as_mut_slice().iter_mut().enumerate() {
+        for (i, x) in b.zeroed_mut().unwrap().iter_mut().enumerate() {
             *x = if i % 2 == 0 { 0x00 } else { 0x3c };
         }
         b

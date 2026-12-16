@@ -81,6 +81,7 @@ from release_evidence import checkout, commit, digest, previous_release
 ROOT = Path(__file__).resolve().parent.parent
 BENCH_DIR = ROOT / "site/static/benchmarks"
 WORK = ROOT / "target/bench-parity"
+REPLAY_HOME = ROOT / ".qualification/paired-decode"
 # (id, kind, extra TTFT prompt lengths)
 ROSTER = [
     ("mlx-community/Qwen3-0.6B-4bit", "dense", []),
@@ -229,7 +230,7 @@ def environment(nuvec_ref: str | None) -> dict:
     m = re.search(r"used = ([\d.]+)M", swap)
     gpu = re.search(r"Total Number of Cores: (\d+)", sh("system_profiler", "SPDisplaysDataType"))
     batt = sh("pmset", "-g", "batt")
-    low_power = re.search(r"lowpowermode\s+(\d)", sh("pmset", "-g"))
+    low_power = re.search(r"\b(?:low)?powermode\s+(\d)", sh("pmset", "-g"))
     if nuvec_ref:
         commit, dirty = git("rev-parse", "--verify", "--end-of-options", nuvec_ref + "^{commit}"), False
         ver = re.search(r'^version = "([^"]+)"', git("show", f"{nuvec_ref}:Cargo.toml"),
@@ -336,18 +337,25 @@ def mlx_worker(mode: str, snap: str, rest: list[str]) -> None:
             mx.reset_peak_memory()
             run(read_ids(rest[0])[0], MAX_TOKENS if mode == "memory-decode" else 1)
         print(json.dumps({"phase": mode, "peak_bytes": mx.get_peak_memory()}), flush=True)
-    elif mode == "decode":
+    elif mode in ("decode", "paired"):
         repeats = [int(r) for r in rest[0].split(",")]
         runs = int(rest[1])
         warm_up()
         for r in repeats:
             ids = tokenizer.encode(TEXT * r)
             for _ in range(runs):
+                if mode == "paired":
+                    mx.synchronize()
+                    mx.reset_peak_memory()
                 first, decode_s, tokens = run(ids, MAX_TOKENS)
+                extra = {}
+                if mode == "paired":
+                    mx.synchronize()
+                    extra = {"prompt": token_digest(ids), "peak_bytes": mx.get_peak_memory()}
                 print(json.dumps({"repeats": r, "prompt_tokens": len(ids),
                                   "prefill": len(ids) / first, "ttft_s": first,
                                   "decode": (max(tokens, 2) - 1) / decode_s if decode_s > 0
-                                  else 0.0, "decode_s": decode_s, "tokens": tokens}),
+                                  else 0.0, "decode_s": decode_s, "tokens": tokens, **extra}),
                       flush=True)
     elif mode == "ttft":
         files, runs = rest[0].split(","), int(rest[1])
@@ -1131,8 +1139,205 @@ def token_digest(ids: list[int]) -> str:
     return hashlib.sha256(json.dumps(ids, separators=(",", ":")).encode()).hexdigest()
 
 
+PAIR_ORDER = ("AB", "BA", "BA", "AB", "AB", "BA")
+PAIR_MODEL = "mlx-community/Qwen3-30B-A3B-4bit"
+
+
+def compiler_activity() -> str:
+    """Sample build interference outside the timed child. Never record process details."""
+    try:
+        result = subprocess.run(
+            ["/usr/bin/pgrep", "-x", r"rustc|clang|clang\+\+"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return "unknown"
+    return {0: "detected", 1: "clear"}.get(result.returncode, "unknown")
+
+
+def paired_power():
+    batt = sh("pmset", "-g", "batt")
+    if "AC Power" in batt and re.search(r"\b(?:low)?powermode\s+0\b", sh("pmset", "-g")):
+        return "ac"
+    return "battery" if "Battery Power" in batt else "unknown"
+
+
+def replay_directory(raw: bytes) -> Path:
+    if REPLAY_HOME.parent.is_symlink() or REPLAY_HOME.is_symlink():
+        raise ValueError("refusing a linked replay store")
+    return REPLAY_HOME / hashlib.sha256(raw).hexdigest()
+
+
+def verify_replay(folder: Path, raw: bytes) -> tuple[Path, Path]:
+    """Only inspect local files. Never execute a path supplied by a record."""
+    env = json.loads(raw)["environment"]
+    if not env.get("probe_binary_sha256"):
+        raise ValueError("missing probe_binary_sha256. A source hash cannot identify the "
+                         "executable. Collect a fresh decode record.")
+    if env["probe_binary_sha256"] in (env["probe_sha256"], env["nuvec"]["binary_sha256"]):
+        raise ValueError("the prompt probe must have its own executable digest")
+    if folder.is_symlink() or not folder.is_dir():
+        raise ValueError(f"missing or linked local replay directory: {folder}")
+    record = folder / "record.json"
+    if record.is_symlink() or not record.is_file() or record.read_bytes() != raw:
+        raise ValueError("replay record differs from the original")
+    bench, probe = folder / "bench", folder / "bench_prompt_ids"
+    for path, expected in ((bench, env["nuvec"]["binary_sha256"]),
+                           (probe, env["probe_binary_sha256"])):
+        if (path.is_symlink() or not path.is_file() or not os.access(path, os.X_OK)
+                or digest(path) != expected):
+            raise ValueError(f"missing, changed or non-executable replay file: {path.name}")
+    return bench, probe
+
+
+def replay_files(raw: bytes) -> tuple[Path, Path]:
+    return verify_replay(replay_directory(raw), raw)
+
+
+def save_replay(record: dict, session: Path) -> Path | None:
+    """Preserve only completed long decode comparisons, including failed gates."""
+    models = [model for model in record["models"] if model["id"] == PAIR_MODEL]
+    if len(models) != 1 or not re.fullmatch("[0-9a-f]{40}", models[0].get("snapshot", "")):
+        return None
+    cells = [cell for cell in models[0].get("decode", []) if cell["repeats"] == 160]
+    if len(cells) != 1 or type(cells[0]["tok_s"].get("gate_pass")) is not bool:
+        return None
+    cell = cells[0]
+    for key in ("prompt_tokens", "prompt_sha256"):
+        values = cell[key]
+        if values.get("nuvec") is None or values["nuvec"] != values.get("mlx_lm"):
+            return None
+    raw = (json.dumps(record, indent=1) + "\n").encode()
+    folder = replay_directory(raw)
+    REPLAY_HOME.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if folder.exists() or folder.is_symlink():
+        verify_replay(folder, raw)
+        return folder
+    with tempfile.TemporaryDirectory(dir=REPLAY_HOME) as tmp:
+        staged = Path(tmp) / "ready"
+        staged.mkdir(mode=0o700)
+        (staged / "record.json").write_bytes(raw)
+        for name in ("bench", "bench_prompt_ids"):
+            binary = session / name
+            if binary.is_symlink() or not binary.is_file():
+                raise ValueError(f"missing or linked measurement binary: {name}")
+            shutil.copy2(binary, staged / name)
+        verify_replay(staged, raw)
+        staged.rename(folder)
+    return folder
+
+
+def paired_decode(source: Path, directory: Path) -> None:
+    """Replay only the long decode cell. Never write into a release record."""
+    from importlib.util import find_spec
+
+    raw = source.read_bytes()
+    bench, probe = replay_files(raw)
+    base = json.loads(raw)
+    env = base["environment"]
+    model, = [m for m in base["models"] if m["id"] == PAIR_MODEL]
+    cell, = [c for c in model["decode"] if c["repeats"] == 160]
+    prompt_tokens = cell["prompt_tokens"]["nuvec"]
+    if prompt_tokens != cell["prompt_tokens"]["mlx_lm"] or type(prompt_tokens) is not int or prompt_tokens <= 0:
+        raise ValueError("unmatched prompt lengths in original record")
+    revision = model["snapshot"]
+    if not re.fullmatch("[0-9a-f]{40}", revision):
+        raise ValueError("expected a pinned model revision")
+    snap = snapshot(PAIR_MODEL, revision)
+    if snap is None:
+        raise ValueError("missing pinned model in cache")
+    host = environment(None)
+    for key in ("machine", "chip", "macos", "mlx", "mlx_lm", "python"):
+        if host[key] != env[key]:
+            raise ValueError(f"{key} differs from original record")
+    if base["settings"]["max_tokens"] != MAX_TOKENS or base["settings"]["decode_eos"] != "ignored":
+        raise ValueError("original decode settings differ")
+    if paired_power() != "ac":
+        raise ValueError("requires AC and normal power mode")
+    mlx = find_spec("mlx.core")
+    if not mlx or not mlx.origin:
+        raise ValueError("MLX native module missing")
+    if directory.exists() or directory.is_symlink():
+        raise FileExistsError(f"choose a new output directory: {directory}")
+    prompt = prompt_hashes(probe.resolve(), snap)[REPEATS.index(160)]
+    if not all(cell["prompt_sha256"][k] == prompt for k in ("nuvec", "mlx_lm")):
+        raise ValueError("prompt digest differs from original record")
+    directory.mkdir(parents=True, exist_ok=False)
+    path = directory / "paired.json"
+    files = {"A": Path(mlx.origin), "B": bench.resolve()}
+    commands = {
+        "A": [sys.executable, __file__, "--mlx-worker", "paired", str(snap), "160", "1"],
+        "B": [str(files["B"]), "--model", str(snap), "--text", TEXT, "--repeats", "160",
+              "--runs", "1", "--max-tokens", str(MAX_TOKENS), "--ignore-eos"],
+    }
+    record = {
+        "schema": "nuvec-qwen-decode-replay-v2", "floor": 0.98, "model": PAIR_MODEL,
+        "revision": revision, "precision": "4bit", "phase": "warm", "environment": host,
+        "source": hashlib.sha256(raw).hexdigest(), "original": cell["tok_s"],
+        "prompt": prompt, "prompt_tokens": prompt_tokens, "driver": digest(Path(__file__)),
+        "artifacts": {"A": digest(files["A"]), "B": env["nuvec"]["binary_sha256"]},
+        "probe_binary_sha256": env["probe_binary_sha256"],
+        "nuvec": env["nuvec"], "sessions": [],
+    }
+    write_atomic(path, record)
+    runner = Runner(argparse.Namespace(budget=0), bench, "")
+    for _ in range(2):
+        session = []
+        record["sessions"].append(session)
+        for order in PAIR_ORDER:
+            pair = {"order": order, "before": paired_power(), "load": os.getloadavg(), "samples": []}
+            session.append(pair)
+            try:
+                for key in order:
+                    if paired_power() != "ac":
+                        raise ValueError("power state changed")
+                    artifact = digest(files[key])
+                    if artifact != record["artifacts"][key] or digest(Path(__file__)) != record["driver"]:
+                        raise ValueError("benchmark artifact changed")
+                    before = compiler_activity()
+                    rows, rss, error = runner.child(commands[key])
+                    after = compiler_activity()
+                    if error or len(rows) != 1:
+                        raise ValueError(error or "expected one decode sample")
+                    row = rows[0]
+                    if row["repeats"] != 160 or row["prompt_tokens"] != prompt_tokens or row["tokens"] != MAX_TOKENS:
+                        raise ValueError("worker returned a different workload")
+                    if key == "A" and row["prompt"] != prompt:
+                        raise ValueError("MLX prompt changed")
+                    pair["samples"].append(dict(row, engine=key, artifact=artifact,
+                                                prompt=prompt, rss_bytes=rss, compilers=[before, after]))
+            finally:
+                pair["after"] = paired_power()
+                write_atomic(path, record)
+            if pair["after"] != "ac":
+                raise ValueError("power state changed")
+    print(path)
+
+
 def main() -> int:
-    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    if sys.argv[1:2] == ["--check-replay"]:
+        parser = argparse.ArgumentParser(description="Verify local replay files without running them.")
+        parser.add_argument("source", type=Path)
+        options = parser.parse_args(sys.argv[2:])
+        try:
+            bench, _ = replay_files(options.source.read_bytes())
+        except (OSError, KeyError, TypeError, ValueError) as exc:
+            parser.error(str(exc))
+        print(f"verified replay files: {bench.parent}")
+        return 0
+    if sys.argv[1:2] == ["--paired-decode"]:
+        parser = argparse.ArgumentParser(description=paired_decode.__doc__)
+        for name in ("source", "directory"):
+            parser.add_argument(name, type=Path)
+        options = parser.parse_args(sys.argv[2:])
+        try:
+            paired_decode(**vars(options))
+        except (OSError, KeyError, TypeError, ValueError, subprocess.CalledProcessError) as exc:
+            parser.error(str(exc))
+        return 0
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0],
+                                 epilog="Verify saved binaries with --check-replay RECORD or run "
+                                        "--paired-decode RECORD NEW_DIRECTORY.")
     ap.add_argument("models", nargs="*")
     ap.add_argument("--sections")
     ap.add_argument("--tier", choices=sorted(TIERS), default="quick")
@@ -1231,6 +1436,8 @@ def main() -> int:
                    if binary and binary.with_name("bench_prompt_ids").exists()},
         "snapshots": {model: snap.name if (snap := snapshot(model)) else None for model in models},
     }
+    if "bench" in identity["probes"]:
+        env["probe_binary_sha256"] = identity["probes"]["bench"]
     WORK.mkdir(parents=True, exist_ok=True)
     if args.resume:
         saved = json.loads(session_path.read_text()) if session_path.is_file() else {}
@@ -1328,6 +1535,11 @@ def main() -> int:
         write_atomic(out, record)
     print(markdown(record))
     print(f"\nrecord: {out}")
+    try:
+        if folder := save_replay(record, runner.work):
+            print(f"local replay: {folder / 'record.json'}")
+    except (OSError, ValueError) as exc:
+        ap.error(f"record saved, but replay archive failed: {exc}")
     return 4 if record["summary"].get("regressions") else 0
 
 

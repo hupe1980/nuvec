@@ -7,6 +7,7 @@
 import argparse
 import itertools
 import json
+import math
 import os
 import platform
 import re
@@ -63,7 +64,7 @@ def cell_for(archive, report, peer, checkpoint):
 
 
 def speed(sample):
-    return sum(sample["tokens_per_step"][1:]) / sum(sample["seconds"][1:])
+    return sum(sample["tokens_per_step"][1:]) / math.fsum(sample["seconds"][1:])
 
 
 def validate(report, archive):

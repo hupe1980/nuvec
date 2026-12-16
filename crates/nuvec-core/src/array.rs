@@ -413,12 +413,23 @@ impl Array {
 
     /// An evaluated array over a row-contiguous `buffer`.
     pub(crate) fn from_buffer(buffer: Buffer, dtype: DType, shape: &[usize]) -> Result<Self> {
-        Self::leaf(Ok(Data::new(buffer)), dtype, shape.into())
+        Self::leaf(Data::new(buffer), dtype, shape.into())
     }
 
-    /// A node that is already evaluated, holding `data` (or a sticky error).
-    pub(crate) fn leaf(data: Result<Data>, dtype: DType, shape: Shape) -> Result<Self> {
-        let output = Output::new(dtype, shape, None, Slot::new(data))?;
+    /// Place an existing host buffer or mapped range on the selected device.
+    pub(crate) fn leaf(data: Data, dtype: DType, shape: Shape) -> Result<Self> {
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        let data = if default_stream().device.kind == crate::DeviceKind::Cuda {
+            crate::cuda::import(data, dtype, &shape)?
+        } else {
+            data
+        };
+        Self::placed_leaf(data, dtype, shape)
+    }
+
+    /// A fully initialized array already on the selected device.
+    pub(crate) fn placed_leaf(data: Data, dtype: DType, shape: Shape) -> Result<Self> {
+        let output = Output::new(dtype, shape, None, Slot::new(Ok(data)))?;
         Ok(Self::from_node(Node {
             stream: default_stream(),
             trace: None,
@@ -795,6 +806,10 @@ impl Array {
         if out.size == 0 {
             Ok(Vec::new())
         } else if out.flags.row_contiguous || out.size == 1 {
+            #[cfg(all(feature = "cuda", target_os = "linux"))]
+            if self.device().kind == crate::DeviceKind::Cuda {
+                return data.buffer.read_cuda(data.offset, out.size);
+            }
             let start = data.offset.max(0) as usize * out.dtype.size();
             Ok(T::read_bytes(
                 &data.buffer.bytes()[start..start + self.nbytes()],

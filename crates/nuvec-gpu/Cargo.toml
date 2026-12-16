@@ -1,6 +1,6 @@
 [package]
 name = "nuvec-gpu"
-description = "Metal runtime for nuvec: device, pipelines, buffers, command encoding, allocator and profiler"
+description = "Metal runtime and experimental Linux CUDA kernels for nuvec"
 exclude.workspace = true
 version.workspace = true
 edition.workspace = true

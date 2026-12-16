@@ -6,7 +6,9 @@ use std::fmt;
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CudaError {
-    /// No usable device: no driver, a driver too old, no GPU, or a GPU below sm_80.
+    /// The device lacks a required capability.
+    Unsupported(String),
+    /// No visible GPU.
     NoDevice(String),
     /// A driver call failed.
     Driver {
@@ -29,6 +31,7 @@ pub type Result<T> = std::result::Result<T, CudaError>;
 impl fmt::Display for CudaError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Unsupported(msg) => write!(f, "unsupported CUDA device: {msg}"),
             Self::NoDevice(msg) => write!(f, "no CUDA device: {msg}"),
             Self::Driver { call, message } => write!(f, "CUDA {call}: {message}"),
             Self::OutOfMemory(n) => write!(f, "CUDA out of memory: cannot allocate {n} bytes"),

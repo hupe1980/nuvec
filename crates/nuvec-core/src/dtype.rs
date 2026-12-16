@@ -202,9 +202,7 @@ pub trait Element: sealed::Sealed + Copy + Send + Sync + 'static {
 
 pub(crate) mod sealed {
     /// Conversions between host values and array bytes.
-    pub trait Sealed: Sized {
-        /// Writes `src` into `dst`, which is exactly `src.len() * size` bytes.
-        fn write_bytes(src: &[Self], dst: &mut [u8]);
+    pub trait Sealed: bytemuck::NoUninit {
         /// Reads values from `src`, whose length is a multiple of the element size.
         fn read_bytes(src: &[u8]) -> Vec<Self>;
     }
@@ -213,9 +211,6 @@ pub(crate) mod sealed {
 macro_rules! pod_element {
     ($($t:ty => $d:ident),* $(,)?) => {$(
         impl sealed::Sealed for $t {
-            fn write_bytes(src: &[Self], dst: &mut [u8]) {
-                dst.copy_from_slice(bytemuck::cast_slice(src));
-            }
             fn read_bytes(src: &[u8]) -> Vec<Self> {
                 bytemuck::pod_collect_to_vec(src)
             }
@@ -234,11 +229,6 @@ pod_element! {
 }
 
 impl sealed::Sealed for bool {
-    fn write_bytes(src: &[Self], dst: &mut [u8]) {
-        for (d, &s) in dst.iter_mut().zip(src) {
-            *d = u8::from(s);
-        }
-    }
     fn read_bytes(src: &[u8]) -> Vec<Self> {
         src.iter().map(|&b| b != 0).collect()
     }
@@ -296,10 +286,9 @@ mod tests {
     #[test]
     fn bool_round_trips_through_bytes() {
         let src = [true, false, true];
-        let mut bytes = [0u8; 3];
-        bool::write_bytes(&src, &mut bytes);
-        assert_eq!(bytes, [1, 0, 1]);
-        assert_eq!(bool::read_bytes(&bytes), src);
+        let bytes: &[u8] = bytemuck::cast_slice(&src);
+        assert_eq!(bytes, &[1, 0, 1]);
+        assert_eq!(bool::read_bytes(bytes), src);
     }
 
     #[test]

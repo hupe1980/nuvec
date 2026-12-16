@@ -1,5 +1,5 @@
-//! Launching the Tile kernels (`nuvec_kernels::cuda::tile`) on nuvec's managed buffers,
-//! borrowed without a copy, with their tile-size heuristics.
+//! Default f32 products use driver PTX. Reduced precision and explicit tile
+//! overrides use cuTile over the same managed buffers.
 
 use std::sync::Arc;
 
@@ -7,6 +7,7 @@ use cuda_async::device_operation::DeviceOp;
 use cutile::tensor::{IntoPartition, Tensor};
 use cutile::tile_kernel::TileKernel;
 use nuvec_kernels::cuda::ptx::DType;
+use nuvec_kernels::cuda::sgemm;
 use nuvec_kernels::cuda::tile::kernels;
 
 use super::device::Device;
@@ -16,8 +17,10 @@ use super::memory::Buffer;
 /// How f32 products use the tensor cores.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum F32Mode {
-    /// 3×TF32: f32 accuracy (the CPU oracle's tolerance) on the tensor cores. The default.
-    Exact,
+    /// Full f32 operands (default).
+    F32,
+    /// Three tensor-core products with split operands (NUVEC_CUDA_TF32=3).
+    Split,
     /// One TF32 product: 10-bit mantissa inputs, as MLX's default (`MLX_ENABLE_TF32`).
     /// `NUVEC_CUDA_TF32=1`.
     Tf32,
@@ -29,18 +32,25 @@ impl F32Mode {
         static MODE: std::sync::OnceLock<F32Mode> = std::sync::OnceLock::new();
         *MODE.get_or_init(|| match std::env::var("NUVEC_CUDA_TF32").as_deref() {
             Ok("1") => F32Mode::Tf32,
-            _ => F32Mode::Exact,
+            Ok("3") => F32Mode::Split,
+            _ => F32Mode::F32,
         })
     }
 }
 
-/// Tile sizes `(BM, BN, BK)` for a GEMM of `m × n` with elements of `dtype` on compute
+/// cuTile sizes `(BM, BN, BK)` for a GEMM of `m × n` with elements of `dtype` on compute
 /// capability `cc` (dispatch heuristics ship with the kernel), or
-/// `NUVEC_CUDA_GEMM_TILES=bm,bn,bk` for measurements.
+/// `NUVEC_CUDA_GEMM_TILES=bm,bn,bk` for measurements. Setting this variable
+/// selects cuTile even on shapes supported by the generated f32 kernel.
 pub fn gemm_tiles(dtype: DType, m: usize, n: usize, _cc: (u32, u32)) -> (usize, usize, usize) {
     if let Ok(v) = std::env::var("NUVEC_CUDA_GEMM_TILES") {
-        let t: Vec<usize> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
-        if let [bm, bn, bk] = t[..] {
+        let mut parts = v.split(',').map(|x| x.trim().parse::<usize>());
+        if let (Some(Ok(bm)), Some(Ok(bn)), Some(Ok(bk)), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+            && [bm, bn, bk]
+                .iter()
+                .all(|d| d.is_power_of_two() && *d <= 256)
+        {
             return (bm, bn, bk);
         }
     }
@@ -83,6 +93,42 @@ pub fn gemm(
         return Err(CudaError::InvalidArgument(format!(
             "gemm of {m}×{k} by {k}×{n}"
         )));
+    }
+    for (name, buffer, rows, cols) in [("x", x, m, k), ("y", y, k, n), ("out", &*out, m, n)] {
+        if rows > buffer.len() / dtype.size() / cols {
+            return Err(CudaError::InvalidArgument(format!(
+                "gemm {name} buffer is too small for {rows} × {cols} {dtype:?}"
+            )));
+        }
+    }
+    if dtype == DType::F32
+        && F32Mode::current() == F32Mode::F32
+        && std::env::var_os("NUVEC_CUDA_GEMM_TILES").is_none()
+    {
+        let cc = device.info().compute_capability;
+        let (kernel, grid, threads) = if let Some(grid) = sgemm::blocks(m, n, k, cc) {
+            (&*sgemm::KERNEL, grid, sgemm::THREADS)
+        } else if let Some(grid) = sgemm::row_blocks(m, n, k, cc) {
+            (&*sgemm::ROW_KERNEL, grid, sgemm::ROW_THREADS)
+        } else {
+            let grid = sgemm::guarded_blocks(m, n, k).ok_or_else(|| {
+                CudaError::InvalidArgument("f32 matrix exceeds the array indexing limit".into())
+            })?;
+            (&*sgemm::GUARDED, grid, sgemm::GUARDED_THREADS)
+        };
+        let function = device.function(&kernel.ptx, &kernel.name)?;
+        let (mut z, mut a, mut b) = (out.device_ptr(), x.device_ptr(), y.device_ptr());
+        let (mut cols, mut depth, mut rows) = (n as u32, k as u32, m as u32);
+        let mut args = [
+            (&raw mut z).cast(),
+            (&raw mut a).cast(),
+            (&raw mut b).cast(),
+            (&raw mut cols).cast(),
+            (&raw mut depth).cast(),
+            (&raw mut rows).cast(),
+        ];
+        device.launch(&function, grid, threads, 0, &mut args)?;
+        return device.synchronize();
     }
     let (bm, bn, bk) = gemm_tiles(dtype, m, n, device.info().compute_capability);
     let name = match dtype {
@@ -132,13 +178,15 @@ pub fn gemm(
         }};
     }
     match dtype {
+        DType::F32 if F32Mode::current() == F32Mode::F32 => run!(f32),
         DType::F32 if aligned => {
             let (z, a, b) = borrowed!(f32);
             let g = tiles.to_vec();
             let z = z.partition([bm, bn]);
             match F32Mode::current() {
+                F32Mode::F32 => unreachable!(),
                 // SAFETY: as above, aligned shapes.
-                F32Mode::Exact => unsafe { kernels::gemm_3xtf32(z, a, b, kk) }
+                F32Mode::Split => unsafe { kernels::gemm_3xtf32(z, a, b, kk) }
                     .generics(g)
                     .sync_on(&device.stream)
                     .map(|_| ()),
@@ -154,5 +202,6 @@ pub fn gemm(
         DType::F16 => run!(half::f16),
         DType::BF16 => run!(half::bf16),
     }
+    device.record_launch();
     Ok(())
 }

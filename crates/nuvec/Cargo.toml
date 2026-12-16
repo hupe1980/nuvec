@@ -22,6 +22,8 @@ nuvec-io.workspace = true
 nuvec-macros.workspace = true
 
 [features]
+# Explicit experimental NVIDIA array execution (Linux only).
+cuda = ["nuvec-core/cuda"]
 # Apple's LAPACK and dense f32 linear projections. Pure Rust on other targets.
 accelerate = ["nuvec-core/accelerate"]
 # The experimental JACCL backend of `distributed` (RDMA over Thunderbolt 5).

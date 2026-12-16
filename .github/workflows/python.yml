@@ -1,11 +1,23 @@
 name: Python
 on:
   pull_request:
-    paths: &inputs ["python/**", "crates/**", "Cargo.toml", "Cargo.lock", "scripts/python-check.sh", ".github/workflows/python.yml", ".github/workflows/release.yml"]
+    paths: &inputs ["python/**", "crates/**", "Cargo.toml", "Cargo.lock", "scripts/python-check.sh", "scripts/test_python_cuda.py", "scripts/python_release.py", "scripts/test_python_release.py", ".github/workflows/python.yml", ".github/workflows/release.yml"]
   push:
     branches: [main]
     paths: *inputs
   workflow_call:
+    inputs:
+      release_tag:
+        description: Validated version tag from the release workflow
+        type: string
+        default: ""
+    outputs:
+      artifact:
+        description: Approved stable bundle ID
+        value: ${{ jobs.distributions.outputs.artifact }}
+      digest:
+        description: SHA-256 of the approved inventory
+        value: ${{ jobs.distributions.outputs.digest }}
   workflow_dispatch:
 
 permissions:
@@ -22,6 +34,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - run: python3 -m unittest scripts.test_python_cuda
+      - run: uv run --python 3.13 --with packaging==26.4 python -m unittest discover -s scripts -p test_python_release.py
       - run: scripts/python-check.sh
 
   wheel:
@@ -53,6 +67,7 @@ jobs:
       - name: Test installed wheel
         run: |
           python -m pip install --only-binary=:all: dist/*.whl pytest
+          python -c 'import nuvec as nv; assert nv.device_report()[2].status == "not_built"'
           python -m pytest -q python/tests
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -73,9 +88,45 @@ jobs:
           python -m pip install "maturin>=1.16,<2" pytest
           maturin sdist -m python/Cargo.toml --out dist
           python -m pip install dist/*.tar.gz
+          python -c 'import nuvec as nv; assert nv.device_report()[2].status == "not_built"'
           python -m pytest -q python/tests
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: python-sdist
           path: dist/*.tar.gz
+          if-no-files-found: error
+
+  distributions:
+    name: Verify the complete Python distribution set
+    needs: [check, wheel, sdist]
+    if: ${{ !contains(inputs.release_tag, '-rc.') }}
+    runs-on: ubuntu-latest
+    outputs:
+      artifact: ${{ steps.bundle.outputs.artifact-id }}
+      digest: ${{ steps.inventory.outputs.digest }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: python-*
+          path: producers
+      - id: inventory
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          tag="$RELEASE_TAG"
+          if [[ -z "$tag" ]]; then
+            tag=$(python3 -c 'import tomllib; print("v" + tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          fi
+          uv run --python 3.13 scripts/python_release.py --tag "$tag" --artifacts producers --bundle approved
+          echo "digest=$(sha256sum approved/inventory.json | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - id: bundle
+        if: inputs.release_tag != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: approved-${{ github.run_attempt }}
+          path: approved/
           if-no-files-found: error

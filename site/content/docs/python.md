@@ -8,7 +8,7 @@ group = "Start"
 
 ## How do I install nuvec for Python?
 
-Use CPython 3.11+ and NumPy 1.26+. The Python package runs on the CPU on Linux and supports Metal on Apple Silicon with macOS 15+.
+Use CPython 3.11+ and NumPy 1.26+. The standard Python package runs on the CPU on Linux and supports Metal on Apple Silicon with macOS 15+.
 
 ```sh
 python -m pip install "nuvec>=0.18"
@@ -16,6 +16,211 @@ python -c 'import nuvec as nv; print(nv.__version__, nv.current_device())'
 ```
 
 To build from source, install Rust 1.99+ and run `python -m pip install ./python` from the repository root. Without the Metal toolchain, shaders compile on first GPU use.
+
+## How do I check an installed wheel?
+
+With a wheel built from this checkout, use the same Python interpreter as your application. Run the first command to see the version, selected device and recovery hints. Add `--check` to execute a small float32 matrix product on exactly one backend.
+
+```sh
+python -m nuvec
+python -m nuvec --check cpu
+python -m nuvec --check metal --json
+```
+
+Choose `cpu`, `metal` or `cuda`. A successful check confirms that the result came from the requested backend and equals 11. It does not test your entire model. See [graph validation](#how-can-i-check-a-graph-without-running-it) for operation support.
+
+For CI, `--json` returns `version`, `devices` and `check`. The device list describes the original selection. Without `--check`, the check is null and reporting exits successfully even if a GPU is missing.
+
+| Check status | Exit | Next step |
+|---|---:|---|
+| `passed` | 0 | Run the workload on that device. |
+| `unavailable` | 1 | Read the matching device’s `status` and `action`. [Diagnose GPU errors](#why-is-my-gpu-unavailable). |
+| `failed` | 1 | The device reported ready but the product failed. Try the [matrix example](#how-do-i-run-a-cuda-matrix-product) on that backend. |
+
+Invalid options exit with code 2. If the interpreter cannot find `nuvec.__main__`, check `python -m pip show nuvec` and install a wheel built from this checkout.
+
+## How do I select a device?
+
+In a source build, use `nv.current_device()` for the current thread and `x.device` for an existing array. The same names work in `nv.device()`. This example runs on every ready backend.
+
+```python
+import nuvec as nv
+
+for report in nv.device_report():
+    if report.is_ready:
+        with nv.device(report.backend):
+            x = nv.array([1.0, 2.0])
+            assert x.device == nv.current_device() == report.backend
+    else:
+        print(report.backend, report.status, report.action)
+```
+
+Use `with nv.device("metal"):` for Apple Metal or `with nv.device("cpu"):` for CPU. The context restores the previous selection even if an exception occurs. It affects new operations on the current thread. Existing arrays keep their device.
+
+## How do I run Python on CUDA?
+
+For experimental float32 projections, build a private x86_64 Linux wheel on an NVIDIA host. From the repository root, use standard CPython 3.11+ with venv (the private wheel uses the GIL-enabled abi3 build), Rust 1.99+, libclang and CUDA Toolkit 13.2+ (13.3+ for Hopper). The check creates a fresh environment and saves the wheel after the GPU tests pass. Choose a new output directory.
+
+```sh
+bash python/check-cuda.sh --output target/cuda-wheels
+```
+
+The private wheel targets x86_64 Linux with glibc 2.28+ (`getconf GNU_LIBC_VERSION`). GPU 0 needs compute capability 8.0+, concurrent managed access and a compatible NVIDIA driver. Default projections run without Rust or the CUDA toolkit. TF32 and explicit tile overrides still need `tileiras`.
+
+### How do I switch between CPU and CUDA wheels?
+
+Both wheels install `nuvec`. The private CUDA 13 build adds `+cu13` to the version, for example `0.18.0+cu13`. Install one trusted local wheel and verify the backend in the same environment.
+
+```sh
+python -m pip install target/cuda-wheels/nuvec-*+cu13-*.whl
+python -m nuvec --check cuda
+```
+
+To switch back, install the standard Linux wheel by path. A version requirement such as `nuvec==0.18.0` also matches `0.18.0+cu13`. If you only need a CPU calculation, use `with nv.device("cpu"):` without reinstalling.
+
+```sh
+python -m pip install /path/to/standard/nuvec-0.18.0-*.whl
+python -m nuvec --check cpu
+```
+
+If you rebuilt the **same variant and version**, pip may keep the existing file. With NumPy 1.26+ already installed, use `python -m pip install --force-reinstall --no-deps "$wheel"` with the exact replacement path.
+
+### How do I run a CUDA matrix product?
+
+CPU stays the default. Create all inputs in the CUDA scope. Reuse weights across calls and read back only the results you need.
+
+```python
+import nuvec as nv
+
+with nv.device("cuda"):
+    w = nv.array([[3.0], [4.0]])
+    x = nv.array([[1.0, 2.0]])
+    y = x @ w
+    assert y.device == "cuda"
+    assert y.numpy().tolist() == [[11.0]]
+```
+
+This experimental path supports float32 matrix products, broadcast addition, multiplication, elementwise maximum, exponentials, sigmoid, row sums, concatenation, RMS normalization and [bidirectional attention](#how-do-i-run-bidirectional-attention). NumPy inputs often need `.astype("float32")`. Unsupported graphs raise an error. See [CUDA precision and requirements](@/docs/gpu.md#which-precision-does-cuda-use).
+
+To inspect live allocations and kernel counts inside the CUDA scope, call [`nv.cuda_stats()`](@/docs/gpu.md#how-much-cuda-memory-is-my-graph-using) before and after evaluation.
+
+The [Chronos-2 example](@/docs/forecasting.md#how-do-i-check-a-python-wheel) checks the full forecast against the official CPU pipeline.
+
+### Can I reuse a compiled CUDA projection?
+
+With a private source wheel, compile the projection once and pass changing values as arguments. The returned arrays stay lazy until evaluation.
+
+```python
+import nuvec as nv
+
+@nv.compile
+def project(x, weights):
+    y = x @ weights
+    return y, (y.sum(axis=1),)
+
+with nv.device("cuda"):
+    weights = nv.array([[1., 2.], [3., 4.]])
+    for n in (1., 2.):
+        y, (total,) = project(nv.array([[n, 1.]]), weights)
+        nv.validate(y, total)
+        nv.eval(y, total)
+        assert total.item() == 3*n + 7
+
+assert project.cache_info().hits == 1
+```
+
+A cache hit reuses the traced operations. It still computes the new values. Use float32 inputs on the same device. If validation rejects an operation, recreate the inputs and run the entire calculation inside `nv.device("cpu")`. See [cache limits](#why-does-my-function-trace-again).
+
+## How do I run bidirectional attention?
+
+In source builds, pass queries, keys and values in `(batch, heads, length, features)` order. Each query attends to every key in its head. Keys and values must have the same length. The default score scale is `1 / sqrt(features)`. Pass `scale=1.0` for unscaled dot products.
+
+```python
+import numpy as np
+import nuvec as nv
+
+q = nv.array(np.ones((1, 2, 3, 64), dtype=np.float32))
+kv = nv.array(np.ones((1, 2, 5, 64), dtype=np.float32))
+y = nv.scaled_dot_product_attention(q, kv, kv)
+assert y.shape == (1, 2, 3, 64)
+```
+
+The Python function is unmasked. CUDA requires float32, equal head counts and 64 features per head for all three arrays. Use CPU or Metal for gradients.
+
+## How do I normalize token embeddings?
+
+In source builds, `nv.rms_norm` divides each row by `sqrt(mean(x²) + eps)` along the last axis. The optional weight scales each feature after normalization. Use a vector matching the last dimension on the same device.
+
+```python
+import nuvec as nv
+
+x = nv.array([[3.0, 4.0], [0.0, 0.0]])
+weight = nv.array([1.0, 0.5])
+y = nv.rms_norm(x, weight, eps=1e-6)
+assert y.shape == x.shape
+```
+
+The default epsilon is `1e-6`. CUDA supports float32 forward execution. Use CPU or Metal for gradients.
+
+## How do I apply ReLU?
+
+In a source build, `nv.relu(x)` is shorthand for `nv.maximum(x, 0.0)`. It preserves NaNs. Use `nv.maximum(x, floor)` for a different threshold, including a broadcastable array.
+
+```python
+import nuvec as nv
+
+x = nv.array([[-2.0, 3.0]])
+assert nv.relu(x).numpy().tolist() == [[0.0, 3.0]]
+```
+
+CUDA supports float32 forward execution. Use CPU or Metal for gradients. The derivative with respect to the input at zero is zero.
+
+## How do I use SwiGLU?
+
+`nv.silu(x)` computes `x * nv.sigmoid(x)`. Pass the gate first to `nv.swiglu(gate, values)`. It multiplies `nv.silu(gate)` by the values and broadcasts compatible shapes.
+
+```python
+import nuvec as nv
+
+def feed_forward(x, gate, up, down):
+    return nv.swiglu(x @ gate, x @ up) @ down
+```
+
+For input width D and hidden width H, use two D × H weights for the gate and up projections and one H × D weight for the down projection. Create all four arrays on the same device. Use CPU or Metal for gradients. See [gated projection benchmarks](@/docs/benchmarks.md#gated-projections).
+
+## Why is my GPU unavailable?
+
+`report.compiled` describes the build. `report.array_support` means the backend includes array dispatch. Check `report.is_ready` before selecting it. If selection fails, `RuntimeError` names the active backend. No automatic switch occurs.
+
+For example, if CUDA reports `not_built` on a Mac with Metal active, keep using Metal. Changing the driver cannot add CUDA to the wheel. If a CUDA build reports `driver_error`, check the NVIDIA driver on the host. To continue on CPU, create new arrays inside `with nv.device("cpu"):`.
+
+| Status | Meaning |
+|---|---|
+| `not_built` | This package lacks the backend. |
+| `kernel_only` | The build includes low-level kernels only. |
+| `no_device` | No device is visible. An empty `CUDA_VISIBLE_DEVICES` hides every NVIDIA GPU. |
+| `unsupported` | The device lacks a required capability. |
+| `driver_error` | Runtime initialization failed. For CUDA, check the NVIDIA driver before changing the wheel. |
+| `ready` | Supported array operations can run now. |
+
+## How can I check a graph without running it?
+
+In a source build, call `nv.validate(*outputs)`. It checks recorded errors and pending CUDA constraints without starting the computation. A ready CUDA device can still reject an operation, dtype or reduction axis. CPU and Metal check recorded errors only. Allocation and execution can still fail later.
+
+```python
+import numpy as np
+import nuvec as nv
+
+x = nv.array([1.0, 2.0])
+with nv.guard_host_reads():
+    y = np.add(x, x)
+    nv.validate(y)
+    assert not y.is_evaluated
+    host = y.numpy()
+np.testing.assert_array_equal(host, [2.0, 4.0])
+```
+
+The guard catches implicit conversions such as `np.asarray(y)` and scalar truth tests such as `if score:`. Use `y.numpy()` or `score.item()` when you intend to read values. The guard follows the current Python context and restores the previous setting on exit. Explicit reads and supported lazy NumPy operations still work. It does not intercept every internal data transfer.
 
 ## Differentiate a function
 
@@ -38,7 +243,7 @@ assert per_example.shape == (2, 3)
 
 Python numbers in lists default to float32 or int32 when possible. Choose `dtype=nv.float64` for double precision. Arrays support broadcasting, arithmetic, `@`, comparisons, slicing, `None`, ellipsis, `.T`, `.transpose()`, `.reshape()` and reductions with negative axes and `keepdims`. Use `nv.where` for conditional values.
 
-Functions passed to transforms take positional arrays and return one array. Use `argnums=(0, 1)` to differentiate two inputs, `in_axes=(0, None)` to share the second input across a batch, and `nv.jvp` or `nv.vjp` for directional derivatives. Use nuvec operations inside a transform. Converting a live tracer to NumPy raises an error.
+Functions passed to differentiation and vectorization transforms take positional arrays and return one array. Use `argnums=(0, 1)` to differentiate two inputs, `in_axes=(0, None)` to share the second input across a batch, and `nv.jvp` or `nv.vjp` for directional derivatives. Use nuvec operations inside a transform. Converting a live tracer to NumPy raises an error.
 
 ```python
 import nuvec as nv
@@ -53,7 +258,53 @@ with nv.device("cpu"):
     assert predict(data, weights).tolist() == [[0.5], [0.5], [0.5]]
 ```
 
-Compile pure functions. The runtime can reuse a traced graph for the same input signature and stream, so Python side effects may execute only once. Pass changing values as arguments. The default device is the GPU when Metal is available. The device context affects new operations on the current thread and restores the previous selection on exit.
+Compile pure functions. The runtime can reuse a traced graph for the same input signature and stream, so Python side effects may execute only once. Pass changing values as arguments. The default device is Metal when available and CPU otherwise.
+
+## How do I compile a loss and its gradients?
+
+In a source build, wrap `nv.value_and_grad` in `nv.compile`. The compiled call returns lazy arrays. Evaluate the outputs together to share the graph.
+
+```python
+import nuvec as nv
+
+def loss(x, weights):
+    return (x * weights).sum()
+
+step = nv.compile(nv.value_and_grad(loss, argnums=(0, 1)))
+with nv.device("cpu"):
+    x = nv.array([1., 2., 3.])
+    w = nv.array([2., 3., 4.])
+    value, (dx, dw) = step(x, w)
+    nv.eval(value, dx, dw)
+    assert value.item() == 20
+    assert dx.tolist() == w.tolist()
+    assert dw.tolist() == x.tolist()
+```
+
+Return an array or a nonempty plain tuple of arrays, nested up to 32 levels. If an error names `output[1][0]`, inspect the first element of the second result. Replace lists with tuples and move Python metadata outside the compiled function. The 0.18.0 wheel accepts a single compiled array. On that wheel, call `nv.value_and_grad(loss)` directly.
+
+## Why does my function trace again?
+
+Source builds expose `cache_info()` on each compiled function. Changing a shape, dtype or default stream can require a new trace. Changing array values alone reuses a matching signature.
+
+```python
+import nuvec as nv
+
+@nv.compile(cache_capacity=2)
+def square(x):
+    return x * x
+
+for n in (1, 2, 1, 3):
+    square(nv.ones(n)).eval()
+
+info = square.cache_info()
+assert (info.hits, info.misses, info.evictions) == (1, 3, 1)
+assert info.currsize == info.maxsize == 2
+```
+
+The default keeps 64 signatures per function and evicts the least recently used. A capacity of zero disables retention. A miss counts even when tracing fails. Calls inside an active transform with tracer inputs bypass the cache. Reading the counters leaves pending work alone.
+
+If misses and evictions rise together, compare the same inputs with a larger capacity and check process memory. Count entries separately from bytes. From a checkout with the source wheel installed, run `python python/benchmarks/compile_cache.py --device cpu --shapes 65 --capacity 64` and repeat with capacity 65. The timer includes evaluation and excludes NumPy export.
 
 ## Move data across the NumPy boundary
 
@@ -71,7 +322,7 @@ np.testing.assert_allclose(result, [1.5, 5.5, 9.5])
 
 Imports snapshot host data. A noncontiguous, unaligned or non-native-endian source can require an extra packing step. Avoid mutating an input concurrently with import. Reuse an existing array with `nv.asarray(x)`. Supported NumPy types are bool, signed and unsigned 8/16/32/64-bit integers, float16/32/64 and complex64.
 
-Printing an array shows shape, dtype, device and evaluation state without reading its values. Use `.eval()` to finish work, `.item()` for a single element and `.numpy()` for a writable independent snapshot. Export transfers ownership of a Rust readback vector to NumPy. Requests for a no-copy NumPy view fail explicitly.
+Printing an array shows shape, dtype, device and evaluation state without reading its values. Use `.eval()` to finish work, `.item()` for a single element and `.numpy()` for a writable independent snapshot. NumPy takes ownership of the Rust buffer. For contiguous CUDA f32 arrays, export copies directly into that buffer and waits for completion. Requests for a no-copy NumPy view fail explicitly.
 
 ## Fit one or more responses
 
@@ -143,7 +394,7 @@ Choose `nv.where(mask, x, 0)` to keep the original shape. Choose `x.masked_selec
 
 For one selection per row, use `nv.vmap(lambda row: row.masked_select(row > 0, size=4))(batch)`. The result shape is `(batch.shape[0], 4)`.
 
-To measure the predicate, selection and readback together, run `python python/benchmarks/masked_select.py cpu` or replace `cpu` with `gpu` on Metal. The default keeps up to 4,096 matches. Compare `--mode exact` and `--mode host` for all matches. The latter transfers the whole mask to NumPy. Large masks on Metal use parallel block scans. To test a partial block or a sparse selection, add `--length 1048589 --threshold 3.5`. The fixed mode pads if fewer than 4,096 entries match. Each process checks the selected values against NumPy, discards two warm-ups and reports the median of ten calls and peak process memory.
+To measure the predicate, selection and readback together, run `python python/benchmarks/masked_select.py cpu` or replace `cpu` with `metal` on macOS. The default keeps up to 4,096 matches. Compare `--mode exact` and `--mode host` for all matches. The latter transfers the whole mask to NumPy. Large masks on Metal use parallel block scans. To test a partial block or a sparse selection, add `--length 1048589 --threshold 3.5`. The fixed mode pads if fewer than 4,096 entries match. Each process checks the selected values against NumPy, discards two warm-ups and reports the median of ten calls and peak process memory.
 
 ## Pick pairs or a rectangular batch
 

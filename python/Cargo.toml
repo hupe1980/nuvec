@@ -13,6 +13,9 @@ publish = false
 name = "nuvec_python"
 crate-type = ["cdylib"]
 
+[features]
+cuda = ["nuvec/cuda"]
+
 [dependencies]
 nuvec = { workspace = true, features = ["accelerate"] }
 nuvec-lm = { path = "../crates/nuvec-lm" }

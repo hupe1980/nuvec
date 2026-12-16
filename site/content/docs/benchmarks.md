@@ -8,6 +8,103 @@ group = "Project"
 
 For tall regression and raw quantile forecasts see [Regression and forecasting](@/docs/forecasting.md).
 
+## Chronos-2 input embedding
+
+With the source wheel, NumPy, safetensors and Python 3.11+ installed, run the residual projection on 208 masked time-series patches. Supply the [pinned checkpoint](@/docs/forecasting.md) from Amazon's Chronos-2 revision `29ec3766d36d6f73f0696f85560a422f50e8498c`.
+
+```sh
+python scripts/chronos_patch.py cpu /path/to/model.safetensors
+```
+
+Choose `cpu`, `metal` or `cuda` and at most one option. Each mode starts with prepared patches and resident weights. The script checks every output against float64 NumPy and reports medians over 15 warm requests. Total time includes input placement, evaluation and host export. Process RSS includes reference calculations.
+
+| Option | Work measured | Exported shape |
+|---|---|---|
+| Default | Embed 168 history and 40 future patches together | `(208, 768)` |
+| `--split` | Embed each batch separately and restore series order | `(208, 768)` |
+| `--qkv` | Insert a register after 42 history patches per series, normalize and project queries, keys and values | `(3, 4, 53, 768)` |
+| `--attention` | Add rotary embeddings, unscaled time attention and its output residual | `(4, 53, 768)` |
+| `--block` | Complete the first encoder block with group attention and the feed-forward residual | `(4, 53, 768)` |
+
+### How do I check group isolation?
+
+```sh
+python scripts/chronos_patch.py cuda /path/to/model.safetensors --block
+```
+
+At each timestamp, one target and its weather series form a pair. The block processes 106 independent pairs. After timing, the script sets the first group’s future temperature to zero and checks the result against a separate masked calculation. In the JSON `isolation` object, `paired_target_max_delta` must be positive and `other_group_max_delta` must be zero. Use the [wheel comparison](@/docs/forecasting.md#how-do-i-check-a-python-wheel) to check raw quantiles after all 12 blocks on CPU, Metal or experimental CUDA.
+
+### How do I compare execution costs?
+
+The Q/K/V mode exports and stacks three arrays. Subtracting its total from the time-attention total cannot isolate attention cost. For [CUDA kernel selection](@/docs/gpu.md#which-precision-does-cuda-use), keep the embedding output projection at its original 208 × 3072 by 3072 × 768 dimensions.
+
+Compare [`cuda_before` and `cuda_after`](@/docs/gpu.md#how-much-cuda-memory-is-my-graph-using) to see allocator use and the number of kernels launched across all 19 requests. CPU and Metal return null for both fields. In joint and split mode the script then times the three matrix products individually with resident inputs. Each product includes dispatch and completion, so their medians cannot be added to reconstruct request time.
+
+## Where does a CUDA forecast spend time?
+
+Use an uninstrumented process for latency and a separate process for [Nsight Systems](https://docs.nvidia.com/nsight-systems/AnalysisGuide/index.html) attribution. A launch count cannot identify the expensive operators. The following example uses Nsight Systems 2026.5.2, the Python `nvtx` package and one visible GPU. Set `wheel` to the installed private wheel archive and `weights` to the pinned model.safetensors file.
+
+On A40 set `card=ampere`. On L4 set `card=ada`. From the checkout, run on each host with a fresh results directory.
+
+```sh
+set -eu
+for i in 1 2 3; do
+  c="results/$card/c$i"
+  d="results/$card/d$i"
+  mkdir -p "$c" "$d"
+  python scripts/chronos_forecast.py cuda "$weights" "$c" --iterations 15 --wheel "$wheel"
+  nsys profile --sample=none --cpuctxsw=none --trace=cuda,nvtx \
+    --cuda-trace-all-apis=true --export=sqlite --output="run$i" \
+    python scripts/chronos_forecast.py cuda "$weights" "$d" \
+      --iterations 1 --wheel "$wheel" --profile-control "$c"
+  python scripts/chronos_profile.py "$d" --sqlite "run$i.sqlite"
+done
+```
+
+Keep profiler databases local. Combine the two results subdirectories on the analysis machine. Attach the official CPU files once from a [schema 2 comparison](@/docs/forecasting.md#how-do-i-check-a-python-wheel). Subsequent replays only read those files.
+
+```sh
+python scripts/chronos_profile.py results --reference .qualification/wheel-forecast
+python scripts/chronos_profile.py results
+```
+
+Host intervals include time waiting for the GPU. Device intervals count overlapping activity once. Read each breakdown separately in nanoseconds. Projection covers matrix products across the whole model. Pointwise includes RMS normalization and the operations composing rotations. The diagnostic batch includes profiler overhead. A recommendation identifies one experiment to test with profiling disabled.
+
+### How much does projection tiling change forecast latency?
+
+For the [fixed two-target forecast](@/docs/forecasting.md#how-do-i-check-a-python-wheel), the control uses general bounds checks for 212 × 768 by 768 × 768. The trial used vectorized four-row groups for these products. Each time is the median of five process means, with alternating order, one warmup and 15 batches per process including preparation and export.
+
+| GPU | Driver | Control ms | Trial ms | Reduction | Max RSS bytes, control / trial | Max absolute error |
+|---|---|---:|---:|---:|---:|---:|
+| NVIDIA A40 | 595.112.13 | 24.835 | 24.817 | +0.07% | 707,837,952 / 707,670,016 | 1.91e-06 |
+| NVIDIA L4 | 595.112.07 | 22.555 | 20.828 | +7.66% | 707,211,264 / 706,985,984 | 1.91e-06 |
+
+Both FP32 paths produced identical arrays. Errors compare all three cases with the official CPU pipeline. Peak managed CUDA memory was 489,091,096 bytes with no new system allocations after warmup. RSS includes the Python process. The trial missed the 5% threshold on the A40. The control remains the default on both GPUs.
+
+## Gated projections
+
+With the Python wheel installed, run each shape in a fresh process. Choose `cpu`, `metal` or `cuda` according to [device availability](@/docs/python.md#how-do-i-select-a-device).
+
+```sh
+python python/benchmarks/gated_projection.py cuda edge
+python python/benchmarks/gated_projection.py cuda aligned
+```
+
+The benchmark reuses the input and three float32 weight matrices. Each sample includes graph construction, SwiGLU, three matrix products and NumPy readback. The JSON reports 15 samples after three warm-ups, median latency, rows per second, maximum absolute error against float64 NumPy and peak process RSS before the reference calculation. RSS excludes separate GPU memory.
+
+### Where does request time go?
+
+Install the measured wheel from its local file with pip. If the installer omitted the SHA-256, upgrade pip and reinstall the same file with `python -m pip install --no-deps --force-reinstall "$wheel"`. From the matching clean checkout, collect both shapes in four alternating pairs per shape. Set `WHEEL_SHA256` to the trusted build digest. Use one visible GPU on CUDA hosts.
+
+```sh
+python scripts/cuda_projection.py --gated metal --revision "$(git rev-parse HEAD)" > metal.jsonl
+python scripts/cuda_projection.py --verify-gated metal.jsonl --sha256 "$WHEEL_SHA256"
+```
+
+Choose `cpu`, `metal` or `cuda`. Resident runs place inputs before timing. Fresh runs include input creation and completion. Both keep weights resident and time graph construction through evaluation, then export to NumPy. Each process records one cold request, three warmups and 15 measured requests. The split path checks each output outside the timed interval. Peak process RSS includes the float64 reference. The first request also records RSS before reference creation.
+
+The verifier checks the recorded wheel identity, counts, order, errors and timing sums. For each phase, `phase_median_ns` gives the median of the four process medians. These values need not sum to the median total. The verifier reports a dominant phase only when its median share exceeds half in every process for that shape and mode. Phase boundaries introduce synchronization. Keep these results separate from uninterrupted latency and GPU kernel timings.
+
 ## Run a comparison
 
 Install `uv` and cache the Qwen3-8B-4bit and Qwen3-30B-A3B-4bit checkpoints from `mlx-community`. Run the smoke tier on an Apple Silicon Mac. The quick tier adds Qwen3.5 and gpt-oss.
@@ -19,6 +116,29 @@ just bench-validate target/quick.json
 ```
 
 The runner uses identical prompt token IDs for every engine. Warm-load comparisons run all six orders of nuvec, the previous release and MLX. Decode measures output tokens per second after prefill. Time to first token includes prefill. Warm load starts with cached files and ends at the first generated token. Each record identifies the model, builds, hardware and samples. [Benchmark archive](/nuvec/benchmarks/index.json)
+
+## Replay Qwen3 long decode
+
+For paired diagnostics, check `compilers` alongside the speed ratios. The v2 collector samples compiler presence at worker boundaries. An affected session makes the comparison inconclusive. The JSON retains both complete medians. Legacy reports have no recorded compiler observations. Use a quiet machine on AC throughout.
+
+A completed Qwen3-30B-A3B-4bit comparison with matching 160-repeat prompts saves the measured Rust executables and a copy of the record under `.qualification/paired-decode/`. The printed `local replay` path survives `cargo clean`. Keep that directory private. It contains executable code and no model weights.
+
+Verify the files offline with Python 3.11 or newer. This command checks the record and both executable hashes without loading MLX or starting inference.
+
+```sh
+python3 scripts/bench_parity.py --check-replay target/bench-parity/record.json
+```
+
+For a live comparison, use a trusted record from this checkout, the original model snapshot and software versions, and a quiet Mac on AC power. Give each attempt a new output directory.
+
+```sh
+record=target/bench-parity/record.json
+attempt=.qualification/long-decode-01
+just bench-parity --paired-decode "$record" "$attempt"
+just bench-validate --paired "$record" "$attempt/paired.json"
+```
+
+After cleaning the build directory, use the saved `local replay` path as `record`. The two sessions compare warm decode throughput with MLX. Each uses six pairs. Both median speed ratios must reach 0.98 for a stable result. An older record with only the probe source hash requires a new measurement.
 
 ## Replay Qwen hybrid decode
 

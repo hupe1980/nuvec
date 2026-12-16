@@ -92,7 +92,7 @@ impl MappedFile {
     /// `file_offset..file_offset + n` at `offset..offset + n`. For files whose arrays are
     /// not aligned to their element sizes (safetensors written without header padding, as
     /// MLX writes them): the ranges are placed so that every array is aligned, and arrays
-    /// made from the result are views of it. Bytes outside the ranges are unspecified.
+    /// made from the result are views of it. Bytes outside the ranges are zero.
     ///
     /// The ranges must be in increasing order of `offset` and must not overlap. They are
     /// read with positioned reads in chunks of 16 MiB, on up to 8 threads (one per 64 MiB
@@ -121,7 +121,12 @@ impl MappedFile {
     ) -> Result<Self> {
         let path = path.as_ref();
         let mut at = 0;
-        for &(_, offset, n) in ranges {
+        for &(source, offset, n) in ranges {
+            if source.checked_add(n as u64).is_none() {
+                return Err(Error::InvalidArgument(
+                    "source byte range overflows u64".into(),
+                ));
+            }
             if offset < at || offset.checked_add(n).is_none_or(|end| end > len) {
                 return Err(Error::InvalidArgument(format!(
                     "{}: read ranges must be increasing, disjoint and within {len} bytes",
@@ -132,6 +137,16 @@ impl MappedFile {
         }
         let io = |e: std::io::Error| Error::Io(format!("{}: {e}", path.display()));
         let file = std::fs::File::open(path).map_err(io)?;
+        let file_len = file.metadata().map_err(io)?.len();
+        if ranges
+            .iter()
+            .any(|&(source, _, n)| n != 0 && source + n as u64 > file_len)
+        {
+            return Err(Error::Io(format!(
+                "{}: source range exceeds the file",
+                path.display()
+            )));
+        }
         let mut buffer = Buffer::try_alloc(len)?;
         read_parallel(&file, buffer.bytes_mut(), ranges).map_err(io)?;
         Ok(Self {
@@ -157,7 +172,7 @@ impl MappedFile {
                 buffer: self.buffer.clone(),
                 offset: (offset / dtype.size()) as isize,
             };
-            return Array::leaf(Ok(data), dtype, shape.into());
+            return Array::leaf(data, dtype, shape.into());
         }
         let mut copy = Buffer::try_alloc(nbytes)?;
         copy.bytes_mut()
@@ -219,7 +234,12 @@ impl MappedRanges {
                     path.display()
                 )));
             }
-            end = offset + len;
+            end = offset
+                .checked_add(len)
+                .filter(|&end| usize::try_from(end).is_ok())
+                .ok_or_else(|| {
+                    Error::InvalidArgument("mapped range exceeds address space".into())
+                })?;
             let (offset, len) = (offset as usize, len as usize);
             runs.push((offset, Arc::new(Buffer::map_file_range(path, offset, len)?)));
         }
@@ -260,7 +280,7 @@ impl MappedRanges {
             buffer: buffer.clone(),
             offset: (at / dtype.size()) as isize,
         };
-        Array::leaf(Ok(data), dtype, shape.into())
+        Array::leaf(data, dtype, shape.into())
     }
 }
 
@@ -285,7 +305,8 @@ fn read_parallel(
     let mut rest = dest;
     let mut consumed = 0;
     for &(file_offset, offset, n) in ranges {
-        let (_, tail) = std::mem::take(&mut rest).split_at_mut(offset - consumed);
+        let (gap, tail) = std::mem::take(&mut rest).split_at_mut(offset - consumed);
+        gap.fill(0);
         let (mut range, tail) = tail.split_at_mut(n);
         rest = tail;
         consumed = offset + n;
@@ -298,6 +319,7 @@ fn read_parallel(
             range = tail;
         }
     }
+    rest.fill(0);
     let total: usize = ranges.iter().map(|r| r.2).sum();
     let threads = std::thread::available_parallelism()
         .map_or(1, usize::from)
@@ -385,6 +407,19 @@ mod tests {
                 &bytes[at as usize..at as usize + n]
             );
         }
+        assert_eq!(&file.bytes()[10..16], &[0; 6]);
+        assert_eq!(&file.bytes()[big + 16..big + 32], &[0; 16]);
+        let mut reused = [0xff; 7];
+        read_parallel(
+            &std::fs::File::open(&path).unwrap(),
+            &mut reused,
+            &[(1, 2, 1)],
+        )
+        .unwrap();
+        assert_eq!(reused, [0, 0, bytes[1], 0, 0, 0, 0]);
+        assert!(MappedFile::read_ranges(&path, &[(u64::MAX, 0, 1)], 1).is_err());
+        assert!(MappedRanges::open(&path, &[(u64::MAX - 1, 8)]).is_err());
+        assert!(MappedRanges::open(&path, &[(0, bytes.len() as u64 + 1)]).is_err());
         // Past the end of the file, out of order, or past the storage: errors.
         assert!(MappedFile::read_ranges(&path, &[(bytes.len() as u64 - 2, 0, 4)], 4).is_err());
         assert!(MappedFile::read_ranges(&path, &[(0, 8, 4), (0, 0, 4)], 12).is_err());

@@ -30,6 +30,8 @@ from bench_parity import (
     CONC_TOKENS,
     LOAD_SAMPLES,
     MAX_TOKENS,
+    PAIR_MODEL,
+    PAIR_ORDER,
     PASSES,
     QUICK_MODELS,
     REGRESSION,
@@ -427,7 +429,110 @@ def publish(record: dict, numerics: dict, tag: str, directory: Path = BENCH) -> 
     add_to_index(version, entry, directory)
 
 
+def check_paired_source(record: dict, source: Path) -> None:
+    """Bind the diagnostic to the untouched release evidence."""
+    raw = source.read_bytes()
+    if hash_field(record, "source") != hashlib.sha256(raw).hexdigest():
+        raise ValueError("wrong source record")
+    base = json.loads(raw)
+    model, = [m for m in base["models"] if m["id"] == PAIR_MODEL]
+    cell, = [c for c in model["decode"] if c["repeats"] == 160]
+    env = base["environment"]
+    probe = hash_field(record, "probe_binary_sha256")
+    if (probe != hash_field(env, "probe_binary_sha256")
+            or probe in (hash_field(env, "probe_sha256"), hash_field(env["nuvec"], "binary_sha256"))
+            or base["settings"]["max_tokens"] != MAX_TOKENS or base["settings"]["decode_eos"] != "ignored"
+            or model["snapshot"] != record["revision"] or cell["tok_s"] != record["original"]
+            or base["environment"]["nuvec"] != record["nuvec"]
+            or any(cell["prompt_sha256"][k] != record["prompt"]
+                   or cell["prompt_tokens"][k] != record["prompt_tokens"] for k in ("nuvec", "mlx_lm"))):
+        raise ValueError("diagnostic differs from the original workload")
+    for key in ("machine", "chip", "macos", "mlx", "mlx_lm", "python"):
+        if record["environment"][key] != base["environment"][key]:
+            raise ValueError(f"{key} differs from original record")
+
+
+def paired_verdict(record: dict) -> dict:
+    """Classify two complete paired sessions independently of the release gates."""
+    def require(ok, reason):
+        if not ok:
+            raise ValueError(reason)
+
+    medians = []
+    try:
+        legacy = record["schema"] == "nuvec-qwen-decode-replay-v1"
+        affected = set()
+        require((legacy or record["schema"] == "nuvec-qwen-decode-replay-v2") and record["floor"] == 0.98,
+                "unexpected schema or floor")
+        require(record["model"] == PAIR_MODEL and record["phase"] == "warm"
+                and record["precision"] == "4bit", "wrong workload")
+        require(re.fullmatch(r"[a-f0-9]{40}", record["revision"]), "invalid model revision")
+        require(type(record["prompt_tokens"]) is int and record["prompt_tokens"] > 0,
+                "invalid prompt length")
+        require(type(record["original"]["gate_pass"]) is bool, "missing original verdict")
+        hash_field(record, "source")
+        hash_field(record, "driver")
+        hash_field(record, "probe_binary_sha256")
+        prompt = hash_field(record, "prompt")
+        hashes = {k: hash_field(record["artifacts"], k) for k in "AB"}
+        require(hashes["B"] == hash_field(record["nuvec"], "binary_sha256"), "wrong nuvec binary")
+        require(hashes["A"] != hashes["B"], "identical engine identities")
+        require(len(record["sessions"]) == 2, "expected two sessions")
+        for number, session in enumerate(record["sessions"], 1):
+            require(len(session) == len(PAIR_ORDER), "expected six pairs")
+            ratios = []
+            for pair, order in zip(session, PAIR_ORDER):
+                require(pair["order"] == order and len(pair["samples"]) == 2, "invalid order or count")
+                require(pair["before"] == pair["after"] == "ac", "power changed or unknown")
+                rates = {}
+                for key, row in zip(order, pair["samples"]):
+                    if legacy:
+                        require("compilers" not in row, "unexpected compiler field on v1")
+                    else:
+                        flags = row["compilers"]
+                        require(isinstance(flags, list) and len(flags) == 2 and
+                                all(v in ("clear", "detected", "unknown") for v in flags),
+                                "invalid compiler observations")
+                        if flags != ["clear", "clear"]:
+                            affected.add(number)
+                    require(row["engine"] == key and row["artifact"] == hashes[key], "artifact mismatch")
+                    require(row["prompt"] == prompt and row["prompt_tokens"] == record["prompt_tokens"]
+                            and row["tokens"] == MAX_TOKENS and row["repeats"] == 160,
+                            "input or token count mismatch")
+                    for name in ("decode", "decode_s", "rss_bytes", "peak_bytes"):
+                        x = row[name]
+                        require(type(x) in (float, int) and math.isfinite(x) and x > 0, f"invalid {name}")
+                    require(math.isclose(row["decode"] * row["decode_s"], MAX_TOKENS - 1,
+                                         rel_tol=0.001), "inconsistent decode time")
+                    rates[key] = row["decode"]
+                ratio = rates["B"] / rates["A"]
+                require(math.isfinite(ratio) and ratio > 0, "invalid ratio")
+                ratios.append(ratio)
+            medians.append(statistics.median(ratios))
+    except (ValueError, KeyError, TypeError, OverflowError) as error:
+        return {"status": "inconclusive", "reason": str(error)}
+    if affected:
+        return {"status": "inconclusive", "medians": medians, "affected_sessions": sorted(affected),
+                "reason": "compiler activity detected or unknown at a worker boundary"}
+    misses = sum(value < record["floor"] for value in medians)
+    return {"status": ("stable", "inconclusive", "repeated_miss")[misses],
+            "medians": medians, "compilers": "unobserved" if legacy else "clear_at_boundaries"}
+
+
 def main() -> int:
+    if sys.argv[1:2] == ["--paired"]:
+        parser = argparse.ArgumentParser(description=paired_verdict.__doc__)
+        parser.add_argument("source", type=Path)
+        parser.add_argument("record", type=Path)
+        options = parser.parse_args(sys.argv[2:])
+        try:
+            record = json.loads(options.record.read_bytes())
+            check_paired_source(record, options.source)
+            result = paired_verdict(record)
+        except (ValueError, OSError, TypeError, KeyError) as exc:
+            result = {"status": "inconclusive", "reason": str(exc)}
+        print(json.dumps(result))
+        return 0 if result["status"] == "stable" else 1
     ap = argparse.ArgumentParser()
     ap.add_argument("paths", nargs="*", type=Path)
     ap.add_argument("--compare", nargs=2, type=Path, metavar=("BASE", "CANDIDATE"))

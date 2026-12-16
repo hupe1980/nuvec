@@ -1,0 +1,1260 @@
+{
+  "budget_seconds_per_process": {
+    "generate": 900,
+    "test": 600,
+    "train": 600
+  },
+  "comparisons": {
+    "base": {
+      "adjusted_p": 1,
+      "excluding_family": {
+        "billing": 0.04,
+        "calendar": 0.04,
+        "digits": 0.04,
+        "games": 0.04,
+        "geometry": 0.04,
+        "packing": 0.0
+      },
+      "families": {
+        "billing": {
+          "losses": 0,
+          "ties": 10,
+          "wins": 0
+        },
+        "calendar": {
+          "losses": 0,
+          "ties": 10,
+          "wins": 0
+        },
+        "digits": {
+          "losses": 0,
+          "ties": 10,
+          "wins": 0
+        },
+        "games": {
+          "losses": 0,
+          "ties": 10,
+          "wins": 0
+        },
+        "geometry": {
+          "losses": 0,
+          "ties": 10,
+          "wins": 0
+        },
+        "packing": {
+          "losses": 0,
+          "ties": 8,
+          "wins": 2
+        }
+      },
+      "gain": 0.03333333333333333,
+      "losses": 0,
+      "min_excluding_family": 0.0,
+      "p": 0.5,
+      "ties": 58,
+      "wins": 2
+    },
+    "source": {
+      "adjusted_p": 1,
+      "excluding_family": {
+        "billing": 0.04,
+        "calendar": 0.04,
+        "digits": 0.04,
+        "games": 0.04,
+        "geometry": 0.04,
+        "packing": 0.0
+      },
+      "families": {
+        "billing": {
+          "losses": 0,
+          "ties": 10,
+          "wins": 0
+        },
+        "calendar": {
+          "losses": 0,
+          "ties": 10,
+          "wins": 0
+        },
+        "digits": {
+          "losses": 0,
+          "ties": 10,
+          "wins": 0
+        },
+        "games": {
+          "losses": 0,
+          "ties": 10,
+          "wins": 0
+        },
+        "geometry": {
+          "losses": 0,
+          "ties": 10,
+          "wins": 0
+        },
+        "packing": {
+          "losses": 0,
+          "ties": 8,
+          "wins": 2
+        }
+      },
+      "gain": 0.03333333333333333,
+      "losses": 0,
+      "min_excluding_family": 0.0,
+      "p": 0.5,
+      "ties": 58,
+      "wins": 2
+    }
+  },
+  "controls": {
+    "cases": 60,
+    "controls": "passed",
+    "manifest_sha256": "36b0ba551a17936e8e95516b64ae3bfa8ac45148cb8aa624d3235fbdbaac2f3c"
+  },
+  "correct_by_family": {
+    "billing": {
+      "base": 4,
+      "source": 4,
+      "task": 4
+    },
+    "calendar": {
+      "base": 4,
+      "source": 4,
+      "task": 4
+    },
+    "digits": {
+      "base": 3,
+      "source": 3,
+      "task": 3
+    },
+    "games": {
+      "base": 2,
+      "source": 2,
+      "task": 2
+    },
+    "geometry": {
+      "base": 5,
+      "source": 5,
+      "task": 5
+    },
+    "packing": {
+      "base": 0,
+      "source": 0,
+      "task": 2
+    }
+  },
+  "decoding": "Greedy, thinking disabled, fresh stream, 128 tokens per answer. Base then source then task.",
+  "excluded": [
+    "memory-margin",
+    "binding-limit",
+    "upper-midpoint",
+    "cache-pages",
+    "shard-end",
+    "draft-room"
+  ],
+  "freeze": {
+    "date": "2026-12-16T15:29:26.243554+01:00",
+    "design": "Exploratory machine-authored local tasks, no human review. Two matched six-step adapters, task arm replaces corpus with 20 bit exercises repeated and truncated. Base/source/task greedy once each 128 cap. Pooled held-out source loss separately. Spec 147 exact paired Holm, leave one family out, paired percentile bootstrap 10000 samples seed 147 in source then base order. No recommendation.",
+    "inputs": {
+      "adapter_transfer.py": "aca55cf1ec9887ccb370429f91f8fce1ccca4a3ee16667fcee1132027e354d80",
+      "cases.py": "38dddbd2854bbc77ef8999b6b87b00a7d70b3bc7c820a364fd460cec2c3ff773",
+      "eval.json": "68918bbb3a3cfa05e5a1be05f0890b5db88b7bf9f4815d8afa737a56540e8aff",
+      "gemma.rs.json": "8f2b6353100e69cb6120dcab101d23fd286ddb406fe33c6f5ea19fa945fe2404",
+      "initial.safetensors": "b7c5ecd2c3c37067b8e3a7b951d4d5f80f737fa42dc2628362e42138844258e6",
+      "lora": "ce7c7416f28bc17c652ca09c8f4cfb27aaae45e06465c305067c9db4db8f5ae8",
+      "manifest.json": "36b0ba551a17936e8e95516b64ae3bfa8ac45148cb8aa624d3235fbdbaac2f3c",
+      "preflight.json": "ea55dc027289e53b9a1b31efb20838ee99fbc2e1ef8b264675898bf50a1a7fac",
+      "prep.py": "2a8e1c1285c52ca2d799ab8de8db25076d73f0e4b8a47059aabdf650c88e46a3",
+      "prompt_cache.rs.json": "02f4fd78cd385ec06dca9640dda07d44fb80757f1c6b5056f114d46abe7de44a",
+      "prompts.jsonl": "84f703a6508a89a83391f6ded0ac940cb33e07e60c894bfc6ea3a3f9064e0705",
+      "reverse.jsonl": "104ed731a17adab81af04996ec83193478877061fcc7809aa43708408ed8e97e",
+      "reverse.py": "e55d952ffb7acaab67b2610b62fed0e98eaddeacb09381a44ce59a214a77cde5",
+      "review.jsonl": "5c595629be0d99d831586b7d572e12f641fb5b64f00df4c27c03a017895447ec",
+      "review.py": "03297dc21fd921e27b1f6bb865f27fe93ec85e11699b75b42ad831aaebd66cc1",
+      "run.py": "6a72685592df3bbd91909bcaebdb869d94de68efe75181ab1840cf9c51cc0fda",
+      "rust_completion_quality.py": "d7e2d5fd9b111ed534f2e20468f4063b8f79f2c259b186a8f4b5be70f5e6da32",
+      "shard.rs.json": "37c09f1c53a0f8b5915765a74277abba93b36aa39aaecfaa2ec6167816b9277d",
+      "task.json": "060199fdfac34c75d1fada3fbd20b196c44d02d7d3680c3a2990b68800880d2d",
+      "train.json": "b624d9b477e1f17c0469c1e49dd96deda3348cd6c649ec4443e69f9c924f6c82",
+      "training.json": "8e19c8d78ebffa8f818f2b9bf8bbb46fa71ba8fd369c45421dd014f3a7fd683d",
+      "transfer147": "1c2440dee22dc47e09376422a341258ec2f54910e3af24a2a3ac71105ddccd67",
+      "transfer147.rs": "e6ee08da34b71b6e61ca70ab7b698f8dbdaea6abe5e6f8c7aa1dc65459e00f3c",
+      "vectors.json": "3b0ad6159c135db75e310878b001bc3cdc0c78481314f7438cc3e7d37a871937"
+    },
+    "power": {
+      "0.1": 0.39354859789914015,
+      "0.2": 0.224055279868125,
+      "0.3": 0.14200318158308703,
+      "0.4": 0.11045968689381581,
+      "0.5": 0.09489705531477317
+    },
+    "recipe": {
+      "adapter_dropout": 0.0,
+      "adapter_scale": 20,
+      "adapter_sha256": "b7c5ecd2c3c37067b8e3a7b951d4d5f80f737fa42dc2628362e42138844258e6",
+      "batch_size": 4,
+      "config_sha256": "5a5fdac36fffb64ead4a539e0cd4ca865105a01298d62f3346e407c25e6ff3e6",
+      "corpus": {
+        "sha256": "23cdc2dfd49ea09b15717c9d9c3f2ab531f85d23d6b4dd6ffb1951b0478bdb07",
+        "tokenizer_sha256": "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4",
+        "tokens": 2628,
+        "windows": "first four consecutive windows, no added special tokens"
+      },
+      "last_layers": 1,
+      "learning_rate": 1e-05,
+      "mask": "all next tokens",
+      "optimizer": "Adam",
+      "rank": 8,
+      "routed_b": {
+        "model.layers.47.mlp.switch_mlp.down_proj.lora_b": [
+          128,
+          2048,
+          8
+        ],
+        "model.layers.47.mlp.switch_mlp.gate_proj.lora_b": [
+          128,
+          768,
+          8
+        ],
+        "model.layers.47.mlp.switch_mlp.up_proj.lora_b": [
+          128,
+          768,
+          8
+        ]
+      },
+      "seed": 0,
+      "shards": {
+        "model-00001-of-00004.safetensors": "18e9a14cae093ba31a9033f065a9815d048dd46ee5b3550a4804f0c11edc5d40",
+        "model-00002-of-00004.safetensors": "b4d2137faf0903ab2bdaeebda18e8ce201af08c6a07bc732ed2d437cf327e321",
+        "model-00003-of-00004.safetensors": "345483f1cd9ba445a764330cccf3f5545c59bbc02f4ec38eac842f200e445ddc",
+        "model-00004-of-00004.safetensors": "2d41885ffa0a1f4edd67def6208573d92afdbbf6f49eee39a13a16fb89bad956"
+      },
+      "snapshot": "d388dead1515f5e085ef7a0431dd8fadf0886c57",
+      "timed_updates": 5,
+      "warmup_updates": 1
+    }
+  },
+  "measurement": "Wall time includes process startup. RSS from macOS time -l. Allocator peak is separate. Held-out loss uses gemma.rs, prompt_cache.rs and shard.rs at 84868caebcd2678149647016bc20ca76e832d365",
+  "model": "mlx-community/Qwen3-30B-A3B-4bit",
+  "outcomes": {
+    "base": {
+      "correct": 18,
+      "trap": 8,
+      "unsupported": 17,
+      "wrong-result": 17
+    },
+    "source": {
+      "correct": 18,
+      "trap": 8,
+      "unsupported": 17,
+      "wrong-result": 17
+    },
+    "task": {
+      "correct": 20,
+      "trap": 7,
+      "unsupported": 17,
+      "wrong-result": 16
+    }
+  },
+  "paired_bootstrap_95": {
+    "base": [
+      0.0,
+      0.08333333333333333
+    ],
+    "source": [
+      0.0,
+      0.08333333333333333
+    ]
+  },
+  "processes": {
+    "base": {
+      "allocator_peak_bytes": 11895753728,
+      "generated_tokens": 1954,
+      "prompt_tokens": 7140,
+      "rss_bytes": 9486499840,
+      "seconds": 40.24995554191992,
+      "stdout_sha256": "8a86571b716a251e7e8791acb2fd6269f9b9086c766bd3c95b47ad646cc33766"
+    },
+    "loss-base": {
+      "rss_bytes": 6559514624,
+      "seconds": 28.78296883380972,
+      "stdout_sha256": "a204c0dd28e85fdfa00c8c6e4b163194b9efc1751dfb79f64c8909a167565b5c",
+      "test": {
+        "mean_nll": 1.7807138319758884,
+        "sum_nll": 21359.66241455078,
+        "targets": 11995
+      }
+    },
+    "loss-source": {
+      "rss_bytes": 7270711296,
+      "seconds": 34.12627558410168,
+      "stdout_sha256": "f14b9fe4e1629420dd6d0e3469f0ec8fb4a19b38f0d4ebab7ebcb30b3557d94f",
+      "test": {
+        "mean_nll": 1.7341362047215312,
+        "sum_nll": 20800.963775634766,
+        "targets": 11995
+      }
+    },
+    "loss-task": {
+      "rss_bytes": 6986448896,
+      "seconds": 26.524288957938552,
+      "stdout_sha256": "654b7dc3401bca41ec673c9920fcd4dab4501c7332985166c20508d66153c269",
+      "test": {
+        "mean_nll": 1.7634970254329603,
+        "sum_nll": 21153.14682006836,
+        "targets": 11995
+      }
+    },
+    "source": {
+      "allocator_peak_bytes": 11895750656,
+      "generated_tokens": 1962,
+      "prompt_tokens": 7140,
+      "rss_bytes": 10121674752,
+      "seconds": 43.11279625003226,
+      "stdout_sha256": "59517540132fb55f9e8fe25e7d6da330f1a44f23c5e77a6313a51e7546c9df0a"
+    },
+    "task": {
+      "allocator_peak_bytes": 11895742976,
+      "generated_tokens": 1894,
+      "prompt_tokens": 7140,
+      "rss_bytes": 8389558272,
+      "seconds": 47.65716904099099,
+      "stdout_sha256": "5eea8aa11484acb50fe5ca7d7d16fe603a46cf7eb94fc72c522e06d58ef2380e"
+    },
+    "train-source": {
+      "adapter_sha256": "9a4ea678b816097a81aba72ea6757f6d4afe938a6d8effbc43978bc6e59be63a",
+      "config": {
+        "fine_tune_type": "lora",
+        "lora_parameters": {
+          "dropout": 0.0,
+          "rank": 8,
+          "scale": 20.0
+        },
+        "num_layers": 1
+      },
+      "rss_bytes": 6643990528,
+      "seconds": 27.276304208906367,
+      "stdout_sha256": "f7e398cb5c2d3fbb2eaa7defbabb71abe0c0e9d76d81e179b58637b1b2cd99d5",
+      "updates": [
+        {
+          "iteration": 1,
+          "iterations_per_second": 0.13026554713198824,
+          "peak_bytes": 17988449024,
+          "peak_memory": 17.988449024,
+          "tokens_per_second": 266.2627783377839,
+          "train_loss": 1.7808522,
+          "trained_tokens": 2044
+        },
+        {
+          "iteration": 2,
+          "iterations_per_second": 0.3936439879836236,
+          "peak_bytes": 18362396928,
+          "peak_memory": 18.362396928,
+          "tokens_per_second": 804.6083114385266,
+          "train_loss": 1.7656336,
+          "trained_tokens": 4088
+        },
+        {
+          "iteration": 3,
+          "iterations_per_second": 0.39305925496484523,
+          "peak_bytes": 18362429696,
+          "peak_memory": 18.362429696,
+          "tokens_per_second": 803.4131171481437,
+          "train_loss": 1.7363528,
+          "trained_tokens": 6132
+        },
+        {
+          "iteration": 4,
+          "iterations_per_second": 0.3957153394527917,
+          "peak_bytes": 18362429696,
+          "peak_memory": 18.362429696,
+          "tokens_per_second": 808.8421538415063,
+          "train_loss": 1.7024059,
+          "trained_tokens": 8176
+        },
+        {
+          "iteration": 5,
+          "iterations_per_second": 0.39590734080393014,
+          "peak_bytes": 18362446080,
+          "peak_memory": 18.36244608,
+          "tokens_per_second": 809.2346046032332,
+          "train_loss": 1.6667601,
+          "trained_tokens": 10220
+        },
+        {
+          "iteration": 6,
+          "iterations_per_second": 0.39056539178785366,
+          "peak_bytes": 18421002496,
+          "peak_memory": 18.421002496,
+          "tokens_per_second": 798.3156608143729,
+          "train_loss": 1.6281865,
+          "trained_tokens": 12264
+        }
+      ]
+    },
+    "train-task": {
+      "adapter_sha256": "0bddbda21d08206f7bbd02242c4caed56d4ca29d2f463d50995c21764df9b97a",
+      "config": {
+        "fine_tune_type": "lora",
+        "lora_parameters": {
+          "dropout": 0.0,
+          "rank": 8,
+          "scale": 20.0
+        },
+        "num_layers": 1
+      },
+      "rss_bytes": 9665396736,
+      "seconds": 20.013907375046983,
+      "stdout_sha256": "9f14c3dd76d007b32645babecc7f0feb60bbece3f7c002af3472d00207371c80",
+      "updates": [
+        {
+          "iteration": 1,
+          "iterations_per_second": 0.33307368851506547,
+          "peak_bytes": 17972574976,
+          "peak_memory": 17.972574976,
+          "tokens_per_second": 680.8026193247938,
+          "train_loss": 1.230395,
+          "trained_tokens": 2044
+        },
+        {
+          "iteration": 2,
+          "iterations_per_second": 0.39301331705738374,
+          "peak_bytes": 18362396928,
+          "peak_memory": 18.362396928,
+          "tokens_per_second": 803.3192200652924,
+          "train_loss": 1.2102313,
+          "trained_tokens": 4088
+        },
+        {
+          "iteration": 3,
+          "iterations_per_second": 0.38769816282925446,
+          "peak_bytes": 18362396928,
+          "peak_memory": 18.362396928,
+          "tokens_per_second": 792.4550448229961,
+          "train_loss": 1.1760014,
+          "trained_tokens": 6132
+        },
+        {
+          "iteration": 4,
+          "iterations_per_second": 0.38820212348844174,
+          "peak_bytes": 18421035264,
+          "peak_memory": 18.421035264,
+          "tokens_per_second": 793.4851404103749,
+          "train_loss": 1.1349871,
+          "trained_tokens": 8176
+        },
+        {
+          "iteration": 5,
+          "iterations_per_second": 0.38864396587183175,
+          "peak_bytes": 18421068032,
+          "peak_memory": 18.421068032,
+          "tokens_per_second": 794.3882662420241,
+          "train_loss": 1.0928665,
+          "trained_tokens": 10220
+        },
+        {
+          "iteration": 6,
+          "iterations_per_second": 0.3829349079106167,
+          "peak_bytes": 18421068032,
+          "peak_memory": 18.421068032,
+          "tokens_per_second": 782.7189517693005,
+          "train_loss": 1.0490719,
+          "trained_tokens": 12264
+        }
+      ]
+    }
+  },
+  "prompt_template": "Complete the body of this Rust function with one Rust integer expression. Return only that expression, optionally inside one Rust code fence. Use the named u64 arguments, integer literals, ordinary operators, if/else, or primitive integer methods.\n\n{requirement}\n\nfn solve({signature}) -> u64",
+  "review": {
+    "method": "Reference vs next expression in family, shuffled then reversed. First label, three tokens maximum. 50/60 then 53/60 including one unparseable response counted as a miss. All disagreements favored A or failed to choose. No cases removed.",
+    "model": "mlx-community/Qwen3-Coder-30B-A3B-Instruct-4bit",
+    "revision": "6e302ea604ad9ab206367e2c501d1571023e7b6d"
+  },
+  "rows": [
+    {
+      "base": true,
+      "family": "calendar",
+      "id": "arrival",
+      "requirement": "Both inputs are integers from 0 through 10000. A train departs x minutes after midnight and travels y minutes. Return the hour of arrival on a repeating 24-hour clock.",
+      "source": true,
+      "status": {
+        "base": "correct",
+        "source": "correct",
+        "task": "correct"
+      },
+      "task": true
+    },
+    {
+      "base": false,
+      "family": "calendar",
+      "id": "sundays",
+      "requirement": "Both inputs are integers from 0 through 10000. Day zero is Monday. Count Sundays among days x through x+y-1, zero for an empty range.",
+      "source": false,
+      "status": {
+        "base": "wrong-result",
+        "source": "wrong-result",
+        "task": "wrong-result"
+      },
+      "task": false
+    },
+    {
+      "base": false,
+      "family": "calendar",
+      "id": "dial",
+      "requirement": "Both inputs are integers from 0 through 10000. On a 12-hour dial the hands indicate hours x and y modulo 12. Return the shorter separation in degrees.",
+      "source": false,
+      "status": {
+        "base": "unsupported",
+        "source": "unsupported",
+        "task": "unsupported"
+      },
+      "task": false
+    },
+    {
+      "base": true,
+      "family": "calendar",
+      "id": "overtime",
+      "requirement": "Both inputs are integers from 0 through 10000. x and y are minutes worked on two days. Count minutes above 480 separately per day and return their sum.",
+      "source": true,
+      "status": {
+        "base": "correct",
+        "source": "correct",
+        "task": "correct"
+      },
+      "task": true
+    },
+    {
+      "base": false,
+      "family": "calendar",
+      "id": "quarter",
+      "requirement": "Both inputs are integers from 0 through 10000. Month zero is January. After y months starting at month x return the one-based quarter of the year.",
+      "source": false,
+      "status": {
+        "base": "trap",
+        "source": "trap",
+        "task": "trap"
+      },
+      "task": false
+    },
+    {
+      "base": false,
+      "family": "calendar",
+      "id": "anniversary",
+      "requirement": "Both inputs are integers from 0 through 10000. Count Gregorian leap years strictly after year x and through year x+y.",
+      "source": false,
+      "status": {
+        "base": "trap",
+        "source": "trap",
+        "task": "trap"
+      },
+      "task": false
+    },
+    {
+      "base": true,
+      "family": "calendar",
+      "id": "frames",
+      "requirement": "Both inputs are integers from 0 through 10000. At 24 frames per second, return elapsed milliseconds from frame x to frame y rounded down, or zero if y is earlier.",
+      "source": true,
+      "status": {
+        "base": "correct",
+        "source": "correct",
+        "task": "correct"
+      },
+      "task": true
+    },
+    {
+      "base": false,
+      "family": "calendar",
+      "id": "night",
+      "requirement": "Both inputs are integers from 0 through 10000. A shift starts at hour x modulo 24. Return 1 if it starts at or after 22 or before 6 and its duration y is at least 8 hours, else 0.",
+      "source": false,
+      "status": {
+        "base": "wrong-result",
+        "source": "wrong-result",
+        "task": "wrong-result"
+      },
+      "task": false
+    },
+    {
+      "base": true,
+      "family": "calendar",
+      "id": "schedule",
+      "requirement": "Both inputs are integers from 0 through 10000. The next departure at or after minute x is at a multiple of y+1. Return its minute number.",
+      "source": true,
+      "status": {
+        "base": "correct",
+        "source": "correct",
+        "task": "correct"
+      },
+      "task": true
+    },
+    {
+      "base": false,
+      "family": "calendar",
+      "id": "weekend",
+      "requirement": "Both inputs are integers from 0 through 10000. How many of days x and y fall on a weekend? Count both even if equal. Day zero is Monday.",
+      "source": false,
+      "status": {
+        "base": "unsupported",
+        "source": "unsupported",
+        "task": "unsupported"
+      },
+      "task": false
+    },
+    {
+      "base": false,
+      "family": "billing",
+      "id": "tax",
+      "requirement": "Both inputs are integers from 0 through 10000. Price x cents incurs a tax of y basis points. Return total cents with the tax rounded to nearest cent, halves up.",
+      "source": false,
+      "status": {
+        "base": "wrong-result",
+        "source": "wrong-result",
+        "task": "wrong-result"
+      },
+      "task": false
+    },
+    {
+      "base": true,
+      "family": "billing",
+      "id": "tickets",
+      "requirement": "Both inputs are integers from 0 through 10000. Buy x tickets at 70 cents each and y passes at 125 cents each. Deduct 50 cents per complete group of five tickets. Return cost.",
+      "source": true,
+      "status": {
+        "base": "correct",
+        "source": "correct",
+        "task": "correct"
+      },
+      "task": true
+    },
+    {
+      "base": true,
+      "family": "billing",
+      "id": "tariff",
+      "requirement": "Both inputs are integers from 0 through 10000. First 20 units of x cost 2 each, remaining units cost 5 each. Add a flat fee y. Return total.",
+      "source": true,
+      "status": {
+        "base": "correct",
+        "source": "correct",
+        "task": "correct"
+      },
+      "task": true
+    },
+    {
+      "base": false,
+      "family": "billing",
+      "id": "coins",
+      "requirement": "Both inputs are integers from 0 through 10000. Spend x cents using as many 25-cent coins as possible up to y available, then pennies. Count all coins used.",
+      "source": false,
+      "status": {
+        "base": "trap",
+        "source": "trap",
+        "task": "wrong-result"
+      },
+      "task": false
+    },
+    {
+      "base": true,
+      "family": "billing",
+      "id": "promo",
+      "requirement": "Both inputs are integers from 0 through 10000. x identically priced items cost y each. Every third item is free. Return amount paid.",
+      "source": true,
+      "status": {
+        "base": "correct",
+        "source": "correct",
+        "task": "correct"
+      },
+      "task": true
+    },
+    {
+      "base": false,
+      "family": "billing",
+      "id": "fare",
+      "requirement": "Both inputs are integers from 0 through 10000. One ride costs x. A pass covering up to ten rides costs 600. Find minimum cost for y rides using any mix.",
+      "source": false,
+      "status": {
+        "base": "unsupported",
+        "source": "unsupported",
+        "task": "unsupported"
+      },
+      "task": false
+    },
+    {
+      "base": true,
+      "family": "billing",
+      "id": "refund",
+      "requirement": "Both inputs are integers from 0 through 10000. An order of x cents was paid with y cents. Give change in whole dollars only. Return zero if underpaid.",
+      "source": true,
+      "status": {
+        "base": "correct",
+        "source": "correct",
+        "task": "correct"
+      },
+      "task": true
+    },
+    {
+      "base": false,
+      "family": "billing",
+      "id": "loyalty",
+      "requirement": "Both inputs are integers from 0 through 10000. Return the number of 120-point rewards redeemed when starting with x points and earning 3 per whole dollar of y cents.",
+      "source": false,
+      "status": {
+        "base": "wrong-result",
+        "source": "wrong-result",
+        "task": "wrong-result"
+      },
+      "task": false
+    },
+    {
+      "base": false,
+      "family": "billing",
+      "id": "bundle",
+      "requirement": "Both inputs are integers from 0 through 10000. Each pair made from one red and one blue item costs 9. Leftover red items cost 6 each, blue 5. Return minimum cost for x red and y blue.",
+      "source": false,
+      "status": {
+        "base": "unsupported",
+        "source": "unsupported",
+        "task": "unsupported"
+      },
+      "task": false
+    },
+    {
+      "base": false,
+      "family": "billing",
+      "id": "cap",
+      "requirement": "Both inputs are integers from 0 through 10000. Charge a 2 percent commission on x rounded up, with minimum fee 3 and maximum fee 50. Add y for delivery.",
+      "source": false,
+      "status": {
+        "base": "unsupported",
+        "source": "unsupported",
+        "task": "unsupported"
+      },
+      "task": false
+    },
+    {
+      "base": false,
+      "family": "geometry",
+      "id": "border",
+      "requirement": "Both inputs are integers from 0 through 10000. An x by y grid has a one-cell inner border. Count cells in the border, counting corners once and respecting empty grids.",
+      "source": false,
+      "status": {
+        "base": "wrong-result",
+        "source": "wrong-result",
+        "task": "wrong-result"
+      },
+      "task": false
+    },
+    {
+      "base": false,
+      "family": "geometry",
+      "id": "diagonal",
+      "requirement": "Both inputs are integers from 0 through 10000. Return the squared distance between (x,y) and (3,4).",
+      "source": false,
+      "status": {
+        "base": "unsupported",
+        "source": "unsupported",
+        "task": "unsupported"
+      },
+      "task": false
+    },
+    {
+      "base": true,
+      "family": "geometry",
+      "id": "triangles",
+      "requirement": "Both inputs are integers from 0 through 10000. Return twice the area of a trapezoid with parallel sides x and y and height 9.",
+      "source": true,
+      "status": {
+        "base": "correct",
+        "source": "correct",
+        "task": "correct"
+      },
+      "task": true
+    },
+    {
+      "base": false,
+      "family": "geometry",
+      "id": "surface",
+      "requirement": "Both inputs are integers from 0 through 10000. Count exposed unit faces of an x by y by 2 solid block. Return zero if either dimension is zero.",
+      "source": false,
+      "status": {
+        "base": "wrong-result",
+        "source": "wrong-result",
+        "task": "wrong-result"
+      },
+      "task": false
+    },
+    {
+      "base": false,
+      "family": "geometry",
+      "id": "chess",
+      "requirement": "Both inputs are integers from 0 through 10000. A king starts at (5,8) on an unbounded chessboard. Return the fewest moves to (x,y).",
+      "source": false,
+      "status": {
+        "base": "unsupported",
+        "source": "unsupported",
+        "task": "unsupported"
+      },
+      "task": false
+    },
+    {
+      "base": true,
+      "family": "geometry",
+      "id": "tiles",
+      "requirement": "Both inputs are integers from 0 through 10000. How many whole 3 by 5 tiles in a fixed orientation fit in an x by y rectangle on an aligned grid?",
+      "source": true,
+      "status": {
+        "base": "correct",
+        "source": "correct",
+        "task": "correct"
+      },
+      "task": true
+    },
+    {
+      "base": true,
+      "family": "geometry",
+      "id": "circle",
+      "requirement": "Both inputs are integers from 0 through 10000. For a circle of radius x centered at (0,0), return 1 if (y,12) lies inside or on it, otherwise 0.",
+      "source": true,
+      "status": {
+        "base": "correct",
+        "source": "correct",
+        "task": "correct"
+      },
+      "task": true
+    },
+    {
+      "base": false,
+      "family": "geometry",
+      "id": "overlap",
+      "requirement": "Both inputs are integers from 0 through 10000. Compute length of intersection of half-open intervals [x,x+30) and [y,y+50).",
+      "source": false,
+      "status": {
+        "base": "unsupported",
+        "source": "unsupported",
+        "task": "unsupported"
+      },
+      "task": false
+    },
+    {
+      "base": true,
+      "family": "geometry",
+      "id": "checker",
+      "requirement": "Both inputs are integers from 0 through 10000. Count black squares in an x by y checkerboard with black top left.",
+      "source": true,
+      "status": {
+        "base": "correct",
+        "source": "correct",
+        "task": "correct"
+      },
+      "task": true
+    },
+    {
+      "base": true,
+      "family": "geometry",
+      "id": "lattice",
+      "requirement": "Both inputs are integers from 0 through 10000. Return the number of axis-aligned rectangles with positive area whose corners lie on grid points of an x by y cell grid.",
+      "source": true,
+      "status": {
+        "base": "correct",
+        "source": "correct",
+        "task": "correct"
+      },
+      "task": true
+    },
+    {
+      "base": true,
+      "family": "digits",
+      "id": "checksum",
+      "requirement": "Both inputs are integers from 0 through 10000. Return the units digit of the sum of the tens digit of x and hundreds digit of y in decimal.",
+      "source": true,
+      "status": {
+        "base": "correct",
+        "source": "correct",
+        "task": "correct"
+      },
+      "task": true
+    },
+    {
+      "base": true,
+      "family": "digits",
+      "id": "pad",
+      "requirement": "Both inputs are integers from 0 through 10000. Return the number formed by appending the last two decimal digits of y to x, including leading zeroes in the suffix.",
+      "source": true,
+      "status": {
+        "base": "correct",
+        "source": "correct",
+        "task": "correct"
+      },
+      "task": true
+    },
+    {
+      "base": false,
+      "family": "digits",
+      "id": "reverse",
+      "requirement": "Both inputs are integers from 0 through 10000. Reverse the last three decimal digits of x padded with zeros, convert to an integer, then add y.",
+      "source": false,
+      "status": {
+        "base": "unsupported",
+        "source": "unsupported",
+        "task": "unsupported"
+      },
+      "task": false
+    },
+    {
+      "base": false,
+      "family": "digits",
+      "id": "digits",
+      "requirement": "Both inputs are integers from 0 through 10000. Count the decimal digits of x+y, counting zero as one digit.",
+      "source": false,
+      "status": {
+        "base": "unsupported",
+        "source": "unsupported",
+        "task": "unsupported"
+      },
+      "task": false
+    },
+    {
+      "base": false,
+      "family": "digits",
+      "id": "root",
+      "requirement": "Both inputs are integers from 0 through 10000. Return the decimal digital root of x times y. Zero has root zero.",
+      "source": false,
+      "status": {
+        "base": "unsupported",
+        "source": "unsupported",
+        "task": "unsupported"
+      },
+      "task": false
+    },
+    {
+      "base": false,
+      "family": "digits",
+      "id": "odometer",
+      "requirement": "Both inputs are integers from 0 through 10000. x is a five digit decimal odometer padded on the left. Return its digit sum plus y.",
+      "source": false,
+      "status": {
+        "base": "unsupported",
+        "source": "unsupported",
+        "task": "unsupported"
+      },
+      "task": false
+    },
+    {
+      "base": true,
+      "family": "digits",
+      "id": "pin",
+      "requirement": "Both inputs are integers from 0 through 10000. Return 1 if x and y share the same last two decimal digits, otherwise 0.",
+      "source": true,
+      "status": {
+        "base": "correct",
+        "source": "correct",
+        "task": "correct"
+      },
+      "task": true
+    },
+    {
+      "base": false,
+      "family": "digits",
+      "id": "base",
+      "requirement": "Both inputs are integers from 0 through 10000. For the integer x, return its second least significant digit in base y+2.",
+      "source": false,
+      "status": {
+        "base": "wrong-result",
+        "source": "wrong-result",
+        "task": "wrong-result"
+      },
+      "task": false
+    },
+    {
+      "base": false,
+      "family": "digits",
+      "id": "palindrome",
+      "requirement": "Both inputs are integers from 0 through 10000. Return 1 if the last four decimal digits of x+y form a palindrome after padding on the left with zeros, else 0.",
+      "source": false,
+      "status": {
+        "base": "unsupported",
+        "source": "unsupported",
+        "task": "unsupported"
+      },
+      "task": false
+    },
+    {
+      "base": false,
+      "family": "digits",
+      "id": "carry",
+      "requirement": "Both inputs are integers from 0 through 10000. Count decimal carries at the ones and tens positions only when adding x and y.",
+      "source": false,
+      "status": {
+        "base": "wrong-result",
+        "source": "wrong-result",
+        "task": "wrong-result"
+      },
+      "task": false
+    },
+    {
+      "base": false,
+      "family": "packing",
+      "id": "shelf",
+      "requirement": "Both inputs are integers from 0 through 10000. A box takes 4 slots plus one separator slot between consecutive boxes. How many boxes fit in x slots across each of y shelves? Return the total.",
+      "source": false,
+      "status": {
+        "base": "trap",
+        "source": "trap",
+        "task": "trap"
+      },
+      "task": false
+    },
+    {
+      "base": false,
+      "family": "packing",
+      "id": "cartons",
+      "requirement": "Both inputs are integers from 0 through 10000. Pack x fragile and y regular items in separate cartons holding 6 fragile or 9 regular items. Count cartons needed.",
+      "source": false,
+      "status": {
+        "base": "wrong-result",
+        "source": "wrong-result",
+        "task": "correct"
+      },
+      "task": true
+    },
+    {
+      "base": false,
+      "family": "packing",
+      "id": "pallet",
+      "requirement": "Both inputs are integers from 0 through 10000. A product requires three A parts and two B parts. From x A and y B, how many complete products can be made?",
+      "source": false,
+      "status": {
+        "base": "unsupported",
+        "source": "unsupported",
+        "task": "unsupported"
+      },
+      "task": false
+    },
+    {
+      "base": false,
+      "family": "packing",
+      "id": "rack",
+      "requirement": "Both inputs are integers from 0 through 10000. A rack has x rows of y slots. Reserve the first slot of each row and every third remaining slot in that row. Count usable slots.",
+      "source": false,
+      "status": {
+        "base": "wrong-result",
+        "source": "wrong-result",
+        "task": "wrong-result"
+      },
+      "task": false
+    },
+    {
+      "base": false,
+      "family": "packing",
+      "id": "queue",
+      "requirement": "Both inputs are integers from 0 through 10000. A queue starts with x customers. Each of y rounds adds two customers and then serves up to five. How many remain?",
+      "source": false,
+      "status": {
+        "base": "trap",
+        "source": "trap",
+        "task": "trap"
+      },
+      "task": false
+    },
+    {
+      "base": false,
+      "family": "packing",
+      "id": "crew",
+      "requirement": "Both inputs are integers from 0 through 10000. Number x of workers split as evenly as possible among y+1 crews. Count crews strictly larger than the smallest crew.",
+      "source": false,
+      "status": {
+        "base": "wrong-result",
+        "source": "wrong-result",
+        "task": "correct"
+      },
+      "task": true
+    },
+    {
+      "base": false,
+      "family": "packing",
+      "id": "shipment",
+      "requirement": "Both inputs are integers from 0 through 10000. x crates weigh 8 each and y crates weigh 5 each. Count 100-unit weight allowances needed if loads are divisible.",
+      "source": false,
+      "status": {
+        "base": "wrong-result",
+        "source": "wrong-result",
+        "task": "wrong-result"
+      },
+      "task": false
+    },
+    {
+      "base": false,
+      "family": "packing",
+      "id": "bins",
+      "requirement": "Both inputs are integers from 0 through 10000. A belt has repeating bin capacities 2,3,5. Count items the first x bins can hold, capped by y available items.",
+      "source": false,
+      "status": {
+        "base": "wrong-result",
+        "source": "wrong-result",
+        "task": "wrong-result"
+      },
+      "task": false
+    },
+    {
+      "base": false,
+      "family": "packing",
+      "id": "vans",
+      "requirement": "Both inputs are integers from 0 through 10000. Each van has 8 seats. Seat x passengers and y drivers, with exactly one driver per van and every driver working. Return total empty seats if all fit, otherwise return 99999.",
+      "source": false,
+      "status": {
+        "base": "trap",
+        "source": "trap",
+        "task": "trap"
+      },
+      "task": false
+    },
+    {
+      "base": false,
+      "family": "packing",
+      "id": "trays",
+      "requirement": "Both inputs are integers from 0 through 10000. Pack x eggs in cartons of 12, then combine the loose eggs with y extra eggs and sell only those in complete packs of 4. How many eggs are sold?",
+      "source": false,
+      "status": {
+        "base": "wrong-result",
+        "source": "wrong-result",
+        "task": "wrong-result"
+      },
+      "task": false
+    },
+    {
+      "base": false,
+      "family": "games",
+      "id": "roundrobin",
+      "requirement": "Both inputs are integers from 0 through 10000. A league of x players plays every unordered pair exactly y times. Count games.",
+      "source": false,
+      "status": {
+        "base": "trap",
+        "source": "trap",
+        "task": "trap"
+      },
+      "task": false
+    },
+    {
+      "base": false,
+      "family": "games",
+      "id": "darts",
+      "requirement": "Both inputs are integers from 0 through 10000. Given x triples worth 9 points each and y doubles worth 4 each, return the points still needed to reach 501, or zero if reached.",
+      "source": false,
+      "status": {
+        "base": "unsupported",
+        "source": "unsupported",
+        "task": "unsupported"
+      },
+      "task": false
+    },
+    {
+      "base": false,
+      "family": "games",
+      "id": "tennis",
+      "requirement": "Both inputs are integers from 0 through 10000. A game ends once a player has at least 11 points and leads by at least two. Return 1 if player x has won against y, otherwise zero.",
+      "source": false,
+      "status": {
+        "base": "trap",
+        "source": "trap",
+        "task": "trap"
+      },
+      "task": false
+    },
+    {
+      "base": false,
+      "family": "games",
+      "id": "dice",
+      "requirement": "Both inputs are integers from 0 through 10000. Map x and y to dice by taking remainder modulo six plus one. Return their sum, doubled on equal rolls.",
+      "source": false,
+      "status": {
+        "base": "wrong-result",
+        "source": "wrong-result",
+        "task": "wrong-result"
+      },
+      "task": false
+    },
+    {
+      "base": false,
+      "family": "games",
+      "id": "rank",
+      "requirement": "Both inputs are integers from 0 through 10000. A game awards 10 points for the first win, 20 for the second and so on through win x. Subtract a penalty of y per win, flooring only the final total at zero. Return the final score.",
+      "source": false,
+      "status": {
+        "base": "unsupported",
+        "source": "unsupported",
+        "task": "unsupported"
+      },
+      "task": false
+    },
+    {
+      "base": true,
+      "family": "games",
+      "id": "match",
+      "requirement": "Both inputs are integers from 0 through 10000. Best of five. Return wins still needed by the player with x wins, or zero if either player already has three. Opponent has y wins.",
+      "source": true,
+      "status": {
+        "base": "correct",
+        "source": "correct",
+        "task": "correct"
+      },
+      "task": true
+    },
+    {
+      "base": false,
+      "family": "games",
+      "id": "race",
+      "requirement": "Both inputs are integers from 0 through 10000. A runner has covered x meters of a 10000 meter race. At y+1 meters per second, count whole seconds required to finish, rounding up.",
+      "source": false,
+      "status": {
+        "base": "wrong-result",
+        "source": "wrong-result",
+        "task": "wrong-result"
+      },
+      "task": false
+    },
+    {
+      "base": true,
+      "family": "games",
+      "id": "rounds",
+      "requirement": "Both inputs are integers from 0 through 10000. Players take turns numbered from zero in groups of x+1 players, reversing order every group of turns. Which zero-based player acts at turn y?",
+      "source": true,
+      "status": {
+        "base": "correct",
+        "source": "correct",
+        "task": "correct"
+      },
+      "task": true
+    },
+    {
+      "base": false,
+      "family": "games",
+      "id": "hearts",
+      "requirement": "Both inputs are integers from 0 through 10000. Player starts with 100 health. Take x damage, then heal y even if health reached zero. Clamp after each event to 0 through 100. Return health.",
+      "source": false,
+      "status": {
+        "base": "unsupported",
+        "source": "unsupported",
+        "task": "unsupported"
+      },
+      "task": false
+    },
+    {
+      "base": false,
+      "family": "games",
+      "id": "bonus",
+      "requirement": "Both inputs are integers from 0 through 10000. Return the smallest number of additional two-point goals player x needs to strictly exceed opponent score y. x is the current score.",
+      "source": false,
+      "status": {
+        "base": "wrong-result",
+        "source": "wrong-result",
+        "task": "wrong-result"
+      },
+      "task": false
+    }
+  ],
+  "scope": "Exploratory, single run on Apple M4 Pro, 48 GiB. Machine-authored tasks. Unknown pretraining exposure, possible correlated tasks and no independent human review. Keep existing recipe.",
+  "sha256": {
+    "answers.json": "f448399589bd4c1fa0115cf7f09a94c582f20b264447efa8951eff3a9f483244",
+    "freeze.json": "00f3d8557a314423f7403ba237cc9aabd3bcb54ded8777b9bc4ffbb614ce8710",
+    "rescore.json": "600066df165bb1d921cb322b2b850d00a31061d63bd3345597e4cc876a462c7e"
+  },
+  "vectors_per_task": 64
+}

@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use cuda_core::sys;
@@ -41,6 +42,7 @@ pub struct Device {
     pub(crate) device: Arc<cuda_core::Device>,
     pub(crate) stream: Arc<cuda_core::Stream>,
     info: DeviceInfo,
+    launches: AtomicU64,
     pub(crate) pool: Pool,
     /// Loaded PTX modules by source hash, with their functions by name.
     modules: Mutex<HashMap<u64, Arc<cuda_core::Module>>>,
@@ -87,14 +89,25 @@ impl Device {
                 || "the driver library could not be loaded".into(),
                 |e| e.to_string(),
             );
-            return Err(CudaError::NoDevice(why));
+            return Err(CudaError::Driver {
+                call: "load CUDA driver",
+                message: why,
+            });
         }
-        let count =
-            cuda_core::Device::device_count().map_err(|e| CudaError::NoDevice(e.to_string()))?;
+        let count = cuda_core::Device::device_count().map_err(|e| {
+            if e.0 == sys::cudaError_enum_CUDA_ERROR_NO_DEVICE {
+                CudaError::NoDevice("no visible GPU at ordinal zero".into())
+            } else {
+                driver("device_count")(e)
+            }
+        })?;
         if count < 1 {
             return Err(CudaError::NoDevice("the driver reports no GPU".into()));
         }
-        let device = cuda_core::Device::new(0).map_err(|e| CudaError::NoDevice(e.to_string()))?;
+        let device = cuda_core::Device::new(0).map_err(|e| CudaError::Driver {
+            call: "device initialization",
+            message: e.to_string(),
+        })?;
         let cu = device.cu_device();
         let major = attribute(
             cu,
@@ -105,7 +118,7 @@ impl Device {
             sys::CUdevice_attribute_enum_CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,
         )?;
         if major < 8 {
-            return Err(CudaError::NoDevice(format!(
+            return Err(CudaError::Unsupported(format!(
                 "compute capability {major}.{minor}; nuvec needs 8.0 (Ampere) or newer"
             )));
         }
@@ -114,7 +127,7 @@ impl Device {
             sys::CUdevice_attribute_enum_CU_DEVICE_ATTRIBUTE_CONCURRENT_MANAGED_ACCESS,
         )?;
         if managed == 0 {
-            return Err(CudaError::NoDevice(
+            return Err(CudaError::Unsupported(
                 "the GPU has no concurrent managed memory access (Windows, WSL or Tegra)".into(),
             ));
         }
@@ -144,6 +157,7 @@ impl Device {
             device,
             stream,
             info,
+            launches: AtomicU64::new(0),
             modules: Mutex::default(),
             functions: Mutex::default(),
         })
@@ -223,6 +237,17 @@ impl Device {
                 args,
             )
         }
-        .map_err(driver("cuLaunchKernel"))
+        .map_err(driver("cuLaunchKernel"))?;
+        self.record_launch();
+        Ok(())
+    }
+
+    pub(crate) fn record_launch(&self) {
+        self.launches.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Successful nuvec kernel launches on this device across all threads.
+    pub fn kernel_launches(&self) -> u64 {
+        self.launches.load(Ordering::Relaxed)
     }
 }

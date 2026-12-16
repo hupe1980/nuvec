@@ -11,6 +11,8 @@ import tempfile
 from collections import Counter
 from pathlib import Path
 
+from adapter_examples import examples
+
 
 def exact(wins, losses):
     """Two-sided sign test conditional on the number of discordant pairs."""
@@ -82,6 +84,11 @@ def prepare(manifest, training, vectors):
     require(isinstance(vectors, dict), "expected vector map")
     families = Counter()
     seen = {key: set() for key in ("id", "group", "requirement")}
+    public_vectors = set()
+    for key, example in examples().items():
+        public_vectors.add(frozenset(map(tuple, example["vectors"])))
+        seen["id"].add(normalized(key))
+        seen["requirement"].add(normalized(example["requirement"]))
     for row in scorer.cohort()["cases"]:
         seen["id"].add(normalized(row["id"]))
         seen["requirement"].add(normalized(row["requirement"]))
@@ -137,6 +144,9 @@ def prepare(manifest, training, vectors):
             ),
             "invalid control",
         )
+        require(
+            frozenset(map(tuple, rows)) not in public_vectors, "reused public vectors"
+        )
         tasks[key] = dict(case, vectors=rows)
     require(set(tasks) == set(vectors), "unexpected private vectors")
     require(
@@ -163,11 +173,36 @@ def outcome(text, task):
 
 def controls(tasks):
     for key, task in tasks.items():
-        if (
-            outcome(task["control"], task) != "correct"
-            or outcome(task["wrong"], task) != "wrong-result"
-        ):
-            raise ValueError(f"failed scorer controls for {key}")
+        for field, expected in (("control", "correct"), ("wrong", "wrong-result")):
+            try:
+                actual = outcome(task[field], task)
+            except FileNotFoundError as error:
+                if error.filename not in {"rustc", "node"}:
+                    raise
+                raise RuntimeError(
+                    f"Missing {error.filename}. Install Rust and Node.js and check PATH."
+                ) from error
+            if actual != expected:
+                hint = (
+                    " Check Rust and run rustup target add wasm32-unknown-unknown."
+                    if actual == "unsupported"
+                    else ""
+                )
+                raise ValueError(
+                    f"failed scorer controls for {key} ({field}): {actual}.{hint}"
+                )
+
+
+def self_test():
+    tasks = examples()
+    controls(tasks)
+    return {
+        "scope": "public-regression",
+        "cases": len(tasks),
+        "families": Counter(t["family"] for t in tasks.values()),
+        "vectors": sum(len(t["vectors"]) for t in tasks.values()),
+        "controls": "passed",
+    }
 
 
 def replay(tasks, observations):
@@ -198,6 +233,12 @@ def audit(args):
         read_pinned(args.training, manifest["training_sha256"]),
         read_pinned(args.vectors, manifest["vectors_sha256"]),
     )
+    if args.command == "preflight":
+        prior = pilot_record()
+        for key in ("id", "requirement"):
+            seen = {normalized(row[key]) for row in prior["rows"]}
+            if any(normalized(row[key]) in seen for row in manifest["cases"]):
+                raise ValueError(f"public pilot {key} reused in new evaluation")
     if args.command == "check":
         answers = read_pinned(args.answers, args.answers_sha256)
         if answers["manifest_sha256"] != args.sha256:
@@ -221,6 +262,42 @@ def verified_counts(path, digest):
     return compare(data["rows"], legacy.union(data["excluded"]))
 
 
+def pilot_record():
+    path = (
+        Path(__file__).resolve().parents[1]
+        / "site/static/experiments/moe-adapter-transfer-pilot-m4-pro.json"
+    )
+    return read_pinned(
+        path, "7ae88285d74ce65664900d223465ad8565c3d262d76517a1e2a27481682e22fb"
+    )
+
+
+def pilot():
+    """Recount public first attempts without loading weights or private vectors."""
+    data = pilot_record()
+    rows = data["rows"]
+    for row in rows:
+        for arm in ARMS:
+            if row[arm] != (row["status"][arm] == "correct"):
+                raise ValueError("pilot outcome differs from the paired table")
+    counts = {arm: Counter(row["status"][arm] for row in rows) for arm in ARMS}
+    pairs = compare(rows, data["excluded"])
+    if counts != data["outcomes"] or pairs != data["comparisons"]:
+        raise ValueError("pilot totals differ from the paired table")
+    return {
+        "scope": data["scope"],
+        "cases": len(rows),
+        "outcomes": counts,
+        "task_vs_control": {
+            name: {
+                key: pair[key]
+                for key in ("wins", "losses", "ties", "gain", "adjusted_p")
+            }
+            for name, pair in pairs.items()
+        },
+    }
+
+
 def compare(rows, excluded=()):
     """Audit already scored paired booleans. Missing outcomes invalidate the table."""
     if not 2 <= len(rows) <= 1000 or any(
@@ -232,9 +309,11 @@ def compare(rows, excluded=()):
     ):
         raise ValueError("invalid cohort size, identifier or family")
     ids = {normalized(row["id"]) for row in rows}
+    rows = [dict(row, family=normalized(str(row["family"]))) for row in rows]
     families = {row["family"] for row in rows}
     if (
         len(ids) != len(rows)
+        or ids.intersection(examples())
         or ids.intersection(map(normalized, excluded))
         or len(families) < 2
     ):
@@ -276,6 +355,10 @@ def compare(rows, excluded=()):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_subparsers(dest="command", required=True)
+    modes.add_parser(
+        "self-test", help="verify public Rust controls without weights or training data"
+    )
+    modes.add_parser("pilot", help="recount the 60-task exploratory study offline")
     modes.add_parser("power").add_argument("n", type=int)
     counts = modes.add_parser("counts")
     counts.add_argument("table", type=Path)
@@ -291,7 +374,11 @@ if __name__ == "__main__":
             cmd.add_argument("--answers-sha256", required=True)
     args = parser.parse_args()
     try:
-        if args.command == "power":
+        if args.command == "self-test":
+            print(json.dumps(self_test(), indent=2))
+        elif args.command == "pilot":
+            print(json.dumps(pilot(), indent=2))
+        elif args.command == "power":
             print(json.dumps({d: power(args.n, d) for d in (0.1, 0.2, 0.3, 0.5)}))
         elif args.command == "counts":
             print(json.dumps(verified_counts(args.table, args.sha256), indent=2))

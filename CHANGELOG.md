@@ -6,9 +6,33 @@ All notable changes to nuvec are documented here. The format follows
 
 ## [Unreleased]
 
+### Breaking changes
+
+- Python uses `"metal"` for Apple GPUs. Replace `"gpu"` in `nv.device()` calls and comparisons with `nv.current_device()` or `Array.device`.
+
+### Added
+
+- Compile Python functions that return nested tuples, including `nv.value_and_grad`. Set `cache_capacity` and inspect `cache_info()`. Rust exposes `FlatProgram` and `CacheInfo`.
+- Check device readiness with `device_report()` or `python -m nuvec --check metal`. Inspect pending graphs with Rust `Scheduled::validate()` or Python `nv.validate()`. Use `nv.guard_host_reads()` to catch implicit transfers.
+- Experimental Linux CUDA builds support float32 projections, activations, RMS normalization and unmasked attention. Inspect memory and launches with `cuda_stats()`. Private Python wheels use the `+cu13` suffix. PyPI Linux wheels run on CPU.
+- Python adds ReLU, SiLU, SwiGLU, RMS normalization and scaled dot-product attention.
+- The Chronos-2 example accepts grouped observations and weather forecasts, checks UTC release times and rejects constant history.
+
+### Fixed
+
+- CUDA checks buffer bounds and strides before dispatch and synchronizes managed host writes. Contiguous transfers avoid intermediate CPU buffers.
+- File range reads reject overflowing offsets and clear gaps in reused buffers.
+- Failed Python device selection identifies the backend that remains active.
+
 ## [0.18.0] - 2026-12-15
 
 ### Added
+
+- `scripts/chronos2.py --wheel-python PATH` compares a Python source wheel on CPU, Metal or experimental CUDA with official Chronos-2 predictions across all 12 blocks.
+- The Chronos-2 benchmark accepts `--block` to measure the first encoder block and verify group isolation.
+- Python source builds expose `nv.scaled_dot_product_attention`. CUDA runs unmasked f32 forward attention with equal head counts and 64 features per head.
+- Rust `memory::cuda_stats()` and Python `nv.cuda_stats()` report managed allocation and launch counters in CUDA scopes.
+- Python adds `nv.relu(x)`. CUDA supports broadcast f32 elementwise maximum and ReLU, including NaN propagation.
 
 - Typed Python package for CPython 3.11+ with lazy arrays, NumPy interoperability, autodiff, graph compilation and local language models.
 - Rank-aware and weighted least squares for one or more responses in Rust and Python. Inspect rank, singular values and residuals or reject deficient fits.
@@ -31,6 +55,12 @@ All notable changes to nuvec are documented here. The format follows
 
 ### Added
 
+- `scripts/chronos2.py --wheel-python PATH` compares a Python source wheel on CPU, Metal or experimental CUDA with official Chronos-2 predictions across all 12 blocks.
+- The Chronos-2 benchmark accepts `--block` to measure the first encoder block and verify group isolation.
+- Python source builds expose `nv.scaled_dot_product_attention`. CUDA runs unmasked f32 forward attention with equal head counts and 64 features per head.
+- Rust `memory::cuda_stats()` and Python `nv.cuda_stats()` report managed allocation and launch counters in CUDA scopes.
+- Python adds `nv.relu(x)`. CUDA supports broadcast f32 elementwise maximum and ReLU, including NaN propagation.
+
 - Routed-expert LoRA on float and quantized projections, with mlx-lm adapter interchange. The training-capacity tool can select and replay measured workloads for an allocator budget.
 - Base-versus-adapter loss evaluation with `lora --test --compare-base`. The generation example accepts saved adapters and supports raw text output with metrics on stderr.
 - Layer-level DeepSeek-V4.1 mHC and Engram operations with CPU and Metal reference tests.
@@ -46,6 +76,12 @@ All notable changes to nuvec are documented here. The format follows
 ## [0.16.0] - 2026-11-27
 
 ### Added
+
+- `scripts/chronos2.py --wheel-python PATH` compares a Python source wheel on CPU, Metal or experimental CUDA with official Chronos-2 predictions across all 12 blocks.
+- The Chronos-2 benchmark accepts `--block` to measure the first encoder block and verify group isolation.
+- Python source builds expose `nv.scaled_dot_product_attention`. CUDA runs unmasked f32 forward attention with equal head counts and 64 features per head.
+- Rust `memory::cuda_stats()` and Python `nv.cuda_stats()` report managed allocation and launch counters in CUDA scopes.
+- Python adds `nv.relu(x)`. CUDA supports broadcast f32 elementwise maximum and ReLU, including NaN propagation.
 
 - `just qualify-mlx` for CPU and Metal fixtures and 16 frozen greedy prompts on two checkpoints.
 - Opt-in affine eight-bit paged KV for full-attention Qwen3 and a single-sequence DeepSeek-V3.2 attention layer with resumable sessions.
@@ -67,6 +103,12 @@ All notable changes to nuvec are documented here. The format follows
 
 ### Added
 
+- `scripts/chronos2.py --wheel-python PATH` compares a Python source wheel on CPU, Metal or experimental CUDA with official Chronos-2 predictions across all 12 blocks.
+- The Chronos-2 benchmark accepts `--block` to measure the first encoder block and verify group isolation.
+- Python source builds expose `nv.scaled_dot_product_attention`. CUDA runs unmasked f32 forward attention with equal head counts and 64 features per head.
+- Rust `memory::cuda_stats()` and Python `nv.cuda_stats()` report managed allocation and launch counters in CUDA scopes.
+- Python adds `nv.relu(x)`. CUDA supports broadcast f32 elementwise maximum and ReLU, including NaN propagation.
+
 - `just parity-tokens MODEL` and the `greedy_parity` example: greedy tokens against mlx-lm's
   on a cached checkpoint, with the first differing step and both margins.
 - `softmax_precise` (MLX's `precise=True`).
@@ -85,6 +127,12 @@ All notable changes to nuvec are documented here. The format follows
 ## [0.14.0] - 2026-11-16
 
 ### Added
+
+- `scripts/chronos2.py --wheel-python PATH` compares a Python source wheel on CPU, Metal or experimental CUDA with official Chronos-2 predictions across all 12 blocks.
+- The Chronos-2 benchmark accepts `--block` to measure the first encoder block and verify group isolation.
+- Python source builds expose `nv.scaled_dot_product_attention`. CUDA runs unmasked f32 forward attention with equal head counts and 64 features per head.
+- Rust `memory::cuda_stats()` and Python `nv.cuda_stats()` report managed allocation and launch counters in CUDA scopes.
+- Python adds `nv.relu(x)`. CUDA supports broadcast f32 elementwise maximum and ReLU, including NaN propagation.
 
 - Draft trees (DDTree) for DFlash drafters on attention-only models: the most likely
   prefixes verified in one pass, the accepted path kept (`DraftPolicy::Tree`).
@@ -119,6 +167,12 @@ All notable changes to nuvec are documented here. The format follows
 
 ### Added
 
+- `scripts/chronos2.py --wheel-python PATH` compares a Python source wheel on CPU, Metal or experimental CUDA with official Chronos-2 predictions across all 12 blocks.
+- The Chronos-2 benchmark accepts `--block` to measure the first encoder block and verify group isolation.
+- Python source builds expose `nv.scaled_dot_product_attention`. CUDA runs unmasked f32 forward attention with equal head counts and 64 features per head.
+- Rust `memory::cuda_stats()` and Python `nv.cuda_stats()` report managed allocation and launch counters in CUDA scopes.
+- Python adds `nv.relu(x)`. CUDA supports broadcast f32 elementwise maximum and ReLU, including NaN propagation.
+
 - DFlash speculative decoding (`DFlashDrafter`): z-lab's DFlash and DFlash 2 block
   drafters, bfloat16 or quantized on load, on Qwen 3–3.8, Gemma 4 and gpt-oss targets
   (YaRN, attention biases, logit soft caps), each equal to z-lab's reference. On an M4 Pro
@@ -152,6 +206,12 @@ All notable changes to nuvec are documented here. The format follows
 
 ### Added
 
+- `scripts/chronos2.py --wheel-python PATH` compares a Python source wheel on CPU, Metal or experimental CUDA with official Chronos-2 predictions across all 12 blocks.
+- The Chronos-2 benchmark accepts `--block` to measure the first encoder block and verify group isolation.
+- Python source builds expose `nv.scaled_dot_product_attention`. CUDA runs unmasked f32 forward attention with equal head counts and 64 features per head.
+- Rust `memory::cuda_stats()` and Python `nv.cuda_stats()` report managed allocation and launch counters in CUDA scopes.
+- Python adds `nv.relu(x)`. CUDA supports broadcast f32 elementwise maximum and ReLU, including NaN propagation.
+
 - LFM2-MoE (`lfm2_moe`) in nuvec-lm, with mlx-lm's results, in mlx-community and Hugging
   Face layouts.
 - Speculative decoding on Granite 4 and LFM2: Mamba-2 and short-convolution states roll
@@ -175,6 +235,12 @@ All notable changes to nuvec are documented here. The format follows
 ## [0.11.0] - 2026-11-15
 
 ### Added
+
+- `scripts/chronos2.py --wheel-python PATH` compares a Python source wheel on CPU, Metal or experimental CUDA with official Chronos-2 predictions across all 12 blocks.
+- The Chronos-2 benchmark accepts `--block` to measure the first encoder block and verify group isolation.
+- Python source builds expose `nv.scaled_dot_product_attention`. CUDA runs unmasked f32 forward attention with equal head counts and 64 features per head.
+- Rust `memory::cuda_stats()` and Python `nv.cuda_stats()` report managed allocation and launch counters in CUDA scopes.
+- Python adds `nv.relu(x)`. CUDA supports broadcast f32 elementwise maximum and ReLU, including NaN propagation.
 
 - Granite 4 (`granitemoehybrid`: Mamba-2 and attention layers, experts with a shared MLP
   or dense) and LFM2 (`lfm2`: gated short convolutions and attention) in nuvec-lm, with
@@ -218,6 +284,12 @@ All notable changes to nuvec are documented here. The format follows
 
 ### Added
 
+- `scripts/chronos2.py --wheel-python PATH` compares a Python source wheel on CPU, Metal or experimental CUDA with official Chronos-2 predictions across all 12 blocks.
+- The Chronos-2 benchmark accepts `--block` to measure the first encoder block and verify group isolation.
+- Python source builds expose `nv.scaled_dot_product_attention`. CUDA runs unmasked f32 forward attention with equal head counts and 64 features per head.
+- Rust `memory::cuda_stats()` and Python `nv.cuda_stats()` report managed allocation and launch counters in CUDA scopes.
+- Python adds `nv.relu(x)`. CUDA supports broadcast f32 elementwise maximum and ReLU, including NaN propagation.
+
 - `fast::ssm_update` and `fast::ssm_scan`: Mamba-2's one-token update and prompt pass (Granite
   4's SSM layers), mlx-lm's kernel and `ssm_attn`, with its bits on the GPU.
 - `nuvec_lm::save_prompt_cache` and `load_prompt_cache`: prompt caches in mlx-lm's file
@@ -243,6 +315,12 @@ All notable changes to nuvec are documented here. The format follows
 ## [0.8.0] - 2026-11-09
 
 ### Added
+
+- `scripts/chronos2.py --wheel-python PATH` compares a Python source wheel on CPU, Metal or experimental CUDA with official Chronos-2 predictions across all 12 blocks.
+- The Chronos-2 benchmark accepts `--block` to measure the first encoder block and verify group isolation.
+- Python source builds expose `nv.scaled_dot_product_attention`. CUDA runs unmasked f32 forward attention with equal head counts and 64 features per head.
+- Rust `memory::cuda_stats()` and Python `nv.cuda_stats()` report managed allocation and launch counters in CUDA scopes.
+- Python adds `nv.relu(x)`. CUDA supports broadcast f32 elementwise maximum and ReLU, including NaN propagation.
 
 - The rest of `mlx.core`: `hadamard_transform` (MLX's kernels, its bits on the GPU),
   `segmented_mm` (MLX's segmented GEMM), `block_masked_mm`, `qqmm` and `gather_qqmm`
@@ -371,6 +449,12 @@ All notable changes to nuvec are documented here. The format follows
 
 ### Added
 
+- `scripts/chronos2.py --wheel-python PATH` compares a Python source wheel on CPU, Metal or experimental CUDA with official Chronos-2 predictions across all 12 blocks.
+- The Chronos-2 benchmark accepts `--block` to measure the first encoder block and verify group isolation.
+- Python source builds expose `nv.scaled_dot_product_attention`. CUDA runs unmasked f32 forward attention with equal head counts and 64 features per head.
+- Rust `memory::cuda_stats()` and Python `nv.cuda_stats()` report managed allocation and launch counters in CUDA scopes.
+- Python adds `nv.relu(x)`. CUDA supports broadcast f32 elementwise maximum and ReLU, including NaN propagation.
+
 - Encrypted ring traffic: with a key, every connection derives a key per direction
   (HKDF-SHA256) and seals every frame with ChaCha20-Poly1305. A changed, replayed or
   reordered frame, or a rank that does not encrypt, fails with an error naming the peer.
@@ -421,6 +505,12 @@ All notable changes to nuvec are documented here. The format follows
 ## [0.6.0] - 2026-11-03
 
 ### Added
+
+- `scripts/chronos2.py --wheel-python PATH` compares a Python source wheel on CPU, Metal or experimental CUDA with official Chronos-2 predictions across all 12 blocks.
+- The Chronos-2 benchmark accepts `--block` to measure the first encoder block and verify group isolation.
+- Python source builds expose `nv.scaled_dot_product_attention`. CUDA runs unmasked f32 forward attention with equal head counts and 64 features per head.
+- Rust `memory::cuda_stats()` and Python `nv.cuda_stats()` report managed allocation and launch counters in CUDA scopes.
+- Python adds `nv.relu(x)`. CUDA supports broadcast f32 elementwise maximum and ReLU, including NaN propagation.
 
 - Distributed backends as MLX's: `distributed::init_backend(strict, Backend::{Any, Ring, Jaccl})`
   and `distributed::is_available(backend)`; a second `init` of a backend returns its group.
@@ -515,6 +605,12 @@ All notable changes to nuvec are documented here. The format follows
 ## [0.5.0] - 2026-10-31
 
 ### Added
+
+- `scripts/chronos2.py --wheel-python PATH` compares a Python source wheel on CPU, Metal or experimental CUDA with official Chronos-2 predictions across all 12 blocks.
+- The Chronos-2 benchmark accepts `--block` to measure the first encoder block and verify group isolation.
+- Python source builds expose `nv.scaled_dot_product_attention`. CUDA runs unmasked f32 forward attention with equal head counts and 64 features per head.
+- Rust `memory::cuda_stats()` and Python `nv.cuda_stats()` report managed allocation and launch counters in CUDA scopes.
+- Python adds `nv.relu(x)`. CUDA supports broadcast f32 elementwise maximum and ReLU, including NaN propagation.
 
 - Floating-point quantization: MXFP4, MXFP8 and NVFP4 (MLX's `mode`) via `QuantMode` /
   `Quant`, equal to MLX's Metal quantizer, products and gathers. NVFP4 experts take a
@@ -619,6 +715,12 @@ All notable changes to nuvec are documented here. The format follows
 
 ### Added
 
+- `scripts/chronos2.py --wheel-python PATH` compares a Python source wheel on CPU, Metal or experimental CUDA with official Chronos-2 predictions across all 12 blocks.
+- The Chronos-2 benchmark accepts `--block` to measure the first encoder block and verify group isolation.
+- Python source builds expose `nv.scaled_dot_product_attention`. CUDA runs unmasked f32 forward attention with equal head counts and 64 features per head.
+- Rust `memory::cuda_stats()` and Python `nv.cuda_stats()` report managed allocation and launch counters in CUDA scopes.
+- Python adds `nv.relu(x)`. CUDA supports broadcast f32 elementwise maximum and ReLU, including NaN propagation.
+
 - Indexes for a rank known only at run time: a slice or `Vec` of ranges, one per leading axis, for `i`, `at` and `slice_update`.
 
 ## [0.4.0] - 2026-10-23
@@ -628,6 +730,12 @@ transforms over structured values and derived modules, and an engine surface for
 servers: attention plans, memory accounting comparable with MLX, row-independent products.
 
 ### Added
+
+- `scripts/chronos2.py --wheel-python PATH` compares a Python source wheel on CPU, Metal or experimental CUDA with official Chronos-2 predictions across all 12 blocks.
+- The Chronos-2 benchmark accepts `--block` to measure the first encoder block and verify group isolation.
+- Python source builds expose `nv.scaled_dot_product_attention`. CUDA runs unmasked f32 forward attention with equal head counts and 64 features per head.
+- Rust `memory::cuda_stats()` and Python `nv.cuda_stats()` report managed allocation and launch counters in CUDA scopes.
+- Python adds `nv.relu(x)`. CUDA supports broadcast f32 elementwise maximum and ReLU, including NaN propagation.
 - Indexing as MLX's `x[...]`: `x.i(..)` with integers, ranges, `..`, `Ellipsis`, `NewAxis`,
   `.step(n)`, index arrays and tuples (basic indices are views); functional updates
   `x.at(..).set(v)` / `.add(v)`.
@@ -761,6 +869,12 @@ Batched decoding and serving over a paged KV cache, seeded sampling, and long-co
 prefill on hybrid MoE models.
 
 ### Added
+
+- `scripts/chronos2.py --wheel-python PATH` compares a Python source wheel on CPU, Metal or experimental CUDA with official Chronos-2 predictions across all 12 blocks.
+- The Chronos-2 benchmark accepts `--block` to measure the first encoder block and verify group isolation.
+- Python source builds expose `nv.scaled_dot_product_attention`. CUDA runs unmasked f32 forward attention with equal head counts and 64 features per head.
+- Rust `memory::cuda_stats()` and Python `nv.cuda_stats()` report managed allocation and launch counters in CUDA scopes.
+- Python adds `nv.relu(x)`. CUDA supports broadcast f32 elementwise maximum and ReLU, including NaN propagation.
 - `nuvec_lm::Batcher`: serves many requests at once (admission, batched decoding, end of
   sequence and token budgets, preemption when the cache is full); 16 requests on Qwen3-8B
   finish 2.1× faster than one after another, with the same tokens.
@@ -792,6 +906,12 @@ Faster decoding through fused kernels, speculative decoding on hybrid models, an
 prefill at mlx-lm's speed.
 
 ### Added
+
+- `scripts/chronos2.py --wheel-python PATH` compares a Python source wheel on CPU, Metal or experimental CUDA with official Chronos-2 predictions across all 12 blocks.
+- The Chronos-2 benchmark accepts `--block` to measure the first encoder block and verify group isolation.
+- Python source builds expose `nv.scaled_dot_product_attention`. CUDA runs unmasked f32 forward attention with equal head counts and 64 features per head.
+- Rust `memory::cuda_stats()` and Python `nv.cuda_stats()` report managed allocation and launch counters in CUDA scopes.
+- Python adds `nv.relu(x)`. CUDA supports broadcast f32 elementwise maximum and ReLU, including NaN propagation.
 - `fast::add_rms_norm`: a residual addition and its RMS normalisation in one kernel.
 - `fast::norm_rope` and `fast::Rotation`: per-head RMS norm, RoPE and an in-place KV cache
   write in one kernel.

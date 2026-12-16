@@ -364,29 +364,89 @@ pub fn compile_flat_with<F>(options: Options, f: F) -> impl Fn(&[Array]) -> Resu
 where
     F: Fn(&[Array]) -> Result<Vec<Array>>,
 {
-    let cache: Mutex<Cache<Tape>> = Mutex::new(Cache::new(options.cache_capacity));
-    move |inputs| {
-        if inputs.iter().any(|a| graph::is_tracer(a) || a.is_failed()) {
-            return f(inputs);
+    let program = FlatProgram::new(options, move |xs: &[Array]| Ok((f(xs)?, ())));
+    move |inputs| program.call(inputs).map(|(arrays, ())| arrays)
+}
+
+/// A snapshot of one compiled function's signature cache.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CacheInfo {
+    /// Successful lookups.
+    pub hits: u64,
+    /// Unsuccessful lookups, including traces which later failed.
+    pub misses: u64,
+    /// Entries displaced by a different signature.
+    pub evictions: u64,
+    /// Number of retained signatures.
+    pub currsize: usize,
+    /// Maximum number of retained signatures.
+    pub maxsize: usize,
+}
+
+/// Flat compilation with per-signature output metadata and cache statistics.
+///
+/// Return `()` for metadata when only the arrays matter. Metadata should describe
+/// output structure only. It must not hold arrays or other traced state.
+pub struct FlatProgram<F, M> {
+    f: F,
+    shapeless: bool,
+    cache: Mutex<Cache<(Tape, M)>>,
+}
+
+impl<F, M> FlatProgram<F, M>
+where
+    F: Fn(&[Array]) -> Result<(Vec<Array>, M)>,
+    M: Clone,
+{
+    /// Start with an empty cache. The callback runs outside the cache lock.
+    pub fn new(options: Options, f: F) -> Self {
+        Self {
+            f,
+            shapeless: options.shapeless,
+            cache: Mutex::new(Cache::new(options.cache_capacity)),
         }
-        let key = Key::new(Vec::new(), inputs, options.shapeless.then_some(0));
-        let cached = lock(&cache).get(&key);
-        let tape = match cached {
-            Some(tape) => tape,
+    }
+
+    /// Read counters without updating recency or evaluating any results.
+    pub fn cache_info(&self) -> CacheInfo {
+        let cache = lock(&self.cache);
+        CacheInfo {
+            currsize: cache.tapes.len(),
+            ..cache.info
+        }
+    }
+
+    /// Replay or trace one signature. Tracers and failed inputs bypass lookup.
+    pub fn call(&self, inputs: &[Array]) -> Result<(Vec<Array>, M)> {
+        if inputs.iter().any(|a| graph::is_tracer(a) || a.is_failed()) {
+            return (self.f)(inputs);
+        }
+        let key = Key::new(Vec::new(), inputs, self.shapeless.then_some(0));
+        let cached = lock(&self.cache).get(&key);
+        let entry = match cached {
+            Some(entry) => entry,
             None => {
-                let tape = Arc::new(Tape::trace(
-                    &mut |xs: &[Array]| f(xs),
+                let mut metadata = None;
+                let tape = Tape::trace(
+                    &mut |xs| {
+                        let (outputs, layout) = (self.f)(xs)?;
+                        metadata = Some(layout);
+                        Ok(outputs)
+                    },
                     inputs,
                     key.stream,
-                    options.shapeless,
-                )?);
-                if !tape.captures_tracer() {
-                    lock(&cache).insert(key, tape.clone());
+                    self.shapeless,
+                )?;
+                let layout =
+                    metadata.ok_or_else(|| Error::InvalidArgument("compile: no output".into()))?;
+                let entry = Arc::new((tape, layout));
+                if !entry.0.captures_tracer() {
+                    lock(&self.cache).insert(key, entry.clone());
                 }
-                tape
+                entry
             }
         };
-        tape.replay(inputs)
+        Ok((entry.0.replay(inputs)?, entry.1.clone()))
     }
 }
 
@@ -457,7 +517,7 @@ struct Cache<T> {
     tapes: HashMap<Key, (Arc<T>, u64)>,
     /// Incremented on every use; a tape's stamp is its last use.
     clock: u64,
-    capacity: usize,
+    info: CacheInfo,
 }
 
 impl<T> Cache<T> {
@@ -465,23 +525,30 @@ impl<T> Cache<T> {
         Self {
             tapes: HashMap::new(),
             clock: 0,
-            capacity,
+            info: CacheInfo {
+                maxsize: capacity,
+                ..CacheInfo::default()
+            },
         }
     }
 
     fn get(&mut self, key: &Key) -> Option<Arc<T>> {
         self.clock += 1;
-        let (tape, used) = self.tapes.get_mut(key)?;
+        let Some((tape, used)) = self.tapes.get_mut(key) else {
+            self.info.misses += 1;
+            return None;
+        };
+        self.info.hits += 1;
         *used = self.clock;
         Some(tape.clone())
     }
 
     fn insert(&mut self, key: Key, tape: Arc<T>) {
-        if self.capacity == 0 {
+        if self.info.maxsize == 0 {
             return;
         }
         self.clock += 1;
-        if self.tapes.len() >= self.capacity
+        if self.tapes.len() >= self.info.maxsize
             && !self.tapes.contains_key(&key)
             && let Some(oldest) = self
                 .tapes
@@ -490,6 +557,7 @@ impl<T> Cache<T> {
                 .map(|(k, _)| k.clone())
         {
             self.tapes.remove(&oldest);
+            self.info.evictions += 1;
         }
         self.tapes.insert(key, (tape, self.clock));
     }
@@ -1160,6 +1228,34 @@ mod tests {
 
     fn names(tape: &Tape) -> Vec<&'static str> {
         tape.steps.iter().map(|s| s.primitive.name()).collect()
+    }
+
+    #[test]
+    fn flat_signature_cache() {
+        set_default_stream(Stream::default_for(Device::cpu()));
+        let f = FlatProgram::new(Options::default().cache_capacity(2), |xs: &[Array]| {
+            Ok((xs.to_vec(), xs[0].dtype()))
+        });
+        for n in [1, 2, 1, 3, 2] {
+            let (out, dtype) = f.call(&[nuvec_core::ops::ones([n], DType::F32)]).unwrap();
+            assert_eq!(dtype, DType::F32);
+            assert_eq!(out[0].shape(), &[n]);
+        }
+        assert_eq!(
+            f.cache_info(),
+            CacheInfo {
+                hits: 1,
+                misses: 4,
+                evictions: 2,
+                currsize: 2,
+                maxsize: 2
+            }
+        );
+        assert_eq!(
+            f.call(&[nuvec_core::ops::ones([2], DType::I32)]).unwrap().1,
+            DType::I32
+        );
+        assert_eq!(f.cache_info().misses, 5);
     }
 
     #[test]

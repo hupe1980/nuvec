@@ -39,8 +39,11 @@
 //! Reductions (`sum`, `mean`, `max`, `argmax`, …) work over any axes and layouts;
 //! `matmul` broadcasts batch dimensions and uses a SIMD GEMM on the CPU.
 //!
-//! Arrays live in unified memory. Operations on the GPU stream run as Metal kernels; anything
-//! without a GPU kernel (for example float64) runs on the CPU over the same memory:
+//! Linux defaults to CPU. The `cuda` feature enables explicit [`Device::cuda`]
+//! selection for f32 projections. Unsupported CUDA operations return an error.
+//!
+//! On Apple Silicon the CPU and Metal share memory. Operations without a Metal
+//! kernel (for example float64) run on the CPU over the same memory.
 //!
 //! ```
 //! use nuvec_core::{Device, array, with_stream};
@@ -78,6 +81,8 @@ mod buffer;
 mod cast;
 mod conv;
 mod creation;
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+mod cuda;
 mod custom;
 mod derivatives;
 mod device;
@@ -125,7 +130,8 @@ pub use custom::{
     custom_function_flat,
 };
 pub use device::{
-    Device, DeviceKind, Stream, default_device, default_stream, set_default_stream, with_stream,
+    BackendStatus, Device, DeviceKind, DeviceReport, Stream, default_device, default_stream,
+    device_report, set_default_stream, with_stream,
 };
 pub use dtype::{Category, Complex64, DType, Element, at_least_float, bf16, f16, promote_types};
 pub use error::{Error, OpErrorKind, Result};

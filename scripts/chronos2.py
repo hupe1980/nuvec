@@ -10,14 +10,15 @@
 import argparse
 import hashlib
 import io
-import json
 import math
+import os
 import platform
 import sys
 import tempfile
 import time
 from pathlib import Path
 
+import chronos_evidence as ev
 import numpy as np
 from measure_process import build, measure
 
@@ -28,6 +29,9 @@ DIGESTS = {
 }
 CASES = ("baseline", "group", "weather")
 LEVELS = [0.01, *(i / 100 for i in range(5, 100, 5)), 0.99]
+RUST_DEVICES = ("cpu", "metal")
+WHEEL_DEVICES = ("cpu", "metal", "cuda")
+LABELS = (*RUST_DEVICES, *(f"wheel-{d}" for d in WHEEL_DEVICES))
 GAP = 56
 ATOL = 1e-4
 WORKLOAD = {
@@ -97,6 +101,9 @@ def validate(raw):
 
 
 def reference(model, output, iterations):
+    setup = time.perf_counter_ns()
+    from importlib.metadata import version
+
     import torch
     from chronos import Chronos2Pipeline
 
@@ -121,14 +128,25 @@ def reference(model, output, iterations):
         raw = predict()
         validate(raw)
         if case == "baseline":
-            start = time.perf_counter()
+            start = time.perf_counter_ns()
+            setup = start - setup
             for _ in range(iterations):
                 last = predict()
-            print(
-                f"ms_per_batch={(time.perf_counter() - start) * 1000 / iterations:.4f}"
-            )
+            elapsed = time.perf_counter_ns() - start
             np.testing.assert_allclose(last, raw, atol=1e-5, rtol=0)
         np.save(output / f"official-{case}.npy", raw)
+
+    record = ev.identity(
+        "official",
+        sys.executable,
+        {
+            "python": platform.python_version(),
+            "torch": torch.__version__,
+            "chronos": version("chronos-forecasting"),
+            "numpy": np.__version__,
+        },
+    )
+    ev.finish(output, record, iterations, elapsed, ev.rss(), setup, WORKLOAD)
 
 
 def check_controls(data):
@@ -177,56 +195,84 @@ def timing(ms, mb):
     return {"ms_per_batch": ms, "series_per_second": 2000 / ms, "peak_rss_mb": mb}
 
 
-def report(label, line, mb):
-    ms = float(line.removeprefix("ms_per_batch="))
-    metrics = timing(ms, mb)
-    print(
-        f"{label} {ms:.3f} ms/batch {2000 / ms:.2f} series/s peak_MB={mb:.2f}",
-        flush=True,
-    )
-
-    return metrics
-
-
 def evaluate(out, devices):
     """Load only the fixed local output names, never a path from the report."""
     hashes = {}
 
     def read(stem):
         values = {}
-        for case in CASES:
-            if stem == "official":
-                name = f"official-{case}.npy"
-            else:
-                name = f"{stem}.npy" if case == "baseline" else f"{stem}.{case}.npy"
-            path = out / name
-            if path.is_symlink() or not path.is_file() or path.stat().st_size > 32768:
-                raise ValueError(f"invalid raw prediction file {name}")
-            raw = path.read_bytes()
-            hashes[name] = hashlib.sha256(raw).hexdigest()
-            values[case] = np.load(io.BytesIO(raw), allow_pickle=False)
+        for case, name in zip(CASES, ev.names(stem), strict=True):
+            raw = ev.read(out / name, 32768)
+            hashes[name] = ev.digest(raw)
+            stream = io.BytesIO(raw)
+            if np.lib.format.read_magic(stream) != (1, 0):
+                raise ValueError(f"{name}: expected NPY 1.0")
+            shape, fortran, dtype = np.lib.format.read_array_header_1_0(
+                stream, max_header_size=1024
+            )
+            if shape != (2, 1, 21, 152) or fortran or dtype != np.float32:
+                raise ValueError(
+                    f"{name}: expected finite FP32 [2,1,21,152] raw predictions"
+                )
+            if len(raw) - stream.tell() != 6384 * 4:
+                raise ValueError(f"{name}: wrong length for raw predictions")
+            values[case] = np.frombuffer(
+                raw, dtype=dtype, offset=stream.tell()
+            ).reshape(shape)
         return values
 
     expected = read("official")
     errors = {}
     for device in devices:
-        if device not in ("cpu", "metal"):
+        if device not in LABELS:
             raise ValueError("unexpected device")
         print(f"nuvec {device} vs official CPU")
         errors[device] = compare(expected, read(device))
     return {"raw_sha256": hashes, "errors": errors}
 
 
-def check(out):
-    data = json.loads((out / "report.json").read_bytes())
-    if data["schema"] != 1 or data["workload"] != WORKLOAD:
+def assemble(out, labels, iterations):
+    comparison = evaluate(out, labels)
+    processes, timings = ev.records(
+        out,
+        labels,
+        iterations,
+        {"workload": WORKLOAD, "raw_sha256": comparison["raw_sha256"]},
+    )
+    ev.save(
+        out / "report.json",
+        {
+            "schema": 2,
+            "devices": labels,
+            "workload": WORKLOAD,
+            "iterations": iterations,
+            "timing": timings,
+            "processes": processes,
+            "comparison": comparison,
+        },
+    )
+    for role, m in timings.items():
+        print(
+            f"{role} {m['ms_per_batch']:.3f} ms/batch {m['series_per_second']:.2f} series/s peak_MB={m['peak_rss_mb']:.2f}"
+        )
+
+
+def check(out, require_evidence=False):
+    data = ev.parse(ev.read(out / "report.json"))
+    if (
+        type(data["schema"]) != int
+        or data["schema"] not in (1, 2)
+        or data["workload"] != WORKLOAD
+    ):
         raise ValueError("forecast workload differs")
+    if data["schema"] == 1 and require_evidence:
+        raise ValueError("schema 1 supports numerical replay only")
     devices = data["devices"]
     if (
         not isinstance(devices, list)
         or not devices
         or len(set(devices)) != len(devices)
-        or set(devices) - {"cpu", "metal"}
+        or set(devices) - set(LABELS)
     ):
         raise ValueError("invalid device list")
     if (
@@ -240,18 +286,37 @@ def check(out):
             raise ValueError("inconsistent throughput")
     if evaluate(out, devices) != data["comparison"]:
         raise ValueError("raw predictions or recorded errors differ")
+    if data["schema"] == 2:
+        manifest, timing_data = ev.records(
+            out,
+            devices,
+            data["iterations"],
+            {"workload": WORKLOAD, "raw_sha256": data["comparison"]["raw_sha256"]},
+        )
+        for role, entry in manifest.items():
+            if (
+                data["processes"].get(role) != entry
+                or data["timing"][role] != timing_data[role]
+            ):
+                raise ValueError(f"{role}: process identity, counters or timing differ")
+        if set(data["processes"]) != set(manifest):
+            raise ValueError("unexpected process role")
+        print("Verified process records and timing consistency.")
+    else:
+        print("Schema 1: numerical replay only.")
     print("Verified raw predictions, controls and per-level errors.")
 
 
 def run(args, out):
     model = checkpoint()
     features = ["--features", "accelerate"] if args.accelerate else []
-    binary = build("nuvec-nn", "--example", "chronos2", *features)
+    if not args.wheel_python:
+        binary = build("nuvec-nn", "--example", "chronos2", *features)
     print(
         f"amazon/chronos-2 {REVISION} FP32, 2 series/batch, 1 warm-up + {args.iterations} timed batches",
         flush=True,
     )
-    summary, mb = measure(
+    measure(
         [
             sys.executable,
             __file__,
@@ -261,36 +326,54 @@ def run(args, out):
             str(args.iterations),
         ]
     )
-    timings = {"official": report("official CPU", summary, mb)}
+
+    labels = []
     for device in args.devices:
-        path = out / f"{device}.npy"
-        line, mb = measure(
-            [
+        if args.wheel_python:
+            label = f"wheel-{device}"
+            command = [
+                args.wheel_python,
+                Path(__file__).with_name("chronos_forecast.py"),
+                device,
+                model / "model.safetensors",
+                out,
+                "--iterations",
+                str(args.iterations),
+            ]
+        else:
+            label = device
+            command = [
                 binary,
                 model / "model.safetensors",
                 device,
-                path,
+                out / f"{device}.npy",
                 str(args.iterations),
                 "--controls",
             ]
-        )
-        timings[device] = report(f"nuvec {device}", line, mb)
-    evidence = {
-        "schema": 1,
-        "workload": WORKLOAD,
-        "devices": args.devices,
-        "iterations": args.iterations,
-        "accelerate_requested": args.accelerate,
-        "host": platform.platform(),
-        "timing": timings,
-        "comparison": evaluate(out, args.devices),
-    }
+        labels.append(label)
+        line, mb = measure(command)
+        if not args.wheel_python:
+            elapsed, setup, version = line.split()
+            record = ev.identity(
+                label,
+                binary,
+                {
+                    "build": "accelerate" if args.accelerate else "default",
+                    "nuvec": version,
+                },
+            )
+            ev.finish(
+                out,
+                record,
+                args.iterations,
+                int(elapsed),
+                round(mb * 1e6),
+                int(setup),
+                WORKLOAD,
+            )
+    assemble(out, labels, args.iterations)
     if args.output:
-        path = out / "report.json"
-        with path.open("x") as file:
-            json.dump(evidence, file, indent=2, allow_nan=False)
-            file.write("\n")
-        print(path)
+        print(out / "report.json")
 
 
 def main():
@@ -298,7 +381,12 @@ def main():
     parser.add_argument(
         "--devices",
         nargs="+",
-        choices=["cpu", "metal"],
+        choices=WHEEL_DEVICES,
+    )
+    parser.add_argument(
+        "--wheel-python",
+        type=Path,
+        help="Python interpreter with nuvec, NumPy and safetensors installed, required for CUDA",
     )
     parser.add_argument(
         "--accelerate",
@@ -314,17 +402,25 @@ def main():
         type=Path,
         help="verify retained predictions and report without inference",
     )
+    parser.add_argument(
+        "--require-evidence",
+        action="store_true",
+        help="require schema 2 process records during replay",
+    )
     args = parser.parse_args()
+    if args.require_evidence and not args.check:
+        parser.error("--require-evidence needs --check DIR")
     if args.check:
         if (
             args.devices
+            or args.wheel_python
             or args.iterations is not None
             or args.accelerate
             or args.output
         ):
             parser.error("--check takes only a saved output directory")
         try:
-            check(args.check)
+            check(args.check, args.require_evidence)
         except (
             OSError,
             ValueError,
@@ -334,15 +430,25 @@ def main():
             EOFError,
             AttributeError,
             OverflowError,
+            RecursionError,
         ) as error:
             parser.error(str(error))
         return
     if args.devices is None:
         args.devices = ["cpu", "metal"] if sys.platform == "darwin" else ["cpu"]
+    if args.wheel_python and args.accelerate:
+        parser.error("--accelerate is a Rust build option and cannot modify a wheel")
+    if "cuda" in args.devices and not args.wheel_python:
+        parser.error("CUDA forecasting requires --wheel-python PATH")
     if args.iterations is None:
         args.iterations = 10
     if not 1 <= args.iterations <= 1000 or len(set(args.devices)) != len(args.devices):
         parser.error("use 1..1000 iterations and unique devices")
+    if args.wheel_python:
+        # Keep the venv path intact. Resolving symlinks can select the base interpreter.
+        args.wheel_python = args.wheel_python.absolute()
+        if not args.wheel_python.is_file() or not os.access(args.wheel_python, os.X_OK):
+            parser.error("--wheel-python needs an executable Python interpreter path")
     if args.output:
         args.output.mkdir(parents=True)
         run(args, args.output)

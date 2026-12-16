@@ -171,13 +171,13 @@ def test_threads():
 
 def test_devices():
     if not nv.metal_available():
-        with pytest.raises(RuntimeError, match="Metal"), nv.device("gpu"):
+        with pytest.raises(RuntimeError, match="Metal"), nv.device("metal"):
             pass
         return
-    with nv.device("gpu"):
+    with nv.device("metal"):
         x = nv.array([1.0, 2.0, 3.0])
         y = nv.grad(lambda a: (a * a).sum())(x)
-        assert y.device == "gpu" and y.tolist() == [2, 4, 6]
+        assert y.device == "metal" and y.tolist() == [2, 4, 6]
     assert nv.current_device() == "cpu"
 
 
@@ -312,9 +312,9 @@ def test_reductions_never_retry_on_host():
             assert op(scalar, axis=axis).item() == op(np.array(5.0), axis=axis)
 
 
-@pytest.mark.parametrize("device", ["cpu", "gpu"])
+@pytest.mark.parametrize("device", ["cpu", "metal"])
 def test_numpy_device_parity(device):
-    if device == "gpu" and not nv.metal_available():
+    if device == "metal" and not nv.metal_available():
         pytest.skip("Metal unavailable")
     a = np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float32)
     b = a.T
@@ -359,9 +359,9 @@ def test_numpy_device_parity(device):
             np.testing.assert_allclose(f(x, axis=1), f(a, axis=1))
 
 
-@pytest.mark.parametrize("device", ["cpu", "gpu"])
+@pytest.mark.parametrize("device", ["cpu", "metal"])
 def test_shape_dispatch(device):
-    if device == "gpu" and not nv.metal_available():
+    if device == "metal" and not nv.metal_available():
         pytest.skip("Metal unavailable")
     a = np.arange(24, dtype=np.float32).reshape(2, 1, 3, 4)
     with nv.device(device):
@@ -450,9 +450,9 @@ def test_numpy_dispatch_defaults_and_foreign_override():
         np.argmax(np.arange(3), out=x)
 
 
-@pytest.mark.parametrize("device", ["cpu", "gpu"])
+@pytest.mark.parametrize("device", ["cpu", "metal"])
 def test_selection(device):
-    if device == "gpu" and not nv.metal_available():
+    if device == "metal" and not nv.metal_available():
         pytest.skip("Metal unavailable")
     with nv.device(device):
         a = np.arange(24, dtype=np.float32).reshape(2, 3, 4)
@@ -520,9 +520,9 @@ def test_selection_dispatch():
     assert x.take(nv.array(np.array([2**64 - 1], np.uint64)), mode="clip").item() == 4
 
 
-@pytest.mark.parametrize("device", ["cpu", "gpu"])
+@pytest.mark.parametrize("device", ["cpu", "metal"])
 def test_advanced_indexing(device):
-    if device == "gpu" and not nv.metal_available():
+    if device == "metal" and not nv.metal_available():
         pytest.skip("Metal unavailable")
     a = np.arange(24, dtype=np.float32).reshape(2, 3, 4)
     with nv.device(device):
@@ -616,9 +616,9 @@ def test_outer_index_graph(monkeypatch):
     assert y.shape == (4096, 4096) and not x.is_evaluated and not y.is_evaluated
 
 
-@pytest.mark.parametrize("device", ["cpu", "gpu"])
+@pytest.mark.parametrize("device", ["cpu", "metal"])
 def test_device_masks(device):
-    if device == "gpu" and not nv.metal_available():
+    if device == "metal" and not nv.metal_available():
         pytest.skip("Metal unavailable")
     with nv.device(device):
         a = np.array([[0, -3, 0], [1, 0, 7]], dtype=np.float32)
@@ -689,9 +689,9 @@ def test_mask_host_snapshot_and_padding():
     assert x.masked_select([False, True, False], size=2, fill_value=8).tolist() == [-3, 8]
 
 
-@pytest.mark.parametrize("device", ["cpu", "gpu"])
+@pytest.mark.parametrize("device", ["cpu", "metal"])
 def test_mask_batches(device):
-    if device == "gpu" and not nv.metal_available():
+    if device == "metal" and not nv.metal_available():
         pytest.skip("Metal unavailable")
     with nv.device(device):
         x = nv.array([[1.0, -2.0, 4.0], [-1.0, 4.0, 3.0]])
@@ -704,9 +704,9 @@ def test_mask_batches(device):
         assert nv.jvp(pick, [x[0]], [nv.ones(3)])[1].tolist() == [1, 1, 0]
 
 
-@pytest.mark.parametrize("device", ["cpu", "gpu"])
+@pytest.mark.parametrize("device", ["cpu", "metal"])
 def test_exact_device_selection(device):
-    if device == "gpu" and not nv.metal_available():
+    if device == "metal" and not nv.metal_available():
         pytest.skip("Metal unavailable")
     with nv.device(device):
         a = np.arange(24, dtype=np.float32).reshape(2, 3, 4)
@@ -762,9 +762,9 @@ def test_coordinate_transforms():
     assert nv.grad(lambda a: a[mask].sum())(nv.ones((2, 2))).tolist() == [[1, 1], [0, 0]]
 
 
-@pytest.mark.parametrize("device", ["cpu", "gpu"])
+@pytest.mark.parametrize("device", ["cpu", "metal"])
 def test_large_mask_boundaries(device):
-    if device == "gpu" and not nv.metal_available():
+    if device == "metal" and not nv.metal_available():
         pytest.skip("Metal unavailable")
     with nv.device(device):
         for n in (32767, 32768, 32769, 65535, 65536, 65537, 131091):
@@ -835,3 +835,396 @@ def test_lstsq_consumes_provider_once():
 
     fit = nv.linalg.lstsq([[1], [1]], Source(), sample_weight=Source())
     assert fit.coefficients.item() == pytest.approx(2.5)
+
+
+def test_report_names_round_trip() -> None:
+    initial = nv.current_device()
+    for report in nv.device_report():
+        assert report.is_ready == (report.status == "ready")
+        if report.is_ready:
+            with nv.device(report.backend):
+                assert nv.current_device() == report.backend
+                assert nv.array([1.0]).device == report.backend
+                assert [r.backend for r in nv.device_report() if r.selected] == [report.backend]
+        else:
+            with pytest.raises(RuntimeError) as err, nv.device(report.backend):
+                pytest.fail("unavailable device selected")
+            assert report.backend.lower() in str(err.value).lower()
+            assert f"Still using '{initial}'." in str(err.value)
+            assert report.status in str(err.value)
+            assert report.action and report.action in str(err.value)
+            assert nv.current_device() == initial
+            with nv.device("cpu"):
+                assert (nv.array([2.0]) * 3).item() == 6.0
+        assert nv.current_device() == initial
+    with pytest.raises(ValueError, match="metal"), nv.device("gpu"):
+        pytest.fail("ambiguous device selected")
+    assert nv.current_device() == initial
+
+
+def test_nested_device_exception_and_thread_isolation() -> None:
+    outer = "metal" if nv.metal_available() else "cpu"
+    with nv.device(outer):
+        with pytest.raises(LookupError), nv.device("cpu"):
+            assert nv.current_device() == "cpu"
+            raise LookupError("user code failed")
+        assert nv.current_device() == outer
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            from threading import Barrier
+
+            barrier = Barrier(2, timeout=10)
+
+            def worker() -> str:
+                with nv.device("cpu"):
+                    barrier.wait()
+                    barrier.wait()
+                    return nv.current_device()
+
+            future = pool.submit(worker)
+            barrier.wait()
+            observed = nv.current_device()
+            barrier.wait()
+            assert observed == outer
+            assert future.result() == "cpu"
+    assert nv.current_device() == "cpu"
+
+
+def test_device_report() -> None:
+    initial = nv.current_device()
+    before = nv.device_report()
+    assert tuple(r.backend for r in before) == ("cpu", "metal", "cuda")
+    assert sum(r.selected for r in before) == 1
+    cpu, metal, cuda = before
+    assert cpu.selected == (initial == "cpu")
+    assert metal.selected == (initial == "metal")
+    assert cpu.status == "ready" and cpu.action is None
+    assert (metal.status == "ready") == nv.metal_available()
+    assert cuda.selected == (initial == "cuda")
+    if cuda.array_support:
+        assert cuda.compiled and cuda.status in {
+            "ready",
+            "no_device",
+            "unsupported",
+            "driver_error",
+        }
+    else:
+        assert cuda.status == ("kernel_only" if cuda.compiled else "not_built")
+    assert (cuda.action is None) == cuda.is_ready
+    with nv.device("cpu"):
+        for _ in range(10):
+            assert nv.device_report()[0].selected
+            assert nv.current_device() == "cpu"
+    assert nv.device_report() == before
+    with pytest.raises(AttributeError):
+        cpu.status = "unsupported"
+
+
+@pytest.mark.parametrize(
+    "status", ["ready", "not_built", "kernel_only", "no_device", "unsupported", "driver_error"]
+)
+def test_device_report_codes(monkeypatch: pytest.MonkeyPatch, status: str) -> None:
+    from nuvec import _native
+
+    initial = nv.current_device()
+    compiled = status != "not_built"
+    arrays = compiled and status != "kernel_only"
+    action = None if status == "ready" else "Use CPU."
+    row = ("metal", compiled, arrays, False, status, action)
+    monkeypatch.setattr(_native, "device_report", lambda: [row])
+    (report,) = nv.device_report()
+    assert report == row
+    assert report.status == status
+    assert nv.current_device() == initial
+
+
+@pytest.mark.parametrize("device", ["cpu", "metal"])
+def test_gated_activations(device):
+    if device == "metal" and not nv.metal_available():
+        pytest.skip("Metal unavailable")
+    gate = np.array([[-3.0], [0.0], [2.0]], dtype=np.float32)
+    values = np.array([2.0, -0.5], dtype=np.float32)
+    s = 1 / (1 + np.exp(-gate.astype(np.float64)))
+    with nv.device(device):
+        g, x = nv.array(gate), nv.array(values)
+        np.testing.assert_allclose(nv.silu(g).numpy(), gate * s, rtol=2e-6)
+        np.testing.assert_allclose(nv.swiglu(g, x).numpy(), gate * s * values, rtol=2e-6)
+        gradient = nv.grad(lambda z: nv.swiglu(z, x).sum())(g)
+        expected = values.sum() * s * (1 + gate * (1 - s))
+        np.testing.assert_allclose(gradient.numpy(), expected, rtol=2e-6, atol=1e-7)
+
+
+def test_validate_shared_outputs() -> None:
+    nv.validate()
+    x = nv.array([2.0])
+    y = x + x
+    z = y * y
+    for _ in range(2):
+        nv.validate(y, z, y)
+    with pytest.raises(TypeError):
+        nv.validate(y, 3)
+    assert not y.is_evaluated and not z.is_evaluated
+    nv.eval(y, z)
+    nv.validate(z)
+    assert z.item() == 16
+
+
+@pytest.mark.parametrize("backend", ["cpu", "metal"])
+def test_guard_host_reads(backend) -> None:
+    if backend == "metal" and not nv.metal_available():
+        pytest.skip("Metal unavailable")
+    with nv.device(backend), nv.guard_host_reads():
+        a = nv.array([2.0])
+        x = np.add(a, a)
+        nv.validate(x)
+        assert "lazy" in repr(x)
+        for convert in (np.asarray, np.array):
+            with pytest.raises(RuntimeError, match="numpy"):
+                convert(x)
+        with pytest.raises(RuntimeError, match="item"):
+            bool(x)
+        with pytest.raises(ValueError, match="copy.*numpy"):
+            x.__array__(copy=False)
+        with pytest.raises(ValueError, match="ambiguous"):
+            bool(nv.array([1.0, 2.0]))
+        assert not x.is_evaluated
+        assert x.eval() is x
+        host = x.numpy()
+        host[0] = 0
+        assert x.item() == 4 and x.tolist() == [4]
+    assert bool(x) and np.asarray(x)[0] == 4
+
+
+def test_guard_isolation() -> None:
+    import asyncio
+    from contextvars import Context
+
+    x = nv.array([1.0])
+    with nv.guard_host_reads():
+        with pytest.raises(LookupError), nv.guard_host_reads():
+            raise LookupError
+        with pytest.raises(RuntimeError):
+            bool(x)
+        with ThreadPoolExecutor(2) as pool:
+            assert pool.submit(Context().run, bool, x).result()
+
+    async def exercise():
+        entered = asyncio.Event()
+        done = asyncio.Event()
+
+        async def guarded():
+            with nv.guard_host_reads():
+                entered.set()
+                await done.wait()
+                with pytest.raises(RuntimeError):
+                    bool(x)
+
+        task = asyncio.create_task(guarded())
+        await entered.wait()
+        try:
+            assert bool(x)
+        finally:
+            done.set()
+        await task
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("device", ["cpu", "metal"])
+def test_relu(device):
+    if device == "metal" and not nv.metal_available():
+        pytest.skip("Metal unavailable")
+    with nv.device(device):
+        x = nv.array([-2.0, 0.0, 3.0])
+        np.testing.assert_array_equal(nv.relu(x).numpy(), [0, 0, 3])
+        np.testing.assert_array_equal(nv.grad(lambda t: nv.relu(t).sum())(x).numpy(), [0, 0, 1])
+
+
+def test_cuda_stats_outside_scope():
+    with nv.device("cpu"):
+        x = nv.array([1.0])
+        pending = x + x
+        assert nv.cuda_stats() is None
+        assert nv.current_device() == "cpu"
+        assert not pending.is_evaluated
+
+
+@pytest.mark.parametrize("device", ["cpu", "metal"])
+def test_rms_norm(device):
+    if device == "metal" and not nv.metal_available():
+        pytest.skip("Metal unavailable")
+    with nv.device(device):
+        x = nv.array([[3.0, 4.0], [0.0, 0.0]])
+        w = nv.array([2.0, -1.0])
+        y = nv.rms_norm(x, w)
+        expected = np.array([[3.0, 4.0], [0.0, 0.0]]) / np.sqrt([[12.500001], [1e-6]])
+        np.testing.assert_allclose(y.numpy(), expected * [2, -1], rtol=2e-6)
+        grad = nv.grad(lambda v: nv.rms_norm(x, v).sum())(w)
+        np.testing.assert_allclose(grad.numpy(), expected.sum(0), rtol=2e-6)
+        with pytest.raises(ValueError, match="weight"):
+            nv.rms_norm(x, nv.array([1.0]))
+
+
+@pytest.mark.parametrize("device", ["cpu", "metal"])
+def test_attention(device):
+    if device == "metal" and not nv.metal_available():
+        pytest.skip("Metal unavailable")
+    with nv.device(device):
+        x = nv.array([[[[1.0, 0.0], [0.0, 1.0]]]])
+        for scale in [None, 1.0, 0.0]:
+            y = nv.scaled_dot_product_attention(x, x, x, scale=scale)
+            a = np.exp(2**-0.5 if scale is None else scale)
+            np.testing.assert_allclose(
+                y.numpy()[0, 0], np.array([[a, 1], [1, a]]) / (a + 1), atol=1e-6
+            )
+        grad = nv.grad(lambda v: nv.scaled_dot_product_attention(x, x, v).sum())(x)
+        np.testing.assert_allclose(grad.numpy(), np.ones(x.shape), atol=1e-6)
+        with pytest.raises(ValueError, match="4-D"):
+            nv.scaled_dot_product_attention(x[0], x, x)
+
+
+@pytest.mark.parametrize("device", ["cpu", "metal"])
+def test_compiled_gradients(device):
+    if device == "metal" and not nv.device_report()[1].is_ready:
+        pytest.skip("Metal unavailable")
+    with nv.device(device):
+        f = nv.compile(nv.value_and_grad(lambda x: (x * x).sum()))
+        dot = nv.compile(nv.value_and_grad(lambda a, b: (a * b).sum(), argnums=(0, 1)))
+        for xs, expected in [([1.0, 2.0, 3.0], 14), ([2.0, 3.0, 4.0], 29)]:
+            x, y = nv.array(xs), nv.array([2.0, 3.0, 4.0])
+            with nv.guard_host_reads():
+                value, grad = f(x)
+                result, (dx, dy) = dot(x, y)
+                assert not grad.is_evaluated
+                nv.eval(value, grad, result, dx, dy)
+            assert value.item() == expected and grad.tolist() == [2 * i for i in xs]
+            assert result.item() == np.dot(xs, [2, 3, 4])
+            assert dx.tolist() == y.tolist() and dy.tolist() == xs
+        assert f.cache_info().hits == dot.cache_info().hits == 1
+
+
+def test_compiled_structure():
+    @nv.compile
+    def run(x):
+        return (x,) if x.size == 1 else (x, (x, x + 1))
+
+    def exercise(i):
+        with nv.device("cpu"):
+            x = nv.ones(1 + i % 2)
+            result = run(x)
+            assert isinstance(result, tuple) and len(result) == x.size
+            assert result[0].tolist() == x.tolist()
+            if x.size == 2:
+                assert result[1][0].tolist() == x.tolist()
+                assert result[1][1].tolist() == [2, 2]
+
+    with ThreadPoolExecutor(4) as pool:
+        list(pool.map(exercise, range(100)))
+    assert run.cache_info().currsize == 2
+
+
+def test_compiled_recovery():
+    import gc
+    import weakref
+
+    x = nv.ones(1)
+
+    class Pair(tuple):
+        pass
+
+    for bad in ((), [], {}, None, Pair((x, x))):
+        run = nv.compile(lambda a, bad=bad: (a, (a, bad)))
+        with pytest.raises(TypeError, match=r"output\[1\]\[1\]"):
+            run(x)
+    depth = 33
+
+    @nv.compile
+    def nested(a):
+        result = a
+        for _ in range(depth):
+            result = (result,)
+        return result
+
+    with pytest.raises(TypeError, match="32"):
+        nested(x)
+    depth = 32
+    result = nested(x)
+    for _ in range(depth):
+        (result,) = result
+    assert result.item() == 1
+    assert nested.cache_info().misses == 2 and nested.cache_info().currsize == 1
+    ref = weakref.ref(nested)
+    del nested
+    gc.collect()
+    assert ref() is None
+
+
+def test_cache_info():
+    @nv.compile(cache_capacity=2)
+    def f(x):
+        return x * x + x
+
+    for n in (1, 2, 1):
+        f(nv.ones(n))
+    assert f.cache_info() == (1, 2, 0, 2, 2)
+    for n in (3, 2):
+        f(nv.ones(n))
+    assert f.cache_info() == (1, 4, 2, 2, 2)
+    with pytest.raises(AttributeError):
+        f.cache_info().hits = 0
+    run = nv.compile(lambda a: a.sum(), cache_capacity=0)
+    for _ in range(2):
+        run(nv.ones(1))
+    assert run.cache_info() == (0, 2, 0, 0, 0)
+    nv.grad(run)(nv.ones(3))
+    assert run.cache_info().misses == 2
+    for invalid in (True, 1.0, None, "4"):
+        with pytest.raises(TypeError):
+            nv.compile(cache_capacity=invalid)
+    for invalid in (-1, 2**64):
+        with pytest.raises(ValueError):
+            nv.compile(cache_capacity=invalid)
+
+
+def test_compiled_cache_signature_and_eviction():
+    run = nv.compile(nv.value_and_grad(lambda x: (x * x).sum()), cache_capacity=2)
+    for device in ["cpu"] + (["metal"] if nv.device_report()[1].is_ready else []):
+        with nv.device(device):
+            for n in (2, 3, 2):
+                x = nv.ones(n)
+                value, grad = run(x)
+                eager_value, eager_grad = nv.value_and_grad(lambda a: (a * a).sum())(x)
+                nv.eval(value, grad)
+                assert value.item() == eager_value.item() == n
+                assert grad.tolist() == eager_grad.tolist() == [2] * n
+            info = run.cache_info()
+            assert info.currsize == 2 and info.misses == (2 if device == "cpu" else 4)
+    for capacity in (64, 65):
+        f = nv.compile(lambda x: x + x, cache_capacity=capacity)
+        inputs = [nv.ones(n) for n in range(1, 66)]
+        for x in inputs:
+            f(x)
+        before = f.cache_info()
+        for x in inputs * 4:
+            assert f(x).tolist() == [2] * x.size
+        after = f.cache_info()
+        assert after.hits - before.hits == (260 if capacity == 65 else 0)
+        assert after.evictions - before.evictions == (260 if capacity == 64 else 0)
+
+
+def test_compile_concurrent_replacement():
+    from threading import Barrier
+
+    both = Barrier(2, timeout=10)
+
+    @nv.compile(cache_capacity=1)
+    def race(x):
+        both.wait()
+        return x, (x + 1,)
+
+    def submit(v):
+        with nv.device("cpu"):
+            return race(nv.array([v]))[1][0].item()
+
+    with ThreadPoolExecutor(2) as pool:
+        assert list(pool.map(submit, [1, 2])) == [2, 3]
+    assert race.cache_info() == (0, 2, 0, 1, 1)

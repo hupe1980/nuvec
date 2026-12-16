@@ -319,11 +319,13 @@ pub(crate) fn rows_on_gpu(dtype: DType, size: usize, axis: usize) -> bool {
         || (on_gpu(dtype, 1) && axis < i32::MAX as usize && size / axis * 1024 < u32::MAX as usize)
 }
 
-/// Records `op` as one GPU kernel, or builds its fallback graph (CPU stream, other dtypes,
-/// empty arrays).
+/// Records a fused GPU operation when supported, otherwise builds its fallback graph.
+/// CUDA validates recorded RMS normalization during graph validation, including empty inputs.
 pub(crate) fn record_or_fallback(op: FastOp, inputs: Vec<Array>) -> Result<Vec<Array>> {
     let x = &inputs[0];
     let gpu = match op {
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        FastOp::RmsNorm { .. } if default_stream().device.kind == DeviceKind::Cuda => true,
         FastOp::Softmax { .. } | FastOp::LogSumExp | FastOp::CausalSoftmax { .. } => {
             rows_on_gpu(x.dtype(), x.size(), x.dims().last().copied().unwrap_or(1))
         }
@@ -3094,6 +3096,10 @@ pub(crate) fn attention_key(
 
 /// Where attention over `dtype` runs on the current stream.
 fn attention_target(dtype: DType, size: usize) -> Target {
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    if default_stream().device.kind == DeviceKind::Cuda {
+        return Target::Cuda;
+    }
     if on_gpu(dtype, size.max(1)) {
         Target::Gpu {
             class: crate::gpu::class(),
@@ -3123,7 +3129,10 @@ pub(crate) fn plan_attention(
             .collect()
     };
     let (qs, ks, vs) = (dims(q)?, dims(k)?, dims(v)?);
-    let size = qs.iter().product();
+    let size = qs
+        .iter()
+        .try_fold(1usize, |n, &dim| n.checked_mul(dim))
+        .ok_or_else(|| Error::InvalidArgument("plan_attention: query size overflow".into()))?;
     let key = attention_key(&qs, &ks, &vs, dtype, options, attention_target(dtype, size))?;
     let plan = plan::plan(&key)?;
     let as_i32 = |n: usize| i32::try_from(n).unwrap_or(i32::MAX);

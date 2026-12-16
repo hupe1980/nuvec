@@ -2,8 +2,7 @@
 //!
 //! On a Mac with a GPU, array bytes live in shared Metal buffers from the device's caching
 //! allocator (unified memory): CPU kernels and GPU kernels work on the same bytes, with no
-//! copies. Elsewhere (other platforms, machines without Metal, Miri) host memory is used,
-//! with identical behaviour.
+//! copies. Explicit Linux CUDA arrays use managed allocations. Other arrays use host memory.
 
 use bytemuck::{Pod, Zeroable};
 
@@ -15,6 +14,8 @@ use crate::{Error, Result};
 struct Align64([u8; 64]);
 
 enum Storage {
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    Cuda(nuvec_gpu::cuda::Buffer),
     Host(Vec<Align64>),
     #[cfg(all(target_os = "macos", not(miri)))]
     Metal(nuvec_gpu::Buffer),
@@ -33,6 +34,38 @@ fn device() -> Option<&'static nuvec_gpu::Device> {
 }
 
 impl Buffer {
+    /// Only completed, fully initialised CUDA allocations can enter array storage.
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    pub(crate) fn from_cuda(buffer: nuvec_gpu::cuda::Buffer) -> Self {
+        let len = buffer.len();
+        Self::new(Storage::Cuda(buffer), len)
+    }
+
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    pub(crate) fn cuda(&self) -> Result<&nuvec_gpu::cuda::Buffer> {
+        match &self.storage {
+            Storage::Cuda(b) => Ok(b),
+            _ => Err(Error::Backend("expected CUDA array storage".into())),
+        }
+    }
+
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    #[allow(unsafe_code)]
+    pub(crate) fn read_cuda<T: crate::Element>(
+        &self,
+        offset: isize,
+        count: usize,
+    ) -> Result<Vec<T>> {
+        let offset = usize::try_from(offset)
+            .map_err(|_| Error::Backend("negative CUDA read offset".into()))?;
+        if T::DTYPE != crate::DType::F32 {
+            return Err(Error::unsupported_dtype("CUDA readback", T::DTYPE));
+        }
+        // SAFETY: only completed immutable storage is published. The sealed
+        // f32 element type accepts every bit pattern. The driver wrapper checks bounds.
+        unsafe { self.cuda()?.read_to_vec(offset, count) }.map_err(crate::cuda::error)
+    }
+
     /// Storage for GPU work to write (an output of a kernel): as [`try_alloc`](Self::try_alloc),
     /// but it may reuse memory that committed GPU work still uses (as MLX does); GPU work is
     /// ordered after those uses, and CPU access waits for them.
@@ -108,6 +141,16 @@ impl Buffer {
         }
         let io = |e: std::io::Error| Error::Io(format!("{}: {e}", path.display()));
         let file = std::fs::File::open(path).map_err(io)?;
+        let file_len = file.metadata().map_err(io)?.len();
+        if offset
+            .checked_add(len)
+            .is_none_or(|end| end as u64 > file_len)
+        {
+            return Err(Error::Io(format!(
+                "{}: mapped range exceeds the file",
+                path.display()
+            )));
+        }
         let mut buffer = Self::try_alloc(len)?;
         #[cfg(unix)]
         std::os::unix::fs::FileExt::read_exact_at(&file, buffer.bytes_mut(), offset as u64)
@@ -144,6 +187,14 @@ impl Buffer {
 
     pub(crate) fn bytes(&self) -> &[u8] {
         match &self.storage {
+            #[cfg(all(feature = "cuda", target_os = "linux"))]
+            #[allow(unsafe_code)]
+            Storage::Cuda(buffer) => {
+                #[cfg(test)]
+                crate::cuda::tests::READS.set(crate::cuda::tests::READS.get() + 1);
+                // SAFETY: the published allocation is initialized and immutable.
+                unsafe { buffer.as_slice() }
+            }
             Storage::Host(blocks) => &bytemuck::cast_slice(blocks)[..self.len],
             #[cfg(all(target_os = "macos", not(miri)))]
             Storage::Metal(buffer) => buffer
@@ -154,6 +205,8 @@ impl Buffer {
 
     pub(crate) fn bytes_mut(&mut self) -> &mut [u8] {
         match &mut self.storage {
+            #[cfg(all(feature = "cuda", target_os = "linux"))]
+            Storage::Cuda(_) => unreachable!("CUDA storage cannot be donated to the CPU"),
             Storage::Host(blocks) => &mut bytemuck::cast_slice_mut(blocks)[..self.len],
             #[cfg(all(target_os = "macos", not(miri)))]
             Storage::Metal(buffer) => buffer
@@ -205,6 +258,8 @@ impl Buffer {
     /// a mapped file and that no submitted GPU work uses.
     pub(crate) fn cpu_writable(&self) -> bool {
         match &self.storage {
+            #[cfg(all(feature = "cuda", target_os = "linux"))]
+            Storage::Cuda(_) => false,
             Storage::Host(_) => true,
             #[cfg(all(target_os = "macos", not(miri)))]
             Storage::Metal(buffer) => !buffer.is_mapped() && !buffer.in_use(),
@@ -214,7 +269,10 @@ impl Buffer {
     /// Whether the bytes live in GPU-visible unified memory.
     #[cfg_attr(not(all(test, target_os = "macos", not(miri))), allow(dead_code))]
     pub(crate) fn is_metal(&self) -> bool {
-        !matches!(self.storage, Storage::Host(_))
+        #[cfg(all(target_os = "macos", not(miri)))]
+        return matches!(self.storage, Storage::Metal(_));
+        #[cfg(not(all(target_os = "macos", not(miri))))]
+        false
     }
 }
 

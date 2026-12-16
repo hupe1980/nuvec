@@ -1,6 +1,6 @@
 [package]
 name = "nuvec-kernels"
-description = "Metal kernel sources and the precompiled nuvec.metallib"
+description = "Metal kernel sources, precompiled nuvec.metallib and optional CUDA kernels"
 exclude.workspace = true
 version.workspace = true
 edition.workspace = true

@@ -506,9 +506,9 @@ fn weak(value: f32, like: &Array) -> Array {
     Array::from(value).astype(like.dtype())
 }
 
-/// `silu(gate) · x` in one kernel, as mlx-lm's compiled `swiglu`. Its gradient is the
-/// composition's, computed from `gate` and `x` alone: the backward pass keeps neither
-/// `sigmoid(gate)` nor `silu(gate)` (two fewer activations per MLP).
+/// Computes `silu(gate) · x`. Metal can fuse the forward pass. CUDA runs
+/// the operations separately. The backward pass recomputes the sigmoid
+/// from the gate, saving two activations per MLP.
 #[track_caller]
 pub fn swiglu(gate: &Array, x: &Array) -> Array {
     static F: std::sync::LazyLock<Compiled<(Array, Array)>> = std::sync::LazyLock::new(|| {
@@ -539,7 +539,7 @@ pub fn swiglu(gate: &Array, x: &Array) -> Array {
             Ok(vec![dg, dx])
         })
     });
-    // Outside a transform (decoding), the kernel alone.
+    // Decoding can skip the custom backward pass.
     if !nuvec::graph::is_tracer(gate) && !nuvec::graph::is_tracer(x) {
         return F(&(gate.clone(), x.clone())).unwrap_or_else(|_| silu(gate).multiply(x));
     }

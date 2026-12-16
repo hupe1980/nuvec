@@ -14,8 +14,14 @@ pub(crate) fn from_data<T: Element>(data: &[T], shape: &[usize]) -> Result<Array
     if data.len() != expected {
         return Err(Error::size_mismatch("from_slice", expected, data.len()));
     }
+    let bytes = bytemuck::cast_slice(data);
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    if crate::default_stream().device.kind == crate::DeviceKind::Cuda {
+        let placed = crate::cuda::upload(bytes, T::DTYPE, shape)?;
+        return Array::placed_leaf(placed, T::DTYPE, shape.into());
+    }
     let mut buffer = Buffer::try_alloc(shape::checked_nbytes(shape, T::DTYPE.size())?)?;
-    T::write_bytes(data, buffer.bytes_mut());
+    buffer.bytes_mut().copy_from_slice(bytes);
     Array::from_buffer(buffer, T::DTYPE, shape)
 }
 
@@ -39,6 +45,9 @@ impl Array {
     }
 
     /// An array holding `data` (row-major) in `shape`, of `T`'s dtype.
+    ///
+    /// The array owns its copy on return, including on CUDA. Use [`Array::check`]
+    /// to handle constructor errors immediately.
     ///
     /// A length that does not match the shape gives a failed array
     /// ([`crate::OpErrorKind::SizeMismatch`]) with the requested shape.
