@@ -1,6 +1,5 @@
-//! A pure-Rust array framework for Apple Silicon in the spirit of
-//! [MLX](https://github.com/ml-explore/mlx): lazy n-dimensional arrays (tensors) on unified
-//! memory and composable function transforms. The optional `accelerate` feature uses Apple’s system BLAS and LAPACK.
+//! Lazy arrays and automatic differentiation for Rust on CPU and Apple Metal.
+//! The optional `accelerate` feature uses Apple’s system BLAS and LAPACK.
 //!
 //! ```
 //! use nuvec::prelude::*;
@@ -91,7 +90,8 @@
 //! share work. A transform (`grad`, `vmap`, `compile`, …) traces on the calling thread:
 //! evaluating its tracers on another thread inside it (rayon, say) is unsupported.
 //!
-//! On Linux the optional `cuda` feature enables experimental f32 projections.
+//! On Linux the experimental `cuda` feature supports selected operations,
+//! including float32 attention and four-bit affine projections.
 //! Check [`device_report`] and create inputs and operations together inside
 //! [`with_stream`] using [`Device::cuda`] at ordinal zero. CUDA evaluation waits
 //! for each compute node and rejects unsupported graphs.

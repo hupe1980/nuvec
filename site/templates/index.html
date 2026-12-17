@@ -98,11 +98,11 @@ grad(f)(&amp;x)?.to_vec::&lt;f32&gt;()?;     <span class="c">// [2, 4, 6]</span>
 <section class="section">
   <div class="wrap">
     <h2 class="section-title">Arrays, training and inference</h2>
-    <p class="section-lead">MLX's programming model, built on Rust's ownership, typed errors and thread safety.</p>
+    <p class="section-lead">Start with <a href="{{ get_url(path='@/docs/arrays.md') }}">array operations</a> or <a href="{{ get_url(path='@/docs/python.md') }}#how-do-i-reuse-packed-weights">reuse four-bit weights in Python</a>.</p>
     <div class="cards">
       <article class="card">
         <div class="icon" aria-hidden="true">💤</div>
-        <h3>Lazy arrays, unified memory</h3>
+        <h3>Lazy evaluation</h3>
         <p>Record operations as a graph. Check the graph before execution, then evaluate only the outputs you need.</p>
       </article>
       <article class="card">
@@ -136,7 +136,7 @@ grad(f)(&amp;x)?.to_vec::&lt;f32&gt;()?;     <span class="c">// [2, 4, 6]</span>
 
 <section class="section alt">
   <div class="wrap">
-    <h2 class="section-title">Using nuvec</h2>
+    <h2 class="section-title">Rust examples</h2>
     <div class="tabs">
       <input type="radio" name="tab" id="tab-arrays" checked>
       <label for="tab-arrays">Arrays</label>
@@ -151,8 +151,8 @@ grad(f)(&amp;x)?.to_vec::&lt;f32&gt;()?;     <span class="c">// [2, 4, 6]</span>
 
 <span class="k">let</span> x = mx::arange(<span class="n">0.0</span>, <span class="n">6.0</span>, <span class="n">1.0</span>).reshape([<span class="n">2</span>, <span class="n">3</span>]);
 <span class="k">let</span> w = x.t();                       <span class="c">// a zero-copy view</span>
-<span class="k">let</span> p = x.matmul(&amp;w).softmax(-<span class="n">1</span>); <span class="c">// lazy: nothing runs yet</span>
-println!(<span class="s">"{:?}"</span>, p.to_vec::&lt;f32&gt;()?);  <span class="c">// evaluated here on the selected device</span></code></pre>
+<span class="k">let</span> p = x.matmul(&amp;w).softmax(-<span class="n">1</span>); <span class="c">// pending until evaluated</span>
+println!(<span class="s">"{:?}"</span>, p.to_vec::&lt;f32&gt;()?);  <span class="c">// evaluates p</span></code></pre>
       </div>
       <div class="tab-panel" id="panel-grad">
 <pre><code><span class="k">use</span> nuvec::{prelude::*, grad, vmap};
@@ -161,7 +161,7 @@ println!(<span class="s">"{:?}"</span>, p.to_vec::&lt;f32&gt;()?);  <span class=
 <span class="k">let</span> df  = grad(f);                                  <span class="c">// d/dx</span>
 <span class="k">let</span> d2f = grad(|x: &amp;Array| Ok(grad(f)(x)?.sum(..))); <span class="c">// d²/dx²</span>
 
-<span class="c">// per-example: map any function over the leading axis</span>
+<span class="k">let</span> xs = array![[1.0, 2.0], [3.0, 4.0]];
 <span class="k">let</span> ys = vmap(|x: &amp;Array| x.sin()).call(&amp;xs)?;</code></pre>
       </div>
       <div class="tab-panel" id="panel-lm">
@@ -174,10 +174,15 @@ println!(<span class="s">"{:?}"</span>, p.to_vec::&lt;f32&gt;()?);  <span class=
     sampler: Sampler { temperature: <span class="n">0.7</span>, top_p: <span class="n">0.9</span>, ..Default::default() },
     ..Default::default()
 };
-<span class="k">for</span> id <span class="k">in</span> generate(&amp;model, &amp;prompt, options)? { <span class="c">/* stream tokens */</span> }</code></pre>
+<span class="k">let</span> ids = generate(&amp;model, &amp;prompt, options)?
+    .collect::&lt;nuvec::Result&lt;Vec&lt;_&gt;&gt;&gt;()?;
+println!(<span class="s">"{}"</span>, tokenizer.decode(&amp;ids));</code></pre>
       </div>
       <div class="tab-panel" id="panel-kernel">
-<pre><code><span class="k">use</span> nuvec::fast::{KernelConfig, MetalKernel};
+<pre><code><span class="k">use</span> nuvec::{DType, ops, fast::{KernelConfig, MetalKernel}};
+
+<span class="k">let</span> n = <span class="n">1024</span>;
+<span class="k">let</span> x = ops::ones([n], DType::F32);
 
 <span class="k">let</span> exp = MetalKernel::new(<span class="s">"myexp"</span>, &amp;[<span class="s">"inp"</span>], &amp;[<span class="s">"out"</span>],
     <span class="s">"uint i = thread_position_in_grid.x; out[i] = metal::exp(inp[i]);"</span>);

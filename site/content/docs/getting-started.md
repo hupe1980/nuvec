@@ -14,7 +14,7 @@ For Python installation, NumPy examples and automatic differentiation, see the [
 - Rust **1.99** or newer ([rustup](https://rustup.rs)).
 - Optional: Apple's Metal toolchain (`xcodebuild -downloadComponent MetalToolchain`). With it, kernels are compiled ahead of time into a Metal library; without it, their sources are embedded and compiled the first time they run.
 
-The core and CPU crates also build and run on Linux, which is handy for development and CI; GPU code compiles there as stubs.
+Linux uses the CPU by default. Enable the [experimental CUDA feature](@/docs/gpu.md#does-nuvec-support-cuda) for supported NVIDIA operations.
 
 ## Install
 

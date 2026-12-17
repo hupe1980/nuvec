@@ -20,7 +20,7 @@ Rust `nuvec::device_report()` and Python `nuvec.device_report()` return CPU, Met
 | `nuvec-macros` | `#[derive(Tree)]`, `#[derive(Module)]`, `#[derive(Static)]` |
 | `nuvec-gpu` | Metal runtime: device, pipelines, buffers, command encoding, allocator, residency sets, profiler |
 | `nuvec-kernels` | Metal kernel sources and the precompiled library |
-| `nuvec-cpu` | Pure-Rust CPU kernels over typed slices |
+| `nuvec-cpu` | Portable CPU kernels with optional Apple Accelerate support |
 | `nuvec-io` | safetensors, npy, IDX; memory-mapped files |
 | `nuvec-distributed` | MLX's TCP ring and JACCL (RDMA over Thunderbolt 5) backends for `nuvec::distributed` |
 | `nuvec-nn` | Modules (every tree is one), layers, losses, optimizers |
@@ -60,4 +60,4 @@ The allocator rounds sizes into buckets, caches freed buffers, evicts least rece
 
 - **MLX semantics, Rust idioms.** Same promotion table, broadcasting, transforms and kernels as MLX; failed arrays and `Result` at evaluation boundaries instead of exceptions, ownership instead of reference-count heuristics, `Send + Sync` arrays.
 - **Ported kernels.** MLX's Metal kernels are ported with their attribution and tested against MLX. nuvec's own kernels cover what MLX does not fuse (residual norms, norm + RoPE + cache writes, few-row quantized products).
-- **No C++.** Metal is reached through Apple's system frameworks via [`objc2-metal`](https://crates.io/crates/objc2-metal); the CPU path is pure Rust.
+- **Apple frameworks.** Metal uses [`objc2-metal`](https://crates.io/crates/objc2-metal). The optional `accelerate` feature uses system BLAS and LAPACK for eligible CPU operations.

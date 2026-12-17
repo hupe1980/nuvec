@@ -1,6 +1,6 @@
 +++
 title = "Documentation"
-description = "Learn nuvec, the pure-Rust MLX for Apple Silicon: lazy arrays, autodiff and vmap, compile, Metal kernels, quantization, neural networks, distributed collectives and LLM inference."
+description = "Install nuvec for Rust or Python. Learn lazy arrays, automatic differentiation, quantized inference and device selection on CPU, Apple Metal and experimental CUDA."
 sort_by = "weight"
 template = "section.html"
 +++

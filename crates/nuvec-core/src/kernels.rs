@@ -1747,18 +1747,27 @@ mod packed_row_tests {
     #[test]
     fn bounded_cpu_row() {
         with_stream(Device::cpu(), || {
-            for n in [5, 65, 1024, 2048] {
-                let x = Array::from_slice(&[1f32; 4096], [1, 4096]);
+            // Exercise the same ranks and allocation invariant on a small matrix under Miri.
+            let (k, widths): (usize, &[usize]) = if cfg!(miri) {
+                (64, &[5])
+            } else {
+                (4096, &[5, 65, 1024, 2048])
+            };
+            for &n in widths {
+                let x = Array::from_slice(&vec![1f32; k], [1, k as i32]);
                 let weights = Quantized::affine(
-                    Array::from_slice(&vec![0x76543210u32; n * 512], [n as i32, 512]),
-                    Array::from_slice(&vec![0.5f32; n * 64], [n as i32, 64]),
-                    Array::from_slice(&vec![-1f32; n * 64], [n as i32, 64]),
+                    Array::from_slice(
+                        &vec![0x76543210u32; n * (k / 8)],
+                        [n as i32, (k / 8) as i32],
+                    ),
+                    Array::from_slice(&vec![0.5f32; n * (k / 64)], [n as i32, (k / 64) as i32]),
+                    Array::from_slice(&vec![-1f32; n * (k / 64)], [n as i32, (k / 64) as i32]),
                     64,
                     4,
                 );
                 for rank in 2..=4 {
                     let mut shape = vec![1; rank];
-                    shape[rank - 1] = 4096;
+                    shape[rank - 1] = k as i32;
                     let y = x.reshape(shape.as_slice()).quantized_matmul(&weights, true);
                     shape[rank - 1] = n as i32;
                     assert_eq!(y.shape(), shape);
@@ -1768,7 +1777,7 @@ mod packed_row_tests {
                     let bytes = live::requested_bytes() - start;
                     eprintln!("columns={n} requested={bytes} output={}", n * 4);
                     assert_eq!(bytes, n * 4);
-                    assert_eq!(y.to_vec::<f32>().unwrap(), vec![3072.; n]);
+                    assert_eq!(y.to_vec::<f32>().unwrap(), vec![0.75 * k as f32; n]);
                 }
             }
         });
