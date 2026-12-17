@@ -2586,7 +2586,11 @@ methods! {
         ///
         /// # Memory
         ///
-        /// No scratch, except quantized split-K (many rows, transposed weights, one batch):
+        /// On little-endian CPUs, a contiguous float32 vector or `[1, K]` input
+        /// with contiguous transposed affine four-bit weights (group 64, one
+        /// matrix) reads codes directly. Other CPU paths restore dense weights.
+        ///
+        /// On Metal, no scratch except quantized split-K (many rows, transposed weights, one batch):
         /// `split × M × N × 4` bytes, `split = min(512 / tiles, K / max(group, 32))`
         /// reduced until it divides `K` (`tiles = ⌈M/32⌉·⌈N/32⌉`).
         fn quantized_matmul(&self, w: &Quantized, transpose: bool) -> Array;

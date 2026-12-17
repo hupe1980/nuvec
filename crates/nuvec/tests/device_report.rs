@@ -19,6 +19,9 @@ fn diagnostics_do_not_allocate_tensors() {
             assert_eq!(metal.compiled(), cfg!(all(target_os = "macos", not(miri))));
         }
     });
+    if std::env::var("NUVEC_NAX").as_deref() == Ok("off") {
+        assert!(!nuvec::metal::nax().is_active());
+    }
     assert_eq!(default_stream(), initial);
     assert_eq!(memory::stats(), before);
 }

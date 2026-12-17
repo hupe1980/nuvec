@@ -36,7 +36,7 @@ Yes. Rust and Python use the CPU by default. [Experimental CUDA builds](@/docs/g
 
 ## Can I use it from Python?
 
-Yes. Install with `python -m pip install "nuvec>=0.19"` on CPython 3.11+. The [Python guide](@/docs/python.md) covers NumPy, gradients and local inference.
+Yes. Install with `python -m pip install "nuvec>=0.20"` on CPython 3.11+. The [Python guide](@/docs/python.md) covers NumPy, gradients and local inference.
 
 ## Can I train models?
 

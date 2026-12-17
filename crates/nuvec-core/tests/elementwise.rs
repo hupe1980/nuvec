@@ -1,6 +1,6 @@
 //! Element-wise operations against MLX: every float16 and bfloat16 bit pattern through each
 //! unary op, 2^20 pairs through each binary op, and 2^20 float32 patterns, compared by hashes
-//! of MLX's outputs (`scripts/elementwise_fixtures.py`, `fixtures/elementwise.txt`).
+//! of MLX's outputs (`scripts/fixtures/elementwise_fixtures.py`, `fixtures/elementwise.txt`).
 
 mod common;
 

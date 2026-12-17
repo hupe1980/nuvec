@@ -1,5 +1,5 @@
 //! Helpers of the array API tests: the API fixtures recorded from MLX
-//! (`fixtures/mlx_api.bin`, written by `scripts/mlx_fixtures.py`) and a gradient checker
+//! (`fixtures/mlx_api.bin`, written by `scripts/fixtures/mlx_fixtures.py`) and a gradient checker
 //! (`vjp` and `jvp` against central finite differences).
 
 #![allow(dead_code, unreachable_pub)]

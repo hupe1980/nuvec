@@ -155,7 +155,7 @@ let ids = template.encode(&tokenizer, messages.as_array().unwrap(), &options)?;
 
 - **Sources:** `tokenizer_config.json`'s `chat_template` (one, or a named list), `chat_template.jinja` and `additional_chat_templates/*.jinja`, in transformers' precedence; with tools, `tool_use` is chosen when it exists. `TokenizerConfig` holds the special tokens the templates read (`bos_token`, `eos_token`, …).
 - **Options:** tools, documents, a generation prompt or a continued final message, template arguments (`enable_thinking`, …), and the time `strftime_now` reads (UTC when unset; transformers uses the local time).
-- **Exactness:** text and ids equal transformers 5.22.1's for 33 mlx-community checkpoints (Qwen 2.5 to 3.6, Llama 3.x, Mistral, Ministral, Gemma 4, gpt-oss) over 42 cases each, including tools, tool calls, reasoning and Python's number and `json.dumps` spelling (`scripts/chat_fixtures.py`).
+- **Exactness:** text and ids equal transformers 5.22.1's for 33 mlx-community checkpoints (Qwen 2.5 to 3.6, Llama 3.x, Mistral, Ministral, Gemma 4, gpt-oss) over 42 cases each, including tools, tool calls, reasoning and Python's number and `json.dumps` spelling (`scripts/fixtures/chat_fixtures.py`).
 - **Errors:** a template's `raise_exception` (for example "roles must alternate") is an error carrying its message.
 
 ## Stops

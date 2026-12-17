@@ -19,6 +19,8 @@
       "description": {{ config.description | json_encode | safe }},
       "url": "{{ config.base_url }}/",
       "codeRepository": "{{ config.extra.repo }}",
+      "documentation": "{{ get_url(path='@/docs/_index.md') }}",
+      "sameAs": ["https://crates.io/crates/nuvec", "https://pypi.org/project/nuvec/"],
       "programmingLanguage": ["Rust", "Python"],
       "runtimePlatform": ["macOS 15+ on Apple Silicon", "Linux CPU", "Linux CUDA (experimental)"],
       "license": ["https://opensource.org/licenses/MIT", "https://www.apache.org/licenses/LICENSE-2.0"],
@@ -66,7 +68,7 @@
     <div>
       <p class="eyebrow">Apple Silicon · Metal · Linux CPU</p>
       <h1>Lazy arrays for<br><span class="gradient">Rust and Python</span></h1>
-      <p class="lead">nuvec is a Rust array library with a Python API. Differentiate functions, fit regressions and run local language models on CPU or Apple Metal.</p>
+      <p class="lead">nuvec is a Rust and Python library for automatic differentiation, numerical computing and local language models on CPU and Apple Metal.</p>
       <div class="cta">
         <a class="button primary" href="{{ get_url(path='@/docs/getting-started.md') }}">Start with Rust</a>
         <a class="button ghost" href="{{ get_url(path='@/docs/python.md') }}">Start with Python</a>
@@ -84,8 +86,8 @@
 <pre><code><span class="k">use</span> nuvec::{prelude::*, grad};
 
 <span class="k">let</span> x = array![<span class="n">1.0</span>, <span class="n">2.0</span>, <span class="n">3.0</span>];
-<span class="k">let</span> y = (&amp;x * <span class="n">2.0</span> + <span class="n">1.0</span>) * &amp;x;   <span class="c">// lazy: a graph</span>
-y.to_vec::&lt;f32&gt;()?;                <span class="c">// [3, 10, 21], on the GPU</span>
+<span class="k">let</span> y = (&amp;x * <span class="n">2.0</span> + <span class="n">1.0</span>) * &amp;x;   <span class="c">// records the graph</span>
+y.to_vec::&lt;f32&gt;()?;                <span class="c">// [3, 10, 21]</span>
 
 <span class="k">let</span> f = |x: &amp;Array| x.multiply(x).sum(..);
 grad(f)(&amp;x)?.to_vec::&lt;f32&gt;()?;     <span class="c">// [2, 4, 6]</span></code></pre>
@@ -101,16 +103,16 @@ grad(f)(&amp;x)?.to_vec::&lt;f32&gt;()?;     <span class="c">// [2, 4, 6]</span>
       <article class="card">
         <div class="icon" aria-hidden="true">💤</div>
         <h3>Lazy arrays, unified memory</h3>
-        <p>Operations record a graph; reading a value evaluates exactly what it needs. CPU and GPU share memory, with no copies between them.</p>
+        <p>Record operations as a graph. Check the graph before execution, then evaluate only the outputs you need.</p>
       </article>
       <article class="card">
         <div class="icon" aria-hidden="true">🔁</div>
         <h3>Transforms that compose</h3>
-        <p><code>grad</code>, <code>vjp</code>, <code>jvp</code>, <code>vmap</code>, <code>custom_function</code>, <code>checkpoint</code> and <code>compile</code> nest in any order — higher derivatives, per-example gradients, fused kernels.</p>
+        <p>Differentiate with <code>grad</code>, batch examples with <code>vmap</code> and compile repeated computations with <code>compile</code>.</p>
       </article>
       <article class="card">
         <div class="icon" aria-hidden="true">🔥</div>
-        <h3>MLX's Metal kernels</h3>
+        <h3>Metal kernels for Apple Silicon</h3>
         <p>Use tiled matrix products, quantized weights and fused attention, or supply your own Metal kernel.</p>
       </article>
       <article class="card">
@@ -121,12 +123,12 @@ grad(f)(&amp;x)?.to_vec::&lt;f32&gt;()?;     <span class="c">// [2, 4, 6]</span>
       <article class="card">
         <div class="icon" aria-hidden="true">💾</div>
         <h3>Memory-mapped weights</h3>
-        <p>Aligned safetensors files become Metal buffers without a copy; mlx-community checkpoints are copied once at load. Metal residency sets keep weights resident.</p>
+        <p>Load aligned safetensors weights into Metal buffers without copying. Other layouts can require a copy at load time.</p>
       </article>
       <article class="card">
         <div class="icon" aria-hidden="true">🧪</div>
         <h3>Verified against MLX</h3>
-        <p>About 3,000 recorded MLX results — random strides, offsets and dtypes, gradients and batching — replay on every test run, plus tiny reference models from mlx-lm.</p>
+        <p>Replay MLX reference results for strides, dtypes, gradients and batching. Compare model outputs with mlx-lm fixtures.</p>
       </article>
     </div>
   </div>
@@ -218,7 +220,7 @@ println!(<span class="s">"{:?}"</span>, p.to_vec::&lt;f32&gt;()?);  <span class=
 
 <section class="section alt">
   <div class="wrap faq-short">
-    <h2 class="section-title">Questions</h2>
+    <h2 class="section-title">Common questions about nuvec</h2>
     <details><summary>How do I install nuvec?</summary><p>Run <code>cargo add nuvec</code> for Rust or <code>python -m pip install nuvec</code> for Python.</p></details>
     <details><summary>Is nuvec a binding to MLX?</summary><p>No. nuvec implements lazy arrays and transforms in Rust and compiles its own Metal kernels, including kernels ported from MLX.</p></details>
     <details><summary>How fast is nuvec compared to MLX?</summary><p>Throughput depends on the model, prompt length and batch size. The benchmark archive includes matched runs on Apple Silicon. See <a href="{{ get_url(path='@/docs/benchmarks.md') }}">benchmarks</a>.</p></details>

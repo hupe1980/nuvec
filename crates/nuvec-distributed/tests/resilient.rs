@@ -283,7 +283,9 @@ fn encryption(g: Group) {
             .eval()
             .unwrap()
     };
-    let opts = || Options::default().timeout(Duration::from_secs(5));
+    // This checks bit equality across multi-megabyte transfers. Allow the normal
+    // peer deadline under compiler load. Keep the short refusal deadline below.
+    let opts = Options::default;
     // The same number of connections (they split the reductions), with and without.
     let plain = init_with(&multi("NUVEC_TEST_TWOWAY"), rank, &opts()).unwrap();
     let sealed = init_with(&multi("NUVEC_TEST_SEALED"), rank, &opts().key(KEY)).unwrap();
@@ -314,7 +316,10 @@ fn encryption(g: Group) {
     let e = init_with(
         &nodes("NUVEC_TEST_MODE"),
         rank,
-        &opts().key(KEY).encrypt(rank != 1),
+        &opts()
+            .timeout(Duration::from_secs(5))
+            .key(KEY)
+            .encrypt(rank != 1),
     )
     .err()
     .unwrap()

@@ -38,3 +38,13 @@ def compiled_results(x: nv.Array) -> None:
     assert_type(pair.cache_info(), nv.CacheInfo)
     assert_type(nv.compile(nv.value_and_grad(loss))(x), tuple[nv.Array, nv.Array])
     assert_type(nv.compile(loss)(x), nv.Array)
+    nv.validate(pair(x))
+    nv.eval(pair(x), x)
+    nv.validate((x, 1))  # type: ignore[arg-type]
+
+
+def affine_weights(x: nv.Array, w: nv.Array) -> None:
+    q = assert_type(nv.quantize(w), nv.Quantized)
+    nv.validate(q.arrays)
+    assert_type(nv.dequantize(q), nv.Array)
+    assert_type(nv.quantized_matmul(x, q), nv.Array)

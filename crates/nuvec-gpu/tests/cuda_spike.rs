@@ -571,6 +571,16 @@ fn attention_bounds() {
     for invalid in [(0, 1, 3, 2), (1, 1, 3, 0), (usize::MAX, 2, 3, 2)] {
         assert!(kernels::attention(d, &mut out, inputs, invalid, 1.).is_err());
     }
+    for dims in [
+        [1, 1, 1, 3, 2, 64], // more queries than keys
+        [1, 1, 0, 1, 1, 64],
+        [1, 3, 2, 1, 1, 64],
+        [1, 1, 1, 1, 1, 32],
+        [1, 1, 1, 1, 2, 128], // short KV
+        [1, 1, 1, 1, 1, 256], // short output
+    ] {
+        assert!(kernels::grouped_attention(d, &mut out, inputs, dims, true, 1.).is_err());
+    }
     kernels::attention(d, &mut out, inputs, shape, 1.).unwrap();
     assert_eq!(download(d, DType::F32, &out), [4.; 3 * 64]);
 
@@ -584,4 +594,57 @@ fn attention_bounds() {
     for (i, row) in download(d, DType::F32, &out).chunks_exact(64).enumerate() {
         assert_eq!(row, [(i / 6 * 2 + i % 2) as f32; 64]);
     }
+}
+
+#[test]
+fn cached_grouped_attention() {
+    let Some(d) = device() else { return };
+    for width in [64, 128, 256] {
+        let q = upload(d, DType::F32, &vec![1.; 2 * 8 * 3 * width]);
+        let k = upload(d, DType::F32, &vec![1.; 2 * 2 * 7 * width]);
+        let tags: Vec<_> = (0..28)
+            .flat_map(|i| std::iter::repeat_n(i as f32, width))
+            .collect();
+        let v = upload(d, DType::F32, &tags);
+        let mut out = Buffer::new(d, 2 * 8 * 3 * width * 4).unwrap();
+        kernels::grouped_attention(
+            d,
+            &mut out,
+            [&q, &k, &v],
+            [2, 8, 2, 3, 7, width],
+            true,
+            0.125,
+        )
+        .unwrap();
+        // Physical BLHD output. The visible lengths are 5, 6 and 7.
+        for (i, row) in download(d, DType::F32, &out)
+            .chunks_exact(width)
+            .enumerate()
+        {
+            let kv = i / 24 * 2 + i % 8 / 4;
+            let expected = (7 * kv + 2) as f32 + 0.5 * (i / 8 % 3) as f32;
+            assert!(row.iter().all(|&x| (x - expected).abs() < 1e-5));
+        }
+    }
+}
+
+#[test]
+fn packed_bounds() {
+    let Some(d) = device() else { return };
+    let x = upload(d, DType::F32, &[1.; 64]);
+    let w = upload(d, DType::F32, &[0.; 8]);
+    let param = upload(d, DType::F32, &[1.]);
+    let mut out = Buffer::new(d, 4).unwrap();
+    let mut short = Buffer::new(d, 3).unwrap();
+    let args = [(&x, 0), (&w, 0), (&param, 0), (&param, 0)];
+    let dims = [1, 1, 64];
+    for i in 0..4 {
+        let mut bad = args;
+        bad[i].1 = 1;
+        assert!(kernels::affine4(d, &mut out, bad, DType::F32, dims).is_err());
+    }
+    assert!(kernels::affine4(d, &mut short, args, DType::F32, dims).is_err());
+    assert!(kernels::affine4(d, &mut out, args, DType::F32, [1, 1, 63]).is_err());
+    assert!(kernels::affine4(d, &mut out, args, DType::F16, dims).is_err());
+    assert!(kernels::convert(d, &mut short, (&param, 0), [DType::BF16, DType::F32], 1).is_err());
 }

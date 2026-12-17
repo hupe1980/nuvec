@@ -6,6 +6,23 @@ All notable changes to nuvec are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Pack, inspect and multiply affine weights in Python with `nv.quantize`, `nv.Quantized` and `nv.quantized_matmul`. Check a four-bit product with `python -m nuvec --check cpu --workload packed`.
+- Pass packed weights and nested gradient tuples to `nv.validate` and `nv.eval`. Inspect logical weight bytes with Python `packed.nbytes` or Rust `packed.nbytes()?`.
+- Enable causal attention in Python with `causal=True`.
+- Select a Rust worker device with `Device::from_backend`. Inspect Metal kernel packaging with `metal::NAX_MODE` and CUDA device capacity with `memory::cuda_device_info()`.
+- Experimental CUDA adds grouped and causal float32 attention, float32 slice updates, four-bit affine projections and bfloat16 conversion.
+
+### Changed
+
+- Single-token CPU projections read contiguous four-bit affine weights directly for float32 inputs and groups of 64. Leading singleton dimensions are supported.
+- Apple Accelerate handles large float32 projections with either contiguous or transposed weights.
+
+### Fixed
+
+- Local Apple Silicon wheels now target macOS 15, matching published wheels.
+
 ## [0.19.0] - 2026-12-16
 
 ### Breaking changes

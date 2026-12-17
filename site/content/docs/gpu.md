@@ -23,6 +23,8 @@ for device in nuvec::device_report() {
 
 `default_stream().device.backend()` returns the same name as the selected report. [Python device selection](@/docs/python.md#how-do-i-select-a-device) uses the same identifiers.
 
+`Device::from_backend("cpu")?`, `Device::from_backend("metal")?` and `Device::from_backend("cuda")?` resolve the requested device without changing the thread's stream. Use `nuvec::with_stream(device, || ...)` to run a scoped computation. Unknown or unavailable names return an error.
+
 ## Does nuvec support CUDA?
 
 Linux uses the CPU by default. Rust and [Python](@/docs/python.md#how-do-i-run-python-on-cuda) source builds with the `cuda` feature can run f32 projections on NVIDIA GPU 0. Private Python [`+cu13` wheels](@/docs/python.md#how-do-i-switch-between-cpu-and-cuda-wheels) target x86_64 Linux with glibc 2.28+. Standard Linux wheels use the CPU.
@@ -51,7 +53,42 @@ For ReLU, use `x.maximum(0.0)` in Rust or [`nv.relu(x)`](@/docs/python.md#how-do
 
 CUDA can join f32 views with `nv.concatenate` and apply [RMS normalization](@/docs/python.md#how-do-i-normalize-token-embeddings) before a projection. Joining copies each nonempty input directly into its part of the output. Normalization may need a contiguous temporary for strided inputs.
 
-For [bidirectional attention](@/docs/python.md#how-do-i-run-bidirectional-attention), use `fast::scaled_dot_product_attention` with default options or `nv.scaled_dot_product_attention`. The CUDA kernel assigns one warp to each query and updates the softmax as keys arrive. It uses no global score matrix. Strided inputs may require contiguous copies. CUDA supports unmasked f32 forward execution with equal head counts, 64 features per head and no attention sinks.
+For [bidirectional attention](@/docs/python.md#how-do-i-run-bidirectional-attention), use `fast::scaled_dot_product_attention` with default options or `nv.scaled_dot_product_attention`. The CUDA kernel assigns one warp to each query and updates the softmax as keys arrive. It uses no global score matrix. Strided inputs may require contiguous copies. CUDA supports float32 forward attention without attention sinks.
+
+### Can I run a quantized decoder on CUDA?
+
+No. Use CPU or Metal for supported models. The CUDA check verifies individual array operations.
+
+`nuvec::memory::cuda_device_info()?` reports the name, compute capability, driver CUDA version and total device bytes for ordinal zero without changing selection. It can initialize the runtime. Total bytes are a hardware limit. Check free memory and reserve space for weights, temporary buffers and growing request state separately.
+
+CUDA supports grouped f32 attention at widths 64, 128 and 256. Query heads must be a positive multiple of key heads. A causal query sees its prefix through the corresponding key, aligned at the end of the sequence. CUDA requires at least as many keys as queries.
+
+Rust supports float32 `slice_update` with a unit step and at most one partially selected axis. A write to `(.., .., start..end, ..)` can update a key or value cache. Retaining an earlier snapshot can require another full allocation. Drop unused views before the next write. Stepped or multi-axis subregions fail graph validation.
+
+### What packed weights can I project?
+
+Use a contiguous input of shape `[..., K]`, packed uint32 weights `[N, K/8]` and floating scales and biases `[N, K/64]`. K must be a positive multiple of 64. Use transposed affine weights with four-bit codes in low-to-high order. The output shape is `[..., N]`.
+
+```rust
+use nuvec::{Array, Quantized, Result};
+
+fn project() -> Result<()> {
+    let weights = Quantized::affine(
+        Array::from_slice(&[0x7654_3210u32; 8], [1, 8]).check()?,
+        Array::from_slice(&[0.5f32], [1, 1]).check()?,
+        Array::from_slice(&[-1.0f32], [1, 1]).check()?,
+        64, 4,
+    );
+    assert_eq!(weights.nbytes()?, 40); // 32 code bytes and two float32 parameters
+    let x = Array::from_slice(&[1.0f32; 64], [1, 64]).check()?;
+    let y = x.quantized_matmul(&weights, true);
+    nuvec::schedule(std::slice::from_ref(&y)).validate()?;
+    assert_eq!(y.to_vec::<f32>()?, [48.0]);
+    Ok(())
+}
+```
+
+Run `project()` on CPU for a reference. Use `nuvec::with_stream(nuvec::Device::from_backend("cuda")?, project)?` with the CUDA feature enabled. Rust supports float32 and bfloat16 floating inputs. Mixed formats follow promotion rules. The kernel unpacks one word per lane, accumulates in float32 and rounds the output when required. See [Python packing and reuse](@/docs/python.md#how-do-i-reuse-packed-weights).
 
 ### How much CUDA memory is my graph using?
 
@@ -151,7 +188,7 @@ Evaluating a graph encodes one Metal compute dispatch per node into command buff
 
 Kernels are compiled ahead of time into `nuvec.metallib` when Apple's Metal toolchain is installed. Otherwise their sources are embedded and compiled, with the same options, when the GPU is first used: about 20 seconds once, then cached by macOS (`NUVEC_METALLIB=off` selects this mode; `NUVEC_REQUIRE_METALLIB=1` makes it a build error).
 
-Metal shader validation can change a compiled kernel’s threadgroup memory requirement. For example, on the M4 Pro one FP32 grouped-query pipeline used 16,640 bytes normally and 33,280 bytes with validation, above the 32,768-byte device limit. Nuvec checks the compiled requirement when it creates the pipeline. Long grouped-query attention can use the regular first pass, and tiled attention can stream a row without allocating a score matrix. Both uninstrumented six-pair sessions kept two dispatches per long grouped-query call and one per tiled call. The initial 4.4% GQA slowdown reversed to a 2.2% improvement in the repeat. Tiled elapsed time changed by −1.2% and +2.5% across the two sessions. [Compiled pipeline sizes and raw timing pairs](/nuvec/experiments/attention-forward-resources-m4-pro.json)
+Metal shader validation can increase threadgroup memory requirements. Nuvec checks the compiled size before selecting an attention kernel. [See the measured memory and timing differences](/nuvec/experiments/attention-forward-resources-m4-pro.json).
 
 To exercise the affected routes, run `MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 NUVEC_REQUIRE_GPU=1 cargo test -p nuvec-core --test fast attention -- --test-threads=1`.
 
@@ -203,10 +240,12 @@ nuvec::memory::set_wired_limit(info.recommended_working_set as usize)?;
 
 M5-class GPUs have a Neural Accelerator in every GPU core, reached through Metal 4's TensorOps (`matmul2d` from Metal Performance Primitives). nuvec ships kernels for them in a second kernel library for macOS 26.2 and later; the baseline still runs on macOS 15. They cover dense GEMM (64 × 64 tiles, thin tiles of 16 or 32 rows or columns, and split K), affine 2/4/8-bit quantized products, and the sorted mixture-of-experts gather.
 
+Read `nuvec::metal::NAX_MODE` without initializing a device. The `NaxMode` variants describe precompiled kernels (`Precompiled`), embedded sources (`RuntimeSource`) or no library (`Absent`). Include a wildcard in matches for future modes. Use `nuvec::metal::nax().is_active()` for the runtime decision.
+
 - `NUVEC_NAX=auto` (default), `on` or `off`; `nuvec::metal::nax()` reports whether they run and why not.
 - Under `auto` they run on M5-class GPUs (MLX's rule: generation 17 or later, 18 for the `p` class) and nowhere else.
 - `NUVEC_NAX=on` forces them on any GPU with TensorOps (every Apple GPU on macOS 26.2). On earlier GPUs they run on the ordinary GPU cores at about the speed of the SIMD kernels.
-- `just nax-report` checks their correctness, benchmarks them against nuvec's SIMD kernels and MLX's NAX path, and writes a report. No M5 measurements are published; if you have an M5, please [post the report](https://github.com/hupe1980/nuvec/issues/new?template=nax-report.md).
+- `just nax-report` checks their correctness, benchmarks them against nuvec's SIMD kernels and MLX's NAX path, and writes a report. You can [share the report](https://github.com/hupe1980/nuvec/issues/new?template=nax-report.md).
 
 ## Profiling
 

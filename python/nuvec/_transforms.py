@@ -6,6 +6,7 @@ from typing import NamedTuple, Protocol, TypeVar, cast, overload
 
 from . import _native
 from ._array import Array, asarray
+from ._results import _flatten
 
 Function = Callable[..., Array]
 
@@ -123,31 +124,6 @@ class Compiled(Protocol[_R_co]):
 
 class _Decorator(Protocol):
     def __call__(self, fn: Callable[..., _R_co], /) -> Compiled[_R_co]: ...
-
-
-def _flatten(result: object) -> tuple[list[_native.Tensor], list[int]]:
-    if isinstance(result, Array):
-        return [result._tensor], []
-    leaves: list[_native.Tensor] = []
-    layout: list[int] = []
-
-    stack = [(result, "output", 0)]
-    while stack:
-        value, path, depth = stack.pop()
-        if isinstance(value, Array):
-            layout.append(0)
-            leaves.append(value._tensor)
-        elif type(value) is tuple and value:
-            if depth >= 32:
-                raise TypeError(f"compile {path} exceeds 32 tuple levels")
-            layout.append(len(value))
-            for i in reversed(range(len(value))):
-                stack.append((value[i], f"{path}[{i}]", depth + 1))
-        else:
-            raise TypeError(
-                f"compile {path} must be a nuvec.Array or a nonempty plain tuple, got {type(value).__name__}"
-            )
-    return leaves, layout
 
 
 def _restore(outputs: list[_native.Tensor], layout: list[int]) -> object:

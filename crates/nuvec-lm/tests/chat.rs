@@ -1,5 +1,5 @@
 //! Chat templates and chat training data against transformers 5.22.1 and mlx-lm 0.32.2
-//! (`scripts/chat_fixtures.py`). Templates and tokenizers come from the Hugging Face cache;
+//! (`scripts/fixtures/chat_fixtures.py`). Templates and tokenizers come from the Hugging Face cache;
 //! a checkpoint that is not there is skipped with a message.
 #![cfg(feature = "chat")]
 
@@ -25,7 +25,7 @@ fn snapshot(repo: &str) -> Option<PathBuf> {
         Ok(dir) if dir.join("tokenizer.json").exists() => Some(dir),
         _ => {
             eprintln!(
-                "skipped {repo}: not in the Hugging Face cache (uv run scripts/chat_fixtures.py corpus)"
+                "skipped {repo}: not in the Hugging Face cache (uv run scripts/fixtures/chat_fixtures.py corpus)"
             );
             None
         }
@@ -278,7 +278,7 @@ fn generate_prompts_equal_mlx_lm() {
     }
 }
 
-/// The load time of `scripts/chat_fixtures.py timing --write DIR`'s rows with
+/// The load time of `scripts/fixtures/chat_fixtures.py timing --write DIR`'s rows with
 /// `mask_prompt` (Qwen3-0.6B-4bit), best of 3:
 /// `NUVEC_CHAT_ROWS=DIR cargo test --release -p nuvec-lm --test chat -- --ignored load_time`.
 #[test]

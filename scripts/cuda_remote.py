@@ -210,6 +210,7 @@ def up(gpu: str, secure: bool, ready_timeout: int = 480) -> dict:
         f"pod {s['id']} created ({s['gpu']}, ${s['cost']}/h); waiting for ssh",
         flush=True,
     )
+    reason = "no public SSH endpoint"
     deadline = time.monotonic() + ready_timeout
     while (remaining := deadline - time.monotonic()) > 0:
         response = graphql(STATUS, {"id": s["id"]}, timeout=min(remaining, 60))
@@ -221,7 +222,9 @@ def up(gpu: str, secure: bool, ready_timeout: int = 480) -> dict:
             (x for x in ports if x["privatePort"] == 22 and x["isIpPublic"]), None
         )
         remaining = deadline - time.monotonic()
-        if ssh and remaining > 0:
+        if not ssh:
+            reason = "no public SSH endpoint"
+        elif remaining > 0:
             s.update(ip=ssh["ip"], port=ssh["publicPort"])
             save(s)
             try:
@@ -232,13 +235,19 @@ def up(gpu: str, secure: bool, ready_timeout: int = 480) -> dict:
                     timeout=min(remaining, 15),
                 )
             except subprocess.TimeoutExpired:
-                pass
+                reason = "SSH probe timed out"
             else:
                 if probe.returncode == 0 and time.monotonic() < deadline:
                     print("CUDA host ready", flush=True)
                     return s
+                if probe.returncode == 0:
+                    reason = "startup completed after the deadline"
+                elif probe.returncode == 1:
+                    reason = "SSH connected but setup did not finish"
+                else:
+                    reason = "SSH connection failed"
         time.sleep(max(0, min(10, deadline - time.monotonic())))
-    sys.exit(f"CUDA host was not ready within {ready_timeout} seconds.")
+    sys.exit(f"CUDA host was not ready within {ready_timeout} seconds ({reason}).")
 
 
 def export_sources(dest: Path) -> None:
@@ -264,6 +273,7 @@ def export_sources(dest: Path) -> None:
     # Export optional benchmarks and their local imports from the same commit.
     optional = [
         "scripts/cuda_projection.py",
+        "scripts/benchmarks/packed.py",
         "scripts/chronos_patch.py",
         "scripts/chronos_forecast.py",
         "scripts/chronos2.py",

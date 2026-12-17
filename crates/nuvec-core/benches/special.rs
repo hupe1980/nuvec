@@ -1,5 +1,5 @@
 //! MLX's special products and transforms on the default device, compared against MLX by
-//! `scripts/bench_special.py`. Prints `name<TAB>ms` per case: milliseconds per call, ten
+//! `scripts/benchmarks/special.py`. Prints `name<TAB>ms` per case: milliseconds per call, ten
 //! independent calls per evaluation, the best of ten timed evaluations after a warm-up.
 
 use std::time::Instant;

@@ -1,4 +1,4 @@
-//! Replays outputs recorded from real MLX (`scripts/mlx_fixtures.py`) without Python.
+//! Replays outputs recorded from real MLX (`scripts/fixtures/mlx_fixtures.py`) without Python.
 
 mod common;
 #[path = "common/fixture.rs"]

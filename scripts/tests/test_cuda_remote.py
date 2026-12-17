@@ -1,0 +1,314 @@
+"""Offline checks for the paid CUDA runner. No credentials or GPU required."""
+
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import cuda_remote as remote
+
+
+class RemoteTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        state = patch.object(remote, "STATE", self.root)
+        state.start()
+        self.addCleanup(state.stop)
+        api = patch.object(
+            remote, "graphql", side_effect=AssertionError("unexpected network")
+        )
+        self.api = api.start()
+        self.addCleanup(api.stop)
+
+        key = self.root / "key"
+        key.with_suffix(".pub").write_text("public test fixture")
+        self.enterContext(patch.object(remote, "ssh_key", return_value=key))
+
+    @staticmethod
+    def ready_endpoint():
+        port = {"privatePort": 22, "isIpPublic": True, "ip": "host", "publicPort": 2222}
+        return [
+            {"data": {"podFindAndDeployOnDemand": {"id": "ours", "costPerHr": 0.25}}},
+            {"data": {"pod": {"runtime": {"ports": [port]}}}},
+        ]
+
+    def test_failed_installer_download_stops_bootstrap(self):
+        # Exercise only the installer pipeline with a local, failing curl stub.
+        installer = remote.START[remote.START.index("curl -") :].split(";", 1)[0]
+        setup = remote.START.split(";", 1)[0]
+        result = subprocess.run(
+            [
+                "bash",
+                "-c",
+                f"curl() {{ return 22; }}; {setup}; {installer}; echo ready",
+            ],
+            check=False,
+            capture_output=True,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn(b"ready", result.stdout)
+
+    def test_manual_startup_failure(self):
+        for error in (KeyboardInterrupt(), RuntimeError("status unavailable")):
+
+            def failed(*args, error=error):
+                remote.save({"id": "ours"})
+                raise error
+
+            self.api.side_effect = [{"data": {"myself": {"pods": []}}}]
+            with (
+                patch("sys.argv", ["remote", "up"]),
+                patch.object(remote, "up", side_effect=failed),
+                self.assertRaises(type(error)),
+            ):
+                remote.main()
+            self.assertFalse(remote.state())
+
+    def test_manual_success_keeps_owner(self):
+        self.api.side_effect = self.ready_endpoint()
+        with (
+            patch("sys.argv", ["remote", "up"]),
+            patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0)),
+        ):
+            remote.main()
+        self.assertEqual(remote.state()["id"], "ours")
+        self.assertEqual(remote.state()["port"], 2222)
+        self.assertEqual(self.api.call_count, 2)
+
+    def test_bad_ready_timeout(self):
+        for value in ("0", "-1", "nan"):
+            with (
+                patch("sys.argv", ["remote", "up", "--ready-timeout", value]),
+                self.assertRaises(SystemExit) as error,
+            ):
+                remote.main()
+            self.assertEqual(error.exception.code, 2)
+        self.api.assert_not_called()
+
+    def test_unreachable_running_pod(self):
+        self.api.side_effect = [
+            *self.ready_endpoint(),
+            {"data": {"myself": {"pods": [{"id": "ours"}]}}},
+            {"data": {}},
+            {"data": {"myself": {"pods": []}}},
+        ]
+        now = [0.0]
+
+        def advance(seconds):
+            now[0] += seconds
+
+        with (
+            patch(
+                "sys.argv", ["remote", "session", "--ready-timeout", "3", "--", "true"]
+            ),
+            patch("time.monotonic", side_effect=lambda: now[0]),
+            patch("time.sleep", side_effect=advance),
+            patch(
+                "subprocess.run", side_effect=subprocess.TimeoutExpired("ssh", 3)
+            ) as probe,
+            self.assertRaisesRegex(SystemExit, "SSH probe timed out"),
+        ):
+            remote.main()
+        self.assertEqual(probe.call_args.kwargs["timeout"], 3)
+        self.assertEqual(now[0], 3)
+        self.assertEqual(
+            sum(call.args[0] == remote.DEPLOY for call in self.api.call_args_list), 1
+        )
+        self.assertFalse(remote.state())
+
+    def test_incomplete_allocation_records_owner_before_cleanup(self):
+        self.api.side_effect = [
+            {"data": {"podFindAndDeployOnDemand": {"id": "ours"}}, "errors": [{}]},
+            {"data": {"myself": {"pods": [{"id": "ours"}]}}},
+            {"data": {}},
+            {"data": {"myself": {"pods": []}}},
+        ]
+        with (
+            patch("sys.argv", ["remote", "up"]),
+            self.assertRaisesRegex(SystemExit, "Incomplete allocation"),
+        ):
+            remote.main()
+        self.assertEqual(
+            self.api.call_args_list[2].args[1], {"input": {"podId": "ours"}}
+        )
+        self.assertFalse(remote.state())
+
+    def test_late_ready_is_rejected(self):
+        self.api.side_effect = [
+            *self.ready_endpoint(),
+            {"data": {"myself": {"pods": []}}},
+        ]
+        with (
+            patch("sys.argv", ["remote", "up", "--ready-timeout", "2"]),
+            patch("time.monotonic", side_effect=[0, 0, 1, 2, 2, 2]),
+            patch("time.sleep"),
+            patch(
+                "subprocess.run", return_value=subprocess.CompletedProcess([], 0)
+            ) as probe,
+            self.assertRaisesRegex(SystemExit, "not ready"),
+        ):
+            remote.main()
+        self.assertEqual(self.api.call_args_list[1].kwargs["timeout"], 2)
+        self.assertEqual(probe.call_args.kwargs["timeout"], 1)
+        self.assertFalse(remote.state())
+
+    def test_ssh_failure_reports_stage_without_printing_stderr(self):
+        self.api.side_effect = [
+            *self.ready_endpoint(),
+            {"data": {"myself": {"pods": []}}},
+        ]
+        with (
+            patch("sys.argv", ["remote", "up", "--ready-timeout", "2"]),
+            patch("time.monotonic", side_effect=[0, 0, 1, 2, 2]),
+            patch("time.sleep"),
+            patch(
+                "subprocess.run",
+                return_value=subprocess.CompletedProcess([], 255, stderr=b"private"),
+            ),
+            self.assertRaisesRegex(SystemExit, "SSH connection failed") as error,
+        ):
+            remote.main()
+        self.assertNotIn("private", str(error.exception))
+        self.assertFalse(remote.state())
+
+    def test_existing_session(self):
+        remote.save({"id": "existing"})
+        with (
+            patch("sys.argv", ["remote", "session", "--", "true"]),
+            self.assertRaises(SystemExit),
+        ):
+            remote.main()
+        self.assertEqual(remote.state()["id"], "existing")
+        self.api.assert_not_called()
+
+    def test_cleanup(self):
+        def pods(*ids):
+            return {"data": {"myself": {"pods": [{"id": i} for i in ids]}}}
+
+        self.api.side_effect = [pods("other", "ours"), {"data": {}}, pods("other")]
+        with (
+            patch("sys.argv", ["remote", "session", "--", "false"]),
+            patch.object(
+                remote, "up", side_effect=lambda *_: remote.save({"id": "ours"})
+            ),
+            patch.object(remote, "sync"),
+            patch.object(remote, "run", return_value=19),
+            self.assertRaises(SystemExit) as result,
+        ):
+            remote.main()
+        self.assertEqual(result.exception.code, 19)
+        self.assertEqual(
+            self.api.call_args_list[1].args[1], {"input": {"podId": "ours"}}
+        )
+        self.assertFalse(remote.state())
+
+    def test_unconfirmed(self):
+        remote.save({"id": "ours"})
+        self.api.side_effect = None
+        self.api.return_value = {"data": {"myself": {"pods": [{"id": "ours"}]}}}
+        with patch("time.sleep"), self.assertRaises(SystemExit):
+            remote.down()
+        self.assertEqual(remote.state()["id"], "ours")
+
+    def test_sync_creates_workspace_before_upload(self):
+        remote.save({"id": "ours", "ip": "host", "port": 22})
+        with (
+            patch.object(remote, "ssh_key", return_value=self.root / "key"),
+            patch.object(remote, "export_sources"),
+            patch("subprocess.run") as run,
+        ):
+            remote.sync()
+        create, upload = run.call_args_list
+        self.assertEqual(create.args[0][-1], f"mkdir -p {remote.REMOTE}")
+        self.assertTrue(create.kwargs["check"])
+        self.assertEqual(upload.args[0][0], "rsync")
+        self.assertEqual(upload.args[0][-1], f"root@host:{remote.REMOTE}/")
+
+    def test_export(self):
+        remote.export_sources(self.root)
+        self.assertTrue((self.root / "Cargo.lock").is_file())
+        for name in ("chronos2.py", "measure_process.py"):
+            self.assertTrue((self.root / "scripts" / name).is_file())
+        self.assertFalse((self.root / "scripts/cuda_remote.py").exists())
+        self.assertFalse((self.root / ".qualification").exists())
+        self.assertFalse((self.root / ".env").exists())
+        self.assertFalse((self.root / "site").exists())
+        self.assertFalse(
+            (self.root / "crates/nuvec-core/tests/fixtures/mlx_gpu.bin").exists()
+        )
+        self.assertTrue((self.root / "crates/nuvec-gpu/tests/cuda_spike.rs").exists())
+
+    def test_partial_response_is_not_absence(self):
+        remote.save({"id": "ours"})
+        self.api.side_effect = None
+        self.api.return_value = {"data": {"myself": {"pods": []}}, "errors": [{}]}
+        with self.assertRaises(RuntimeError):
+            remote.down()
+        self.assertEqual(remote.state()["id"], "ours")
+
+    def run_spike(self, cargo):
+        commands = {
+            "nvidia-smi": "exit 0",
+            "timeout": 'shift; exec "$@"',
+            "cargo": cargo,
+        }
+        for name, body in commands.items():
+            cmd = self.root / name
+            cmd.write_text("#!/bin/sh\n" + body + "\n")
+            cmd.chmod(0o700)
+        return subprocess.run(
+            ["bash", remote.ROOT / "scripts/cuda_spike.sh"],
+            env={**os.environ, "PATH": f"{self.root}:{os.environ['PATH']}"},
+            capture_output=True,
+            check=False,
+        )
+
+    def test_missing_gpu_cases(self):
+        result = self.run_spike(
+            """echo '{"executable":"/usr/bin/true","target":{"name":"cuda_spike"}}'"""
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"== tests (one process each)", result.stdout)
+        self.assertNotIn(b"== compute-sanitizer", result.stdout)
+
+    def test_missing_array_cases(self):
+        kernel = self.root / "kernel"
+        names = (
+            "elementwise_matches_the_cpu",
+            "strided_and_broadcast_operands_match_the_cpu",
+            "row_sums_match_the_cpu",
+            "tile_gemm_matches_the_cpu",
+            "invalid_views_fail_before_dispatch",
+            "projection_bias_and_row_sum_match_the_cpu",
+            "full_precision_gemm_reuses_tiles",
+            "patch_projection_row_tails",
+            "attention_bounds",
+            "packed_bounds",
+            "cached_grouped_attention",
+        )
+        kernel.write_text(
+            "#!/bin/sh\n" + "".join(f"echo '{name}: test'\n" for name in names)
+        )
+        kernel.chmod(0o700)
+        sanitizer = self.root / "compute-sanitizer"
+        sanitizer.write_text("#!/bin/sh\nexit 0\n")
+        sanitizer.chmod(0o700)
+        result = self.run_spike(
+            f"""echo '{{"executable":"{kernel}","target":{{"name":"cuda_spike"}}}}'"""
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"missing CUDA test: hardware::hidden_device", result.stderr)
+        self.assertNotIn(b"== nuvec benchmark", result.stdout)
+
+    def test_pipeline_failure(self):
+        result = self.run_spike("exit 29")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn(b"== tests", result.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

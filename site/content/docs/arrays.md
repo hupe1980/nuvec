@@ -72,7 +72,7 @@ assert_eq!((&h * 2.0).dtype(), DType::F16); // but never widens a float type
 
 ### Checking CPU activation results
 
-The CPU reference profile covers 168 operation/dtype combinations on the M4 Pro running macOS build 26B131. The comparison canonicalizes NaNs and preserves signed zeros. To inspect the first differing input and result for an operation, run `uv run --python 3.13 scripts/cpu_activation_fixtures.py --witness float32 expm1`. Replay the full profile with:
+The CPU reference profile covers 168 operation/dtype combinations on the M4 Pro running macOS build 26B131. The comparison canonicalizes NaNs and preserves signed zeros. To inspect the first differing input and result for an operation, run `uv run --python 3.13 scripts/fixtures/cpu_activation_fixtures.py --witness float32 expm1`. Replay the full profile with:
 
 ```sh
 NUVEC_REQUIRE_CPU_PROFILE=1 cargo test --locked --release -p nuvec-core \
@@ -172,7 +172,7 @@ let x = linalg::solve(&a, &array![1.0f32, 2.0]);
 # let _ = (w, v, g, x);
 ```
 
-The portable backend uses `faer`. It selects bidiagonal QR for SVD to preserve small singular values on deficient designs. This can take longer than divide and conquer for large matrices. With `accelerate`, Apple targets use Accelerate's LAPACK for decompositions and BLAS for large dense f32 projections. Run `uv run scripts/bench_linalg.py` with and without `--accelerate` to compare against MLX on the same host.
+The portable backend uses `faer`. It selects bidiagonal QR for SVD to preserve small singular values on deficient designs. This can take longer than divide and conquer for large matrices. With `accelerate`, Apple targets use Accelerate's LAPACK for decompositions and BLAS for large dense f32 projections. Run `uv run scripts/benchmarks/linalg.py` with and without `--accelerate` to compare against MLX on the same host.
 
 ## Convolutions
 
@@ -193,7 +193,7 @@ assert_eq!(down.shape(), [1, 4, 6, 16]);
 assert_eq!(z.shape(), [1, 5, 7, 16]);
 ```
 
-On the GPU they run MLX's Metal kernels as MLX routes them: implicit GEMM (with its small-channel and small-filter loaders, and a general kernel for strides, dilations and flips), Winograd F(6×6, 3×3) for wide 3 × 3 layers, depthwise kernels, and an unfold and a GEMM where MLX unfolds. Every convolution is differentiable. On an M4 Pro (`scripts/bench_conv.py`), nuvec takes 0.97–1.07× MLX's time on vision shapes: patch embeddings, ResNet blocks and stems, 1 × 1, depthwise 3 × 3 and 7 × 7, transposed and 3-D convolutions.
+On the GPU they run MLX's Metal kernels as MLX routes them: implicit GEMM (with its small-channel and small-filter loaders, and a general kernel for strides, dilations and flips), Winograd F(6×6, 3×3) for wide 3 × 3 layers, depthwise kernels, and an unfold and a GEMM where MLX unfolds. Every convolution is differentiable. On an M4 Pro (`scripts/benchmarks/conv.py`), nuvec takes 0.97–1.07× MLX's time on vision shapes: patch embeddings, ResNet blocks and stems, 1 × 1, depthwise 3 × 3 and 7 × 7, transposed and 3-D convolutions.
 
 Two results differ from MLX's, in favour of accuracy:
 - **Winograd keeps float32 tiles for half-precision inputs.** MLX rounds the transformed tiles to the input type and loses up to 2% (float16) and 13% (bfloat16) of the output's scale. nuvec's error is the direct convolution's (one rounding), at 1.2–1.6× MLX's time on the wide 3 × 3 layers where MLX takes Winograd. `NUVEC_CONV_WINOGRAD=fast` takes MLX's half-precision tiles instead (its bits, 1.04–1.14× its time); `NUVEC_CONV_WINOGRAD=0` turns Winograd off, as MLX's `MLX_CONV_WINOGRAD=0`.

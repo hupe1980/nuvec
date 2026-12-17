@@ -107,4 +107,4 @@ Over loopback on an M4 Pro, an encrypted 32 MB `send` runs at about 1.7 GB/s (9.
 
 ## Performance
 
-`just bench-distributed` times `all_sum` against MLX's ring backend on the same Mac. On an M4 Pro over loopback (2026-11-03) nuvec takes 0.24–0.87× MLX's time with 2 ranks and 0.32–0.83× with 4, from 4 KB to 256 MB. `uv run scripts/bench_distributed.py --hostfile hosts.json --backend jaccl` runs the same comparison on several Macs.
+`just bench-distributed` times `all_sum` against MLX's ring backend on the same Mac. On an M4 Pro over loopback (2026-11-03) nuvec takes 0.24–0.87× MLX's time with 2 ranks and 0.32–0.83× with 4, from 4 KB to 256 MB. `uv run scripts/benchmarks/distributed.py --hostfile hosts.json --backend jaccl` runs the same comparison on several Macs.

@@ -50,6 +50,14 @@ impl Buffer {
     }
 
     #[cfg(all(feature = "cuda", target_os = "linux"))]
+    pub(crate) fn cuda_mut(&mut self) -> Result<&mut nuvec_gpu::cuda::Buffer> {
+        match &mut self.storage {
+            Storage::Cuda(b) => Ok(b),
+            _ => Err(Error::Backend("expected CUDA array storage".into())),
+        }
+    }
+
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
     #[allow(unsafe_code)]
     pub(crate) fn read_cuda<T: crate::Element>(
         &self,
@@ -58,11 +66,14 @@ impl Buffer {
     ) -> Result<Vec<T>> {
         let offset = usize::try_from(offset)
             .map_err(|_| Error::Backend("negative CUDA read offset".into()))?;
-        if T::DTYPE != crate::DType::F32 {
+        if !matches!(
+            T::DTYPE,
+            crate::DType::F32 | crate::DType::BF16 | crate::DType::U32
+        ) {
             return Err(Error::unsupported_dtype("CUDA readback", T::DTYPE));
         }
         // SAFETY: only completed immutable storage is published. The sealed
-        // f32 element type accepts every bit pattern. The driver wrapper checks bounds.
+        // f32, bf16 and u32 elements accept every bit pattern. The driver wrapper checks bounds.
         unsafe { self.cuda()?.read_to_vec(offset, count) }.map_err(crate::cuda::error)
     }
 
@@ -176,7 +187,7 @@ impl Buffer {
 
     fn new(storage: Storage, len: usize) -> Self {
         #[cfg(test)]
-        live::inc();
+        live::inc(len);
         Self { storage, len }
     }
 
@@ -290,7 +301,15 @@ pub(crate) mod live {
 
     thread_local!(static LIVE: Cell<isize> = const { Cell::new(0) });
 
-    pub(crate) fn inc() {
+    thread_local!(static BYTES: Cell<usize> = const { Cell::new(0) });
+
+    /// Total logical buffer bytes requested on this thread, including freed temporaries.
+    pub(crate) fn requested_bytes() -> usize {
+        BYTES.get()
+    }
+
+    pub(crate) fn inc(len: usize) {
+        BYTES.set(BYTES.get() + len);
         LIVE.set(LIVE.get() + 1);
     }
     pub(crate) fn dec() {

@@ -1870,3 +1870,10 @@ mod spec_099_100 {
         };
     }
 }
+
+mod spec_210 {
+    use nuvec::metal::{NAX_MODE, NaxMode};
+
+    const _: NaxMode = NAX_MODE;
+    const _: bool = matches!(NAX_MODE, NaxMode::Precompiled | NaxMode::RuntimeSource);
+}

@@ -5,6 +5,10 @@ default:
 
 # ── Code quality ──────────────────────────────────────────────────────────────
 
+# Run offline script checks, optionally selecting a test filename pattern.
+test-scripts pattern='test_*.py':
+    PYTHONPATH=scripts uv run --python 3.13 --with-requirements scripts/tests/requirements.txt python -m unittest discover -s scripts/tests -p {{quote(pattern)}}
+
 fmt:
     cargo fmt --all
 
@@ -80,24 +84,24 @@ site-serve:
 
 # Re-record the MLX fixtures replayed by `tests/mlx.rs` (pinned MLX, CPU device).
 fixtures:
-    uv run scripts/mlx_fixtures.py
+    uv run scripts/fixtures/mlx_fixtures.py
 
 # Record nuvec-lm fixtures with mlx-lm. Use --only packed for AWQ and GPTQ.
 [positional-arguments]
 lm-fixtures *args:
-    uv run scripts/lm_fixtures.py "$@"
+    uv run scripts/fixtures/lm_fixtures.py "$@"
 
 # Re-records the nuvec-nn fixtures from MLX (needs uv).
 nn-fixtures:
-    uv run scripts/nn_fixtures.py
+    uv run scripts/fixtures/nn_fixtures.py
 
 # Re-records the safetensors and npy files written by MLX and NumPy for nuvec-io's tests.
 io-fixtures:
-    uv run scripts/io_fixtures.py
+    uv run scripts/fixtures/io_fixtures.py
 
 # Same-machine benchmark table: nuvec vs MLX (CPU device).
 bench-mlx:
-    uv run scripts/bench_vs_mlx.py
+    uv run scripts/benchmarks/vs_mlx.py
 
 # GPU GEMM shape matrix: nuvec vs MLX (TFLOP/s).
 [positional-arguments]
@@ -120,19 +124,19 @@ nax-report:
 
 # GPU quantized matrix products (4-bit decode and prefill shapes): nuvec vs MLX.
 bench-quant *filter:
-    uv run scripts/bench_quant.py {{filter}}
+    uv run scripts/benchmarks/quant.py {{filter}}
 
 # GPU fused operations (norms, RoPE, softmax, log-sum-exp, cross entropy): nuvec vs MLX.
 bench-fast *filter:
-    uv run scripts/bench_fast.py '{{filter}}'
+    uv run scripts/benchmarks/fast.py '{{filter}}'
 
 # GPU convolutions (implicit GEMM, Winograd, depthwise, transposed): nuvec vs MLX.
 bench-conv *filter:
-    uv run scripts/bench_conv.py {{filter}}
+    uv run scripts/benchmarks/conv.py {{filter}}
 
 # GPU Hadamard, einsum, qqmm, segmented and block-masked products: nuvec vs MLX.
 bench-special *filter:
-    uv run scripts/bench_special.py {{filter}}
+    uv run scripts/benchmarks/special.py {{filter}}
 
 # Paged decode attention (window and sinks) against the same keys stored contiguously.
 bench-paged:
@@ -140,19 +144,19 @@ bench-paged:
 
 # GPU compiled element-wise functions (GELU, SwiGLU gating, Adam step): nuvec vs MLX.
 bench-compile:
-    uv run scripts/bench_compile.py
+    uv run scripts/benchmarks/compile.py
 
 # all_sum over the TCP ring (2 and 4 ranks over loopback): nuvec vs MLX's ring backend.
 bench-distributed:
-    uv run scripts/bench_distributed.py
+    uv run scripts/benchmarks/distributed.py
 
 # Speculative decoding (MTP, prompt lookup) vs mlx-lm plain and draft-model decoding.
 bench-spec:
-    uv run scripts/bench_spec.py
+    uv run scripts/benchmarks/spec.py
 
 # Text generation (prefill and decode) with a cached model: nuvec-lm vs mlx-lm.
 bench-lm model="mlx-community/Qwen3-8B-4bit" tokens="256":
-    uv run scripts/bench_lm.py {{model}} {{tokens}}
+    uv run scripts/benchmarks/lm.py {{model}} {{tokens}}
 
 # Sampled speculative decoding against plain sampling: a chi-square test over 20,000 seeded
 # runs per drafter (greedy-continuation drafts and the MTP head; a few minutes).
@@ -240,29 +244,29 @@ rust-completions *args:
 
 # Checkpoint loading (2 GiB safetensors, warm page cache): nuvec vs MLX.
 bench-load:
-    uv run scripts/bench_load.py
+    uv run scripts/benchmarks/load.py
 
 # Attention under a score-memory cap (tiled kernel vs blocked composition) at long-prefill chunk
 # shapes: nuvec vs MLX; the table behind the capped routing rule.
 bench-attention-route *filter:
-    uv run scripts/bench_attention_route.py {{filter}}
+    uv run scripts/benchmarks/attention_route.py {{filter}}
 
 # Few-row products (B = 1..16: dense, quantized, gathers) against 0.3.0's routing and MLX;
 # prints the largest row count that keeps up (`ROW_INDEPENDENT_ROWS`).
 bench-rows *filter:
-    uv run scripts/bench_rows.py {{filter}}
+    uv run scripts/benchmarks/rows.py {{filter}}
 
 # Decode attention over 8- and 4-bit KV caches against bf16 (4K–64K keys): nuvec vs MLX.
 bench-kv-attention:
-    uv run scripts/bench_kv_attention.py
+    uv run scripts/benchmarks/kv_attention.py
 
 # DFlash decoding (Qwen3-8B 4-bit, 4-bit drafter) against plain decoding: nuvec vs dflash-mlx.
 bench-dflash:
-    uv run scripts/bench_dflash.py
+    uv run scripts/benchmarks/dflash.py
 
 # Verify attention (1–8 causal rows over 4K–32K keys): nuvec vs MLX, and each against one row.
 bench-verify *filter:
-    uv run scripts/bench_verify.py {{filter}}
+    uv run scripts/benchmarks/verify.py {{filter}}
 
 # ── Downstream and long-running checks ────────────────────────────────────────
 

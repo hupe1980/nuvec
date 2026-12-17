@@ -18,7 +18,6 @@ trap 'rm -rf "$out"' EXIT
 bash python/stage-cuda.sh "$out/source"
 "$bin/maturin" pep517 write-dist-info --locked -m "$out/source/python/Cargo.toml" --features cuda \
     --metadata-directory "$out" -i "$bin/python"
-export MACOSX_DEPLOYMENT_TARGET=15.0
 "$bin/maturin" build --release --locked -m python/Cargo.toml -i "$bin/python" --out "$out"
 uv pip install --python "$bin/python" --no-deps "$out"/*.whl
 "$bin/python" - "$out" <<'PYCODE'

@@ -1,4 +1,4 @@
-//! Decompositions on the CPU, compared against MLX's CPU by `scripts/bench_linalg.py`.
+//! Decompositions on the CPU, compared against MLX's CPU by `scripts/benchmarks/linalg.py`.
 //! Prints `name<TAB>size<TAB>ms` per case: the best of five timed runs after a warm-up.
 
 use std::time::Instant;

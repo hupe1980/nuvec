@@ -9,6 +9,42 @@ pub use nuvec_gpu::MemoryStats;
 
 use crate::{Error, Result};
 
+/// Static CUDA facts for device zero. Separate from managed allocator counters.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CudaDeviceInfo {
+    /// Driver-reported device name.
+    pub name: String,
+    /// Compute capability as (major, minor).
+    pub compute_capability: (u32, u32),
+    /// Total device memory in bytes. This is neither free space nor an admission budget.
+    pub total_bytes: u64,
+    /// CUDA version supported by the driver, e.g. 13020 for 13.2.
+    pub driver_version: u32,
+}
+
+/// Probe CUDA device zero without selecting it or evaluating pending work.
+/// May initialize the shared runtime. Returns an error on unsupported builds
+/// or if the driver or device is unavailable.
+pub fn cuda_device_info() -> Result<CudaDeviceInfo> {
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    {
+        let info = nuvec_gpu::cuda::Device::shared()
+            .map_err(|e| Error::Backend(e.to_string()))?
+            .info();
+        Ok(CudaDeviceInfo {
+            name: info.name.clone(),
+            compute_capability: info.compute_capability,
+            total_bytes: info.total_memory,
+            driver_version: info.driver_version,
+        })
+    }
+    #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+    Err(Error::Backend(
+        "CUDA arrays require Linux and the cuda feature".into(),
+    ))
+}
+
 /// Process-wide counters for nuvec on CUDA device zero.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]

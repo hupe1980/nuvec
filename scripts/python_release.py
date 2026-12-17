@@ -65,7 +65,9 @@ def wheel(path, version):
         not build and path.name.startswith(prefix + "-"), "unexpected build or version"
     )
     abi, platform = path.name[len(prefix) + 1 : -4].rsplit("-", 1)
-    if platform != "macosx_15_0_arm64":
+    if platform.startswith("macosx_"):
+        require(platform == "macosx_15_0_arm64", "expected macosx_15_0_arm64")
+    else:
         arch = None
         for tag in platform.split("."):
             match = re.fullmatch(

@@ -1,6 +1,6 @@
 //! Real checkpoints from the local Hugging Face cache against mlx-lm 0.32.2 (ignored: run
 //! with `cargo test --release -p nuvec-lm --test cached -- --ignored`). Each test skips with
-//! a message when its model or its fixture (`scripts/lm_fixtures.py --cached`) is absent.
+//! a message when its model or its fixture (`scripts/fixtures/lm_fixtures.py --cached`) is absent.
 //!
 //! Teacher-forced over mlx-lm's 32 greedy tokens: at every step mlx-lm's token is among
 //! nuvec's 5 most likely, with a log-probability within 0.1 of mlx-lm's (0.6 for Gemma 4
@@ -32,7 +32,7 @@ fn setup(repo: &str) -> Option<(PathBuf, Fixture)> {
         .join(format!("{name}.safetensors"));
     let Ok(file) = nuvec::io::load_safetensors(&path) else {
         eprintln!(
-            "skipped: no fixture {} (scripts/lm_fixtures.py --cached)",
+            "skipped: no fixture {} (scripts/fixtures/lm_fixtures.py --cached)",
             path.display()
         );
         return None;
@@ -160,7 +160,7 @@ fn gemma_4_26b_a4b_agrees_with_mlx_lm() {
 
 /// SentencePiece-style tokenizers (byte-fallback BPE: Gemma 4, Mistral v0.3's
 /// `Metaspace`, Mistral v0.2's `Prepend` and `Replace`) against Hugging Face `tokenizers`
-/// (`scripts/lm_fixtures.py --only spm`): the ids, the decoded text, and the same text
+/// (`scripts/fixtures/lm_fixtures.py --only spm`): the ids, the decoded text, and the same text
 /// streamed token by token. Only the tokenizer files are needed.
 #[test]
 #[ignore = "needs the tokenizers in the Hugging Face cache and their fixture"]

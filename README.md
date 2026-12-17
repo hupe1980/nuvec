@@ -20,7 +20,7 @@ nuvec builds computation graphs and runs them on the CPU or Apple Metal. Use `gr
 
 ## Python quick start
 
-Install with `python -m pip install "nuvec>=0.19"` on CPython 3.11+.
+Install with `python -m pip install "nuvec>=0.20"` on CPython 3.11+.
 
 ```python
 import nuvec as nv
@@ -110,7 +110,15 @@ Use `Prompt::Raw` for preformatted input or `model.generate_text` to collect the
 
 Use `nuvec::device_report()` in Rust or `nuvec.device_report()` in Python. Check readiness before selecting a backend. A failed Python selection leaves the current device active. [Diagnose GPU errors](https://hupe1980.github.io/nuvec/docs/python/#why-is-my-gpu-unavailable). In Python, select a ready backend with [`nv.device(report.backend)`](https://hupe1980.github.io/nuvec/docs/python/#how-do-i-select-a-device). [Device guide](https://hupe1980.github.io/nuvec/docs/gpu/#which-backend-is-selected)
 
-Check a pending computation without starting it with `nuvec::schedule(&outputs).validate()?` or `nv.validate(*outputs)`. [Graph checks and explicit reads](https://hupe1980.github.io/nuvec/docs/python/#how-can-i-check-a-graph-without-running-it)
+Check a pending computation without starting it with `nuvec::schedule(&outputs).validate()?` or `nv.validate(*outputs)`. Pass an entire gradient result to `nv.validate(result)` and `nv.eval(result)`. The first checks pending work. The second waits for all outputs. [Graph checks and explicit reads](https://hupe1980.github.io/nuvec/docs/python/#how-can-i-check-a-graph-without-running-it)
+
+Resolve an explicit worker with `Device::from_backend("cuda")?` before entering `with_stream`. [Device facts and current limits](https://hupe1980.github.io/nuvec/docs/gpu/#can-i-run-a-quantized-decoder-on-cuda) explain why a successful probe alone cannot establish model support.
+
+In Rust, `nuvec::metal::NAX_MODE` reports how the accelerator library was packaged without opening a device. Check `nuvec::metal::nax().is_active()` for runtime use.
+
+### Reuse packed weights
+
+Use affine quantization in Rust or Python. Check a tiny four-bit product with `python -m nuvec --check cpu --workload packed`. Use `nv.validate(packed)` to check component graphs and `nv.eval(packed)` to finish packing. Inspect logical weight bytes with `packed.nbytes` in Python or `packed.nbytes()?` in Rust. On little-endian CPUs, a contiguous float32 vector or single row (including `[1, 1, K]`) can read transposed group-64 four-bit weights directly. The [Python example](https://hupe1980.github.io/nuvec/docs/python/#how-do-i-reuse-packed-weights) compares against restored weights. See the [CUDA format limits](https://hupe1980.github.io/nuvec/docs/gpu/#can-i-run-a-quantized-decoder-on-cuda) before selecting a backend.
 
 ## Building and testing
 
@@ -121,6 +129,8 @@ just ci
 ```
 
 Install `just`, `cargo-deny`, `jq` and nightly Miri to run the local CI checks. Rustup selects the pinned compiler. Install Apple's Metal toolchain with `xcodebuild -downloadComponent MetalToolchain` for ahead-of-time kernel compilation. Without it, the first GPU operation can spend considerable time compiling embedded shaders. Use `NUVEC_REQUIRE_METALLIB=1` when building to require precompilation. [Check your build mode](https://hupe1980.github.io/nuvec/docs/llm/#first-gpu-request)
+
+Use `just test-scripts` for script checks. The [script guide](scripts/README.md) lists benchmarks, fixture generators and focused tests.
 
 [Testing guide](https://hupe1980.github.io/nuvec/docs/testing/) · [Benchmark guide](https://hupe1980.github.io/nuvec/docs/benchmarks/)
 

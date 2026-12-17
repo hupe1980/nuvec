@@ -81,6 +81,146 @@ mod hardware {
     }
 
     #[test]
+    fn packed_projection() {
+        run(|| {
+            use nuvec_core::{DType, Quantized, bf16, schedule};
+            let device = Runtime::shared().unwrap();
+            let words: Vec<_> = (0..5 * 40)
+                .map(|i| 0xfedc_3210u32.rotate_left(i % 8 * 4))
+                .collect();
+            let w = Array::from_slice(&words, [5, 40]);
+            assert_eq!(w.to_vec::<u32>().unwrap(), words);
+            let s = Array::from_slice(&[0.125f32; 25], [5, 5]);
+            let b = Array::from_slice(&[-0.5f32; 25], [5, 5]);
+            let q = Quantized::affine(w.clone(), s.clone(), b.clone(), 64, 4);
+            let data: Vec<f32> = (0..4 * 320)
+                .map(|j| ((j * 13 % 17) as f32 - 8.) / 16.)
+                .collect();
+            let x = Array::from_slice(&data, [4, 320]).i(1..4);
+            let bad_format = Quantized::affine(
+                w.clone(),
+                Array::from_slice(&[1f32; 25], [5, 5]),
+                Array::from_slice(&[0f32; 25], [5, 5]),
+                32,
+                8,
+            );
+            let strided = Array::from_slice(&data, [320, 4]).transpose([1, 0]);
+            let before = device.kernel_launches();
+            for y in [
+                strided.quantized_matmul(&q, true),
+                Array::from_slice(&data[..160], [1, 160]).quantized_matmul(&bad_format, true),
+                &w + &w,
+            ] {
+                assert!(schedule(&[y]).validate().is_err());
+            }
+            assert_eq!(before, device.kernel_launches());
+            let mut expected = Vec::new();
+            for row in data[320..].chunks_exact(320) {
+                for col in words.chunks_exact(40) {
+                    let mut sum = 0.;
+                    for (j, a) in row.iter().enumerate() {
+                        let code = (col[j / 8] >> (4 * (j % 8))) & 15;
+                        sum += a * (code as f32 * 0.125 - 0.5);
+                    }
+                    expected.push(sum);
+                }
+            }
+            let y = x.quantized_matmul(&q, true);
+            schedule(std::slice::from_ref(&y)).validate().unwrap();
+            assert_eq!(y.to_vec::<f32>().unwrap(), expected);
+            assert_eq!(device.kernel_launches() - before, 1);
+            let bf = DType::BF16;
+            let reduced = Quantized::affine(w, s.astype(bf), b.astype(bf), 64, 4);
+            // One-token decode exercises a partial output block in both formats.
+            let token = x.i(0..1);
+            assert_eq!(
+                token.quantized_matmul(&q, true).to_vec::<f32>().unwrap(),
+                expected[..5]
+            );
+            let single = token.astype(bf).quantized_matmul(&reduced, true);
+            let z = x.astype(bf).quantized_matmul(&reduced, true);
+            let rounded: Vec<_> = expected.iter().copied().map(bf16::from_f32).collect();
+            assert_eq!(single.to_vec::<bf16>().unwrap(), rounded[..5]);
+            assert_eq!(z.to_vec::<bf16>().unwrap(), rounded);
+            assert_eq!(
+                z.astype(DType::F32).to_vec::<f32>().unwrap(),
+                rounded.iter().map(|b| b.to_f32()).collect::<Vec<_>>()
+            );
+            assert_eq!(
+                x.quantized_matmul(&reduced, true).to_vec::<f32>().unwrap(),
+                expected
+            );
+            let ties = [
+                1. + 1. / 256_f32,
+                1. + 3. / 256.,
+                -1. - 1. / 256.,
+                -1. - 3. / 256.,
+            ];
+            assert_eq!(
+                Array::from(ties).astype(bf).to_vec::<bf16>().unwrap(),
+                ties.map(bf16::from_f32)
+            );
+        });
+    }
+
+    #[test]
+    fn cache_writes() {
+        run(|| {
+            use nuvec_core::{DType, ops};
+            // The owned case should launch only the patch. A retained alias
+            // requires one additional launch to copy the original.
+            let runtime = Runtime::shared().unwrap();
+            let patch = Array::from([5f32, 6.]);
+            for retain in [false, true] {
+                let x = Array::from([0f32, 1., 2., 3.]);
+                let snapshot = retain.then(|| x.clone());
+                let y = x.slice_update(&patch, 1..3);
+                drop(x);
+                let before = runtime.kernel_launches();
+                y.eval().unwrap();
+                assert_eq!(runtime.kernel_launches() - before, 1 + u64::from(retain));
+                assert_eq!(y.to_vec::<f32>().unwrap(), [0., 5., 6., 3.]);
+                if let Some(old) = snapshot {
+                    assert_eq!(old.to_vec::<f32>().unwrap(), [0., 1., 2., 3.]);
+                }
+            }
+            let base = ops::zeros([1, 4, 32, 128], DType::F32);
+            let one = Array::from(1f32);
+            let prefix = base.slice_update(&one, (.., .., 0..2, ..));
+            let x = Array::from_slice(
+                &(0..1024).map(|v| v as f32).collect::<Vec<_>>(),
+                [1, 2, 4, 128],
+            );
+            let chunk = x.transpose([0, 2, 1, 3]);
+            let appended = prefix.slice_update(&chunk, (.., .., 2..4, ..));
+            let empty = appended.slice_update(&one, (.., .., 32..32, ..));
+            let actual = empty.to_vec::<f32>().unwrap();
+            let original = prefix.to_vec::<f32>().unwrap();
+            for (i, &value) in actual.iter().enumerate() {
+                let (h, t, d) = (i / 4096, i / 128 % 32, i % 128);
+                let before = if t < 2 { 1. } else { 0. };
+                assert_eq!(original[i], before);
+                let expected = if (2..4).contains(&t) {
+                    ((t - 2) * 512 + h * 128 + d) as f32
+                } else {
+                    before
+                };
+                assert_eq!(value, expected);
+            }
+            assert_eq!(
+                base.slice_update(&one, (.., .., .., ..))
+                    .to_vec::<f32>()
+                    .unwrap(),
+                vec![1.; 16384]
+            );
+            let invalid = base.slice_update(&one, (.., 1..3, 0..2, ..));
+            let launches = Runtime::shared().unwrap().kernel_launches();
+            assert!(nuvec_core::schedule(&[invalid]).validate().is_err());
+            assert_eq!(Runtime::shared().unwrap().kernel_launches(), launches);
+        });
+    }
+
+    #[test]
     fn upload_checks_extent_and_owns_bytes() {
         run(|| {
             let device = Runtime::shared().unwrap();

@@ -520,21 +520,22 @@ pub(crate) fn plan(key: &RouteKey) -> Result<Plan> {
         #[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
         Target::Cuda => {
             if key.dtype != DType::F32
-                || key.d != 64
-                || key.dv != 64
-                || key.hq != key.hkv
-                || key.mask != MaskKind::None
+                || !matches!(key.d, 64 | 128 | 256)
+                || key.dv != key.d
+                || key.hkv == 0
+                || key.hq == 0
+                || !key.hq.is_multiple_of(key.hkv)
+                || key.mask == MaskKind::Array
+                || (key.mask == MaskKind::Causal && key.lq > key.lk)
                 || key.sinks
                 || key.window.is_some()
             {
-                return Err(Error::InvalidArgument("CUDA attention requires unmasked f32 inputs with equal head counts and width 64".into()));
+                return Err(Error::InvalidArgument("CUDA attention requires f32, width 64/128/256, grouped heads and no mask or causal Lq <= Lk".into()));
             }
-            if key
-                .b
-                .saturating_mul(key.hq)
-                .saturating_mul(key.lq.max(key.lk))
-                > i32::MAX as usize / 64
-            {
+            let fits = |heads: usize, len: usize| {
+                key.b.saturating_mul(heads).saturating_mul(len) <= i32::MAX as usize / key.d
+            };
+            if !fits(key.hq, key.lq) || !fits(key.hkv, key.lk) {
                 return Err(Error::InvalidArgument(
                     "CUDA attention exceeds indexing limits".into(),
                 ));
@@ -641,12 +642,28 @@ fn cuda_attention_plan() {
     let p = plan(&key).unwrap();
     assert_eq!(p.route, Route::Tiled);
     assert_eq!((p.max_intermediate, p.scratch), (0, 0));
+    for d in [64, 128, 256] {
+        let grouped = RouteKey {
+            d,
+            dv: d,
+            hkv: 3,
+            lk: 127,
+            mask: MaskKind::Causal,
+            ..key
+        };
+        assert_eq!(plan(&grouped).unwrap().route, Route::Tiled);
+    }
     for unsupported in [
         RouteKey { d: 32, ..key },
         RouteKey { dv: 32, ..key },
-        RouteKey { hkv: 1, ..key },
+        RouteKey { hkv: 5, ..key },
+        RouteKey {
+            mask: MaskKind::Array,
+            ..key
+        },
         RouteKey {
             mask: MaskKind::Causal,
+            lk: 52,
             ..key
         },
         RouteKey { sinks: true, ..key },

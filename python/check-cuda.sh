@@ -61,6 +61,7 @@ if CUDA_VISIBLE_DEVICES="" python -m nuvec --check cuda --json > "$out/hidden.js
 else
     [[ $? == 1 ]] || fail "CUDA check did not report unavailability"
 fi
+CUDA_VISIBLE_DEVICES="" python -m pytest -q python/tests/test_cli.py::test_packed_check
 python -m nuvec --check cpu --json
 CUDA_VISIBLE_DEVICES="" python - "$expected" "$out/hidden.json" "${wheel##*/}" <<'PY'
 import json
@@ -92,8 +93,10 @@ if [[ $mode == --no-driver ]]; then
     exit 0
 fi
 python -m nuvec --check cuda --json
-NUVEC_REQUIRE_GPU=1 python -m pytest -q python/tests/test_cuda.py \
+python -m nuvec --check cuda --workload packed --json
+NUVEC_REQUIRE_GPU=1 python -m pytest -q python/tests/test_cuda.py python/tests/test_cli.py::test_packed_check \
     python/tests/test_nuvec.py::test_device_report \
+    python/tests/test_nuvec.py::test_causal_gqa \
     python/tests/test_nuvec.py::test_report_names_round_trip
 if [[ -n $destination ]]; then
     mkdir -- "$destination"

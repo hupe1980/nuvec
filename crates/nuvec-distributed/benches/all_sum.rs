@@ -1,5 +1,5 @@
 //! `all_sum` over the backend `init` selects, one rank per process
-//! (`scripts/bench_distributed.py` starts the ranks over loopback, or with `mlx.launch` on
+//! (`scripts/benchmarks/distributed.py` starts the ranks over loopback, or with `mlx.launch` on
 //! several Macs, and runs MLX the same way). Rank 0 prints `bytes<TAB>us` per size: the
 //! best of three bursts, each a barrier then `reps` sums of a float32 array evaluated one
 //! at a time, on the CPU stream. With `--decode`, decode's shape instead: 56 GPU ops each

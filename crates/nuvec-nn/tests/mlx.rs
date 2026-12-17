@@ -1,5 +1,5 @@
 //! `nuvec-nn` against `mlx.nn` and `mlx.optimizers` 0.32.5: inputs and expected outputs
-//! recorded by `scripts/nn_fixtures.py` (`just nn-fixtures`) on MLX's CPU device.
+//! recorded by `scripts/fixtures/nn_fixtures.py` (`just nn-fixtures`) on MLX's CPU device.
 
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
@@ -583,7 +583,10 @@ fn mlx_loads_nuvec_save_weights() {
         std::process::id()
     ));
     model.save_weights(&path).unwrap();
-    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/nn_fixtures.py");
+    let script = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../scripts/fixtures/nn_fixtures.py"
+    );
     let out = std::process::Command::new("uv")
         .args(["run", script, "--verify"])
         .arg(&path)

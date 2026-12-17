@@ -1,5 +1,5 @@
 //! Compiled element-wise functions on the GPU, compared against MLX by
-//! `scripts/bench_compile.py` (`just bench-compile`). Prints
+//! `scripts/benchmarks/compile.py` (`just bench-compile`). Prints
 //! `name<TAB>size<TAB>dtype<TAB>us_uncompiled<TAB>us_compiled` per case: time per call in
 //! sustained `async_eval` bursts after a warm-up. The cases and method match the script's.
 

@@ -71,6 +71,8 @@ The solver applies QR reflectors to the responses and factors only the small tri
 
 ## Forecast with Chronos-2
 
+For CPU projections on Apple Silicon with Accelerate, keep the input contiguous. Both `x @ w` with contiguous `[K, N]` weights and `x @ w.T` with contiguous `[N, K]` weights can use Accelerate directly. Choose the orientation that matches your checkpoint. This applies to float32 products with more than 16 rows and both K and N at least 128. Smaller row counts keep their existing reduction order. Compare floating forecasts within tolerance when changing kernels.
+
 The fixed example runs all 12 encoder blocks and predicts 21 quantiles. Use Rust for CPU or Metal, or the standard Python wheel for CPU or Metal. Experimental CUDA requires a private wheel.
 
 From a checkout, run the comparison with [uv](https://docs.astral.sh/uv/). The first run downloads the official [amazon/chronos-2 checkpoint](https://huggingface.co/amazon/chronos-2/tree/29ec3766d36d6f73f0696f85560a422f50e8498c) and Python reference dependencies. The Rust example itself reads local safetensors weights and uses no Python.

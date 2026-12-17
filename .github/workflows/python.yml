@@ -1,7 +1,7 @@
 name: Python
 on:
   pull_request:
-    paths: &inputs ["python/**", "crates/**", "Cargo.toml", "Cargo.lock", "scripts/python-check.sh", "scripts/test_python_cuda.py", "scripts/python_release.py", "scripts/test_python_release.py", ".github/workflows/python.yml", ".github/workflows/release.yml"]
+    paths: &inputs ["python/**", "crates/**", "Cargo.toml", "Cargo.lock", "scripts/python-check.sh", "scripts/tests/test_python_cuda.py", "scripts/python_release.py", "scripts/tests/test_python_release.py", ".github/workflows/python.yml", ".github/workflows/release.yml"]
   push:
     branches: [main]
     paths: *inputs
@@ -23,9 +23,6 @@ on:
 permissions:
   contents: read
 
-env:
-  MACOSX_DEPLOYMENT_TARGET: "15.0"
-
 jobs:
   check:
     runs-on: ubuntu-latest
@@ -34,8 +31,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-      - run: python3 -m unittest scripts.test_python_cuda
-      - run: uv run --python 3.13 --with packaging==26.4 python -m unittest discover -s scripts -p test_python_release.py
+      - run: python3 -m unittest discover -s scripts/tests -p test_python_cuda.py
+      - run: PYTHONPATH=scripts uv run --python 3.13 --with packaging==26.4 python -m unittest discover -s scripts/tests -p test_python_release.py
       - run: scripts/python-check.sh
 
   wheel:

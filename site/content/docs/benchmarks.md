@@ -8,6 +8,23 @@ group = "Project"
 
 For tall regression and raw quantile forecasts see [Regression and forecasting](@/docs/forecasting.md).
 
+## When does compiling a gradient help?
+
+Measure a complete step, including the wait for both gradients. For one-off work count the first trace. For a fit that repeats ten times compare the sum of ten calls. A fast warmed call can still lose over a short run.
+
+The source checkout includes a paired benchmark. Set the three variables below to Python executables from separate environments containing the baseline Nuvec wheel, the candidate wheel and MLX, each with NumPy. Use the same Python version. For a quick comparison of the two modes on just the candidate, point all three variables to the candidate interpreter and keep the contrast filter.
+
+```sh
+python3 python/benchmarks/run_gradient_cost.py \
+  --release "$RELEASE" --candidate "$CANDIDATE" --mlx "$MLX" \
+  --contrast candidate-mode --device cpu --length 4096 gradient-run
+python3 python/benchmarks/gradient_cost.py compare gradient-run/cpu-4096-candidate-mode/[1-6][AB].json
+```
+
+The runner uses a new directory and alternates process order across six pairs. In this contrast, A runs eagerly and B compiles. Each ratio divides B time by A time. Below 1 favors compilation. Read the separate totals at 1, 10, 100 and 1,000 calls. The warm statistic excludes the first 21 calls. Inputs are ready before timing, with host export and numerical checks outside the timer.
+
+Repeat on Metal using a fresh directory. Remove the contrast filter for release, whole-result and MLX controls with the three separate environments. The comparison rejects incomplete or incompatible trial sets. Keep raw samples and repeat unexpected changes on a quiet machine.
+
 ## Chronos-2 input embedding
 
 With nuvec, NumPy, safetensors and Python 3.11+ installed, run the residual projection on 208 masked time-series patches. Supply the [pinned checkpoint](@/docs/forecasting.md) from Amazon's Chronos-2 revision `29ec3766d36d6f73f0696f85560a422f50e8498c`.

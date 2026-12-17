@@ -1,4 +1,4 @@
-//! Quantized matrix products on the GPU, compared against MLX by `scripts/bench_quant.py`
+//! Quantized matrix products on the GPU, compared against MLX by `scripts/benchmarks/quant.py`
 //! (`just bench-quant`). Prints `name<TAB>dtype<TAB>us_single<TAB>us_grouped` per case: the
 //! time per product in sustained `async_eval` bursts after a warm-up, submitting one product
 //! per `async_eval` (one command buffer each) or eight. The shape list and method match the

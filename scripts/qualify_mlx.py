@@ -284,7 +284,7 @@ def main():
             subprocess.run(
                 [
                     sys.executable,
-                    ROOT / "scripts/elementwise_fixtures.py",
+                    ROOT / "scripts/fixtures/elementwise_fixtures.py",
                     "--out",
                     fixture,
                     "--metadata",

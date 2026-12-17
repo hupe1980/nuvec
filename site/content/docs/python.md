@@ -11,11 +11,13 @@ group = "Start"
 Use CPython 3.11+ and NumPy 1.26+. The standard Python package runs on the CPU on Linux and supports Metal on Apple Silicon with macOS 15+.
 
 ```sh
-python -m pip install "nuvec>=0.19"
+python -m pip install "nuvec>=0.20"
 python -c 'import nuvec as nv; print(nv.__version__, nv.current_device())'
 ```
 
 To build from source, install Rust 1.99+ and run `python -m pip install ./python` from the repository root. Without the Metal toolchain, shaders compile on first GPU use.
+
+Local Apple Silicon builds default to macOS 15.0 in the package configuration. You can run `maturin build --release -m python/Cargo.toml` from the checkout without setting `MACOSX_DEPLOYMENT_TARGET`.
 
 ## How do I check an installed wheel?
 
@@ -27,13 +29,13 @@ python -m nuvec --check cpu
 python -m nuvec --check metal --json
 ```
 
-Choose `cpu`, `metal` or `cuda`. A successful check confirms that the result came from the requested backend and equals 11. It does not test your entire model. See [graph validation](#how-can-i-check-a-graph-without-running-it) for operation support.
+Choose `cpu`, `metal` or `cuda`. The default check requires an answer of 11 from the requested backend. It does not test your entire model. See [graph validation](#how-can-i-check-a-graph-without-running-it) for operation support.
 
 For CI, `--json` returns `version`, `devices` and `check`. The device list describes the original selection. Without `--check`, the check is null and reporting exits successfully even if a GPU is missing.
 
 | Check status | Exit | Next step |
 |---|---:|---|
-| `passed` | 0 | Run the workload on that device. |
+| `passed` | 0 | The selected example worked. Validate your own graph next. |
 | `unavailable` | 1 | Read the matching device’s `status` and `action`. [Diagnose GPU errors](#why-is-my-gpu-unavailable). |
 | `failed` | 1 | The device reported ready but the product failed. Try the [matrix example](#how-do-i-run-a-cuda-matrix-product) on that backend. |
 
@@ -69,17 +71,17 @@ The private wheel targets x86_64 Linux with glibc 2.28+ (`getconf GNU_LIBC_VERSI
 
 ### How do I switch between CPU and CUDA wheels?
 
-Both wheels install `nuvec`. The private CUDA 13 build adds `+cu13` to the version, for example `0.19.0+cu13`. Install one trusted local wheel and verify the backend in the same environment.
+Both wheels install `nuvec`. The private CUDA 13 build adds `+cu13` to the version, for example `0.20.0+cu13`. Install one trusted local wheel and verify the backend in the same environment.
 
 ```sh
 python -m pip install target/cuda-wheels/nuvec-*+cu13-*.whl
 python -m nuvec --check cuda
 ```
 
-To switch back, install the standard Linux wheel by path. A version requirement such as `nuvec==0.19.0` also matches `0.19.0+cu13`. If you only need a CPU calculation, use `with nv.device("cpu"):` without reinstalling.
+To switch back, install the standard Linux wheel by path. A version requirement such as `nuvec==0.20.0` also matches `0.20.0+cu13`. If you only need a CPU calculation, use `with nv.device("cpu"):` without reinstalling.
 
 ```sh
-python -m pip install /path/to/standard/nuvec-0.19.0-*.whl
+python -m pip install /path/to/standard/nuvec-0.20.0-*.whl
 python -m nuvec --check cpu
 ```
 
@@ -100,7 +102,7 @@ with nv.device("cuda"):
     assert y.numpy().tolist() == [[11.0]]
 ```
 
-This experimental path supports float32 matrix products, broadcast addition, multiplication, elementwise maximum, exponentials, sigmoid, row sums, concatenation, RMS normalization and [bidirectional attention](#how-do-i-run-bidirectional-attention). NumPy inputs often need `.astype("float32")`. Unsupported graphs raise an error. See [CUDA precision and requirements](@/docs/gpu.md#which-precision-does-cuda-use).
+This experimental path supports float32 matrix products, broadcast addition, multiplication, elementwise maximum, exponentials, sigmoid, row sums, concatenation, RMS normalization and [attention](#how-do-i-run-bidirectional-attention). NumPy inputs often need `.astype("float32")`. Unsupported graphs raise an error. See [CUDA precision and requirements](@/docs/gpu.md#which-precision-does-cuda-use).
 
 To inspect live allocations and kernel counts inside the CUDA scope, call [`nv.cuda_stats()`](@/docs/gpu.md#how-much-cuda-memory-is-my-graph-using) before and after evaluation.
 
@@ -108,7 +110,7 @@ The [Chronos-2 example](@/docs/forecasting.md#how-do-i-check-a-python-wheel) che
 
 ### Can I reuse a compiled CUDA projection?
 
-With a private source wheel, compile the projection once and pass changing values as arguments. The returned arrays stay lazy until evaluation.
+With a private CUDA wheel, compile the projection once and pass changing values as arguments. The returned arrays stay lazy until evaluation.
 
 ```python
 import nuvec as nv
@@ -131,6 +133,54 @@ assert project.cache_info().hits == 1
 
 A cache hit reuses the traced operations. It still computes the new values. Use float32 inputs on the same device. If validation rejects an operation, recreate the inputs and run the entire calculation inside `nv.device("cpu")`. See [cache limits](#why-does-my-function-trace-again).
 
+## How do I reuse packed weights?
+
+Check the device before loading weights.
+
+```sh
+python -m nuvec --check cpu --workload packed --json
+```
+
+Substitute `metal` or `cuda` for the target device. This multiplies 64 ones by a four-bit row with scale 0.5 and bias −1. A pass requires the exact answer 48 on the requested device. The JSON check includes the requested workload. This covers one imported format. It says nothing about model fit or the cost of packing.
+
+Pack a matrix once on CPU or Metal. A `Quantized` object keeps the group size and bit count with the codes, scales and biases. The default product transposes the weights.
+
+```python
+import numpy as np
+import nuvec as nv
+
+x = nv.ones((2, 64))
+w = nv.array(np.linspace(-1, 1, 192, dtype=np.float32).reshape(3, 64))
+packed = nv.quantize(w, group_size=64, bits=4)
+assert packed.nbytes == 120  # 96 bytes of codes plus 24 for scales and biases
+nv.validate(packed)  # Check component graphs without running them
+nv.eval(packed)
+y = nv.quantized_matmul(x, packed)
+nv.validate(y)
+assert y.shape == (2, 3)
+reference = x @ nv.dequantize(packed).T
+np.testing.assert_allclose(y.numpy(), reference.numpy(), atol=1e-4)
+```
+
+Pass `packed` directly to `nv.validate` or `nv.eval`, including alongside other results. Use `packed.arrays` to access the three components individually. For imported weights, validate a projection to check packing geometry.
+
+Quantization is lossy. Compare against the original floating weights separately to measure the effect on your application. Inspect `packed.nbytes` before evaluation. Like Rust’s `packed.nbytes()?`, this counts the visible bytes of every component, even when two components share storage. It excludes scratch space and allocator overhead. Check the actual workload before deciding whether it fits.
+
+### Should I restore weights on CPU?
+
+- **One vector or one row.** On little-endian CPUs, keep a contiguous float32 input of shape `[K]`, `[1, K]` or `[1, 1, K]` (any number of leading ones) and a contiguous two-dimensional affine matrix packed at four bits per value with groups of 64. Use the default `transpose=True`. The kernel reads codes directly and avoids a dense temporary. Scales and biases must also be contiguous float32 for this path.
+- **Other CPU products.** Nuvec restores a dense matrix per call. For repeated inputs like the two-row example above, compare against `dense = nv.dequantize(packed)` and `nv.eval(dense)` once followed by `x @ dense.T`. Allow room for both representations during restoration.
+
+To compare both routes on your machine, run `python scripts/benchmarks/packed.py cpu` from the checkout. The comparison uses resident dense weights and times through completion. Logical weight bytes exclude temporary memory.
+
+If a checkpoint already contains compatible arrays, use `nv.Quantized(codes, scales, biases, group_size=64, bits=4)`. Supply unsigned 32-bit codes and matching floating parameters. Read both format settings from the checkpoint. Shapes alone can be ambiguous. Use `transpose=False` for an untransposed product on CPU or Metal.
+
+For the experimental [CUDA path](@/docs/gpu.md#can-i-run-a-quantized-decoder-on-cuda), create all components inside the same CUDA scope. The Python product accepts float32 activations and parameters. Packing, restoration and gradients require a supported backend such as CPU or Metal.
+
+## How do I run causal attention?
+
+Use `nv.scaled_dot_product_attention(q, k, v, causal=True)` for a decoder prefix. For three queries and seven keys, the queries see five, six and seven keys respectively. Multiple consecutive query heads can share one key and value head. The default remains bidirectional. See [CUDA scope](@/docs/gpu.md#can-i-run-a-quantized-decoder-on-cuda) for device limits.
+
 ## How do I run bidirectional attention?
 
 Pass queries, keys and values in `(batch, heads, length, features)` order. Each query attends to every key in its head. Keys and values must have the same length. The default score scale is `1 / sqrt(features)`. Pass `scale=1.0` for unscaled dot products.
@@ -145,7 +195,7 @@ y = nv.scaled_dot_product_attention(q, kv, kv)
 assert y.shape == (1, 2, 3, 64)
 ```
 
-The Python function is unmasked. CUDA requires float32, equal head counts and 64 features per head for all three arrays. Use CPU or Metal for gradients.
+CUDA supports float32 forward attention with 64, 128 or 256 features per head. The query head count must be a multiple of the key and value head count. Use CPU or Metal for gradients.
 
 ## How do I normalize token embeddings?
 
@@ -282,6 +332,14 @@ with nv.device("cpu"):
 ```
 
 Return an array or a nonempty plain tuple of arrays, nested up to 32 levels. If an error names `output[1][0]`, inspect the first element of the second result. Replace lists with tuples and move Python metadata outside the compiled function.
+
+### How do I wait for all gradients?
+
+Use `result = step(x, w)`, then `nv.validate(result)` to check and `nv.eval(result)` to wait. Both accept arrays, packed weights and nested nonempty plain tuples. The structure stays intact. Only read `result[0].item()` when you need the loss on the host.
+
+An error at `args[1][0]` points to the first child of the second argument. Move unrelated metadata outside the result. The traversal accepts up to 32 tuple levels. Calls containing tuples or packed weights can expand to 65,536 arrays. Each packed weight counts as three arrays and adds no tuple depth. Structure errors occur before submission. A later execution failure can leave some work complete.
+
+To [compare eager and compiled execution](@/docs/benchmarks.md#when-does-compiling-a-gradient-help), time a fresh step through completion. Keep input creation, the first trace, warmed calls and host export separate. Repeated evaluation of the same completed object measures a different operation.
 
 ## Why does my function trace again?
 

@@ -1092,8 +1092,21 @@ pub(crate) fn strided(dtype: DType, shape: &[usize], strides: &[isize]) -> Outpu
     }
 }
 
-/// `x · dequantize(w)ᵀ` (`transpose`) or `x · dequantize(w)`: the weights are dequantized,
-/// then multiplied with the GEMM (accumulating in f32 for half types). The floating-point
+// A contiguous view may start inside a larger allocation. Limit the kernel to
+// exactly the logical elements, including when a slice ends at the storage boundary.
+fn row_slice<T: Pod>((meta, data): Operand<'_>) -> Result<&[T]> {
+    let bad = || crate::Error::InvalidArgument("quantized_matmul: view outside storage".into());
+    let start = usize::try_from(data.offset).map_err(|_| bad())?;
+    data.buffer
+        .typed::<T>()
+        .get(start..)
+        .and_then(|v| v.get(..meta.size))
+        .ok_or_else(bad)
+}
+
+/// `x · dequantize(w)ᵀ` (`transpose`) or `x · dequantize(w)`: eligible four-bit rows decode
+/// directly. Other weights are restored before multiplication with the GEMM
+/// (accumulating in f32 for half types). The floating-point
 /// modes decode, multiply and accumulate in f32 (as MLX's kernels) and round once to `x`'s
 /// dtype.
 pub(crate) fn quantized_matmul(
@@ -1105,6 +1118,27 @@ pub(crate) fn quantized_matmul(
 ) -> Result<Buffer> {
     let (x, w) = (operands[0], operands[1]);
     let fp = quant.mode != crate::QuantMode::Affine;
+    if !fp
+        && transpose
+        && bits == 4
+        && group_size == 64
+        && x.0.dtype == DType::F32
+        && matches!(x.0.shape.as_slice(), [batch @ .., 1, k] if *k > 0 && batch.iter().all(|&d| d == 1))
+        && w.0.shape.len() == 2
+        && operands.iter().all(|(m, _)| m.flags.row_contiguous)
+        && cfg!(target_endian = "little")
+    {
+        let mut out = output::<f32>(w.0.shape[0])?;
+        nuvec_cpu::affine_row(
+            row_slice(x)?,
+            row_slice(w)?,
+            row_slice(operands[2])?,
+            row_slice(operands[3])?,
+            out.typed_mut::<f32>(),
+        )
+        .map_err(|e| crate::Error::InvalidArgument(e.to_string()))?;
+        return Ok(out);
+    }
     let dense = match fp {
         false => dequantize(w, operands[2], operands[3], group_size, bits)?,
         true => {
@@ -1702,5 +1736,83 @@ impl Num for Complex64 {
     }
     fn float_(self, _: UnaryOp) -> Self {
         unreachable!("complex transcendental: {REJECTED}")
+    }
+}
+
+#[cfg(test)]
+mod packed_row_tests {
+    use super::*;
+    use crate::{Array, Device, Quantized, buffer::live, with_stream};
+
+    #[test]
+    fn bounded_cpu_row() {
+        with_stream(Device::cpu(), || {
+            for n in [5, 65, 1024, 2048] {
+                let x = Array::from_slice(&[1f32; 4096], [1, 4096]);
+                let weights = Quantized::affine(
+                    Array::from_slice(&vec![0x76543210u32; n * 512], [n as i32, 512]),
+                    Array::from_slice(&vec![0.5f32; n * 64], [n as i32, 64]),
+                    Array::from_slice(&vec![-1f32; n * 64], [n as i32, 64]),
+                    64,
+                    4,
+                );
+                for rank in 2..=4 {
+                    let mut shape = vec![1; rank];
+                    shape[rank - 1] = 4096;
+                    let y = x.reshape(shape.as_slice()).quantized_matmul(&weights, true);
+                    shape[rank - 1] = n as i32;
+                    assert_eq!(y.shape(), shape);
+
+                    let start = live::requested_bytes();
+                    y.eval().unwrap();
+                    let bytes = live::requested_bytes() - start;
+                    eprintln!("columns={n} requested={bytes} output={}", n * 4);
+                    assert_eq!(bytes, n * 4);
+                    assert_eq!(y.to_vec::<f32>().unwrap(), vec![3072.; n]);
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn multiple_rows_and_weight_batches() {
+        with_stream(Device::cpu(), || {
+            let codes = Array::from_slice(&[0x11111111u32; 8], [1, 8]);
+            let weights = Quantized::affine(
+                codes,
+                Array::from_slice(&[1f32], [1, 1]),
+                Array::from_slice(&[0f32], [1, 1]),
+                64,
+                4,
+            );
+            let x = Array::from_slice(
+                &[1f32; 64].into_iter().chain([2.; 64]).collect::<Vec<_>>(),
+                [2, 1, 64],
+            );
+            let y = x.quantized_matmul(&weights, true);
+            assert_eq!(y.shape(), &[2, 1, 1]);
+            assert_eq!(y.to_vec::<f32>().unwrap(), vec![64., 128.]);
+            let weights = Quantized::affine(
+                Array::from_slice(&[0x11111111u32; 16], [2, 1, 8]),
+                Array::from_slice(&[1f32, 3.], [2, 1, 1]),
+                Array::from_slice(&[0f32; 2], [2, 1, 1]),
+                64,
+                4,
+            );
+            let x = Array::from_slice(&[1f32; 64], [1, 1, 64]);
+            let y = x.quantized_matmul(&weights, true);
+            assert_eq!(y.shape(), &[2, 1, 1]);
+            assert_eq!(y.to_vec::<f32>().unwrap(), vec![64., 192.]);
+        });
+    }
+
+    #[test]
+    fn checked_cpu_row_extent() {
+        let x = Array::from([1f32, 2.]);
+        let mut data = x.data().unwrap();
+        for offset in [-1, 1, isize::MAX] {
+            data.offset = offset;
+            assert!(row_slice::<f32>((x.out(), &data)).is_err());
+        }
     }
 }

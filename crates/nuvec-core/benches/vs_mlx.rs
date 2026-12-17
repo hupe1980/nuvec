@@ -1,4 +1,4 @@
-//! Workloads compared against MLX by `scripts/bench_vs_mlx.py` (`just bench-mlx`).
+//! Workloads compared against MLX by `scripts/benchmarks/vs_mlx.py` (`just bench-mlx`).
 //!
 //! Prints one `name<TAB>median_us` line per workload. Each workload is warmed up, then
 //! timed over repeated runs; the median is reported.

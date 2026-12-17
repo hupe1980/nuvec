@@ -28,7 +28,6 @@ from ._array import concatenate as concatenate
 from ._array import cos as cos
 from ._array import count_nonzero as count_nonzero
 from ._array import erf as erf
-from ._array import eval as eval
 from ._array import exp as exp
 from ._array import expand_dims as expand_dims
 from ._array import flatnonzero as flatnonzero
@@ -67,7 +66,6 @@ from ._array import take as take
 from ._array import take_along_axis as take_along_axis
 from ._array import tanh as tanh
 from ._array import transpose as transpose
-from ._array import validate as validate
 from ._array import var as var
 from ._array import where as where
 from ._array import zeros as zeros
@@ -81,6 +79,12 @@ from ._device import device_report as device_report
 from ._native import __version__ as __version__
 from ._native import current_device as current_device
 from ._native import metal_available as metal_available
+from ._quantized import Quantized as Quantized
+from ._quantized import dequantize as dequantize
+from ._quantized import quantize as quantize
+from ._quantized import quantized_matmul as quantized_matmul
+from ._results import eval as eval
+from ._results import validate as validate
 from ._transforms import CacheInfo as CacheInfo
 from ._transforms import Compiled as Compiled
 from ._transforms import compile as compile

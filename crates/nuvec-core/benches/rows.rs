@@ -1,5 +1,5 @@
 //! Few-row products (B = 1..16 rows: dense, quantized, gathered), compared against 0.3.0's
-//! routing and MLX by `scripts/bench_rows.py` (`just bench-rows`). Prints
+//! routing and MLX by `scripts/benchmarks/rows.py` (`just bench-rows`). Prints
 //! `name<TAB>dtype<TAB>B<TAB>us` per case: time per product in sustained `async_eval`
 //! bursts after a warm-up (best of three). `BENCH_EXACT=1` builds and evaluates under
 //! `with_row_exact` (lanes that must equal their solo runs). Set `BENCH_ROWS` to measure one

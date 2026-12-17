@@ -134,6 +134,49 @@ impl Tensor {
             _ => return Err(PyTypeError::new_err("unsupported NumPy dtype")),
         })
     }
+    fn quantize(&self, group_size: i32, bits: i32) -> PyResult<(Tensor, Tensor, Tensor)> {
+        let q = ops::quantize(&self.0, nuvec::Quant::affine(group_size, bits));
+        let codes = wrap(q.weight)?;
+        let scales = wrap(q.scales)?;
+        let biases = q
+            .biases
+            .ok_or_else(|| PyValueError::new_err("missing affine biases"))?;
+        Ok((codes, scales, wrap(biases)?))
+    }
+    fn dequantize(
+        &self,
+        scales: &Tensor,
+        biases: &Tensor,
+        group_size: i32,
+        bits: i32,
+    ) -> PyResult<Self> {
+        let w = nuvec::Quantized::affine(
+            self.0.clone(),
+            scales.0.clone(),
+            biases.0.clone(),
+            group_size,
+            bits,
+        );
+        wrap(w.dequantize(None))
+    }
+    fn quantized_matmul(
+        &self,
+        codes: &Tensor,
+        scales: &Tensor,
+        biases: &Tensor,
+        group_size: i32,
+        bits: i32,
+        transpose: bool,
+    ) -> PyResult<Self> {
+        let w = nuvec::Quantized::affine(
+            codes.0.clone(),
+            scales.0.clone(),
+            biases.0.clone(),
+            group_size,
+            bits,
+        );
+        wrap(self.0.quantized_matmul(&w, transpose))
+    }
     fn astype(&self, name: &str) -> PyResult<Self> {
         wrap(self.0.astype(dtype(name)?))
     }
@@ -157,13 +200,14 @@ impl Tensor {
     fn rms_norm(&self, weight: Option<&Tensor>, eps: f32) -> PyResult<Self> {
         wrap(nuvec::fast::rms_norm(&self.0, weight.map(|w| &w.0), eps))
     }
-    fn attention(&self, k: &Tensor, v: &Tensor, scale: f32) -> PyResult<Self> {
+    fn attention(&self, k: &Tensor, v: &Tensor, scale: f32, causal: bool) -> PyResult<Self> {
+        let options = if causal {
+            nuvec::fast::AttentionOptions::causal()
+        } else {
+            Default::default()
+        };
         wrap(nuvec::fast::scaled_dot_product_attention(
-            &self.0,
-            &k.0,
-            &v.0,
-            scale,
-            &Default::default(),
+            &self.0, &k.0, &v.0, scale, &options,
         ))
     }
     fn unary(&self, op: &str) -> PyResult<Self> {
@@ -507,39 +551,7 @@ fn metal_available() -> bool {
 }
 #[pyfunction]
 fn set_device(name: &str) -> PyResult<()> {
-    let device = match name {
-        "cpu" => Device::cpu(),
-        "metal" | "cuda" => {
-            let report = if name == "metal" {
-                nuvec::DeviceReport::metal()
-            } else {
-                nuvec::DeviceReport::cuda()
-            };
-            if let Some(action) = report.action() {
-                let label = if name == "metal" { "Metal" } else { "CUDA" };
-                return Err(PyRuntimeError::new_err(format!(
-                    "{label} is unavailable ({}). Still using '{}'. {action}",
-                    report.status.code(),
-                    current_device()
-                )));
-            }
-            if name == "metal" {
-                Device::gpu(0)
-            } else {
-                Device::cuda(0).map_err(error)?
-            }
-        }
-        "gpu" => {
-            return Err(PyValueError::new_err(
-                "use 'metal' for the Apple GPU instead of 'gpu'",
-            ));
-        }
-        _ => {
-            return Err(PyValueError::new_err(
-                "device must be 'cpu', 'metal' or 'cuda'",
-            ));
-        }
-    };
+    let device = Device::from_backend(name).map_err(error)?;
     nuvec::set_default_stream(Stream::default_for(device));
     Ok(())
 }

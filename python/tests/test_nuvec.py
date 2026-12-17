@@ -1228,3 +1228,29 @@ def test_compile_concurrent_replacement():
     with ThreadPoolExecutor(2) as pool:
         assert list(pool.map(submit, [1, 2])) == [2, 3]
     assert race.cache_info() == (0, 2, 0, 1, 1)
+
+
+@pytest.mark.parametrize("device", ["cpu", "metal", "cuda"])
+@pytest.mark.parametrize("width,nq,nk", [(64, 3, 3), (128, 1, 7), (128, 3, 7), (256, 3, 7)])
+def test_causal_gqa(device, width, nq, nk):
+    if not next(r for r in nv.device_report() if r.backend == device).is_ready:
+        pytest.skip(f"{device} unavailable")
+    rng = np.random.default_rng(width)
+    # Two batches and two KV heads catch incorrect strides across groups and batches.
+    q, k, v = [
+        rng.standard_normal((2, length, heads, width), dtype=np.float32)
+        for length, heads in [(nq, 8), (nk, 2), (nk, 2)]
+    ]
+    with nv.device(device):
+        result = nv.scaled_dot_product_attention(
+            *(nv.array(a).swapaxes(1, 2) for a in (q, k, v)), causal=True
+        )
+        nv.validate(result)
+        assert result.device == device
+        actual = result.numpy()
+    q, k, v = [a.swapaxes(1, 2).astype(np.float64) for a in (q, k, v)]
+    scores = q @ k.repeat(4, axis=1).swapaxes(-1, -2) / np.sqrt(width)
+    scores[..., np.triu(np.ones((nq, nk), dtype=bool), nk - nq + 1)] = -np.inf
+    weights = np.exp(scores - scores.max(-1, keepdims=True))
+    expected = (weights / weights.sum(-1, keepdims=True)) @ v.repeat(4, axis=1)
+    np.testing.assert_allclose(actual, expected, atol=1e-5, rtol=2e-5)

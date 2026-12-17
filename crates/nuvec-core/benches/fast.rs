@@ -1,4 +1,4 @@
-//! Fused operations and element-wise functions on the GPU, compared against MLX by `scripts/bench_fast.py`
+//! Fused operations and element-wise functions on the GPU, compared against MLX by `scripts/benchmarks/fast.py`
 //! (`just bench-fast`). Prints `name<TAB>dtype<TAB>us_single<TAB>us_grouped` per case: time
 //! per operation in sustained `async_eval` bursts after a warm-up, with one or eight
 //! operations per `async_eval`. The case list and method match the script's.

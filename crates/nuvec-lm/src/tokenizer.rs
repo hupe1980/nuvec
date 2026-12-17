@@ -1258,7 +1258,7 @@ pub(crate) mod tests {
     use super::*;
 
     /// o200k's pattern (GPT-4o, gpt-oss) against Hugging Face `tokenizers`
-    /// (`scripts/lm_fixtures.py --only o200k`).
+    /// (`scripts/fixtures/lm_fixtures.py --only o200k`).
     #[test]
     fn o200k_splits_as_tokenizers() {
         let file = include_str!("../tests/fixtures/o200k_splits.json");

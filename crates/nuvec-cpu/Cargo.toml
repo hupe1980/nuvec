@@ -1,6 +1,6 @@
 [package]
 name = "nuvec-cpu"
-description = "Pure-Rust CPU kernels for nuvec"
+description = "Portable Rust CPU kernels with optional Apple Accelerate support"
 exclude.workspace = true
 version.workspace = true
 edition.workspace = true

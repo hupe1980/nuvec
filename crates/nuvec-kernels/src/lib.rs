@@ -26,8 +26,6 @@
 //!
 //! **Stability:** no promise when this crate is depended on directly; depend on `nuvec`,
 //! whose re-exports are semver-tracked.
-//!
-//! **Status:** pre-alpha.
 
 #[cfg(feature = "cuda")]
 pub mod cuda;

@@ -1,6 +1,6 @@
 [package]
 name = "nuvec"
-description = "Lazy arrays, automatic differentiation and Metal kernels for Apple Silicon with a portable CPU backend"
+description = "Lazy arrays and automatic differentiation for Rust on CPU, Apple Metal and experimental CUDA"
 exclude.workspace = true
 version.workspace = true
 edition.workspace = true

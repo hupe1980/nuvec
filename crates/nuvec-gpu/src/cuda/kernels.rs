@@ -258,21 +258,52 @@ pub fn rms_norm(
 pub fn attention(
     device: &'static Device,
     out: &mut Buffer,
-    [q, k, v]: [&Buffer; 3],
+    inputs: [&Buffer; 3],
     (batch, heads, queries, keys): (usize, usize, usize, usize),
+    scale: f32,
+) -> Result<()> {
+    grouped_attention(
+        device,
+        out,
+        inputs,
+        [batch, heads, heads, queries, keys, 64],
+        false,
+        scale,
+    )
+}
+
+/// Dense f32 GQA with dimensions [batch, query heads, KV heads, queries, keys, width].
+/// The causal mask aligns the last query with the last key. Output order is BLHD.
+pub fn grouped_attention(
+    device: &'static Device,
+    out: &mut Buffer,
+    [q, k, v]: [&Buffer; 3],
+    [batch, heads, kv_heads, queries, keys, width]: [usize; 6],
+    causal: bool,
     mut scale: f32,
 ) -> Result<()> {
     let invalid = || CudaError::InvalidArgument("attention: invalid extent or short buffer".into());
-    let groups = batch.checked_mul(heads).ok_or_else(invalid)?;
+    let code = match width {
+        64 => ptx::ATTENTION64,
+        128 => ptx::ATTENTION128,
+        256 => ptx::ATTENTION256,
+        _ => return Err(invalid()),
+    };
+    if kv_heads == 0 || !heads.is_multiple_of(kv_heads) || (causal && queries > keys) {
+        return Err(invalid());
+    }
     let mut nh = count(heads)?;
-    let rows = |length: usize, bytes: usize| {
-        groups
-            .checked_mul(length)
-            .filter(|&n| n != 0 && n <= bytes / 256 && n <= i32::MAX as usize / 64)
+    let mut ratio = count(heads / kv_heads)?;
+    let mut masked = u32::from(causal);
+    let rows = |h: usize, length: usize, bytes: usize| {
+        batch
+            .checked_mul(h)
+            .and_then(|groups| groups.checked_mul(length))
+            .filter(|&n| n != 0 && n <= bytes / (width * 4) && n <= i32::MAX as usize / width)
             .ok_or_else(invalid)
     };
-    let mut total = count(rows(queries, q.len().min(out.len()))?)?;
-    rows(keys, k.len().min(v.len()))?;
+    let mut total = count(rows(heads, queries, q.len().min(out.len()))?)?;
+    rows(kv_heads, keys, k.len().min(v.len()))?;
     let (mut nq, mut nk) = (count(queries)?, count(keys)?);
     let (mut dst, mut a, mut b, mut c) = (
         out.device_ptr(),
@@ -280,7 +311,7 @@ pub fn attention(
         k.device_ptr(),
         v.device_ptr(),
     );
-    let f = device.function(ptx::ATTENTION64, "attention64")?;
+    let f = device.function(code, "attention")?;
     let mut args = [
         (&raw mut dst).cast(),
         (&raw mut a).cast(),
@@ -290,7 +321,96 @@ pub fn attention(
         (&raw mut nq).cast(),
         (&raw mut nk).cast(),
         (&raw mut nh).cast(),
+        (&raw mut ratio).cast(),
+        (&raw mut masked).cast(),
         (&raw mut scale).cast(),
     ];
     device.launch(&f, total.div_ceil(4), 128, 0, &mut args)
+}
+
+fn dense_ptr((buffer, offset): (&Buffer, usize), len: usize, bytes: usize) -> Result<u64> {
+    if !fits(buffer.len() / bytes, offset, len, None) {
+        return Err(CudaError::InvalidArgument(
+            "dense operand exceeds storage".into(),
+        ));
+    }
+    Ok(buffer.device_ptr() + (offset * bytes) as u64)
+}
+
+/// Convert contiguous floating storage without staging through the host.
+pub fn convert(
+    device: &'static Device,
+    out: &mut Buffer,
+    input: (&Buffer, usize),
+    [from, to]: [DType; 2],
+    elements: usize,
+) -> Result<()> {
+    use DType::{BF16, F32};
+    use std::sync::LazyLock;
+    static NARROW: LazyLock<ptx::Kernel> = LazyLock::new(|| ptx::convert(F32, BF16));
+    static WIDEN: LazyLock<ptx::Kernel> = LazyLock::new(|| ptx::convert(BF16, F32));
+    let code = match (from, to) {
+        (F32, BF16) => &*NARROW,
+        (BF16, F32) => &*WIDEN,
+        _ => {
+            return Err(CudaError::InvalidArgument(
+                "expected f32/bf16 conversion".into(),
+            ));
+        }
+    };
+    if elements == 0 {
+        return Ok(());
+    }
+    let mut dst = dense_ptr((out, 0), elements, to.size())?;
+    let mut src = dense_ptr(input, elements, from.size())?;
+    let mut n = count(elements)?;
+    let f = device.function(&code.ptx, &code.name)?;
+    let mut args = [
+        (&raw mut dst).cast(),
+        (&raw mut src).cast(),
+        (&raw mut n).cast(),
+    ];
+    device.launch(&f, n.div_ceil(BLOCK), BLOCK, 0, &mut args)
+}
+
+/// Transposed group-64 affine product. Inputs are contiguous activations,
+/// packed u32 codes, scales and biases. Offsets count elements of each input.
+pub fn affine4(
+    device: &'static Device,
+    out: &mut Buffer,
+    [x, w, s, b]: [(&Buffer, usize); 4],
+    dtype: DType,
+    dims: [usize; 3],
+) -> Result<()> {
+    use std::sync::LazyLock;
+    static FLOAT: LazyLock<ptx::Kernel> = LazyLock::new(|| ptx::affine4(DType::F32));
+    static BFLOAT: LazyLock<ptx::Kernel> = LazyLock::new(|| ptx::affine4(DType::BF16));
+    let invalid =
+        || CudaError::InvalidArgument("expected a bounded group-64 f32/bf16 projection".into());
+    let code = match dtype {
+        DType::F32 => &*FLOAT,
+        DType::BF16 => &*BFLOAT,
+        _ => return Err(invalid()),
+    };
+    let [y_len, x_len, w_len, s_len, b_len] =
+        crate::cuda_bounds::affine4_counts(dims).ok_or_else(invalid)?;
+    let size = dtype.size();
+    let mut dst = dense_ptr((out, 0), y_len, size)?;
+    let mut src = dense_ptr(x, x_len, size)?;
+    let mut codes = dense_ptr(w, w_len, 4)?;
+    let mut scales = dense_ptr(s, s_len, size)?;
+    let mut biases = dense_ptr(b, b_len, size)?;
+    let (mut outputs, mut cols, mut depth) = (count(y_len)?, count(dims[1])?, count(dims[2])?);
+    let f = device.function(&code.ptx, &code.name)?;
+    let mut args = [
+        (&raw mut dst).cast(),
+        (&raw mut src).cast(),
+        (&raw mut codes).cast(),
+        (&raw mut scales).cast(),
+        (&raw mut biases).cast(),
+        (&raw mut outputs).cast(),
+        (&raw mut cols).cast(),
+        (&raw mut depth).cast(),
+    ];
+    device.launch(&f, outputs.div_ceil(4), 128, 0, &mut args)
 }

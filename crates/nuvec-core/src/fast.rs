@@ -635,8 +635,9 @@ pub fn plan_attention(
 ///
 /// # Routing
 ///
-/// [`plan_attention`] reports how the call runs. CUDA supports unmasked f32 forward
-/// attention with equal head counts and width 64, without sinks. One warp processes
+/// [`plan_attention`] reports how the call runs. Experimental CUDA routes f32 forward
+/// attention with grouped heads of width 64, 128 or 256, unmasked or causal
+/// with at least as many keys as queries. Sinks and windows are unsupported. One warp processes
 /// each query with online softmax. Noncontiguous inputs may need dense copies.
 ///
 /// On Metal, up to 8 queries

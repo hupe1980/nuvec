@@ -98,8 +98,8 @@ pub trait Gemm: Copy + Default + sealed::Sealed + 'static {
     );
 }
 
-// Dense linear layers store weights as [outputs, inputs]. Let Accelerate
-// consume them directly. Keep small, broadcast and reversed products in Rust.
+// Accept dense weights stored in either orientation without a transpose copy.
+// Keep small, broadcast and reversed products in Rust.
 #[cfg(all(feature = "accelerate", target_vendor = "apple", not(miri)))]
 // Safety: each view must be in bounds for its declared shape and dst must
 // have room for m*n outputs, as required by Gemm::gemm.
@@ -111,13 +111,7 @@ unsafe fn linear_sgemm(
     b: MatView<'_, f32>,
     dst: &mut [f32],
 ) -> bool {
-    if n < 128
-        || k < 128
-        || a.col_stride != 1
-        || b.row_stride != 1
-        || a.row_stride != k as isize
-        || b.col_stride != k as isize
-    {
+    if n < 128 || k < 128 || a.col_stride != 1 || a.row_stride != k as isize {
         return false;
     }
     let (Ok(m), Ok(n), Ok(k)) = (i32::try_from(m), i32::try_from(n), i32::try_from(k)) else {
@@ -146,14 +140,19 @@ unsafe fn linear_sgemm(
     const ROW_MAJOR: i32 = 101;
     const NO_TRANSPOSE: i32 = 111;
     const TRANSPOSE: i32 = 112;
+    let (trans_b, ldb) = match (b.row_stride, b.col_stride) {
+        (stride, 1) if stride == n as isize => (NO_TRANSPOSE, n),
+        (1, stride) if stride == k as isize => (TRANSPOSE, k),
+        _ => return false,
+    };
     // SAFETY: matmul checked both view extents and the m*n output.
-    // The stride checks above give two dense row-major matrices, m*k and
-    // n*k. CBLAS applies the transpose to the latter. beta=0 overwrites dst.
+    // The physical right matrix is k*n or n*k, with ldb elements per row.
+    // The left matrix is dense m*k. beta=0 overwrites dst.
     unsafe {
         sgemm(
             ROW_MAJOR,
             NO_TRANSPOSE,
-            TRANSPOSE,
+            trans_b,
             m,
             n,
             k,
@@ -161,7 +160,7 @@ unsafe fn linear_sgemm(
             a.data.as_ptr().wrapping_offset(a.offset),
             k,
             b.data.as_ptr().wrapping_offset(b.offset),
-            k,
+            ldb,
             0.,
             dst.as_mut_ptr(),
             n,
@@ -371,11 +370,25 @@ mod tests {
             row_stride: 1,
             col_stride: k as isize,
         };
-        let mut actual = vec![f32::NAN; m * n];
-        let mut expected = vec![0.; m * n];
-        matmul(m, n, k, a, b, &mut actual).unwrap();
-        naive(m, n, k, a, b, &mut expected);
-        assert_eq!(actual, expected);
+        for b in [
+            b,
+            MatView {
+                row_stride: n as isize,
+                col_stride: 1,
+                ..b
+            },
+        ] {
+            let mut actual = vec![f32::NAN; m * n];
+            let mut expected = vec![0.; m * n];
+            matmul(m, n, k, a, b, &mut actual).unwrap();
+            naive(m, n, k, a, b, &mut expected);
+            assert_eq!(actual, expected);
+            let short = MatView {
+                data: &w[..w.len() - 1],
+                ..b
+            };
+            assert!(matmul(m, n, k, a, short, &mut actual).is_err());
+        }
     }
 
     #[test]

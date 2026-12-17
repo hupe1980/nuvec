@@ -19,7 +19,7 @@ print(path)')
 test -x "$T"
 echo "== tests (one process each)"
 tests=$(timeout 60 "$T" --list)
-for t in elementwise_matches_the_cpu strided_and_broadcast_operands_match_the_cpu row_sums_match_the_cpu tile_gemm_matches_the_cpu invalid_views_fail_before_dispatch projection_bias_and_row_sum_match_the_cpu full_precision_gemm_reuses_tiles patch_projection_row_tails; do
+for t in elementwise_matches_the_cpu strided_and_broadcast_operands_match_the_cpu row_sums_match_the_cpu tile_gemm_matches_the_cpu invalid_views_fail_before_dispatch projection_bias_and_row_sum_match_the_cpu full_precision_gemm_reuses_tiles patch_projection_row_tails attention_bounds packed_bounds cached_grouped_attention; do
   require_case "$t"
   timeout 600 "$T" "$t" --exact --nocapture
 done
@@ -32,22 +32,29 @@ for tool in synccheck racecheck; do
     "$T" full_precision_gemm_reuses_tiles --exact
 done
 echo "== CUDA arrays and completion failures"
-for target in cuda_arrays lib; do
-  args=(--test cuda_arrays)
+for target in cuda_arrays lib worker_device; do
+  package=nuvec-core
+  if [[ $target == worker_device ]]; then package=nuvec; fi
+  args=(--test "$target")
   filter=()
   if [[ $target == lib ]]; then args=(--lib); filter=(cuda::tests); fi
-  T=$(timeout 900 cargo test --locked --release -p nuvec-core --features cuda "${args[@]}" --no-run --message-format=json-render-diagnostics |
+  T=$(timeout 900 cargo test --locked --release -p "$package" --features cuda "${args[@]}" --no-run --message-format=json-render-diagnostics |
     python3 -c 'import json,sys
 path, = [m["executable"] for m in map(json.loads, sys.stdin) if m.get("executable")]
 print(path)')
   tests=$(timeout 60 "$T" --list)
   if [[ $target == cuda_arrays ]]; then
-    for name in hidden_device rejects_before_launch upload_checks_extent_and_owns_bytes \
+    for name in hidden_device packed_projection cache_writes rejects_before_launch upload_checks_extent_and_owns_bytes \
                 upload_from_mapped_offset refused_upload_is_a_failed_array \
                 allocation_failure_does_not_poison_next_graph views_and_empty_rows reuses_weights_across_requests projection_oracle; do
       require_case "hardware::$name"
     done
     CUDA_VISIBLE_DEVICES="" timeout 60 "$T" hardware::hidden_device --exact
+  elif [[ $target == worker_device ]]; then
+    require_case resolve_worker
+    require_case cuda_probe
+    CUDA_VISIBLE_DEVICES="" NUVEC_REQUIRE_GPU=0 timeout 60 "$T" --test-threads=1
+    filter=(--nocapture)
   else
     require_case cuda::tests::projection_and_failed_completion
   fi

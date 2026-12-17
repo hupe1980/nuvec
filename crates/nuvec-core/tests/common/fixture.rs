@@ -1,6 +1,6 @@
 //! Recorded MLX fixtures: parser, operation dispatcher and tolerance comparator.
 //!
-//! The file is written by `scripts/mlx_fixtures.py` (format `BSMXFIX1`, little-endian):
+//! The file is written by `scripts/fixtures/mlx_fixtures.py` (format `BSMXFIX1`, little-endian):
 //! `magic | meta:str | count:u32 | case*`, where
 //! `case := name:str op:str n_in:u8 tensor* n_out:u8 tensor*`,
 //! `tensor := dtype:u8 ndim:u8 dims:u64* nbytes:u64 data` and `str := len:u16 utf8`.
@@ -1428,7 +1428,7 @@ fn dtype_named(name: &str) -> DType {
 }
 
 /// Per column, the sign of its largest-magnitude entry (decompositions' free signs), as in
-/// `scripts/mlx_fixtures.py`.
+/// `scripts/fixtures/mlx_fixtures.py`.
 fn signs(cols: &Array) -> Array {
     let idx = cols.abs().argmax_keepdims(-2);
     ops::take_along_axis(cols, &idx, -2).sign()

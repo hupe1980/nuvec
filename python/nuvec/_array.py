@@ -844,18 +844,6 @@ def softmax(x: Array, axis: Axis = -1) -> Array:
     return x._reduce("softmax", axis, False)
 
 
-def validate(*arrays: Array) -> None:
-    """Check recorded errors and pending CUDA constraints without evaluating."""
-    if not builtins.all(isinstance(x, Array) for x in arrays):
-        raise TypeError("validate expects nuvec arrays")
-    _native.validate([x._tensor for x in arrays])
-
-
-def eval(*arrays: Array) -> None:
-    """Evaluate multiple results together, sharing their common subgraphs."""
-    _native.evaluate([x._tensor for x in arrays])
-
-
 def exp(x: Array) -> Array:
     return Array._wrap(x._tensor.unary("exp"))
 
@@ -904,14 +892,14 @@ def log1p(x: Array) -> Array:
 
 
 def scaled_dot_product_attention(
-    q: Array, k: Array, v: Array, *, scale: float | None = None
+    q: Array, k: Array, v: Array, *, scale: float | None = None, causal: bool = False
 ) -> Array:
-    """Bidirectional attention on (batch, heads, length, features), without a mask."""
+    """Attention on (batch, heads, length, features). Causal queries align to the last key."""
     if scale is None:
         if q.ndim != 4 or q.shape[-1] == 0:
             raise ValueError("attention requires 4-D queries with a positive head width")
         scale = 1.0 / math.sqrt(q.shape[-1])
-    return Array._wrap(q._tensor.attention(k._tensor, v._tensor, scale))
+    return Array._wrap(q._tensor.attention(k._tensor, v._tensor, scale, causal))
 
 
 def rms_norm(x: Array, weight: Array | None = None, *, eps: float = 1e-6) -> Array:

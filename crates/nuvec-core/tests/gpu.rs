@@ -691,7 +691,7 @@ fn wide_gemv_matches_mlx_at_a_rounding_boundary() {
     });
 }
 
-/// All 57,344 output bits per layout are recorded by scripts/wide_gemv_fixtures.py.
+/// All 57,344 output bits per layout are recorded by scripts/fixtures/wide_gemv_fixtures.py.
 #[test]
 fn wide_gemv_long_k_matches_mlx_at_both_offsets() {
     if common::require_gpu().is_none()

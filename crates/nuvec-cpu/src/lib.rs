@@ -1,4 +1,4 @@
-//! Pure-Rust CPU kernels for nuvec.
+//! Portable Rust CPU kernels with optional Apple Accelerate support.
 //!
 //! Kernels work on typed slices and know nothing about arrays or graphs; `nuvec-core`
 //! dispatches to them. Inputs may have any layout (contiguous, transposed, sliced with
@@ -6,8 +6,6 @@
 //!
 //! **Stability:** no promise when this crate is depended on directly; depend on `nuvec`,
 //! whose re-exports are semver-tracked.
-//!
-//! **Status:** pre-alpha. Element-wise, reduction and matrix-multiplication kernels.
 
 #[cfg_attr(miri, allow(dead_code))]
 mod few_rows;
@@ -16,7 +14,7 @@ mod lapack;
 pub mod linalg;
 mod matmul;
 
-pub use few_rows::{EXACT_ROWS, FEW_ROWS};
+pub use few_rows::{EXACT_ROWS, FEW_ROWS, affine_row};
 pub use matmul::{Gemm, MatView, MatmulError, matmul};
 
 /// The version of this crate.

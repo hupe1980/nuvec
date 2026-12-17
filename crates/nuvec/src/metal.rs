@@ -1,12 +1,17 @@
 //! The Metal device (MLX's `mx.metal`): availability, device facts, the Neural
 //! Accelerator kernels' status, GPU captures and the kernel profile. Every function works
 //! without a Metal device.
+//!
+//! [`NAX_MODE`] describes the library packaged in this build. Reading this
+//! constant needs no device. Use [`nax()`] to check runtime activation.
 
 use std::path::Path;
 
 use nuvec_gpu::Device;
 
-pub use nuvec_gpu::{DeviceInfo, METALLIB_MODE, MetallibMode, NaxReason, NaxStatus};
+pub use nuvec_gpu::{
+    DeviceInfo, METALLIB_MODE, MetallibMode, NAX_MODE, NaxMode, NaxReason, NaxStatus,
+};
 
 use crate::{Error, Result};
 

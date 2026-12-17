@@ -27,7 +27,7 @@ out="nax-report-${arch}.md"
     echo
     echo "## Quantized products (NUVEC_NAX=$mode)"
     echo
-    NUVEC_NAX=$mode uv run scripts/bench_quant.py 2>&1 | grep -E "^\||^GPU" || true
+    NUVEC_NAX=$mode uv run scripts/benchmarks/quant.py 2>&1 | grep -E "^\||^GPU" || true
   done
   # Time to first token at 2K and 32K tokens against mlx-lm (MLX's own NAX path on an M5),
   # a dense and a mixture-of-experts 4-bit model, with nuvec's NAX kernels off and on.

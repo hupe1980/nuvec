@@ -1,7 +1,7 @@
 //! Creation ops on the GPU (`cargo bench -p nuvec-core --bench creation`): for zeros, ones
 //! and full, the creating call alone and creation plus evaluation, from 4 KB to 256 MB;
 //! and 1,000 small creations each added to a GPU array, evaluated once. Pairs with
-//! `scripts/bench_creation.py` (MLX). Prints `op<TAB>dtype<TAB>bytes<TAB>create_us<TAB>
+//! `scripts/benchmarks/creation.py` (MLX). Prints `op<TAB>dtype<TAB>bytes<TAB>create_us<TAB>
 //! create_eval_us`, then `small<TAB>shape<TAB>us`.
 
 use std::time::Instant;

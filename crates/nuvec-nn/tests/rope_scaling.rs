@@ -1,5 +1,5 @@
 //! RoPE scalings, the YaRN mscale² fold and the compiled activations against mlx-lm 0.32.2,
-//! recorded on MLX's GPU by `scripts/lm_fixtures.py --only ops` (`mlx_lm_ops.safetensors`).
+//! recorded on MLX's GPU by `scripts/fixtures/lm_fixtures.py --only ops` (`mlx_lm_ops.safetensors`).
 
 use std::collections::BTreeMap;
 use std::sync::OnceLock;

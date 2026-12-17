@@ -264,6 +264,20 @@ impl Quantized {
         crate::ops::dequantize(self, dtype)
     }
 
+    /// Logical bytes of the codes and all present parameters, without evaluation.
+    ///
+    /// Counts each role even if arrays share storage. Excludes allocation overhead
+    /// and temporary buffers. This does not check whether the format is supported.
+    /// Returns an error for failed components or a total that overflows `usize`.
+    pub fn nbytes(&self) -> Result<usize> {
+        self.check()?;
+        self.arrays().try_fold(0usize, |total, a| {
+            total.checked_add(a.nbytes()).ok_or_else(|| {
+                Error::InvalidArgument("quantized weight byte count overflows usize".into())
+            })
+        })
+    }
+
     /// The first error any of the arrays carries.
     pub fn check(&self) -> Result<()> {
         for a in self.arrays() {
@@ -539,6 +553,52 @@ pub(crate) fn quantized_product(
     } else {
         Ok(out)
     }
+}
+
+/// CUDA subset after the primitive's shape and group checks. A normalized
+/// vector has an added row dimension. Batch axes belong to activations only.
+#[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
+pub(crate) fn cuda_affine4(inputs: &[Array], quant: Quant, transpose: bool, out: DType) -> bool {
+    let [x, w, scales, biases] = inputs else {
+        return false;
+    };
+    transpose
+        && quant == Quant::affine(64, 4)
+        && matches!(out, DType::F32 | DType::BF16)
+        && w.ndim() == 2
+        && w.dtype() == DType::U32
+        && x.dims()
+            .last()
+            .is_some_and(|&k| k > 0 && k.is_multiple_of(64))
+        && [x, scales, biases].iter().all(|a| a.dtype() == out)
+        && inputs
+            .iter()
+            .all(|a| a.flags().row_contiguous && a.size() <= i32::MAX as usize)
+}
+
+#[test]
+fn cuda_projection_preflight() {
+    let x = Array::from_slice(&[0f32; 128], [2, 64]);
+    let w = Array::from_slice(&[0u32; 24], [3, 8]);
+    let s = Array::from_slice(&[1f32; 3], [3, 1]);
+    let mut args = [x.clone(), w.clone(), s.clone(), s.clone()];
+    let q = Quant::affine(64, 4);
+    let valid = |args: &[Array]| cuda_affine4(args, q, true, DType::F32);
+    assert!(valid(&args));
+    assert!(!valid(&args[..3]));
+    assert!(!cuda_affine4(&args, q, false, DType::F32));
+    assert!(!cuda_affine4(&args, Quant::affine(32, 4), true, DType::F32));
+    assert!(!cuda_affine4(&args, Quant::affine(64, 8), true, DType::F32));
+    assert!(!cuda_affine4(&args, q, true, DType::F16));
+    args[0] = x.reshape([64, 2]).transpose([1, 0]);
+    assert!(!valid(&args));
+    args[0] = x.astype(DType::BF16);
+    assert!(!valid(&args));
+    args[2] = s.astype(DType::BF16);
+    args[3] = args[2].clone();
+    assert!(cuda_affine4(&args, q, true, DType::BF16));
+    args[1] = w.reshape([1, 3, 8]);
+    assert!(!cuda_affine4(&args, q, true, DType::BF16));
 }
 
 /// The operands of a recorded [`FastOp::GatherQmm`](crate::fast::imp::FastOp::GatherQmm):

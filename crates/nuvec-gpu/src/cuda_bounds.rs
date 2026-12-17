@@ -59,6 +59,46 @@ pub(crate) fn pitched_span(count: usize, width: usize, pitch: usize) -> Option<u
     (count / width - 1).checked_mul(pitch)?.checked_add(width)
 }
 
+/// Checked element counts in launch order: result, input, codes, scales, biases.
+pub(crate) fn affine4_counts([m, n, k]: [usize; 3]) -> Option<[usize; 5]> {
+    if m == 0 || n == 0 || k == 0 || !k.is_multiple_of(64) {
+        return None;
+    }
+    let groups = n.checked_mul(k / 64)?;
+    let counts = [
+        m.checked_mul(n)?,
+        m.checked_mul(k)?,
+        n.checked_mul(k / 8)?,
+        groups,
+        groups,
+    ];
+    counts
+        .iter()
+        .all(|&v| v <= i32::MAX as usize)
+        .then_some(counts)
+}
+
+#[test]
+fn packed_extents() {
+    assert_eq!(affine4_counts([3, 5, 320]), Some([15, 960, 200, 25, 25]));
+    for bad in [
+        [0, 1, 64],
+        [1, 0, 64],
+        [1, 1, 0],
+        [1, 1, 63],
+        [1, 1, 96],
+        [usize::MAX, 2, 64],
+        [1, usize::MAX, 64],
+        [1, 1, 1 << 31],
+        [1, 1 << 28, 64],
+    ] {
+        assert_eq!(affine4_counts(bad), None);
+    }
+    assert!(fits(201, 1, 200, None));
+    assert!(!fits(200, 1, 200, None));
+    assert!(!fits(200, usize::MAX, 1, None));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

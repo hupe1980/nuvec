@@ -1,4 +1,4 @@
-//! Convolutions on the default device, compared against MLX by `scripts/bench_conv.py`.
+//! Convolutions on the default device, compared against MLX by `scripts/benchmarks/conv.py`.
 //! Prints `name<TAB>dtype<TAB>ms` per case: milliseconds per convolution, ten independent
 //! convolutions per evaluation, the best of ten timed evaluations after a warm-up.
 

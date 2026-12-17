@@ -101,9 +101,9 @@ gates() {
     # 073: the pre-shared key costs nothing after connecting.
     step gates ring-keyed env NUVEC_DISTRIBUTED_KEY=0123456789abcdef0123456789abcdef just bench-distributed
     # 071/072: pipeline and tensor parallelism on one Mac (2 ranks over loopback) vs mlx-lm.
-    step gates pipeline uv run scripts/bench_pipeline.py --model mlx-community/Qwen3-0.6B-4bit -n 2
-    step gates pipeline-batch uv run scripts/bench_pipeline.py --model mlx-community/Qwen3-0.6B-4bit -n 2 --batch 4
-    step gates tensor uv run scripts/bench_pipeline.py --model mlx-community/Qwen3-0.6B-4bit -n 2 --tensor
+    step gates pipeline uv run scripts/benchmarks/pipeline.py --model mlx-community/Qwen3-0.6B-4bit -n 2
+    step gates pipeline-batch uv run scripts/benchmarks/pipeline.py --model mlx-community/Qwen3-0.6B-4bit -n 2 --batch 4
+    step gates tensor uv run scripts/benchmarks/pipeline.py --model mlx-community/Qwen3-0.6B-4bit -n 2 --tensor
     # An mlx-community checkpoint through the aligned cache: the first load
     # writes the copy, the second maps it (load time, then peak memory in the bench line).
     local cache=$OUT/gates/aligned-cache

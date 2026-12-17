@@ -268,3 +268,19 @@ def test_cuda_compiled_outputs() -> None:
             np.testing.assert_allclose(sums.numpy(), expected.sum(1), rtol=1e-4, atol=1e-4)
     assert project.cache_info() == nv.CacheInfo(1, 2, 0, 2, 2)
     assert nv.current_device() == "cpu"
+
+
+def test_packed_weights() -> None:
+    with nv.device("cuda"):
+        weights = nv.Quantized(
+            nv.array(np.full((1, 8), 0x76543210, dtype=np.uint32)),
+            nv.array([[0.5]]),
+            nv.array([[-1.0]]),
+        )
+        x = nv.array(np.ones((3, 64), dtype=np.float32))
+        y = nv.quantized_matmul(x, weights)
+        nv.validate(y)
+        assert y.device == "cuda" and not y.is_evaluated
+        np.testing.assert_array_equal(y.numpy(), [[48.0]] * 3)
+        with pytest.raises(RuntimeError):
+            nv.validate(nv.dequantize(weights))

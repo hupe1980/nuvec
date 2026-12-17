@@ -1,5 +1,5 @@
 //! nuvec-lm against mlx-lm 0.32.2: tiny random models of each supported variant, recorded
-//! with their logits and greedy continuations by `scripts/lm_fixtures.py`
+//! with their logits and greedy continuations by `scripts/fixtures/lm_fixtures.py`
 //! (`just lm-fixtures`). Skipped without a Metal device.
 
 #![cfg(target_os = "macos")]
@@ -1523,7 +1523,7 @@ fn mtp_file(source: &str) -> PathBuf {
     path
 }
 
-/// The MTP head equals an independent oracle: `scripts/lm_fixtures.py` builds a random head
+/// The MTP head equals an independent oracle: `scripts/fixtures/lm_fixtures.py` builds a random head
 /// from mlx-lm's own Qwen 3.5 classes and records the logits of every prompt
 /// position's next-but-one token, from the target's final hidden states and the next
 /// token's embedding (dense and mixture-of-experts layers, the original checkpoints'
@@ -3643,7 +3643,7 @@ fn rel_diff(got: &nuvec::Array, want: &nuvec::Array) -> f32 {
         / scale
 }
 
-/// DFlash drafters (z-lab's reference, vendored in `scripts/dflash_fixtures.py`): the
+/// DFlash drafters (z-lab's reference, vendored in `scripts/fixtures/dflash_fixtures.py`): the
 /// target's selected layer outputs over the prompt and the drafter's logits for the first
 /// block `[anchor, mask, …]` and its draft equal the reference's, for full-attention and
 /// sliding-window drafters, a 4-bit one, DFlash 2, a Gemma 4 target (soft cap) and a YaRN

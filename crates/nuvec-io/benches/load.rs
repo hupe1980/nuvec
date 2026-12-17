@@ -1,5 +1,5 @@
 //! Loading a safetensors checkpoint and using every tensor once on the GPU, compared against
-//! MLX by `scripts/bench_load.py` (`just bench-load`). Prints `name<TAB>milliseconds`.
+//! MLX by `scripts/benchmarks/load.py` (`just bench-load`). Prints `name<TAB>milliseconds`.
 //!
 //! The file (written by the script) is in the page cache after the first run, as when a
 //! model is loaded again; the time covers opening, parsing and one GPU pass (a sum) over
@@ -17,7 +17,7 @@ fn main() -> nuvec_core::Result<()> {
         return Ok(());
     }
     let Some(path) = std::env::args().skip(1).find(|a| !a.starts_with("--")) else {
-        eprintln!("usage: load <file.safetensors> (see scripts/bench_load.py)");
+        eprintln!("usage: load <file.safetensors> (see scripts/benchmarks/load.py)");
         return Ok(());
     };
     set_default_stream(Stream::default_for(Device::gpu(0)));

@@ -40,7 +40,8 @@
 //! `matmul` broadcasts batch dimensions and uses a SIMD GEMM on the CPU.
 //!
 //! Linux defaults to CPU. The `cuda` feature enables explicit [`Device::cuda`]
-//! selection for f32 projections. Unsupported CUDA operations return an error.
+//! selection for f32 graphs and contiguous group-64 affine four-bit products
+//! with f32 or bf16 operands. Unsupported CUDA operations return an error.
 //!
 //! On Apple Silicon the CPU and Metal share memory. Operations without a Metal
 //! kernel (for example float64) run on the CPU over the same memory.
@@ -67,8 +68,6 @@
 //!
 //! **Stability:** no promise when this crate is depended on directly; depend on `nuvec`,
 //! whose re-exports are semver-tracked.
-//!
-//! **Status:** pre-alpha.
 
 // The only `unsafe` code is the GPU dispatch helpers in `gpu.rs` (nuvec-gpu's dispatch is
 // `unsafe`: core vouches for its own kernels staying in bounds).
@@ -83,6 +82,8 @@ mod conv;
 mod creation;
 #[cfg(all(feature = "cuda", target_os = "linux"))]
 mod cuda;
+#[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
+mod cuda_update;
 mod custom;
 mod derivatives;
 mod device;

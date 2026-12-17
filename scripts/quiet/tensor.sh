@@ -40,9 +40,9 @@ LAUNCH=(uv run -q --python 3.13 --with mlx==0.32.5 --with mlx-lm==0.32.2 python 
     "from mlx._distributed_utils.launch import main; main()" --backend ring -n 2 --)
 
 log "decode"
-uv run -q scripts/bench_distributed.py --decode 2>&1 | tee -a "$OUT/decode.log"
+uv run -q scripts/benchmarks/distributed.py --decode 2>&1 | tee -a "$OUT/decode.log"
 log "prefill"
-NUVEC_BENCH_ROWS=2048 uv run -q scripts/bench_distributed.py --decode 2>&1 | tee -a "$OUT/prefill.log"
+NUVEC_BENCH_ROWS=2048 uv run -q scripts/benchmarks/distributed.py --decode 2>&1 | tee -a "$OUT/prefill.log"
 
 for r in 1 2 3; do
     log "tensor, round $r"
@@ -70,5 +70,5 @@ else
 fi
 
 log "ring"
-uv run -q scripts/bench_distributed.py 2>&1 | tee -a "$OUT/ring.log"
+uv run -q scripts/benchmarks/distributed.py 2>&1 | tee -a "$OUT/ring.log"
 log "done: $OUT"

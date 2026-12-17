@@ -57,8 +57,6 @@
 //!
 //! **Stability:** semver covers this crate and every item reachable through `nuvec::` paths;
 //! the pinned items are listed in `nuvec`'s `tests/api_surface.rs`.
-//!
-//! **Status:** pre-alpha.
 
 #![forbid(unsafe_code)]
 

@@ -191,7 +191,7 @@ fn half_activations_on_views() {
     });
 }
 
-/// scripts/cpu_activation_fixtures.py runs this against the full raw output from the oracle.
+/// scripts/fixtures/cpu_activation_fixtures.py runs this against the full raw output from the oracle.
 /// Keep the original array shape because a scalarized reproducer can take a different SIMD route.
 #[test]
 #[ignore = "requires an explicitly selected offline oracle"]

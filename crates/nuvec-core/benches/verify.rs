@@ -1,5 +1,5 @@
 //! Verify attention (speculative decoding): 1, 2, 4 and 8 causal query rows of one sequence
-//! over a key cache, for `scripts/bench_verify.py` (`just bench-verify`). Prints
+//! over a key cache, for `scripts/benchmarks/verify.py` (`just bench-verify`). Prints
 //! `d<TAB>gqa<TAB>lq<TAB>lk<TAB>us` per cell: microseconds per call, the median over
 //! repetitions of 32 independent calls evaluated together (so launch overhead is amortised
 //! as in a decode step).

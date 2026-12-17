@@ -76,3 +76,35 @@ def test_execution_failure(monkeypatch, capsys, device, value):
     assert "private" not in raw
     assert json.loads(raw)["check"]["status"] == "failed"
     assert nv.current_device() == previous
+
+
+def test_packed_check():
+    for report in nv.device_report():
+        result = run("--check", report.backend, "--workload", "packed", "--json")
+        assert result.returncode == (0 if report.is_ready else 1)
+        assert json.loads(result.stdout)["check"] == {
+            "backend": report.backend,
+            "workload": "packed",
+            "status": "passed" if report.is_ready else "unavailable",
+        }
+    assert "packed" in run("--check", "cpu", "--workload", "packed").stdout
+
+
+@pytest.mark.parametrize(
+    "args", [("--workload", "packed"), ("--check", "cpu", "--workload", "bad")]
+)
+def test_bad_workload(args):
+    result = run(*args)
+    assert result.returncode == 2 and not result.stdout
+
+
+def test_packed_failure(monkeypatch, capsys):
+    import nuvec.__main__ as cli
+
+    previous = nv.current_device()
+    monkeypatch.setattr(cli, "quantized_matmul", Mock(side_effect=RuntimeError("private")))
+    assert cli.main(["--check", "cpu", "--workload", "packed", "--json"]) == 1
+    raw = capsys.readouterr().out
+    assert "private" not in raw
+    assert json.loads(raw)["check"]["status"] == "failed"
+    assert nv.current_device() == previous

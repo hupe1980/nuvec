@@ -1,4 +1,4 @@
-//! Decode attention over a quantized KV cache (`scripts/bench_kv_attention.py`,
+//! Decode attention over a quantized KV cache (`scripts/benchmarks/kv_attention.py`,
 //! `just bench-kv-attention`): one query row over 1K–64K keys, head 128, 32 query and 8 key
 //! heads, groups of 64. `bf16`: vector attention; `q8`, `q4`: `fast::quantized_attention`;
 //! `q8-composed`, `q4-composed`: mlx-lm's composition (scores and values as quantized

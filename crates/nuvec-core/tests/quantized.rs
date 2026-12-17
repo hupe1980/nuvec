@@ -2462,3 +2462,88 @@ fn paged_quantized_attention_transforms_and_bounds() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn packed_cpu_row_views_and_gradients() {
+    with_stream(Device::cpu(), || {
+        let mut rng = Rng::new(0x206);
+        for k in [64, 320, 4096] {
+            let a = random(&mut rng, &[2, k], DType::F32);
+            let x = a.i(1..2);
+            let matrix = random(&mut rng, &[8, k], DType::F32);
+            let (words, scales, biases) = parts(aq(&matrix, 64, 4));
+            let (w, s, b) = (words.i(1..8), scales.i(1..8), biases.i(1..8));
+            let q = qw(&w, &s, &b, 64, 4);
+            let dense = q.dequantize(None).t();
+            let check = |x: &Array, q: &Quantized| {
+                let got = x.quantized_matmul(q, true).to_vec::<f32>().unwrap();
+                let want = x.matmul(&q.dequantize(None).t()).to_vec::<f32>().unwrap();
+                assert_eq!(got.len(), want.len());
+                for (u, v) in got.iter().zip(want) {
+                    assert!(u.to_bits() == v.to_bits() || (u.is_nan() && v.is_nan()));
+                }
+            };
+            check(&x, &q);
+            check(&x.squeeze(0), &q);
+            check(&random(&mut rng, &[k, 2], DType::F32).i((.., 0..1)).t(), &q);
+            check(
+                &x,
+                &qw(&words.reshape([k / 8, 8]).i((.., 1..8)).t(), &s, &b, 64, 4),
+            );
+            check(
+                &x,
+                &qw(
+                    &w,
+                    &s,
+                    &Array::from_slice(&vec![f32::INFINITY; (7 * k / 64) as usize], [7, k / 64]),
+                    64,
+                    4,
+                ),
+            );
+            let g = random(&mut rng, &[1, 7], DType::F32);
+            let (_, dx) = vjp_flat(
+                move |xs: &[Array]| Ok(vec![xs[0].quantized_matmul(&q, true)]),
+                std::slice::from_ref(&x),
+                std::slice::from_ref(&g),
+            )
+            .unwrap();
+            assert_close("dx", &dx[0], &g.matmul(&dense.t()), 1e-5);
+            assert_eq!(
+                a.i(1..2).to_vec::<f32>().unwrap(),
+                x.to_vec::<f32>().unwrap()
+            );
+        }
+    });
+}
+
+#[test]
+fn packed_bytes() {
+    with_stream(Device::cpu(), || {
+        let q = aq(&ops::ones([2, 64], DType::F32), 64, 4);
+        assert_eq!(q.nbytes().unwrap(), 80);
+        assert!(!q.weight.is_evaluated());
+        let w = Array::from_slice(&[0u32; 16], [2, 8]);
+        let s = Array::from_slice(&[1f32; 2], [2, 1]);
+        assert_eq!(qw(&w, &s, &s, 64, 4).nbytes().unwrap(), 80);
+        let fp = Quantized::fp(w.clone(), Array::from([1u8; 8]), QuantMode::Nvfp4);
+        assert_eq!(fp.nbytes().unwrap(), 72);
+        assert_eq!(
+            fp.with_global_scale(Array::from(1f32)).nbytes().unwrap(),
+            76
+        );
+        let failed = s.reshape([3]);
+        assert!(qw(&w, &s, &failed, 64, 4).nbytes().is_err());
+    });
+}
+
+#[test]
+#[cfg(target_pointer_width = "64")]
+fn packed_bytes_overflow() {
+    let repeated = Array::from(1f32)
+        .broadcast_to([i32::MAX, 1 << 30])
+        .check()
+        .unwrap();
+    let q = qw(&repeated, &repeated, &repeated, 64, 4);
+    assert!(q.nbytes().unwrap_err().to_string().contains("overflow"));
+    assert!(!repeated.is_evaluated());
+}

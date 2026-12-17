@@ -3,7 +3,7 @@
 //! and round to nearest even on store, so an f16/bf16 add or multiply is the IEEE result.
 //! Elementwise transcendentals use polynomial approximations. Online attention uses PTX ex2.
 
-pub use super::attention::ATTENTION64;
+pub use super::attention::{ATTENTION64, ATTENTION128, ATTENTION256};
 use std::fmt::Write;
 
 /// An element type of the generated kernels.
@@ -402,6 +402,132 @@ fn generate_elementwise(op: Op, dtype: DType, dims: Option<usize>, pitched: bool
         ptx: b.finish(&name, &params, None),
         name,
     }
+}
+
+/// Contiguous conversion between the two float storage types used by affine4.
+pub fn convert(from: DType, to: DType) -> Kernel {
+    let name = format!("convert_{}_{}", from.name(), to.name());
+    let mut b = Builder::default();
+    let i = b.thread_index();
+    let (n, stop, done) = (b.r(), b.p(), b.label());
+    b.i(format!("ld.param.u32 {n}, [elements]"));
+    b.i(format!("setp.ge.u32 {stop}, {i}, {n}"));
+    b.i(format!("@{stop} bra {done}"));
+    let (x, y) = (b.rd(), b.rd());
+    b.i(format!("ld.param.u64 {x}, [src]"));
+    b.i(format!("ld.param.u64 {y}, [dst]"));
+    let x = b.address(&x, &i, from.size());
+    let y = b.address(&y, &i, to.size());
+    let v = b.load(from, &x);
+    b.store(to, &y, &v);
+    b.at(&done);
+    b.i("ret");
+    let params = [".param .u64 dst", ".param .u64 src", ".param .u32 elements"].map(String::from);
+    Kernel {
+        ptx: b.finish(&name, &params, None),
+        name,
+    }
+}
+
+/// Four warps per block. Each warp produces a single dot product.
+/// One lane reads one packed word per iteration. No weight expansion buffer.
+pub fn affine4(dtype: DType) -> Kernel {
+    let name = format!("affine4_{}", dtype.name());
+    let mut b = Builder::default();
+    let (idx, lane, total, n, k, row, col) = (b.r(), b.r(), b.r(), b.r(), b.r(), b.r(), b.r());
+    let (stop, loop_top, reduce, done) = (b.p(), b.label(), b.label(), b.label());
+    // Form the warp index directly: the global thread index can exceed u32.
+    b.i(format!("mov.u32 {idx}, %ctaid.x"));
+    b.i(format!("mov.u32 {lane}, %tid.x"));
+    b.i(format!("shr.u32 {row}, {lane}, 5"));
+    b.i(format!("mad.lo.u32 {idx}, {idx}, 4, {row}"));
+    b.i(format!("and.b32 {lane}, {lane}, 31"));
+    b.i(format!("ld.param.u32 {total}, [outputs]"));
+    b.i(format!("setp.ge.u32 {stop}, {idx}, {total}"));
+    b.i(format!("@{stop} bra {done}"));
+    b.i(format!("ld.param.u32 {n}, [cols]"));
+    b.i(format!("ld.param.u32 {k}, [depth]"));
+    b.i(format!("div.u32 {row}, {idx}, {n}"));
+    b.i(format!("rem.u32 {col}, {idx}, {n}"));
+    let [dst, x, w, s, bias] = ["dst", "src", "codes", "scales", "biases"].map(|p| {
+        let reg = b.rd();
+        b.i(format!("ld.param.u64 {reg}, [{p}]"));
+        reg
+    });
+    let (words, j, wi, xi, gi, bits) = (b.r(), b.r(), b.r(), b.r(), b.r(), b.r());
+    let sum = b.f();
+    b.i(format!("mov.f32 {sum}, 0f00000000"));
+    b.i(format!("shr.u32 {words}, {k}, 3"));
+    b.i(format!("mov.u32 {j}, {lane}"));
+    b.at(&loop_top);
+    b.i(format!("setp.ge.u32 {stop}, {j}, {words}"));
+    b.i(format!("@{stop} bra {reduce}"));
+    b.i(format!("mad.lo.u32 {wi}, {col}, {words}, {j}"));
+    b.i(format!("shr.u32 {gi}, {wi}, 3"));
+    b.i(format!("shl.b32 {xi}, {j}, 3"));
+    b.i(format!("mad.lo.u32 {xi}, {row}, {k}, {xi}"));
+    let word = b.address(&w, &wi, 4);
+    b.i(format!("ld.global.u32 {bits}, [{word}]"));
+    let sa = b.address(&s, &gi, dtype.size());
+    let ba = b.address(&bias, &gi, dtype.size());
+    let scale = b.load(dtype, &sa);
+    let offset = b.load(dtype, &ba);
+    let xa = b.address(&x, &xi, dtype.size());
+    for i in 0..8 {
+        let v = b.load(dtype, &format!("{xa}+{}", i * dtype.size()));
+        let (code, weight) = (b.r(), b.f());
+        b.i(format!("bfe.u32 {code}, {bits}, {}, 4", 4 * i));
+        b.i(format!("cvt.rn.f32.u32 {weight}, {code}"));
+        b.i(format!("fma.rn.f32 {weight}, {weight}, {scale}, {offset}"));
+        b.i(format!("fma.rn.f32 {sum}, {weight}, {v}, {sum}"));
+    }
+    b.i(format!("add.u32 {j}, {j}, 32"));
+    b.i(format!("bra {loop_top}"));
+    b.at(&reduce);
+    for delta in [16, 8, 4, 2, 1] {
+        let t = b.f();
+        b.i(format!(
+            "shfl.sync.bfly.b32 {t}, {sum}, {delta}, 31, 0xffffffff"
+        ));
+        b.i(format!("add.rn.f32 {sum}, {sum}, {t}"));
+    }
+    b.i(format!("setp.ne.u32 {stop}, {lane}, 0"));
+    b.i(format!("@{stop} bra {done}"));
+    let output = b.address(&dst, &idx, dtype.size());
+    b.store(dtype, &output, &sum);
+    b.at(&done);
+    b.i("ret");
+    let params = [
+        ".param .u64 dst",
+        ".param .u64 src",
+        ".param .u64 codes",
+        ".param .u64 scales",
+        ".param .u64 biases",
+        ".param .u32 outputs",
+        ".param .u32 cols",
+        ".param .u32 depth",
+    ]
+    .map(String::from);
+    Kernel {
+        ptx: b.finish(&name, &params, None),
+        name,
+    }
+}
+
+#[test]
+fn packed_projection_abi() {
+    for dt in [DType::F32, DType::BF16] {
+        let code = affine4(dt).ptx;
+        assert_eq!(code.matches("bfe.u32").count(), 8);
+        assert_eq!(code.matches("shfl.sync").count(), 5);
+        assert_eq!(code.matches("st.global").count(), 1);
+        assert!(code.contains("ld.global.u32"));
+    }
+    assert!(
+        convert(DType::F32, DType::BF16)
+            .ptx
+            .contains("cvt.rn.bf16.f32")
+    );
 }
 
 /// Threads per block of [`row_sum`].

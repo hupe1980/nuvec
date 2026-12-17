@@ -383,11 +383,21 @@ fn donation(
     if node.is_tracer() {
         return None;
     }
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    if device.kind == DeviceKind::Cuda {
+        return match primitive {
+            Primitive::SliceUpdate { .. } if donatable_size(inputs[0].size()) => {
+                owned_for_update(&mut inputs[0], |b| b.cuda().is_ok()).map(|data| (0, data))
+            }
+            _ => None,
+        };
+    }
     if device.kind == DeviceKind::Cpu {
         // MLX's CPU donation for updates: the base's buffer, if nothing else holds it.
         return match primitive {
             Primitive::SliceUpdate { .. } if donatable_size(inputs[0].size()) => {
-                owned_on_cpu(&mut inputs[0]).map(|data| (0, data))
+                owned_for_update(&mut inputs[0], crate::buffer::Buffer::cpu_writable)
+                    .map(|data| (0, data))
             }
             _ => None,
         };
@@ -555,10 +565,11 @@ fn owned(input: &mut Array, gpu: &mut GpuEval) -> Option<Data> {
     }
 }
 
-/// A finished input the CPU may write in place: no other handle to its node or buffer, the
-/// buffer holds exactly the row-major array, and it is CPU-writable (not a mapped file, no
-/// GPU work using it).
-fn owned_on_cpu(input: &mut Array) -> Option<Data> {
+/// A completed, uniquely owned, whole row-major input writable on this backend.
+fn owned_for_update(
+    input: &mut Array,
+    writable: impl FnOnce(&crate::buffer::Buffer) -> bool,
+) -> Option<Data> {
     let at = input.output as usize;
     let base = Arc::get_mut(&mut input.node)?;
     let out = base.outputs.get_mut(at)?;
@@ -568,8 +579,7 @@ fn owned_on_cpu(input: &mut Array) -> Option<Data> {
     let (size, dtype, contiguous) = (out.size, out.dtype, out.flags.row_contiguous);
     let data = out.slot.data_mut()?;
     let whole = data.offset == 0 && data.buffer.len() == size * dtype.size();
-    if !(contiguous && whole && Arc::strong_count(&data.buffer) == 1 && data.buffer.cpu_writable())
-    {
+    if !(contiguous && whole && Arc::strong_count(&data.buffer) == 1 && writable(&data.buffer)) {
         return None;
     }
     out.slot.take()
@@ -605,6 +615,14 @@ fn in_place(
             .filter_map(|(a, d)| d.as_ref().map(|d| (a.out(), d)))
             .collect()
     };
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    if node.stream.device.kind == DeviceKind::Cuda {
+        let mut base = base;
+        let buffer = Arc::get_mut(&mut base.buffer)
+            .ok_or_else(|| Error::Backend("CUDA update lost exclusive storage".into()))?;
+        crate::cuda::update(primitive, out, buffer.cuda_mut()?, None, operands(1)[0])?;
+        return Ok((vec![base], false));
+    }
     if let Primitive::Fast(crate::fast::imp::FastOp::GatedDeltaSlots) = primitive {
         let pool = inputs[at].out();
         let all = operands(0);

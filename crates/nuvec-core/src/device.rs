@@ -35,6 +35,45 @@ impl Device {
         }
     }
 
+    /// Resolve a backend name from [`device_report`] without changing the current stream.
+    /// Checks availability only for the requested backend at index zero. A ready
+    /// device may still reject an unsupported operation during graph validation.
+    ///
+    /// ```
+    /// let cpu = nuvec_core::Device::from_backend("cpu")?;
+    /// assert_eq!(cpu.backend(), "cpu");
+    /// # Ok::<(), nuvec_core::Error>(())
+    /// ```
+    pub fn from_backend(name: &str) -> crate::Result<Self> {
+        let (report, label) = match name {
+            "cpu" => return Ok(Self::cpu()),
+            "metal" => (DeviceReport::metal(), "Metal"),
+            "cuda" => (DeviceReport::cuda(), "CUDA"),
+            "gpu" => {
+                return Err(crate::Error::InvalidArgument(
+                    "use 'metal' for the Apple GPU instead of 'gpu'".into(),
+                ));
+            }
+            _ => {
+                return Err(crate::Error::InvalidArgument(
+                    "device must be 'cpu', 'metal' or 'cuda'".into(),
+                ));
+            }
+        };
+        if let Some(action) = report.action() {
+            return Err(crate::Error::Backend(format!(
+                "{label} is unavailable ({}). Still using '{}'. {action}",
+                report.status.code(),
+                default_stream().device.backend()
+            )));
+        }
+        if name == "metal" {
+            Ok(Self::gpu(0))
+        } else {
+            Self::cuda(0)
+        }
+    }
+
     /// The CPU.
     pub const fn cpu() -> Self {
         Self {
