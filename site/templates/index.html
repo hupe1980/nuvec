@@ -148,7 +148,7 @@ grad(f)(&amp;x)?.to_vec::&lt;f32&gt;()?;     <span class="c">// [2, 4, 6]</span>
       <input type="radio" name="tab" id="tab-kernel">
       <label for="tab-kernel">Custom kernel</label>
       <div class="tab-panel" id="panel-arrays">
-<pre><code><span class="k">use</span> nuvec::{prelude::*, ops <span class="k">as</span> mx};
+<pre><code><span class="k">use</span> nuvec::ops <span class="k">as</span> mx;
 
 <span class="k">let</span> x = mx::arange(<span class="n">0.0</span>, <span class="n">6.0</span>, <span class="n">1.0</span>).reshape([<span class="n">2</span>, <span class="n">3</span>]);
 <span class="k">let</span> w = x.t();                       <span class="c">// a zero-copy view</span>
@@ -163,7 +163,8 @@ println!(<span class="s">"{:?}"</span>, p.to_vec::&lt;f32&gt;()?);  <span class=
 <span class="k">let</span> d2f = grad(|x: &amp;Array| Ok(grad(f)(x)?.sum(..))); <span class="c">// d²/dx²</span>
 
 <span class="k">let</span> xs = array![[1.0, 2.0], [3.0, 4.0]];
-<span class="k">let</span> ys = vmap(|x: &amp;Array| x.sin()).call(&amp;xs)?;</code></pre>
+<span class="k">let</span> ys = vmap(|x: &amp;Array| x.sin()).call(&amp;xs)?;
+println!(<span class="s">"{:?}"</span>, (df(&amp;xs)?, d2f(&amp;xs)?, ys));</code></pre>
       </div>
       <div class="tab-panel" id="panel-lm">
 <pre><code><span class="k">use</span> nuvec_lm::{generate, load, GenerateOptions, Sampler};
@@ -188,7 +189,8 @@ println!(<span class="s">"{}"</span>, tokenizer.decode(&amp;ids));</code></pre>
 <span class="k">let</span> exp = MetalKernel::new(<span class="s">"myexp"</span>, &amp;[<span class="s">"inp"</span>], &amp;[<span class="s">"out"</span>],
     <span class="s">"uint i = thread_position_in_grid.x; out[i] = metal::exp(inp[i]);"</span>);
 <span class="k">let</span> config = KernelConfig { grid: [n <span class="k">as</span> usize, <span class="n">1</span>, <span class="n">1</span>], threadgroup: [<span class="n">256</span>, <span class="n">1</span>, <span class="n">1</span>], ..Default::default() };
-<span class="k">let</span> y = exp.call(&amp;[x], &amp;[(&amp;[n], DType::F32)], &amp;config).remove(<span class="n">0</span>);</code></pre>
+<span class="k">let</span> y = exp.call(&amp;[x], &amp;[(&amp;[n], DType::F32)], &amp;config).remove(<span class="n">0</span>);
+println!(<span class="s">"{}"</span>, y.to_vec::&lt;f32&gt;()?[0]);</code></pre>
       </div>
     </div>
   </div>
