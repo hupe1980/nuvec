@@ -6,6 +6,8 @@ All notable changes to nuvec are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.21.0] - 2026-12-17
+
 ### Added
 
 - Rust `nuvec::data::Batches` keeps training arrays aligned during shuffling and streams NumPy rows with row and byte limits. The MNIST and regression examples demonstrate both paths.
@@ -913,7 +915,8 @@ The first release: MLX's programming model in pure Rust, with an LLM runtime at 
 - Decode at 0.97–1.04× and prefill at a geometric mean of 1.04× of mlx-lm 0.32.2 across
   seven models on an Apple M4 Pro (`just bench-parity`).
 
-[Unreleased]: https://github.com/hupe1980/nuvec/compare/v0.20.0...HEAD
+[Unreleased]: https://github.com/hupe1980/nuvec/compare/v0.21.0...HEAD
+[0.21.0]: https://github.com/hupe1980/nuvec/compare/v0.20.0...v0.21.0
 [0.20.0]: https://github.com/hupe1980/nuvec/compare/v0.19.0...v0.20.0
 [0.19.0]: https://github.com/hupe1980/nuvec/compare/v0.18.0...v0.19.0
 [0.18.0]: https://github.com/hupe1980/nuvec/compare/v0.17.0...v0.18.0
