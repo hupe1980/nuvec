@@ -6,6 +6,8 @@ All notable changes to nuvec are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-12-17
+
 ### Added
 
 - Pack, inspect and multiply affine weights in Python with `nv.quantize`, `nv.Quantized` and `nv.quantized_matmul`. Check a four-bit product with `python -m nuvec --check cpu --workload packed`.
@@ -892,7 +894,8 @@ The first release: MLX's programming model in pure Rust, with an LLM runtime at 
 - Decode at 0.97–1.04× and prefill at a geometric mean of 1.04× of mlx-lm 0.32.2 across
   seven models on an Apple M4 Pro (`just bench-parity`).
 
-[Unreleased]: https://github.com/hupe1980/nuvec/compare/v0.19.0...HEAD
+[Unreleased]: https://github.com/hupe1980/nuvec/compare/v0.20.0...HEAD
+[0.20.0]: https://github.com/hupe1980/nuvec/compare/v0.19.0...v0.20.0
 [0.19.0]: https://github.com/hupe1980/nuvec/compare/v0.18.0...v0.19.0
 [0.18.0]: https://github.com/hupe1980/nuvec/compare/v0.17.0...v0.18.0
 [0.17.0]: https://github.com/hupe1980/nuvec/compare/v0.16.0...v0.17.0
