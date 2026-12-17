@@ -44,7 +44,10 @@ fn cuda_probe() {
             assert_eq!(memory::cuda_device_info().unwrap(), info);
             assert_eq!(stats, memory::cuda_stats());
         });
+    } else if cfg!(all(target_os = "linux", feature = "cuda")) {
+        // On macOS the required GPU is Metal.
+        assert_ne!(std::env::var("NUVEC_REQUIRE_GPU").as_deref(), Ok("1"));
     } else {
-        assert!(std::env::var("NUVEC_REQUIRE_GPU").as_deref() != Ok("1"));
+        assert!(Device::cuda(0).is_err());
     }
 }
