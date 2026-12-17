@@ -61,6 +61,20 @@ fn the_new_element_wise_functions_fuse() {
         out.eval().unwrap();
         (nuvec_core::__gpu_dispatches() - before, out)
     };
+    // A fused round trip must keep subnormals and round halfway cases to even.
+    let tiny = [0x0000_8001, 0x8000_8001, 0x3f80_8000, 0x3f81_8000].map(f32::from_bits);
+    let round_trip =
+        compile_flat(|xs: &[Array]| Ok(vec![xs[0].astype(DType::BF16).astype(DType::F32)]));
+    let (n, out) = dispatches(&round_trip, &[Array::from_slice(&tiny, [4])]);
+    assert_eq!(n, 1);
+    assert_eq!(
+        out.to_vec::<f32>()
+            .unwrap()
+            .into_iter()
+            .map(f32::to_bits)
+            .collect::<Vec<_>>(),
+        [0x0001_0000, 0x8001_0000, 0x3f80_0000, 0x3f82_0000]
+    );
     for (name, op) in floats {
         let f = move |xs: &[Array]| -> Result<Vec<Array>> {
             Ok(vec![

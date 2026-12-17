@@ -34,6 +34,7 @@ mod options;
 
 pub use options::{AnyOptimizer, build_optimizer, build_schedule, read_config};
 
+use nuvec::data::Shuffle;
 use nuvec::io::json::{self, Json};
 use nuvec::{Array, DType, Error, Result, Tree, ops};
 use nuvec_nn::Module;
@@ -388,7 +389,7 @@ pub fn iterate_batches(
         } else {
             BatchMode::Once
         },
-        Rc::new(RefCell::new(NumpyRandom::new(seed))),
+        Rc::new(RefCell::new(Shuffle::new(seed))),
     )
 }
 
@@ -406,7 +407,7 @@ fn batches(
     batch_size: usize,
     max_seq_length: usize,
     mode: BatchMode,
-    rng: Rc<RefCell<NumpyRandom>>,
+    rng: Rc<RefCell<Shuffle>>,
 ) -> Result<impl Iterator<Item = Batch> + '_> {
     if !(1..=i32::MAX as usize).contains(&batch_size) {
         return Err(Error::InvalidArgument(
@@ -458,7 +459,8 @@ fn batches(
                 return None;
             }
             // Visited front to back, as mlx-lm; popped from the end.
-            pass = rng.borrow_mut().permutation(batches.len());
+            pass.extend(0..batches.len());
+            rng.borrow_mut().shuffle(&mut pass);
             pass.reverse();
             done = mode != BatchMode::Repeat;
         }
@@ -637,7 +639,7 @@ pub fn evaluate_nll(
     num_batches: Option<usize>,
     max_seq_length: usize,
 ) -> Result<Evaluation> {
-    let rng = Rc::new(RefCell::new(NumpyRandom::new(0)));
+    let rng = Rc::new(RefCell::new(Shuffle::new(0)));
     evaluate_with(model, dataset, batch_size, num_batches, max_seq_length, rng)
 }
 
@@ -647,7 +649,7 @@ fn evaluate_with(
     batch_size: usize,
     num_batches: Option<usize>,
     max_seq_length: usize,
-    rng: Rc<RefCell<NumpyRandom>>,
+    rng: Rc<RefCell<Shuffle>>,
 ) -> Result<Evaluation> {
     if num_batches == Some(0) {
         return Err(Error::InvalidArgument(
@@ -783,7 +785,7 @@ where
         (0.0f64, 0.0f64, 0, 0u64, 0.0f64);
     // mlx-lm seeds numpy once (`np.random.seed(args.seed)`); training and validation
     // batches draw from that one state.
-    let rng = Rc::new(RefCell::new(NumpyRandom::new(args.seed)));
+    let rng = Rc::new(RefCell::new(Shuffle::new(args.seed)));
     let batches = batches(
         train_set,
         args.batch_size,
@@ -868,67 +870,6 @@ fn optimizer_init<O: Optimizer>(state: &mut (Model, O)) {
     opt.init(model);
 }
 
-/// numpy's `RandomState` (MT19937, not its newer `Generator`), as far as `np.random.seed(n)` and
-/// `np.random.permutation(n)` use it: `init_genrand` seeding, 32-bit draws, the masked
-/// rejection of `random_interval` and `shuffle`'s Fisher–Yates order.
-struct NumpyRandom {
-    mt: [u32; 624],
-    index: usize,
-}
-
-impl NumpyRandom {
-    fn new(seed: u32) -> Self {
-        let mut mt = [0u32; 624];
-        mt[0] = seed;
-        for i in 1..624 {
-            mt[i] = 1_812_433_253u32
-                .wrapping_mul(mt[i - 1] ^ (mt[i - 1] >> 30))
-                .wrapping_add(i as u32);
-        }
-        Self { mt, index: 624 }
-    }
-
-    fn next_u32(&mut self) -> u32 {
-        if self.index >= 624 {
-            for i in 0..624 {
-                let y = (self.mt[i] & 0x8000_0000) | (self.mt[(i + 1) % 624] & 0x7fff_ffff);
-                self.mt[i] = self.mt[(i + 397) % 624] ^ (y >> 1) ^ ((y & 1) * 0x9908_b0df);
-            }
-            self.index = 0;
-        }
-        let mut y = self.mt[self.index];
-        self.index += 1;
-        y ^= y >> 11;
-        y ^= (y << 7) & 0x9d2c_5680;
-        y ^= (y << 15) & 0xefc6_0000;
-        y ^ (y >> 18)
-    }
-
-    /// `random_interval(max)`: uniform in `0..=max` by masked rejection.
-    fn interval(&mut self, max: u32) -> u32 {
-        if max == 0 {
-            return 0;
-        }
-        let mask = u32::MAX >> max.leading_zeros();
-        loop {
-            let v = self.next_u32() & mask;
-            if v <= max {
-                return v;
-            }
-        }
-    }
-
-    /// `permutation(n)`.
-    fn permutation(&mut self, n: usize) -> Vec<usize> {
-        let mut v: Vec<usize> = (0..n).collect();
-        for i in (1..n).rev() {
-            let j = self.interval(i as u32) as usize;
-            v.swap(i, j);
-        }
-        v
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use nuvec_nn::Module;
@@ -940,15 +881,19 @@ mod tests {
     #[test]
     fn batch_order_is_numpys_permutation() {
         // numpy 2.5.4: `np.random.seed(0)`, then `permutation(10)`, `permutation(50)`, ...
-        let mut r = NumpyRandom::new(0);
-        assert_eq!(r.permutation(10), [2, 8, 4, 9, 1, 6, 7, 3, 0, 5]);
+        fn permutation(rng: &mut Shuffle, n: usize) -> Vec<usize> {
+            let mut ids: Vec<_> = (0..n).collect();
+            rng.shuffle(&mut ids);
+            ids
+        }
+        let mut r = Shuffle::new(0);
+        assert_eq!(permutation(&mut r, 10), [2, 8, 4, 9, 1, 6, 7, 3, 0, 5]);
         assert_eq!(
-            r.permutation(50)[..12],
+            permutation(&mut r, 50)[..12],
             [26, 35, 44, 28, 11, 2, 34, 47, 40, 22, 4, 10]
         );
-        assert_eq!(r.permutation(3), [2, 1, 0]);
-        assert_eq!(NumpyRandom::new(7).permutation(5), [0, 3, 2, 1, 4]);
-        assert_eq!(NumpyRandom::new(0).next_u32(), 2_357_136_044);
+        assert_eq!(permutation(&mut r, 3), [2, 1, 0]);
+        assert_eq!(permutation(&mut Shuffle::new(7), 5), [0, 3, 2, 1, 4]);
     }
 
     #[test]

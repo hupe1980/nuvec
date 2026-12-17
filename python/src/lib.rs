@@ -1,5 +1,6 @@
 //! Safe native boundary for the typed nuvec Python package.
 #![forbid(unsafe_code)]
+use half::{slice::HalfBitsSliceExt, vec::HalfFloatVecExt};
 use numpy::{IntoPyArray, PyReadonlyArray1};
 use nuvec::{Array, DType, Device, Error, Stream, graph, linalg, ops};
 use pyo3::exceptions::{PyMemoryError, PyOSError, PyRuntimeError, PyTypeError, PyValueError};
@@ -19,7 +20,7 @@ fn error(e: Error) -> PyErr {
 fn dtype(name: &str) -> PyResult<DType> {
     use DType::*;
     [
-        Bool, U8, U16, U32, U64, I8, I16, I32, I64, F16, F32, F64, Complex64,
+        Bool, U8, U16, U32, U64, I8, I16, I32, I64, F16, BF16, F32, F64, Complex64,
     ]
     .into_iter()
     .find(|t| t.name() == name)
@@ -60,6 +61,13 @@ fn from_numpy(data: &Bound<'_, PyAny>, shape: Vec<i32>, name: &str) -> PyResult<
         I16 => read!(i16),
         I32 => read!(i32),
         I64 => read!(i64),
+        BF16 => {
+            let input = data.extract::<PyReadonlyArray1<'_, u16>>()?;
+            let words = input
+                .as_slice()
+                .map_err(|_| PyValueError::new_err("expected contiguous input"))?;
+            Array::from_slice(words.reinterpret_cast::<nuvec::bf16>(), &shape)
+        }
         F16 => read!(nuvec::f16),
         F32 => read!(f32),
         F64 => read!(f64),
@@ -122,6 +130,12 @@ impl Tensor {
             I16 => read!(i16),
             I32 => read!(i32),
             I64 => read!(i64),
+            BF16 => py
+                .detach(|| self.0.to_vec::<nuvec::bf16>())
+                .map_err(error)?
+                .reinterpret_into()
+                .into_pyarray(py)
+                .into_any(),
             F16 => read!(nuvec::f16),
             F32 => read!(f32),
             F64 => read!(f64),

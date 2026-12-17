@@ -4,6 +4,7 @@ import hashlib
 import os
 import subprocess
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 
@@ -13,8 +14,13 @@ class WheelTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
+        manifest = Path(__file__).resolve().parents[2] / "Cargo.toml"
+        self.version = tomllib.loads(manifest.read_text())["workspace"]["package"][
+            "version"
+        ]
         self.wheel = (
-            self.root / "nuvec-0.18.0+cu13-cp311-abi3-manylinux_2_28_x86_64.whl"
+            self.root
+            / f"nuvec-{self.version}+cu13-cp311-abi3-manylinux_2_28_x86_64.whl"
         )
         self.wheel.write_bytes(b"fixture")
         self.digest = hashlib.sha256(b"fixture").hexdigest()
@@ -52,8 +58,6 @@ class WheelTests(unittest.TestCase):
         self.assertEqual(list(self.work.iterdir()), [])
 
     def test_private_stage(self):
-        import tomllib
-
         repo = Path(__file__).resolve().parents[2]
         stage = self.root / "build"
         sources = [Path(p) for p in ("Cargo.toml", "Cargo.lock", "python/Cargo.toml")]
@@ -78,6 +82,18 @@ class WheelTests(unittest.TestCase):
             path = self.root / self.wheel.name.replace("+cu13", label)
             path.write_bytes(b"fixture")
             self.reject("+cu13", "--driver-only", path, self.digest)
+
+    def test_wrong_version(self):
+        for mode in ("--driver-only", "--no-driver"):
+            for version in ("0.0.1", "999.0.0"):
+                path = self.root / self.wheel.name.replace(self.version, version)
+                path.write_bytes(b"fixture")
+                self.reject("workspace version", mode, path, self.digest)
+
+    def test_size_limit(self):
+        with self.wheel.open("wb") as stream:
+            stream.truncate(2**31 + 1)
+        self.reject("size", "--no-driver", self.wheel, self.digest)
 
     def test_digest(self):
         for bad in ("0" * 64, "", self.digest + "\nextra"):
@@ -105,7 +121,7 @@ class WheelTests(unittest.TestCase):
         self.assertEqual(self.wheel.read_bytes(), b"fixture")
 
     def test_symlink(self):
-        alias = self.root / self.wheel.name.replace("0.18.0", "0.19.0")
+        alias = self.root / self.wheel.name.replace("cp311", "cp312")
         alias.symlink_to(self.wheel)
         self.reject("regular wheel file", "--driver-only", alias, self.digest)
 
@@ -126,3 +142,59 @@ class WheelTests(unittest.TestCase):
             "#!/bin/sh\necho 'creating venv' >&2\nexit 1\n"
         )
         self.reject("creating venv", "--no-driver", self.wheel, self.digest)
+
+    def test_bf16_replay_order(self):
+        # Record the rehearsal without installing a package or running a GPU probe.
+        (self.root / "nvidia-smi").write_text("#!/bin/sh\nexit 0\n")
+        (self.root / "python3").write_text(
+            """#!/bin/sh
+set -eu
+if [ "$2" = venv ]; then
+    mkdir -p "$3/bin"
+    cp "$0" "$3/bin/python"
+    exit 0
+fi
+case "$*" in
+    "-m pytest -p no:cacheprovider "*) ;;
+    "-m pytest "*) echo "read-only checkout requires cache disabled" >&2; exit 1 ;;
+esac
+case "$*" in
+    "-m nuvec --check cuda --json")
+        if [ "${CUDA_VISIBLE_DEVICES-visible}" = "" ]; then exit 1; fi ;;
+    *test_installed_bfloat16_check*)
+        test "${CUDA_VISIBLE_DEVICES-visible}" = ""
+        echo hidden >> "$TMPDIR/../steps" ;;
+    *".whl[bf16]") echo extra >> "$TMPDIR/../steps" ;;
+    *test_bfloat16_projection*)
+        test "$NUVEC_REQUIRE_GPU" = 1
+        echo projection >> "$TMPDIR/../steps" ;;
+esac
+"""
+        )
+        steps = self.root / "steps"
+        for mode in ("--no-driver", "--driver-only"):
+            steps.write_text("")
+            subprocess.run(
+                [
+                    "bash",
+                    Path(__file__).resolve().parents[2] / "python/check-cuda.sh",
+                    mode,
+                    self.wheel,
+                    self.digest,
+                ],
+                cwd=self.root,
+                env={
+                    **os.environ,
+                    "PATH": f"{self.root}:{os.environ['PATH']}",
+                    "CUDA_VISIBLE_DEVICES": "0",
+                    "TMPDIR": str(self.work),
+                },
+                check=True,
+                timeout=10,
+                stdout=subprocess.DEVNULL,
+            )
+            expected = ["hidden", "extra", "hidden"]
+            if mode == "--driver-only":
+                expected.append("projection")
+            self.assertEqual(steps.read_text().splitlines(), expected)
+            self.assertEqual(list(self.work.iterdir()), [])

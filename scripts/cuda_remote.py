@@ -20,6 +20,7 @@ import argparse
 import base64
 import fcntl
 import json
+import math
 import os
 import shlex
 import signal
@@ -156,7 +157,9 @@ def ssh_args(s: dict) -> list[str]:
     ]
 
 
-def up(gpu: str, secure: bool, ready_timeout: int = 480) -> dict:
+def up(
+    gpu: str, secure: bool, ready_timeout: int = 480, max_hourly: float | None = None
+) -> dict:
     """Allocate at most one pod. The caller owns cleanup if startup fails."""
     if ready_timeout <= 0:
         raise ValueError("ready timeout must be positive")
@@ -204,8 +207,11 @@ def up(gpu: str, secure: bool, ready_timeout: int = 480) -> dict:
         "cost": pod.get("costPerHr"),
     }
     save(s)
-    if r.get("errors") or s["cost"] is None:
+    rate = s["cost"]
+    if r.get("errors") or type(rate) not in (int, float) or not 0 < rate < math.inf:
         sys.exit("Incomplete allocation response. Stopping startup.")
+    if max_hourly is not None and rate > max_hourly:
+        sys.exit(f"Allocated rate ${rate}/h exceeds --max-hourly ${max_hourly}.")
     print(
         f"pod {s['id']} created ({s['gpu']}, ${s['cost']}/h); waiting for ssh",
         flush=True,
@@ -363,6 +369,13 @@ def terminate(_signal, _frame):
     raise SystemExit(128 + signal.SIGTERM)
 
 
+def work_expired(_signal, _frame):
+    print(
+        "Upload or command exceeded --work-timeout. Terminating pod.", file=sys.stderr
+    )
+    raise SystemExit(124)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(
         description="Paid RunPod host. Sync exports committed build inputs from HEAD."
@@ -384,6 +397,18 @@ def main() -> None:
             help="wait for a usable host after allocation (default 480, no replacement pod)",
         )
         if name == "session":
+            p.add_argument(
+                "--max-hourly",
+                type=float,
+                metavar="USD",
+                help="terminate if the allocated hourly rate exceeds this price",
+            )
+            p.add_argument(
+                "--work-timeout",
+                type=int,
+                metavar="SECONDS",
+                help="limit sync and execution together after startup",
+            )
             p.add_argument("command", nargs=argparse.REMAINDER)
     sub.add_parser("sync")
     r = sub.add_parser("run")
@@ -400,6 +425,11 @@ def main() -> None:
             ap.error("provide a command after --")
     if a.cmd in ("up", "session") and a.ready_timeout <= 0:
         ap.error("--ready-timeout must be a positive number of seconds")
+    if a.cmd == "session":
+        if a.max_hourly is not None and not 0 < a.max_hourly < math.inf:
+            ap.error("--max-hourly must be a positive finite USD amount")
+        if a.work_timeout is not None and not 0 < a.work_timeout <= 2**31 - 1:
+            ap.error("--work-timeout must be between 1 and 2147483647 seconds")
     if a.cmd in ("up", "session") and state().get("id"):
         ap.error("a pod is already recorded. Use run or down.")
     if a.cmd == "sync":
@@ -414,12 +444,21 @@ def main() -> None:
         previous = signal.signal(signal.SIGTERM, terminate)
         keep = False
         try:
-            up(a.gpu, a.secure, a.ready_timeout)
+            up(a.gpu, a.secure, a.ready_timeout, getattr(a, "max_hourly", None))
             if a.cmd == "up":
                 keep = True
                 return
-            sync()
-            code = run(a.command)
+            if a.work_timeout:
+                old_alarm = signal.signal(signal.SIGALRM, work_expired)
+            try:
+                if a.work_timeout:
+                    signal.alarm(a.work_timeout)
+                sync()
+                code = run(a.command)
+            finally:
+                if a.work_timeout:
+                    signal.alarm(0)
+                    signal.signal(signal.SIGALRM, old_alarm)
         finally:
             try:
                 if not keep:

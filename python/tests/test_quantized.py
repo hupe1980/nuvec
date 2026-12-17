@@ -77,3 +77,77 @@ def test_packed_bytes():
         assert alias.nbytes == 80
         empty = nv.array([], dtype=nv.float32)
         assert nv.Quantized(q.weight, empty, empty).nbytes == 64
+
+
+@pytest.mark.parametrize("device", ["cpu", "metal"])
+@pytest.mark.parametrize(("group_size", "bits"), [(64, 4), (32, 8)])
+def test_concat_rows(device, group_size, bits):
+    if device == "metal" and not nv.device_report()[1].is_ready:
+        pytest.skip("Metal unavailable")
+    with nv.device(device):
+        rng = np.random.default_rng(243)
+        qs = [
+            nv.quantize(
+                nv.array(rng.standard_normal((n, 128), dtype=np.float32)),
+                group_size=group_size,
+                bits=bits,
+            )
+            for n in (5, 2, 3)
+        ]
+        x = nv.array(rng.standard_normal((1, 128), dtype=np.float32))
+        with nv.guard_host_reads():
+            assert nv.Quantized.concat_rows([qs[0]]) is qs[0]
+            joined = nv.Quantized.concat_rows(qs)
+            assert joined.bits == bits and joined.group_size == group_size
+            assert joined.nbytes == sum(q.nbytes for q in qs)
+            assert all(a.device == device and not a.is_evaluated for a in joined.arrays)
+            assert not any(a.is_evaluated for q in qs for a in q.arrays)
+            got = nv.quantized_matmul(x, joined)
+            want = nv.concatenate([nv.quantized_matmul(x, q) for q in qs], axis=1)
+            nv.eval(got, want, joined)
+        for i, a in enumerate(joined.arrays):
+            expected = np.concatenate([q.arrays[i].numpy() for q in qs])
+            assert a.numpy().tobytes() == expected.tobytes()
+        np.testing.assert_allclose(got.numpy(), want.numpy(), rtol=0, atol=1e-4)
+
+
+def test_concat_rows_invalid():
+    with nv.device("cpu"), nv.guard_host_reads():
+        q = nv.quantize(nv.ones((2, 64)))
+        join = nv.Quantized.concat_rows
+        with pytest.raises(ValueError):
+            join([])
+        with pytest.raises(TypeError):
+            join([q, None])
+        for bad in (
+            nv.quantize(nv.ones((1, 128))),
+            nv.quantize(nv.ones((1, 64)), bits=8),
+            nv.quantize(nv.ones((1, 64)), group_size=32),
+            nv.quantize(nv.ones((1, 64), dtype=nv.float16)),
+            nv.quantize(nv.ones((1, 1, 64))),
+        ):
+            with pytest.raises(ValueError):
+                join([q, bad])
+        # These mismatched row counts would cancel after concatenation.
+        a = nv.Quantized(q.weight, q.scales[:1], q.biases[:1])
+        b = nv.Quantized(q.weight[:1], q.scales, q.biases)
+        with pytest.raises(ValueError):
+            join([a, b])
+        assert not any(t.is_evaluated for t in q.arrays)
+
+
+def test_concat_rows_device_mismatch():
+    if not nv.device_report()[1].is_ready:
+        pytest.skip("Metal unavailable")
+    with nv.device("metal"):
+        metal = nv.quantize(nv.ones((2, 64)))
+    with nv.device("cpu"):
+        cpu = nv.quantize(nv.ones((2, 64)))
+        joined = nv.Quantized.concat_rows([metal, metal])
+        assert all(t.device == "metal" for t in joined.arrays)
+        assert nv.current_device() == "cpu"
+        with pytest.raises(ValueError, match="device"):
+            nv.Quantized.concat_rows([metal, cpu])
+        assert nv.current_device() == "cpu"
+        with pytest.raises(ValueError, match="device"):
+            nv.Quantized.concat_rows([cpu, metal])

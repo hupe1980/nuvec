@@ -1,6 +1,6 @@
 +++
 title = "Getting started with Rust"
-description = "Install nuvec, run your first lazy array computation on the Apple GPU, take a gradient and generate text with an mlx-community model."
+description = "Install nuvec, run your first lazy array computation on CPU or Apple Metal, take a gradient and generate text with an mlx-community model."
 weight = 10
 [extra]
 group = "Start"
@@ -33,7 +33,7 @@ use nuvec::grad;
 fn main() -> Result<()> {
     let x = array![1.0, 2.0, 3.0];          // float32, shape [3]
     let y = (&x * 2.0 + 1.0) * &x;          // records a graph; nothing runs yet
-    assert_eq!(y.to_vec::<f32>()?, [3.0, 10.0, 21.0]); // evaluated here, on the GPU
+    assert_eq!(y.to_vec::<f32>()?, [3.0, 10.0, 21.0]); // evaluates on the selected device
 
     // Gradients are functions that return lazy arrays too.
     let f = |x: &Array| x.multiply(x).sum(..); // sum(x²) over all axes
@@ -42,13 +42,9 @@ fn main() -> Result<()> {
 }
 ```
 
-Operations are methods that chain (`x.multiply(x).sum(..)`); MLX's free functions are in `nuvec::ops` (`use nuvec::ops as mx;`). They return arrays, not `Result`: a mistake gives a failed array whose error, with your file and line, surfaces at `to_vec()?`, `item()?`, `eval()?` or `check()?` (see [Arrays](@/docs/arrays.md#errors)).
+Array methods such as `x.multiply(x).sum(..)` build a graph. Floating scalars like `2.0` adopt the array’s dtype. Call `to_vec()?` to evaluate the graph and copy the result into a Rust vector.
 
-Three things happened:
-
-1. **Laziness.** `(&x * 2.0 + 1.0) * &x` built three graph nodes and returned immediately. Reading the result with `to_vec` evaluated exactly those nodes.
-2. **The GPU by default.** On an Apple Silicon Mac with Metal available, array operations use the GPU by default. The CPU can read the shared buffer. Calling `to_vec` synchronizes and copies the values into an owned Rust vector. Keep intermediate values as arrays to avoid that readback.
-3. **Weak scalars.** `2.0` is a Rust float, but `x` stays `float32`: scalars adopt the array's type, as in MLX.
+Shape and dtype errors include the source location. Use `check()?` to inspect them before execution or handle them when you evaluate the result. [Error handling](@/docs/arrays.md#errors)
 
 ## Choosing a device
 

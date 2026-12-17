@@ -8,7 +8,8 @@ done
 env_dir="$PWD/target/python-check"
 uv venv --clear --python "${PYTHON:-3.11}" "$env_dir"
 bin="$env_dir/bin"
-uv pip install --python "$bin/python" "maturin>=1.16,<2" "numpy>=1.26" pytest mypy ruff
+uv pip install --python "$bin/python" "maturin>=1.16,<2" "numpy>=1.26" pytest mypy ruff \
+    "ml-dtypes>=0.5; python_version == '3.11'"
 "$bin/ruff" check python
 "$bin/ruff" format --check python
 (cd python && "$bin/mypy" nuvec)

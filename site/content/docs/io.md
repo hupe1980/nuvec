@@ -1,14 +1,73 @@
 +++
-title = "Checkpoints and I/O"
-description = "nuvec-io loads aligned safetensors and NumPy npy files without a copy by memory-mapping them into Metal buffers, and saves them in the reference layout."
+title = "Training data and checkpoints"
+description = "Load NumPy, IDX and safetensors files in Rust. Batch training arrays by byte budget or row count, shuffle in memory and save model checkpoints."
 weight = 110
 [extra]
 group = "Libraries"
 +++
 
+## How do I batch training arrays?
+
+Pass features and labels together so the same row indices select both. Columns can have different shapes and dtypes. They need the same row count and device.
+
+```rust,no_run
+use nuvec::{data::Batches, io::load_npy};
+
+# fn main() -> nuvec::Result<()> {
+let x = load_npy("features.npy")?;
+let y = load_npy("labels.npy")?;
+for epoch in 0..3 {
+    for [features, labels] in Batches::new(64).shuffle(epoch).iter([&x, &y])? {
+        assert_eq!(features.shape()[0], labels.shape()[0]);
+    }
+}
+# Ok(()) }
+```
+
+- Omit `shuffle` to get views in file order. Shuffling uses one 32-bit index per row and gathers each batch lazily. Reuse a seed to replay the same order.
+- The last batch can be smaller. Add `.drop_last()` before `.iter(...)` for a fixed training shape. Keep every row for evaluation and weight batch means by their row counts.
+- Use `nuvec::data::Shuffle` for custom samplers that need a continuing sequence of permutations.
+
+See [training on MNIST](@/docs/neural-networks.md#how-do-i-train-on-mnist) for a complete optimizer loop.
+
+## How do I read NumPy files larger than memory?
+
+Use `NpyRows` for sequential reads from C-order arrays with matching row counts. Keep each file unchanged while reading. This example takes as many whole rows as fit in 8 MiB across both files. It keeps the final partial batch.
+
+```rust,no_run
+use nuvec::{data::Batches, io::NpyRows};
+
+# fn main() -> nuvec::Result<()> {
+let x = NpyRows::open("features.npy")?;
+let y = NpyRows::open("labels.npy")?;
+for batch in Batches::read_npy_by_bytes([&x, &y], 8 << 20)? {
+    let [features, labels] = batch?;
+    assert_eq!(features.shape()[0], labels.shape()[0]);
+}
+# Ok(())
+# }
+```
+
+A 1,024-element float32 feature vector and one int32 label use 4,100 bytes per row. An 8 MiB budget fits 2,046 rows. If even one row exceeds the budget, the call fails before reading data.
+
+Each batch owns its data. Complete the step and release its arrays before advancing. The byte limit excludes allocator overhead, device transfers and retained graphs.
+
+| Goal | Batch selection |
+|---|---|
+| Fill the byte budget | `Batches::read_npy_by_bytes([&x, &y], limit)?` |
+| Cap both rows and bytes | `Batches::new(256).read_npy_up_to([&x, &y], limit)?` |
+| Require the requested size to fit | `Batches::new(256).read_npy([&x, &y], limit)?` |
+
+Both row-based methods keep the tail by default. With `.drop_last()`, the adaptive method drops batches shorter than the adjusted size. If the budget fits 200 rows and the request allows 256, a 450-row file yields two batches of 200.
+
+See [one-pass regression](@/docs/neural-networks.md#how-do-i-train-on-numpy-files-larger-than-ram) for a working example.
+
+- For a known range, call `x.read(512..768)?`.
+- For global shuffling, use the resident array example above.
+
 ## Loading without a copy
 
-Aligned files are mapped read-only and wrapped as a Metal buffer (`newBufferWithBytesNoCopy`), so every tensor is a view of the file. Pages are read from disk when the CPU or GPU first touches them and are shared with every process that maps the same file.
+On supported Metal systems, aligned safetensors files are mapped read-only and wrapped as a Metal buffer (`newBufferWithBytesNoCopy`), so every tensor is a view of the file. Pages are read from disk when the CPU or GPU first touches them and are shared with every process that maps the same file.
 
 ```rust,no_run
 use nuvec::io::{load_safetensors, save_safetensors};
@@ -39,5 +98,5 @@ Saving follows the reference implementation: tensors by decreasing element size 
 ## Formats
 
 - **safetensors:** every dtype, including MLX's `C64` complex type; validation as the reference implementation (header size, metadata, tensors tiling the data).
-- **npy:** `load_npy` and `save_npy` for NumPy's format (little-endian, C or Fortran order).
+- **npy:** `load_npy` and `save_npy` for individual little-endian arrays. Read C or Fortran order and write C order. Headers are limited to 10,000 bytes and shapes to 64 axes. Object arrays and pickle are unsupported.
 - **IDX:** `read_idx` for MNIST-style datasets.

@@ -29,7 +29,7 @@ Tiers (`--tier`):
 
 - `smoke` (about 10 minutes): a dense and a mixture-of-experts
   model (`SMOKE_MODELS`), decode and time to first token at 2,048 tokens; regressions
-  below 0.95. The check before a release that touches kernels, the scheduler or models.
+  below 0.97. The check before a release that touches kernels, the scheduler or models.
 - `quick` (default, about 45 minutes): one model per architecture (`QUICK_MODELS`), decode,
   time to first token at 2,048 tokens, memory, warm load and 4 concurrent requests.
 - `full`: every roster model, 32K tokens and each model's longer extras, cold loads and 1, 4
@@ -65,6 +65,7 @@ import fcntl
 import hashlib
 import itertools
 import json
+import math
 import os
 import platform
 import re
@@ -125,8 +126,7 @@ MTP_WEIGHTS = {"mlx-community/Qwen3.5-9B-4bit": "Qwen--Qwen3.5-9B",
 SMOKE_MODELS = ["mlx-community/Qwen3-8B-4bit", "mlx-community/Qwen3-30B-A3B-4bit"]
 QUICK_MODELS = ["mlx-community/Qwen3-8B-4bit", "mlx-community/Qwen3.5-9B-4bit",
                 "mlx-community/Qwen3-30B-A3B-4bit", "mlx-community/gpt-oss-20b-MXFP4-Q8"]
-TIERS = {"smoke": {"prompt_tokens": "2048", "concurrency": "", "sections": "decode,ttft",
-                   "regression": 0.95},
+TIERS = {"smoke": {"prompt_tokens": "2048", "concurrency": "", "sections": "decode,ttft"},
          "quick": {"prompt_tokens": "2048", "concurrency": "4"},
          "full": {"prompt_tokens": "2048,32768", "concurrency": "1,4,8"}}
 # A cell below this ratio to the baseline release is measured once more, then reported.
@@ -273,6 +273,11 @@ def read_ids(path: str) -> list[list[int]]:
             if line.strip()]
 
 
+def decode_rate(tokens: int, seconds: float) -> float:
+    """The first token belongs to prefill."""
+    return max(0, tokens - 1) / seconds if seconds > 0 else 0.0
+
+
 def mlx_worker(mode: str, snap: str, rest: list[str]) -> None:
     import mlx.core as mx
     from mlx_lm import load, stream_generate
@@ -321,6 +326,8 @@ def mlx_worker(mode: str, snap: str, rest: list[str]) -> None:
             first = first or now
             last = now
             count += 1
+        if first is None:
+            raise ValueError("generation produced no first token")
         return first - start, last - first, count
 
     def warm_up() -> None:
@@ -354,8 +361,7 @@ def mlx_worker(mode: str, snap: str, rest: list[str]) -> None:
                     extra = {"prompt": token_digest(ids), "peak_bytes": mx.get_peak_memory()}
                 print(json.dumps({"repeats": r, "prompt_tokens": len(ids),
                                   "prefill": len(ids) / first, "ttft_s": first,
-                                  "decode": (max(tokens, 2) - 1) / decode_s if decode_s > 0
-                                  else 0.0, "decode_s": decode_s, "tokens": tokens, **extra}),
+                                  "decode": decode_rate(tokens, decode_s), "decode_s": decode_s, "tokens": tokens, **extra}),
                       flush=True)
     elif mode == "ttft":
         files, runs = rest[0].split(","), int(rest[1])
@@ -632,7 +638,7 @@ def run_model(r: Runner, model: str, kind: str, extras: list[int], sections: lis
             runs = 1 if n >= 65536 else r.args.runs
             o, t, errors = [], [], []
             # One sample per engine at the longest context (about 20 minutes each).
-            for p in range(1) if n >= MAX_CONTEXT else passes:
+            for p in range(1 + r.extra) if n >= MAX_CONTEXT else passes:
                 a, b = both(f"ttft-{n}", [*text, "--ids-file", str(f), "--runs", str(runs)],
                             ["ttft", s, str(f), str(runs)], p)
                 o += a["lines"]
@@ -844,10 +850,71 @@ def baseline_cells(entry: dict):
         yield "concurrency", f"concurrency {row['level']}", row["aggregate_tok_s"]
 
 
+def samples(cell: dict, side: str, minimum: int = 1) -> list:
+    metric = cell.get(side)
+    values = metric.get("samples") if isinstance(metric, dict) else None
+    if (not isinstance(values, list) or len(values) < minimum
+            or any(type(v) not in (int, float) or not math.isfinite(v) or v <= 0 for v in values)):
+        raise ValueError(f"missing or invalid {side} samples")
+    return values
+
+
+def best_ratio(section: str, cell: dict, first: int | None = None) -> float:
+    """Compare the original pass or all samples, before rounding for display."""
+    higher = section in ("decode", "concurrency")
+    best = max if higher else min
+    ours, previous = (best(samples(cell, side)[:first]) for side in ("nuvec", "baseline"))
+    return ours / previous if higher else previous / ours
+
+
+def baseline_ratio(section: str, cell: dict) -> float:
+    measured = best_ratio(section, cell)
+    shown = cell.get("vs_baseline")
+    if (not math.isfinite(measured) or measured <= 0 or type(shown) not in (int, float)
+            or shown != round(measured, 4)):
+        raise ValueError(f"inconsistent or missing ratio for {section}")
+    return measured
+
+
+def require_confirmation(entry: dict, redo: dict, sections: set[str], runs: int) -> None:
+    if redo.get("status") != "ok" or redo.get("snapshot") != entry.get("snapshot"):
+        raise ValueError("confirmation failed or checkpoint changed")
+    updated = {key: pair for _, key, pair in baseline_cells(redo)}
+    for section, key, pair in baseline_cells(entry):
+        if section not in sections or pair.get("vs_baseline") is None:
+            continue
+        new = updated.get(key, {})
+        baseline_ratio(section, new)
+        for side in ("nuvec", "baseline", "mlx_lm"):
+            old = samples(pair, side)
+            extra = runs if section in ("decode", "ttft") else 1
+            if section == "ttft" and int(key.split()[1]) >= 65536:
+                extra = 1
+            if section == "load":
+                extra = len(old)
+            if samples(new, side, len(old) + extra)[:len(old)] != old:
+                raise ValueError(f"{side} replaced original {key} samples")
+
+
+def require_smoke(entry: dict, count: int) -> None:
+    required = {*(f"decode after {r}x" for r in REPEATS), "ttft 2048"}
+    if entry["status"] != "ok" or not entry.get("snapshot"):
+        raise ValueError("incomplete smoke measurement")
+    for section, key, cell in baseline_cells(entry):
+        if key not in required:
+            raise ValueError(f"unexpected or duplicate smoke cell {key}")
+        required.remove(key)
+        for side in ("nuvec", "baseline", "mlx_lm"):
+            samples(cell, side, count)
+        baseline_ratio(section, cell)
+    if required:
+        raise ValueError(f"missing smoke cells {sorted(required)}")
+
+
 def suspects(entry: dict, threshold: float) -> set[str]:
     """The sections with a cell below the regression threshold."""
     return {sec for sec, _, p in baseline_cells(entry)
-            if p.get("vs_baseline") is not None and p["vs_baseline"] < threshold}
+            if p.get("vs_baseline") is not None and baseline_ratio(sec, p) < threshold}
 
 
 def geomean(values: list[float]) -> dict | None:
@@ -878,12 +945,12 @@ def summary(models: list[dict], threshold: float = REGRESSION) -> dict:
         # mlx-lm's (products route as MLX's; `GenerateOptions::row_exact` is tested in
         # CI): recorded, not flagged.
     out: dict = {"below_gate": below_gate, "below_goal": below_goal, "correctness_flags": flags}
-    vs = [(e["id"], cell, p["vs_baseline"]) for e in models if e["status"] not in
-          ("skipped", "failed") for _, cell, p in baseline_cells(e)
+    vs = [(e["id"], cell, baseline_ratio(sec, p)) for e in models if e["status"] not in
+          ("skipped", "failed") for sec, cell, p in baseline_cells(e)
           if p.get("vs_baseline") is not None]
     if vs:
         out["baseline_geomean"] = geomean([v for _, _, v in vs])
-        out["regressions"] = [{"model": m, "cell": c, "vs_baseline": v} for m, c, v in vs
+        out["regressions"] = [{"model": m, "cell": c, "vs_baseline": round(v, 4)} for m, c, v in vs
                               if v < threshold]
     for name, keys in (("decode_geomean", ["decode"]), ("memory_geomean", ["memory"]),
                        ("load_warm_geomean", ["load_warm"]),
@@ -1012,19 +1079,19 @@ def markdown(record: dict) -> str:
         parts += [f"{k} {n}: {v['value']:.2f}×" for n, v in s.get(k, {}).items() if v]
     out.append("Geometric means: " + "; ".join(parts))
     if base := record["settings"].get("regression_baseline"):
-        cells = [(m, c, p) for m in record["models"] for _, c, p in baseline_cells(m)
+        cells = [(m, sec, c, p) for m in record["models"] for sec, c, p in baseline_cells(m)
                  if p.get("vs_baseline") is not None]
         if cells:
             out += ["", f"| model | cell | candidate / {base['ref']} | ratio |",
                     "|---|---|---:|---:|"]
-            for m, c, p in cells:
+            for m, sec, c, p in cells:
                 ours, previous = (
                     gigabytes(p, engine) + " GB" if p["nuvec"]["unit"] == "bytes"
                     else med(p, engine, 2) for engine in ("nuvec", "baseline")
                 )
                 out.append(f"| {slug(m['id'])} | {c} | {ours} / "
                            f"{previous} | {p['vs_baseline']:.2f}×"
-                           f"{' ⚠' if p['vs_baseline'] < base['threshold'] else ''} |")
+                           f"{' ⚠' if baseline_ratio(sec, p) < base['threshold'] else ''} |")
             out.append("")
         out.append(f"Against {base['ref']}: {s['baseline_geomean']['value']:.2f}× "
                    f"(n={s['baseline_geomean']['n']})" if s.get("baseline_geomean") else
@@ -1366,7 +1433,11 @@ def main() -> int:
     sections = [s for s in (args.sections or tier.get("sections", ",".join(SECTIONS)))
                 .split(",") if s]
     if args.regression_threshold is None:
-        args.regression_threshold = tier.get("regression", REGRESSION)
+        args.regression_threshold = REGRESSION
+    if not REGRESSION <= args.regression_threshold <= 1:
+        ap.error(f"--regression-threshold must be between {REGRESSION} and 1")
+    if args.passes < 1 or args.runs < 1:
+        ap.error("--passes and --runs must be positive")
     if unknown := set(sections) - set(SECTIONS):
         ap.error(f"unknown sections {sorted(unknown)}")
     if args.nuvec_ref and not args.baseline:
@@ -1471,6 +1542,9 @@ def main() -> int:
             kind, extras = roster.get(model, ("dense", []))
             extras = [] if quick else extras
             entry = run_model(runner, model, kind, extras, sections, prompt_tokens, levels)
+            if (baseline and args.tier == "smoke" and not args.sections
+                    and not args.models and not args.prompt_tokens):
+                require_smoke(entry, args.passes * args.runs)
             # Keep the initial samples and append one fresh matched pass for each
             # suspected section. All samples that triggered a confirmation remain visible.
             if again := suspects(entry, args.regression_threshold):
@@ -1480,12 +1554,16 @@ def main() -> int:
                 redo = run_model(runner, model, kind, extras, [x for x in sections
                                  if x in again], prompt_tokens, levels)
                 runner.extra = 0
+                require_confirmation(entry, redo, again, args.runs)
                 for key in ("decode", "memory", "load", "concurrency"):
                     if key in redo:
                         entry[key] = redo[key]
                 for key, value in redo.get("ttft", {}).items():
                     entry.setdefault("ttft", {})[key] = value
             results.append(entry)
+    except ValueError as error:
+        print(f"{model}: incomplete measurement: {error}", file=sys.stderr)
+        return 1
     except OutOfBudget:
         print(f"budget spent after {len(results)} of {len(models)} models; run again with "
               "--resume", file=sys.stderr)

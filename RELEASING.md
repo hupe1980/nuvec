@@ -1,25 +1,29 @@
 # Releasing
 
 1. Commit the release changes and concise user-facing notes under `## [Unreleased]` in `CHANGELOG.md`.
-2. For kernel, scheduler or model changes, run `just bench-parity --tier smoke --baseline "$previous"` on the reference Mac. A confirmed regression exits with status 4. Fix it or obtain a release-owner exception and describe the cost in the changelog.
+2. For kernel, scheduler or model changes, run `just bench-parity --tier smoke --baseline "$previous" --out target/smoke.json` on the reference Mac. Verify the saved record with `just bench-validate --require-smoke "$previous" target/smoke.json`. Smoke and quick require at least 0.97× before rounding. A miss triggers one matched repeat of the section. Incomplete evidence exits with status 1. A confirmed regression exits with status 4. Fix it or obtain a release-owner exception and describe the cost in the changelog.
 3. Run `just release X.Y.Z`. It updates workspace versions and the changelog, runs CI, verifies all packages with a publish dry run, checks the public API, and creates the release commit and local tag.
 4. Push `main` and `vX.Y.Z` to `origin`. The release workflow checks the tagged commit’s CI, publishes the workspace to crates.io, and creates the GitHub release. Verify the workflow and package versions before announcing the release.
+
+Keep a separate Cargo target directory for each checkout. If a candidate used another tree’s target directory, rebuild in a fresh directory before recording results.
 
 ## Python distributions
 
 Run `just python` with uv installed. The unpublished Cargo package inherits the workspace version. The reusable `python.yml` workflow tests the installed standard and free-threaded wheels for Apple Silicon and both Linux architectures, plus a clean installation from the source distribution. It checks the Python licenses against the repository and requires a precompiled Metal library on the macOS wheel runners.
 
-For a hosted rehearsal, open **Actions → Python → Run workflow** on the candidate branch. The same check runs for relevant pull requests and pushes to main. Inspect **Verify the complete Python distribution set** for all six wheels and the source archive. It checks filenames, embedded identities and tags against the workspace version, then prints sizes and SHA-256 digests. Rehearsals use read-only repository permissions and cannot publish.
+For a hosted rehearsal, open **Actions → Python → Run workflow** on the candidate branch. The same check runs for relevant pull requests and pushes to main. Inspect **Verify the complete Python distribution set** for all six wheels and the source archive. It checks filenames, embedded identities, tags and Python requirements. Each wheel must include its package initializer and one native extension matching the build slot. Every file except `RECORD` itself must match the size and SHA-256 in `RECORD`. Every distribution must declare NumPy as the sole base dependency and reserve ml-dtypes for the bf16 extra. The source archive’s project and build-system tables must match the checkout. Review intended dependency changes in `scripts/python_release.py` alongside `python/pyproject.toml`. Rehearsals use read-only repository permissions and cannot publish.
 
 For stable tags, `release.yml` passes the tag to the same job. Cargo publication requires the approved bundle ID and inventory digest. After Cargo succeeds, the Python publisher downloads that bundle by ID and verifies every file again.
 
 To rehearse locally, put each workflow artifact in a separate subdirectory of `producers/`. Install the pinned tooling first or use a populated uv cache.
 
 ```sh
-uv run --offline --python 3.13 scripts/python_release.py --tag v0.19.0 --artifacts producers
+uv run --offline --python 3.13 scripts/python_release.py --tag v0.21.0 --artifacts producers
 ```
 
-Replace the example tag with the exact stable tag. Restore missing producers or rebuild incorrect artifacts. Never rename private builds to satisfy the gate. If Cargo already succeeded, check registry state before retrying only failed jobs.
+Add `--bundle approved` to stage the verified files and inventory together. Choose a new destination outside the producer tree. A failed check leaves the destination available for retry.
+
+Use the checkout and exact stable tag for the candidate being verified. Restore missing producers or rebuild incorrect artifacts. Never rename private builds to satisfy the gate. If Cargo already succeeded, check registry state before retrying only failed jobs.
 
 The dedicated publisher has the GitHub environment `pypi` and OIDC permission. Configure [PyPI Trusted Publishing](https://docs.pypi.org/trusted-publishers/adding-a-publisher/) on project `nuvec` with owner `hupe1980`, repository `nuvec`, workflow `release.yml` and environment `pypi`. No PyPI API token is needed. Release candidates skip Python publication because the workspace uses the stable version number. Verify the PyPI files and attestations before announcing a stable release.
 
@@ -58,16 +62,18 @@ The first command verifies the local files offline. Records without `probe_binar
 The optional paid runner exports committed sources. From a committed checkout with RunPod credentials configured, run a single test session with
 
 ```sh
-python3 scripts/cuda_remote.py session --secure --ready-timeout 480 -- env TESTS_ONLY=1 bash scripts/cuda_spike.sh
+python3 scripts/cuda_remote.py session --secure --ready-timeout 480 --work-timeout 1200 --max-hourly 0.80 -- env TESTS_ONLY=1 bash scripts/cuda_spike.sh
 ```
 
-The runner waits up to 480 seconds after allocation for a ready host and never purchases a replacement automatically. This deadline excludes workload time and cleanup. Failed starts and completed sessions request termination. A successful manual `up` keeps the pod running until `python3 scripts/cuda_remote.py down`. If deletion is unconfirmed or an allocation response was lost, check the dashboard before retrying.
+The runner waits up to 480 seconds after allocation for a ready host and never purchases a replacement automatically. The example allows 1,200 seconds for sync and execution together. A work timeout exits with 124 after successful cleanup. RunPod reports the hourly price after allocation. A rate above $0.80/hour triggers immediate termination before SSH. Allow for startup, storage and cleanup when estimating the total cost. Failed starts and completed sessions request termination. A successful manual `up` keeps the pod running until `python3 scripts/cuda_remote.py down`. If deletion is unconfirmed or an allocation response was lost, check the dashboard before retrying.
 
 For the experimental Python CUDA build, use standard GIL-enabled CPython 3.11+ and run `bash python/check-cuda.sh --output target/cuda-wheels` with a new directory on a CUDA 13.2+ x86_64 Linux GPU host with libclang. The script stages only the Python crate version as `+cu13`, keeps Cargo locked and uses Zig to target glibc 2.28. A direct maturin build with `--features cuda` omits this step. Require matching versions in the filename, installed metadata and `python -m nuvec`. Keep private artifacts outside the PyPI release directory. Check the audit for `manylinux_2_28_x86_64` compatibility and record the GPU and printed SHA-256.
 
-Transfer the exported wheel to a host with the same checkout and Python 3.11+ with venv. Obtain the expected SHA-256 independently from the trusted build log. Both checks verify a private copy before installation.
+The rehearsal first checks CPU behavior without the optional BF16 provider. It installs the same local wheel with its `bf16` extra using binary packages only, then repeats the hidden-device check. A visible GPU must pass exact BF16 casts, widening and a two-group packed product. Keep the CPU and GPU results separate from the model tests.
 
-- **No NVIDIA driver** — Run `bash python/check-cuda.sh --no-driver "$wheel" "$sha256"`. For the minimum runtime, use the x86_64 PyPA manylinux 2.28 image with CPython 3.11 and verify `getconf GNU_LIBC_VERSION`. For a partial checkout, include `crates/nuvec-lm/tests/fixtures/qwen3_f32` alongside `python/` for the offline model test. Expect `driver_error`, successful CPU arithmetic and a passing Python suite with hardware skips.
+Transfer the exported wheel to a host with the same checkout and Python 3.11+ with venv. Obtain the expected SHA-256 independently from the trusted build log. Both checks require the checkout’s workspace version plus `+cu13` and verify a private copy of at most 2 GiB before installation. On mismatch, check out the build revision or rebuild from the intended revision and obtain its new digest. Never rename a wheel to pass the check.
+
+- **No NVIDIA driver** — Run `bash python/check-cuda.sh --no-driver "$wheel" "$sha256"`. For the minimum runtime, use the x86_64 PyPA manylinux 2.28 image with CPython 3.11 and verify `getconf GNU_LIBC_VERSION`. For a partial checkout, include `crates/nuvec-lm/tests/fixtures/qwen3_f32` alongside the root `Cargo.toml` and `python/` for the offline model test. Expect `driver_error`, successful CPU arithmetic and a passing Python suite with hardware skips.
 - **NVIDIA driver without a toolkit** — Run `bash python/check-cuda.sh --driver-only "$wheel" "$sha256"`. Expect `no_device` with GPUs hidden, a passing `python -m nuvec --check cpu`, then a passing `python -m nuvec --check cuda` with the GPU visible before the kernel tests.
 
 On a provisioned CUDA 13.2+ host with libclang, run `TESTS_ONLY=1 bash scripts/cuda_spike.sh` for the kernel, array and Compute Sanitizer checks. An unavailable GPU must fail the required hardware cases. For the same-host comparison, install `mlx[cuda13]==0.32.5` and NumPy in an isolated Python environment and run

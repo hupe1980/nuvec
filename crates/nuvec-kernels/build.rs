@@ -52,20 +52,23 @@ fn main() {
         "cargo::rustc-check-cfg=cfg(nuvec_nax_metallib, values(\"precompiled\", \"source\", \"absent\"))"
     );
     println!("cargo::rerun-if-env-changed={REQUIRE_NAX}");
-    // Cargo tracks env! at compile time. Moving between checkouts in one target
-    // directory must regenerate the library even if the other sources have older mtimes.
-    let manifest = env!("CARGO_MANIFEST_DIR");
-    println!("cargo::rerun-if-changed={manifest}/src/metal");
-    println!("cargo::rerun-if-changed={manifest}/src/contracted.rs");
+    // Cargo resolves these watches against the package invoking the script.
+    let manifest =
+        PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"));
+    if manifest != Path::new(env!("CARGO_MANIFEST_DIR")) {
+        println!(
+            "cargo::warning=Reused a Metal build script from another checkout. Use separate target directories."
+        );
+    }
+    println!("cargo::rerun-if-changed=src/metal");
+    println!("cargo::rerun-if-changed=src/contracted.rs");
     println!("cargo::rerun-if-env-changed={OPT_OUT}");
     println!("cargo::rerun-if-env-changed={REQUIRE}");
     println!("cargo::rerun-if-env-changed=DEVELOPER_DIR");
     println!("cargo::rerun-if-env-changed=DOCS_RS");
 
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("cargo sets OUT_DIR"));
-    let src_dir =
-        PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"))
-            .join("src/metal");
+    let src_dir = manifest.join("src/metal");
     // docs.rs has no Metal toolchain (and its sandbox has no `xcrun`).
     if env::var_os("DOCS_RS").is_some() {
         println!("cargo::rustc-cfg=nuvec_metallib=\"source\"");

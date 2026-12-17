@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630">
+  <title>nuvec · Lazy arrays for Rust and Python</title>
+  <defs>
+    <linearGradient id="brand" x2="1" y2="1">
+      <stop stop-color="#ff7a18"/><stop offset="1" stop-color="#af3cff"/>
+    </linearGradient>
+    <linearGradient id="text">
+      <stop stop-color="#ff994d"/><stop offset="1" stop-color="#e880ff"/>
+    </linearGradient>
+    <radialGradient id="glow">
+      <stop stop-color="#432467"/><stop offset="1" stop-color="#0a0b10"/>
+    </radialGradient>
+    <g id="plane" stroke-width="2" stroke-linejoin="round">
+      <path d="M0 0 154 -82 308 0 154 82Z" fill="#17121e"/>
+      <path d="M51 -27 205 55M103 -55 257 27M51 27 205 -55M103 55 257 -27" fill="none"/>
+      <path d="M103 0 154 -27 205 0 154 27Z" fill="currentColor"/>
+    </g>
+  </defs>
+  <rect width="1200" height="630" fill="#0a0b10"/>
+  <circle cx="993" cy="275" r="446" fill="url(#glow)"/>
+  <g transform="translate(78 72) scale(2.5)">
+    <rect width="32" height="32" rx="8" fill="url(#brand)"/>
+    <path d="M10.5 23V10.5m0 4.5a5.5 5.5 0 0 1 11 0v8" fill="none" stroke="#fff" stroke-width="2.8" stroke-linecap="round"/>
+  </g>
+  <g font-family="Helvetica Neue, Arial, sans-serif" fill="#faf8ff">
+    <text x="179" y="130" font-size="59" font-weight="600">nuvec</text>
+    <g font-size="89" font-weight="700" letter-spacing="-3">
+      <text x="74" y="304">Lazy arrays for</text>
+      <text x="74" y="410" fill="url(#text)">Rust and Python</text>
+    </g>
+    <text x="80" y="536" font-size="34" fill="#c8c3d6">Autodiff  ·  Training  ·  Local inference</text>
+  </g>
+  <g transform="translate(816 184)">
+    <use href="#plane" y="232" stroke="#b771ff" color="#b771ff"/>
+    <use href="#plane" y="116" stroke="#f57ecd" color="#f57ecd"/>
+    <use href="#plane" stroke="#ffa361" color="#ffa361"/>
+  </g>
+</svg>

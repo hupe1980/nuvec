@@ -1,12 +1,57 @@
 +++
 title = "Benchmarks"
-description = "Measure model throughput, latency, memory and Metal kernel timings against MLX on the same Mac."
+description = "Measure CPU projection latency, Metal memory use and language model throughput. Compare nuvec with MLX on the same Mac."
 weight = 120
 [extra]
 group = "Project"
 +++
 
 For tall regression and raw quantile forecasts see [Regression and forecasting](@/docs/forecasting.md).
+
+## How much time does a packed CPU projection spend inside the worker pool?
+
+Run `just bench-packed > packed.tsv` from the checkout. The Rust benchmark alternates two calls to the same one-row kernel. Each of the 320 pairs records the Rayon worker count and three durations in nanoseconds.
+
+| Field | Timed interval |
+|---|---|
+| `direct_ns` | Ordinary call from the caller |
+| `scoped_ns` | Entire call through a Rayon scope |
+| `worker_ns` | Kernel inside that scope |
+
+Subtract `worker_ns` from `scoped_ns` within each pair to estimate time outside the worker body, including synchronization and clock reads. The direct call is a separate measurement. Use `RAYON_NUM_THREADS=4 just bench-packed > four.tsv` to test a specific pool size.
+
+## How does batch size affect packed projections?
+
+From a checkout with NumPy and Nuvec installed, compare resident four-bit and dense weights for a 4096-input, 1024-output projection. The default tests one and 16 rows. The sweep adds rows 2–8, 17 and 32. Use `--block` to include residual addition and ReLU before waiting for the result.
+
+```sh
+python scripts/benchmarks/packed.py cpu --short-batches
+python scripts/benchmarks/packed.py cpu --short-batches --block
+```
+
+To isolate a batch size, use `--rows` instead of `--short-batches`. Supply distinct integers from 1 to 32. Cases run in the order given.
+
+```sh
+python scripts/benchmarks/packed.py cpu --rows 1 17
+python scripts/benchmarks/packed.py cpu --rows 17 1
+```
+
+Repeat with the same build to measure run-to-run variation before comparing builds. If the variation is as large as the difference you want to measure, repeat on a quieter host.
+
+Substitute `metal` or `cuda` on a supported installation. For an Apple Silicon comparison, use separate Python environments with the same NumPy version. Set `NUVEC_PYTHON` and `MLX_PYTHON` to their interpreter paths.
+
+```sh
+"$NUVEC_PYTHON" scripts/benchmarks/packed.py cpu --short-batches --block > nuvec-cpu.json
+"$MLX_PYTHON" scripts/benchmarks/packed.py mlx-cpu --short-batches --block > mlx-cpu.json
+"$NUVEC_PYTHON" scripts/benchmarks/packed.py metal --short-batches --block > nuvec.json
+"$MLX_PYTHON" scripts/benchmarks/packed.py mlx-metal --short-batches --block > mlx.json
+```
+
+`mlx-cpu` selects the CPU stream even when MLX defaults to Metal. Omit `--block` on both sides to isolate the projection.
+
+Compare matching workloads, shapes and routes in both process orders. Each JSON report identifies the runtime and hashes its native extension. The hash can distinguish same-version builds. It covers only the extension file. Review the architecture, logical CPU count and one-minute system load before and after the run. A missing load reading appears as `null`. Repeat noisy runs on a quiet machine.
+
+Each route reports its first completed call, 40 warm samples, median and inclusive quartiles in nanoseconds. Host reads and reference checks happen outside the timer. Weight bytes exclude temporary buffers.
 
 ## When does compiling a gradient help?
 
@@ -122,15 +167,30 @@ Choose `cpu`, `metal` or `cuda`. Resident runs place inputs before timing. Fresh
 
 The verifier checks the recorded wheel identity, counts, order, errors and timing sums. For each phase, `phase_median_ns` gives the median of the four process medians. These values need not sum to the median total. The verifier reports a dominant phase only when its median share exceeds half in every process for that shape and mode. Phase boundaries introduce synchronization. Keep these results separate from uninterrupted latency and GPU kernel timings.
 
+## How do I separate model loading from generation?
+
+On Apple Silicon, set `MODEL_DIR` to a local model directory and run the Rust benchmark from a checkout.
+
+```sh
+cargo run --release --locked -p nuvec-lm --example bench -- \
+  --model "$MODEL_DIR" --text "Hello" --repeats 1 --runs 3 \
+  --max-tokens 64 --ignore-eos --emit-ids
+```
+
+Each JSON line reports the same process load time (`model_ready_s`) and a per-request time to first token (`ttft_s`). Compare `ids` before comparing speed. The first token belongs to prefill. With fewer than two generated tokens, `decode` is zero. `peak_bytes` includes mapped weights and can reflect earlier requests in the process. Use separate processes to isolate memory peaks.
+
 ## Run a comparison
 
 Install `uv` and cache the Qwen3-8B-4bit and Qwen3-30B-A3B-4bit checkpoints from `mlx-community`. Run the smoke tier on an Apple Silicon Mac. The quick tier adds Qwen3.5 and gpt-oss.
 
 ```sh
-just bench-parity --tier smoke
+just bench-parity --tier smoke --baseline v0.19.0 --out target/smoke.json
+just bench-validate --require-smoke v0.19.0 target/smoke.json
 just bench-parity --tier quick --out target/quick.json
 just bench-validate target/quick.json
 ```
+
+Use the same baseline tag for both commands. The offline check verifies the eight smoke comparisons, including every engine in a repeated section. Exit status 1 means incomplete or inconsistent evidence. Status 4 means a confirmed regression.
 
 The runner uses identical prompt token IDs for every engine. Warm-load comparisons run all six orders of nuvec, the previous release and MLX. Decode measures output tokens per second after prefill. Time to first token includes prefill. Warm load starts with cached files and ends at the first generated token. Each record identifies the model, builds, hardware and samples. [Benchmark archive](/nuvec/benchmarks/index.json)
 
@@ -178,7 +238,7 @@ The JSON gives two ratios per session. `ratio` compares median nuvec throughput 
 
 ## Read the results
 
-MLX-relative throughput uses median samples. For release comparisons, the runner compares each build’s best sample and confirms a miss with another pass. The previous-release thresholds are 0.95× for smoke and 0.97× for quick. Use `--baseline TAG` to select the comparison release.
+MLX-relative throughput uses median samples. For release comparisons, the runner compares each build’s best sample and confirms a miss with another pass. Smoke and quick flag ratios below 0.97× before rounding. Higher throughput and lower latency or memory use improve the ratio. An incomplete repeat leaves the result undecided. Use `--baseline TAG` to select the comparison release.
 
 `just qualify-mlx` checks numerical agreement separately using 336 CPU and Metal fixture rows and 16 greedy prompts on two cached Qwen checkpoints. Use `--fixture-only` to run without model weights. See [testing](@/docs/testing.md) for preflight, report storage and interrupted runs.
 

@@ -48,3 +48,8 @@ def affine_weights(x: nv.Array, w: nv.Array) -> None:
     nv.validate(q.arrays)
     assert_type(nv.dequantize(q), nv.Array)
     assert_type(nv.quantized_matmul(x, q), nv.Array)
+
+
+def check_bfloat16(x: nv.Array) -> None:
+    assert_type(x.astype(nv.bfloat16), nv.Array)
+    assert_type(nv.ones((2, 64), dtype=nv.bfloat16), nv.Array)

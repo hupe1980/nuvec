@@ -1,8 +1,10 @@
 """Affine weights shared by packing, restoration and direct projection."""
 
+from collections.abc import Sequence
 from dataclasses import KW_ONLY, dataclass
 
-from ._array import Array
+from ._array import Array, concatenate
+from ._device import device
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -23,6 +25,44 @@ class Quantized:
     def __post_init__(self) -> None:
         if not all(isinstance(a, Array) for a in self.arrays):
             raise TypeError("weight, scales and biases must be nuvec arrays")
+
+    @staticmethod
+    def concat_rows(weights: Sequence["Quantized"]) -> "Quantized":
+        """Join compatible matrices along their output rows without repacking.
+
+        Evaluate once before repeated projections. The result uses new storage
+        when joining multiple matrices. It stays on the input device.
+        """
+        weights = tuple(weights)
+        if not weights:
+            raise ValueError("concat_rows requires at least one matrix")
+        if not all(isinstance(q, Quantized) for q in weights):
+            raise TypeError("concat_rows expects Quantized matrices")
+        first = weights[0]
+        with device(first.weight.device):
+            for q in weights:
+                if q.weight.ndim != 2:
+                    raise ValueError("concat_rows requires two-dimensional weights")
+                if (q.group_size, q.bits) != (first.group_size, first.bits):
+                    raise ValueError("concat_rows requires matching group sizes and bit counts")
+                for part, ref in zip(q.arrays, first.arrays, strict=True):
+                    if part.device != first.weight.device:
+                        raise ValueError("concat_rows requires all components on the same device")
+                    if part._tensor.dtype != ref._tensor.dtype or part.shape[1:] != ref.shape[1:]:
+                        raise ValueError(
+                            "concat_rows requires matching component dtypes and widths"
+                        )
+                # Validate each boundary with the native shape rules. No graph is executed.
+                dequantize(q)
+            if len(weights) == 1:
+                return first
+            return Quantized(
+                concatenate([q.weight for q in weights]),
+                concatenate([q.scales for q in weights]),
+                concatenate([q.biases for q in weights]),
+                group_size=first.group_size,
+                bits=first.bits,
+            )
 
     @property
     def nbytes(self) -> int:

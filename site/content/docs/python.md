@@ -1,6 +1,6 @@
 +++
 title = "Python API and NumPy interoperability"
-description = "Install nuvec for Python, convert NumPy arrays, compile gradients and fit least squares models. Check CPU, Metal and experimental CUDA support."
+description = "Install nuvec for Python, convert NumPy and bfloat16 arrays, compile gradients and fit least squares models. Check CPU, Metal and experimental CUDA support."
 weight = 11
 [extra]
 group = "Start"
@@ -11,13 +11,43 @@ group = "Start"
 Use CPython 3.11+ and NumPy 1.26+. The standard Python package runs on the CPU on Linux and supports Metal on Apple Silicon with macOS 15+.
 
 ```sh
-python -m pip install "nuvec>=0.20"
-python -c 'import nuvec as nv; print(nv.__version__, nv.current_device())'
+python -m pip install "nuvec>=0.21"
+python -m nuvec
 ```
 
 To build from source, install Rust 1.99+ and run `python -m pip install ./python` from the repository root. Without the Metal toolchain, shaders compile on first GPU use.
 
-Local Apple Silicon builds default to macOS 15.0 in the package configuration. You can run `maturin build --release -m python/Cargo.toml` from the checkout without setting `MACOSX_DEPLOYMENT_TARGET`.
+Apple Silicon builds target macOS 15.0 by default.
+
+## Run your first calculation
+
+Find the device marked `(selected)` in the report. Then check one four-bit matrix product on CPU, even if a GPU is selected.
+
+```sh
+python -m nuvec --check cpu --workload packed
+```
+
+Look for `cpu packed 4-bit product passed`. This checks the installed operation. Validate a full model separately. If a GPU check reports `unavailable`, replace its device name with `cpu` and keep the same workload. The CLI never switches backends automatically.
+
+Compute a value and two derivatives without a model or optional packages.
+
+```python
+import nuvec as nv
+
+with nv.device("cpu"):
+    step = nv.value_and_grad(lambda x, y: x * y, argnums=(0, 1))
+    result = step(nv.array(2.0), nv.array(3.0))
+    nv.eval(result)
+    value, (dx, dy) = result
+    assert dx.is_evaluated and dy.is_evaluated
+    print(value.device, value.item())  # cpu 6.0
+```
+
+`nv.eval` completes all three arrays. Only `value.item()` reads a numerical result into Python. Leaving the block restores the previous device.
+
+## How do I verify a downloaded wheel?
+
+Run `python -m pip hash path/to/nuvec.whl` with the actual filename. Compare the SHA-256 value with the entry for that exact file under **Download files** for your release on [PyPI](https://pypi.org/project/nuvec/) or your approved private build manifest. Stop if they differ. The wheel’s internal `RECORD` checks file consistency but cannot authenticate its publisher.
 
 ## How do I check an installed wheel?
 
@@ -37,7 +67,7 @@ For CI, `--json` returns `version`, `devices` and `check`. The device list descr
 |---|---:|---|
 | `passed` | 0 | The selected example worked. Validate your own graph next. |
 | `unavailable` | 1 | Read the matching device’s `status` and `action`. [Diagnose GPU errors](#why-is-my-gpu-unavailable). |
-| `failed` | 1 | The device reported ready but the product failed. Try the [matrix example](#how-do-i-run-a-cuda-matrix-product) on that backend. |
+| `failed` | 1 | Read `check.reason` and follow `check.action` to isolate the failure. |
 
 Invalid options exit with code 2. If the interpreter cannot find `nuvec.__main__`, check `python -m pip show nuvec` and upgrade with `python -m pip install -U nuvec`.
 
@@ -61,7 +91,7 @@ Use `with nv.device("metal"):` for Apple Metal or `with nv.device("cpu"):` for C
 
 ## How do I run Python on CUDA?
 
-For experimental float32 projections, build a private x86_64 Linux wheel on an NVIDIA host. From the repository root, use standard CPython 3.11+ with venv (the private wheel uses the GIL-enabled abi3 build), Rust 1.99+, libclang and CUDA Toolkit 13.2+ (13.3+ for Hopper). The check creates a fresh environment and saves the wheel after the GPU tests pass. Choose a new output directory.
+For experimental float32 projections, build a private x86_64 Linux wheel on an NVIDIA host. From the repository root, use standard CPython 3.11+ with venv (the private wheel uses the GIL-enabled abi3 build), Rust 1.99+, libclang and CUDA Toolkit 13.2+ (13.3+ for Hopper). The check creates a fresh environment and saves the wheel after the GPU tests pass. It tests the base install first, then installs the BF16 extra to check conversion and a packed product. Choose a new output directory.
 
 ```sh
 bash python/check-cuda.sh --output target/cuda-wheels
@@ -71,17 +101,26 @@ The private wheel targets x86_64 Linux with glibc 2.28+ (`getconf GNU_LIBC_VERSI
 
 ### How do I switch between CPU and CUDA wheels?
 
-Both wheels install `nuvec`. The private CUDA 13 build adds `+cu13` to the version, for example `0.20.0+cu13`. Install one trusted local wheel and verify the backend in the same environment.
+Both wheels install `nuvec`. The private CUDA 13 build adds `+cu13` to the version, for example `0.21.0+cu13`. Install one trusted local wheel and verify the backend in the same environment.
 
 ```sh
 python -m pip install target/cuda-wheels/nuvec-*+cu13-*.whl
 python -m nuvec --check cuda
 ```
 
-To switch back, install the standard Linux wheel by path. A version requirement such as `nuvec==0.20.0` also matches `0.20.0+cu13`. If you only need a CPU calculation, use `with nv.device("cpu"):` without reinstalling.
+To check BF16, set `wheel` to the exact private wheel path and use the same interpreter.
 
 ```sh
-python -m pip install /path/to/standard/nuvec-0.20.0-*.whl
+python -m pip install --only-binary=:all: "${wheel}[bf16]"
+python -m nuvec --check cuda --workload bf16 --json
+```
+
+This command checks six conversion results. The build rehearsal also tests widening and a packed projection. Validate your own graph separately.
+
+To switch back, install the standard Linux wheel by path. A version requirement such as `nuvec==0.21.0` also matches `0.21.0+cu13`. If you only need a CPU calculation, use `with nv.device("cpu"):` without reinstalling.
+
+```sh
+python -m pip install /path/to/standard/nuvec-0.21.0-*.whl
 python -m nuvec --check cpu
 ```
 
@@ -141,7 +180,9 @@ Check the device before loading weights.
 python -m nuvec --check cpu --workload packed --json
 ```
 
-Substitute `metal` or `cuda` for the target device. This multiplies 64 ones by a four-bit row with scale 0.5 and bias −1. A pass requires the exact answer 48 on the requested device. The JSON check includes the requested workload. This covers one imported format. It says nothing about model fit or the cost of packing.
+Substitute `metal` or `cuda` for the target device. The check multiplies inputs 1 through 128 by two groups of 64 four-bit weights. A pass requires one float32 value equal to 29932 on that device. The check tests packing order and group parameters. It cannot predict model fit or speed.
+
+For a failed check, read `check.reason` and follow `check.action`. If the packed CPU check fails, run `python -m nuvec --check cpu` to test dense multiplication separately. For an unavailable device, use its entry in `devices`.
 
 Pack a matrix once on CPU or Metal. A `Quantized` object keeps the group size and bit count with the codes, scales and biases. The default product transposes the weights.
 
@@ -165,6 +206,27 @@ np.testing.assert_allclose(y.numpy(), reference.numpy(), atol=1e-4)
 Pass `packed` directly to `nv.validate` or `nv.eval`, including alongside other results. Use `packed.arrays` to access the three components individually. For imported weights, validate a projection to check packing geometry.
 
 Quantization is lossy. Compare against the original floating weights separately to measure the effect on your application. Inspect `packed.nbytes` before evaluation. Like Rust’s `packed.nbytes()?`, this counts the visible bytes of every component, even when two components share storage. It excludes scratch space and allocator overhead. Check the actual workload before deciding whether it fits.
+
+### How do I combine packed projections?
+
+Use `Quantized.concat_rows` when several matrices project the same input. Join once, then split each result at the original output widths.
+
+```python
+import nuvec as nv
+
+a = nv.quantize(nv.ones((3, 64)))
+b = nv.quantize(nv.ones((2, 64)) * 2)
+weights = nv.Quantized.concat_rows([a, b])
+nv.eval(weights)
+
+x = nv.ones((1, 64))
+y = nv.quantized_matmul(x, weights)
+left, right = y[:, :3], y[:, 3:]
+nv.eval(left, right)
+assert left.shape == (1, 3) and right.shape == (1, 2)
+```
+
+Use a nonempty sequence of 2D matrices with the same input width, device, component dtypes, group size and bit count. The join copies packed rows in order without requantizing them. It stays on the input device. Budget for both sets of buffers until you release the originals. Measure setup separately from repeated calls.
 
 ### Should I restore weights on CPU?
 
@@ -381,6 +443,23 @@ np.testing.assert_allclose(result, [1.5, 5.5, 9.5])
 Imports snapshot host data. A noncontiguous, unaligned or non-native-endian source can require an extra packing step. Avoid mutating an input concurrently with import. Reuse an existing array with `nv.asarray(x)`. Supported NumPy types are bool, signed and unsigned 8/16/32/64-bit integers, float16/32/64 and complex64.
 
 Printing an array shows shape, dtype, device and evaluation state without reading its values. Use `.eval()` to finish work, `.item()` for a single element and `.numpy()` for a writable independent snapshot. NumPy takes ownership of the Rust buffer. For contiguous CUDA f32 arrays, export copies directly into that buffer and waits for completion. Requests for a no-copy NumPy view fail explicitly.
+
+## How do I use bfloat16 in Python?
+
+Run `python -m pip install "nuvec[bf16]>=0.21"`. For a local wheel, append `[bf16]` to the wheel path. The extra supplies [ml-dtypes](https://github.com/jax-ml/ml_dtypes) for NumPy interoperability. Nuvec stores BF16 values in two bytes and runs `astype` on the selected backend. Rust applications need no Python packages.
+
+```python
+import nuvec as nv
+
+x = nv.array([1.0, 2.0, 3.0])
+y = x.astype(nv.bfloat16)
+assert y.nbytes == 6
+assert y.numpy().dtype == nv.bfloat16
+```
+
+Use `x.astype("bfloat16")` for the same lazy conversion. On CPU and Metal, explicit float32 casts round to nearest with ties to even. Importing an existing BF16 NumPy array preserves the stored bits. The exported array is a writable copy with dtype `ml_dtypes.bfloat16`. Use `nv.bfloat16` to avoid relying on NumPy’s global dtype aliases. Numeric `uint16` arrays remain integers.
+
+Check an installed wheel with `python -m nuvec --check cpu --workload bf16 --json`. Substitute `metal` on Apple Silicon. The check compares six stored results, including subnormal values and rounding ties. A `dependency` failure means the provider is missing or incompatible. Check for a local `ml_dtypes.py` shadowing the package and run `python -m pip check`. Use a trusted environment. The provider runs native code in your Python process.
 
 ## Fit one or more responses
 

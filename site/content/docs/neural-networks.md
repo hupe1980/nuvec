@@ -1,6 +1,6 @@
 +++
 title = "Neural networks"
-description = "nuvec-nn: modules as named parameter trees, Linear, quantized and LoRA layers, norms, RoPE, losses, and SGD, Adam, AdamW, Lion and Muon optimizers with schedules."
+description = "Train neural networks in Rust with nuvec-nn. Define layers and losses, stream MNIST batches and update weights with SGD, AdamW or Muon."
 weight = 80
 [extra]
 group = "Libraries"
@@ -166,7 +166,57 @@ nuvec::load_into("run.safetensors", &mut state)?;
 
 `save_weights` writes only the model (MLX's `save_weights`; MLX loads it), `save_trainable` only what is trained (an adapter). For LoRA on LLMs, `nuvec_lm::lora::linear_to_lora_layers` replaces projections by path and `save_adapters`/`load_adapters` read and write mlx-lm's adapter directories.
 
-Results match MLX's layers, optimizers and dropout masks on recorded fixtures. The repository's `just mnist` trains MLX's MNIST example model (with a `compile_mut` step) and compares it with MLX.
+Results match MLX's layers, optimizers and dropout masks on recorded fixtures.
+
+## How do I train on MNIST?
+
+On Apple Silicon, run `just mnist --epochs 3` from the checkout. The command downloads four IDX files into `target/mnist`, checks their SHA-256 values and compares eager and compiled training with MLX. Each run uses the epoch number as the shuffle seed. Validation covers all 10,000 test images. The reported median excludes the first epoch when more than one epoch runs.
+
+To train with local uncompressed IDX files on CPU, use the [Rust example](https://github.com/hupe1980/nuvec/blob/main/crates/nuvec-nn/examples/mnist.rs).
+
+```sh
+cargo run --release -p nuvec-nn --example mnist -- target/mnist --cpu --epochs 3
+```
+
+The example normalizes the images once, then [batches images and labels together](@/docs/io.md#how-do-i-batch-training-arrays). A batch size of 256 gives 234 full steps and one final step with 96 images.
+
+## How do I stream MNIST from NumPy?
+
+Use `--input npy` to read images and labels in file order. Add one batch of read-ahead with `--input npy-prefetch`. Both modes keep the test set in memory.
+
+After `just mnist` verifies the IDX files, run this once from the checkout with NumPy installed. It creates two C-order uint8 files without overwriting existing files.
+
+```python
+from pathlib import Path
+import numpy as np
+
+data = Path("target/mnist")
+images = np.fromfile(data / "train-images-idx3-ubyte", dtype="u1", offset=16)
+labels = np.fromfile(data / "train-labels-idx1-ubyte", dtype="u1", offset=8)
+with (data / "train-images.npy").open("xb") as x, (data / "train-labels.npy").open("xb") as y:
+    np.save(x, images.reshape(-1, 28, 28))
+    np.save(y, labels)
+```
+
+Compare the same row order across all three runs. The ordered control uses resident IDX arrays.
+
+```sh
+for mode in ordered npy npy-prefetch; do
+    cargo run --release -p nuvec-nn --example mnist -- target/mnist --input "$mode" --compile --async --epochs 5
+done
+```
+
+Each full batch contains 200,960 raw bytes. Prefetch allows one more batch while the current step runs. Device work and model state consume additional memory. Compare `epoch_seconds` for completed training and validation. `input_seconds` measures time the training thread spends obtaining and preparing batches, including any wait for the reader.
+
+## How do I train on NumPy files larger than RAM?
+
+The `stream_regression` example fits a linear model in one pass. Supply C-order float32 features shaped `[N, D]` and targets shaped `[N, 1]` in the same row order. Standardize the features and center the targets. The example uses a fixed learning rate of 0.125 and no intercept.
+
+```sh
+cargo run --release -p nuvec --example stream_regression -- features.npy targets.npy
+```
+
+[Adaptive batches](@/docs/io.md#how-do-i-read-numpy-files-larger-than-memory) cap each step at 4,096 rows and 16 MiB of raw input across both files. With 1,024 features and one target, each full step uses 4,092 rows. The last update uses the actual remaining row count. The command prints completed rows, steps and coefficients.
 
 ## Find a training workload that fits
 

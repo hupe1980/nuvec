@@ -20,7 +20,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import bench_parity as parity
 import qualify_mlx as qualification
+import validate_parity as validator
 from bench_parity import (
     BENCH_DIR,
     QUICK_MODELS,
@@ -71,6 +73,10 @@ def quick():
 
 
 class QualificationTests(unittest.TestCase):
+    def test_decode_excludes_first_token(self):
+        for tokens, seconds, expected in ((0, 0.01, 0), (1, 0.01, 0), (3, 0, 0), (3, 0.5, 4)):
+            self.assertEqual(parity.decode_rate(tokens, seconds), expected)
+
     def test_fixture_rows(self):
         raw = (ROOT / qualification.FIXTURE).read_bytes()
         self.assertEqual(qualification.fixture_rows(raw, "0.32.5"), 336)
@@ -496,16 +502,168 @@ class QualificationTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 require_quick(record, "v0.15.0")
 
+    def test_threshold_before_build(self):
+        for tier in ("smoke", "quick"):
+            for value in ("0.96999", "1.01", "nan", "inf", "-inf"):
+                with patch.object(sys, "argv", ["bench", "--tier", tier,
+                                                f"--regression-threshold={value}"]), \
+                        patch.object(parity, "commit") as commit, redirect_stderr(io.StringIO()), \
+                        self.assertRaises(SystemExit) as exc:
+                    parity.main()
+                self.assertEqual(exc.exception.code, 2)
+                commit.assert_not_called()
+
+    def test_unrounded_gate(self):
+        for ratio in (0.96999, 0.97, 0.97001):
+            for section in ("ttft", "decode"):
+                record = quick()
+                entry = record["models"][0]
+                cell = {"nuvec": {"samples": [ratio if section == "decode" else 1] * 4},
+                        "baseline": {"samples": [1 if section == "decode" else ratio] * 4},
+                        "mlx_lm": {"samples": [1] * 4}, "vs_baseline": 0.97}
+                if section == "decode":
+                    entry["decode"][0]["tok_s"] = cell
+                else:
+                    entry["ttft"]["lengths"][0]["ttft_s"] = cell
+                self.assertEqual(parity.suspects(entry, 0.97), {section} if ratio < 0.97 else set())
+                if ratio >= 0.97:
+                    require_quick(record, "v0.15.0")
+                    continue
+                with self.assertRaisesRegex(ValueError, "samples"):
+                    require_quick(record, "v0.15.0")
+                for side in ("nuvec", "baseline", "mlx_lm"):
+                    cell[side]["samples"] += cell[side]["samples"][:2]
+                with self.assertRaises(CandidateRegression):
+                    require_quick(record, "v0.15.0")
+
+    def test_partial_repeat_cannot_clear_a_suspect(self):
+        record = quick()
+        cell = record["models"][0]["decode"][0]["tok_s"] = {
+            "nuvec": {"samples": [0.96] * 4 + [1.0, 1.0]},
+            "baseline": {"samples": [1.0] * 4},
+            "mlx_lm": {"samples": [1.0] * 6},
+            "vs_baseline": 1.0,
+        }
+        with self.assertRaisesRegex(ValueError, "baseline"):
+            require_quick(record, "v0.15.0")
+        cell["baseline"]["samples"].extend([1.0, 1.0])
+        require_quick(record, "v0.15.0")
+
+    def test_confirmation_exit_status(self):
+        record = quick()
+        entry = record["models"][0]
+        cell = entry["decode"][0]["tok_s"] = {
+            "nuvec": {"samples": [0.96999] * 6},
+            "baseline": {"samples": [1] * 6},
+            "mlx_lm": {"samples": [1] * 6},
+            "vs_baseline": 0.97,
+        }
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work) / "record.json"
+            with patch.object(validator, "validate", return_value=False), redirect_stderr(io.StringIO()), \
+                    patch.object(sys, "argv", ["validate", "--require-quick", "v0.15.0", str(path)]):
+                path.write_text(json.dumps(record))
+                self.assertEqual(validator.main(), 4)
+                cell["baseline"]["samples"].pop()
+                path.write_text(json.dumps(record))
+                self.assertEqual(validator.main(), 1)
+
+    def test_smoke_replay(self):
+        def cell(values, unit):
+            result = parity.pair(values, [1.] * len(values), unit, unit == "tok/s")
+            parity.attach(result, [1.] * len(values), unit == "tok/s")
+            return result
+
+        def model(name, n=4):
+            engines = ("nuvec", "mlx_lm", "baseline")
+            return {
+                "id": name, "status": "ok", "snapshot": "a" * 40,
+                "decode": [{"repeats": r, "prompt_tokens": dict.fromkeys(engines, r),
+                            "prompt_sha256": dict.fromkeys(engines, "a" * 64),
+                            "tok_s": cell([1.] * n, "tok/s")} for r in REPEATS],
+                "ttft": {"lengths": [{"prompt_tokens": 2048, "ttft_s": cell([1.] * 4, "s")}]},
+            }
+
+        a, b = parity.SMOKE_MODELS
+        settings = quick()["settings"]
+        settings.update(tier="smoke", decode_eos="ignored", legacy_repeats=REPEATS, prompt_tokens=[2048])
+        record = {"settings": settings, "sections": ["decode", "ttft"], "models": [model(a), model(b)]}
+
+        def check():
+            validator.require_smoke_record(record, "v0.15.0")
+
+        def cli():
+            with tempfile.TemporaryDirectory() as work:
+                path = Path(work) / "smoke.json"
+                path.write_text(json.dumps(record))
+                argv = ["validate", "--require-smoke", "v0.15.0", str(path)]
+                with patch.object(validator, "validate", return_value=0), patch.object(sys, "argv", argv), \
+                        redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                    return validator.main()
+
+        self.assertEqual(cli(), 0)
+        with patch.dict(record, models=[model(a), model(a)]), self.assertRaises(ValueError):
+            check()
+        latency = record["models"][0]["ttft"]["lengths"][0]
+        latency["ttft_s"] = cell([1.1] * 4 + [1., 1.], "s")
+        check()
+        latency["ttft_s"] = cell([1.1] * 6, "s")
+        self.assertEqual(cli(), 4)
+        latency["ttft_s"] = cell([1.] * 4, "s")
+        with patch.dict(latency["ttft_s"]["baseline"], unit="tok/s"):
+            self.assertEqual(cli(), 1)
+        check()
+        for bad in ({"tier": "quick"}, {"passes": 1}, {"decode_eos": "stop"},
+                    {"regression_baseline": {"ref": "v0.15.0", "threshold": 0.95}}):
+            with patch.dict(settings, bad), self.assertRaises(ValueError):
+                check()
+        row = record["models"][0]["decode"][0]
+        with patch.dict(row["prompt_sha256"], baseline="b" * 64), self.assertRaises(ValueError):
+            check()
+        row["tok_s"] = cell([0.96999] * 4 + [1., 1.], "tok/s")
+        with self.assertRaisesRegex(ValueError, "samples"):
+            check()
+        record["models"][0] = model(a, 6)
+        with self.assertRaisesRegex(ValueError, "samples"):
+            check()
+        row = record["models"][0]["decode"][0]
+        row["tok_s"] = cell([0.96999] * 4 + [1., 1.], "tok/s")
+        check()
+        row["tok_s"] = cell([0.96999] * 6, "tok/s")
+        with self.assertRaises(CandidateRegression):
+            check()
+        self.assertEqual(cli(), 4)
+        record["models"][1] = model(b, 5)
+        self.assertEqual(cli(), 1)
+        with self.assertRaisesRegex(ValueError, "samples"):
+            check()
+
+    def test_smoke_confirmation(self):
+        model = quick()["models"][0]
+        entry = {key: model[key] for key in ("snapshot", "status", "decode", "ttft")}
+        parity.require_smoke(entry, 4)
+        redo = copy.deepcopy(entry)
+        with self.assertRaises(ValueError):
+            parity.require_confirmation(entry, redo, {"decode"}, 2)
+        redo["decode"][0]["tok_s"]["nuvec"]["samples"].extend([1, 1])
+        parity.require_confirmation(entry, redo, {"decode"}, 2)
+        redo["decode"][0]["tok_s"]["nuvec"]["samples"][0] = 0.9
+        with self.assertRaisesRegex(ValueError, "replaced"):
+            parity.require_confirmation(entry, redo, {"decode"}, 2)
+        entry.pop("ttft")
+        with self.assertRaisesRegex(ValueError, "missing"):
+            parity.require_smoke(entry, 4)
+
     def test_gate_recomputes_direction_from_samples(self):
         for section, key, baseline in (
             ("decode", "tok_s", 2.0),
             ("concurrency", "aggregate_tok_s", 2.0),
         ):
             record = quick()
-            cell = record["models"][0][section][0][key]
             record["models"][0][section][0][key] = {
-                **cell,
-                "baseline": {"samples": [baseline] * 4},
+                "nuvec": {"samples": [1.0] * 6},
+                "mlx_lm": {"samples": [1.0] * 6},
+                "baseline": {"samples": [baseline] * 6},
                 "vs_baseline": 0.5,
             }
             with self.assertRaises(CandidateRegression):
@@ -513,8 +671,9 @@ class QualificationTests(unittest.TestCase):
         record = quick()
         warm = record["models"][0]["load"]["warm"]
         warm["first_token_s"] = {
-            **warm["first_token_s"],
-            "nuvec": {"samples": [2.0] * 3},
+            "nuvec": {"samples": [2.0] * 6},
+            "baseline": {"samples": [1.0] * 6},
+            "mlx_lm": {"samples": [1.0] * 6},
             "vs_baseline": 0.5,
         }
         with self.assertRaises(CandidateRegression):

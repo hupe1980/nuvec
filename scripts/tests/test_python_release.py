@@ -1,5 +1,6 @@
 """Offline release rehearsal. Run with the dependencies of python_release.py."""
 
+import base64
 import hashlib
 import io
 import json
@@ -20,24 +21,59 @@ import python_release as release
 ROOT = Path(__file__).resolve().parents[2]
 FLOW = (ROOT / ".github/workflows/release.yml").read_text()
 NAME = "nuvec-0.18.0"
+CONFIG = (ROOT / "python/pyproject.toml").read_bytes()
+REQUIREMENTS = """Requires-Python: >=3.11
+Requires-Dist: numpy>=1.26
+Requires-Dist: ml-dtypes>=0.5 ; extra == 'bf16'
+Provides-Extra: bf16
+"""
 
 
-def wheel(path, version="0.18.0", tags=None, extra="", member=None):
+def wheel(
+    path,
+    version="0.18.0",
+    tags=None,
+    extra="",
+    member=None,
+    requirements=REQUIREMENTS,
+    edit_record=lambda raw: raw,
+    native=b"module",
+):
     with ZipFile(path, "w") as archive:
         archive.writestr(
-            f"{NAME}.dist-info/METADATA", f"Name: nuvec\nVersion: {version}\n{extra}"
+            f"{NAME}.dist-info/METADATA",
+            f"Name: nuvec\nVersion: {version}\n{requirements}{extra}",
         )
         tag = tags or path.name[len(NAME) + 1 : -4]
         archive.writestr(f"{NAME}.dist-info/WHEEL", f"Tag: {tag}\n")
         if member:
             archive.writestr(member, "x")
+        archive.writestr("nuvec/__init__.py", b"pass")
+        if native is not None:
+            suffix = "abi3"
+            if tag.startswith("cp315-"):
+                machine = "aarch64" if tag.endswith("aarch64") else "x86_64"
+                target = "darwin" if "macosx" in tag else f"{machine}-linux-gnu"
+                suffix = f"cpython-315t-{target}"
+            archive.writestr(f"nuvec/_native.{suffix}.so", native)
+        record = f"{NAME}.dist-info/RECORD"
+        rows = []
+        for name in archive.namelist():
+            data = archive.read(name)
+            digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(
+                b"="
+            )
+            rows.append(f"{name},sha256={digest.decode()},{len(data)}\n")
+        raw = edit_record(("".join(rows) + f"{record},,\n").encode())
+        if raw is not None:
+            archive.writestr(record, raw)
 
 
-def source(path, extra=None):
+def source(path, extra=None, config=CONFIG, requirements=REQUIREMENTS):
     with tarfile.open(path, "w:gz") as archive:
         for name, data in [
-            ("PKG-INFO", b"Name: nuvec\nVersion: 0.18.0\n"),
-            ("pyproject.toml", b""),
+            ("PKG-INFO", f"Name: nuvec\nVersion: 0.18.0\n{requirements}".encode()),
+            ("pyproject.toml", config),
         ]:
             entry = tarfile.TarInfo(f"{NAME}/{name}")
             entry.size = len(data)
@@ -103,6 +139,98 @@ class Inventory(unittest.TestCase):
         ):
             wheel(self.path, **kwargs)
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                self.verify()
+
+    def test_record(self):
+        for edit in (
+            lambda r: None,
+            lambda r: r + r,
+            lambda r: r.split(b"\n", 1)[1],
+            lambda r: r.rsplit(b"\n", 2)[0],
+            lambda r: r.replace(b"RECORD,,", b"RECORD,,0"),
+            lambda r: r.replace(b",4\n", b",5\n"),
+            lambda r: r.replace(b"sha256=", b"md5="),
+            lambda r: r.replace(b"nuvec/__init__", b"nuvec/__other__"),
+            lambda r: r + b"extra,,\n",
+            lambda r: b'"incomplete',
+            lambda r: b"\xff",
+            lambda r: b"a" * (release.MAX_METADATA + 1),
+        ):
+            wheel(self.path, edit_record=edit)
+            with self.subTest(edit=edit), self.assertRaisesRegex(ValueError, "RECORD"):
+                self.verify()
+
+    def test_native_payload(self):
+        for kwargs in (
+            {"native": None},
+            {"native": b""},
+            {"member": "nuvec/_native.abi3.so"},
+        ):
+            wheel(self.path, **kwargs)
+            with (
+                self.subTest(kwargs=kwargs),
+                self.assertRaisesRegex(ValueError, "native"),
+            ):
+                self.verify()
+
+    def test_changed_payload(self):
+        wheel(self.path)
+        with ZipFile(self.path) as archive:
+            files = {name: archive.read(name) for name in archive.namelist()}
+        files["nuvec/__init__.py"] = b"oops"
+        with ZipFile(self.path, "w") as archive:
+            for name, data in files.items():
+                archive.writestr(name, data)
+        with self.assertRaisesRegex(ValueError, "RECORD"):
+            self.verify()
+
+    def test_retry(self):
+        bundle = self.root / "approved"
+        original = self.sdist.read_bytes()
+        self.sdist.write_bytes(b"broken")
+        with self.assertRaises(ValueError):
+            release.inventory("v0.18.0", self.inputs, bundle)
+        self.assertEqual(list(self.root.iterdir()), [self.inputs])
+        self.sdist.write_bytes(original)
+        report = release.inventory("v0.18.0", self.inputs, bundle)
+        saved = bundle / "inventory.json"
+        self.assertEqual(json.loads(saved.read_text()), report)
+        with self.assertRaises(FileExistsError):
+            release.inventory("v0.18.0", self.inputs, bundle)
+        self.assertEqual(json.loads(saved.read_text()), report)
+
+    def test_dependencies(self):
+        for bad in (
+            "",
+            REQUIREMENTS.replace(" ; extra == 'bf16'", ""),
+            REQUIREMENTS.replace(">=3.11", ">=3.10"),
+            REQUIREMENTS.replace("numpy>=1.26", "numpy"),
+            REQUIREMENTS.replace(
+                "ml-dtypes>=0.5", "ml-dtypes @ https://example.invalid/x"
+            ),
+            REQUIREMENTS.replace("bf16", "other"),
+            REQUIREMENTS.replace("ml-dtypes", "x" * 512),
+            REQUIREMENTS + "Requires-Dist: numpy>=1.26\n",
+            REQUIREMENTS + "Provides-Extra: bf16\n",
+            REQUIREMENTS + "Dynamic: Requires-Dist\n",
+            REQUIREMENTS + "broken header\n",
+        ):
+            wheel(self.path, requirements=bad)
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.verify()
+
+    def test_source_dependencies(self):
+        source(self.sdist, requirements=REQUIREMENTS.replace("ml-dtypes", "other"))
+        with self.assertRaises(ValueError):
+            self.verify()
+        for config in (
+            CONFIG.replace(b"ml-dtypes", b"other"),
+            CONFIG.replace(b"maturin>=1.16", b"other>=1.16"),
+            b"bad toml",
+            CONFIG + b" " * release.MAX_METADATA,
+        ):
+            source(self.sdist, config=config)
+            with self.subTest(size=len(config)), self.assertRaises(ValueError):
                 self.verify()
 
     def test_archives(self):

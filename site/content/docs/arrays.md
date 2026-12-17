@@ -1,6 +1,6 @@
 +++
 title = "Arrays and lazy evaluation"
-description = "How nuvec arrays (tensors) work: lazy graphs on unified memory, 14 dtypes, MLX type promotion, broadcasting, zero-copy views, indexing, reductions and asynchronous evaluation."
+description = "Create and index lazy arrays in Rust. Learn dtype promotion, broadcasting, views, reductions and when evaluation moves data to the host."
 weight = 20
 [extra]
 group = "Core"
@@ -55,6 +55,8 @@ let g: Array = (0..4).map(|i| i as f32).collect();        // from an iterator
 ## Data types
 
 Fourteen dtypes, as in MLX: `bool`, `u8`–`u64`, `i8`–`i64`, `f16`, `bf16`, `f32`, `f64` and `complex64`. GPU kernels cover the types MLX's do; `f64` runs on the CPU.
+
+Explicit `f32` to `bf16` casts on CPU and Metal round to nearest with ties to even, including subnormal inputs. Widening a finite `bf16` to `f32` is exact. Compare NaNs by classification because their bit patterns can differ. Metal arithmetic can still flush subnormals to zero before a cast.
 
 Binary operations **promote** mixed types with MLX's table (`int32 × float16 → float16`, `bool + int8 → int8`) and **broadcast** shapes with NumPy's rules. Rust scalars are *weak*: `&x * 2.0` keeps `x`'s dtype instead of promoting to a 64-bit float.
 

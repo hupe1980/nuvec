@@ -10,7 +10,7 @@
 ![Rust 1.99+](https://img.shields.io/badge/rust-1.99%2B-orange)
 ![Apple Silicon](https://img.shields.io/badge/platform-Apple%20Silicon%20%C2%B7%20Metal-black)
 
-[Documentation](https://hupe1980.github.io/nuvec/docs/) · [Getting started](https://hupe1980.github.io/nuvec/docs/getting-started/) · [Benchmarks](https://hupe1980.github.io/nuvec/docs/benchmarks/) · [Replay Qwen3 decode](https://hupe1980.github.io/nuvec/docs/benchmarks/#replay-qwen3-long-decode) · [Qwen3.5 hybrid decode](https://hupe1980.github.io/nuvec/docs/benchmarks/#replay-qwen-hybrid-decode)
+[Documentation](https://hupe1980.github.io/nuvec/docs/) · [Rust quick start](https://hupe1980.github.io/nuvec/docs/getting-started/) · [Python guide](https://hupe1980.github.io/nuvec/docs/python/) · [Benchmarks](https://hupe1980.github.io/nuvec/docs/benchmarks/)
 
 </div>
 
@@ -20,7 +20,11 @@ nuvec builds computation graphs and runs them on the CPU or Apple Metal. Use `gr
 
 ## Python quick start
 
-Install with `python -m pip install "nuvec>=0.20"` on CPython 3.11+.
+Install with `python -m pip install "nuvec>=0.21"` on CPython 3.11+.
+
+Run `python -m nuvec` to see which device is selected. [Check a packed product and evaluate two gradients](https://hupe1980.github.io/nuvec/docs/python/#run-your-first-calculation) offline.
+
+For [bfloat16 arrays](https://hupe1980.github.io/nuvec/docs/python/#how-do-i-use-bfloat16-in-python), run `python -m pip install "nuvec[bf16]>=0.21"`. The extra provides NumPy interoperability through `ml-dtypes`.
 
 ```python
 import nuvec as nv
@@ -55,7 +59,7 @@ fn main() -> Result<()> {
 }
 ```
 
-Array operations build a graph. Reading a result with `item()` or `to_vec()` evaluates it and reports shape or dtype errors with the original call site. [Arrays and indexing](https://hupe1980.github.io/nuvec/docs/arrays/)
+Array operations build a graph. Reading a result with `item()` or `to_vec()` evaluates it and reports shape or dtype errors with the original call site. [Arrays and indexing](https://hupe1980.github.io/nuvec/docs/arrays/) · [Dtype conversion and promotion](https://hupe1980.github.io/nuvec/docs/arrays/#data-types)
 
 ## Regression and forecasting
 
@@ -77,9 +81,15 @@ fn main() -> Result<()> {
 
 [Regression and forecasting](https://hupe1980.github.io/nuvec/docs/forecasting/) covers rank tolerance, the tall benchmark and Chronos-2 inference. Run the [12-block Python forecast](https://hupe1980.github.io/nuvec/docs/forecasting/#how-do-i-check-a-python-wheel) on CPU, Metal or experimental CUDA and compare all 21 quantiles with the official pipeline. [Use your own observations and weather](https://hupe1980.github.io/nuvec/docs/forecasting/#how-do-i-forecast-my-own-delivery-window) to get 96 delivery intervals in the requested quantile order.
 
+## Training data
+
+[Batch aligned training arrays](https://hupe1980.github.io/nuvec/docs/io/#how-do-i-batch-training-arrays) with `nuvec::data::Batches`. For larger inputs, [read NumPy rows](https://hupe1980.github.io/nuvec/docs/io/#how-do-i-read-numpy-files-larger-than-memory) with `Batches::new(4096).read_npy_up_to([&x, &y], 16 << 20)?` to limit both rows and bytes. See [one-pass linear regression](crates/nuvec/examples/stream_regression.rs) for a complete training loop.
+
+The [MNIST example](crates/nuvec-nn/examples/mnist.rs) shuffles resident arrays by default. [Stream NumPy inputs](https://hupe1980.github.io/nuvec/docs/neural-networks/#how-do-i-stream-mnist-from-numpy) with optional one-batch prefetch.
+
 ## Models
 
-Use `nuvec-nn` for neural-network layers, optimizers and compiled training steps. Use `nuvec-lm` to generate text from a local checkpoint, batch requests or train a LoRA adapter on quantized experts. [Model guide](https://hupe1980.github.io/nuvec/docs/llm/) · [Adapter training](https://hupe1980.github.io/nuvec/docs/neural-networks/#find-a-training-workload-that-fits) · [Check the scorer without weights](https://hupe1980.github.io/nuvec/docs/neural-networks/#how-do-i-test-the-rust-scorer-without-a-model) · [Compare three training choices](https://hupe1980.github.io/nuvec/docs/neural-networks/#did-instruction-training-improve-rust-answers)
+Use [`nuvec-nn`](https://hupe1980.github.io/nuvec/docs/neural-networks/) for layers and optimizers. [`nuvec-lm`](https://hupe1980.github.io/nuvec/docs/llm/) runs local checkpoints, batches requests and trains LoRA adapters.
 
 ```sh
 hf download mlx-community/Qwen3-8B-4bit
@@ -108,17 +118,15 @@ Use `Prompt::Raw` for preformatted input or `model.generate_text` to collect the
 
 ## Which device will run my arrays?
 
-Use `nuvec::device_report()` in Rust or `nuvec.device_report()` in Python. Check readiness before selecting a backend. A failed Python selection leaves the current device active. [Diagnose GPU errors](https://hupe1980.github.io/nuvec/docs/python/#why-is-my-gpu-unavailable). In Python, select a ready backend with [`nv.device(report.backend)`](https://hupe1980.github.io/nuvec/docs/python/#how-do-i-select-a-device). [Device guide](https://hupe1980.github.io/nuvec/docs/gpu/#which-backend-is-selected)
+Run `python -m nuvec` or call `nuvec::device_report()` in Rust. Select a ready backend with `nv.device("cpu")` in Python or `with_stream` in Rust. [Device guide](https://hupe1980.github.io/nuvec/docs/gpu/#which-backend-is-selected) · [CUDA limits](https://hupe1980.github.io/nuvec/docs/gpu/#can-i-run-a-quantized-decoder-on-cuda)
 
-Check a pending computation without starting it with `nuvec::schedule(&outputs).validate()?` or `nv.validate(*outputs)`. Pass an entire gradient result to `nv.validate(result)` and `nv.eval(result)`. The first checks pending work. The second waits for all outputs. [Graph checks and explicit reads](https://hupe1980.github.io/nuvec/docs/python/#how-can-i-check-a-graph-without-running-it)
-
-Resolve an explicit worker with `Device::from_backend("cuda")?` before entering `with_stream`. [Device facts and current limits](https://hupe1980.github.io/nuvec/docs/gpu/#can-i-run-a-quantized-decoder-on-cuda) explain why a successful probe alone cannot establish model support.
-
-In Rust, `nuvec::metal::NAX_MODE` reports how the accelerator library was packaged without opening a device. Check `nuvec::metal::nax().is_active()` for runtime use.
+Use `nuvec::schedule(&outputs).validate()?` or `nv.validate(result)` to check a graph before running it. In Python, `nv.eval(result)` waits for every output in a gradient tuple.
 
 ### Reuse packed weights
 
-Use affine quantization in Rust or Python. Check a tiny four-bit product with `python -m nuvec --check cpu --workload packed`. Use `nv.validate(packed)` to check component graphs and `nv.eval(packed)` to finish packing. Inspect logical weight bytes with `packed.nbytes` in Python or `packed.nbytes()?` in Rust. On little-endian CPUs, a contiguous float32 vector or single row (including `[1, 1, K]`) can read transposed group-64 four-bit weights directly. The [Python example](https://hupe1980.github.io/nuvec/docs/python/#how-do-i-reuse-packed-weights) compares against restored weights. See the [CUDA format limits](https://hupe1980.github.io/nuvec/docs/gpu/#can-i-run-a-quantized-decoder-on-cuda) before selecting a backend.
+Check four-bit packing with `python -m nuvec --check cpu --workload packed`. Inspect packed storage with `packed.nbytes` in Python or `packed.nbytes()?` in Rust.
+
+Use [`nv.Quantized.concat_rows([q, k, v])`](https://hupe1980.github.io/nuvec/docs/python/#how-do-i-combine-packed-projections) for compatible projections that share an input. [Measure the tradeoff](https://hupe1980.github.io/nuvec/docs/benchmarks/#how-does-batch-size-affect-packed-projections) on your device.
 
 ## Building and testing
 
@@ -130,7 +138,7 @@ just ci
 
 Install `just`, `cargo-deny`, `jq` and nightly Miri to run the local CI checks. Rustup selects the pinned compiler. Install Apple's Metal toolchain with `xcodebuild -downloadComponent MetalToolchain` for ahead-of-time kernel compilation. Without it, the first GPU operation can spend considerable time compiling embedded shaders. Use `NUVEC_REQUIRE_METALLIB=1` when building to require precompilation. [Check your build mode](https://hupe1980.github.io/nuvec/docs/llm/#first-gpu-request)
 
-Use `just test-scripts` for script checks. The [script guide](scripts/README.md) lists benchmarks, fixture generators and focused tests.
+Use `just test-scripts` for script checks. With Nuvec and NumPy installed, run `python scripts/benchmarks/packed.py cpu --rows 1 2 4 8` to compare packed and dense projections. See the [script guide](scripts/README.md) for other benchmarks and focused tests.
 
 [Testing guide](https://hupe1980.github.io/nuvec/docs/testing/) · [Benchmark guide](https://hupe1980.github.io/nuvec/docs/benchmarks/)
 

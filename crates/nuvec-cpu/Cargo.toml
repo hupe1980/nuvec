@@ -28,3 +28,7 @@ targets = ["aarch64-apple-darwin"]
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "packed_submission"
+harness = false

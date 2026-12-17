@@ -1436,6 +1436,7 @@ dependencies = [
 name = "nuvec-python"
 version = "0.20.0"
 dependencies = [
+ "half",
  "numpy",
  "nuvec",
  "nuvec-lm",

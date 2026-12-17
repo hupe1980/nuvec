@@ -84,6 +84,69 @@ fn elementwise_matches_cpu_on_random_layouts() {
     }
 }
 
+#[test]
+fn f32_to_bf16_rounds_to_nearest_even() {
+    if common::require_gpu().is_none() {
+        return;
+    }
+    // Probe each midpoint and its neighbors, including subnormals and exponent carries.
+    let mut inputs = Vec::new();
+    for high in 0..=u16::MAX {
+        for low in [0, 1, 0x7fff, 0x8000, 0x8001, 0x8003, 0xffff] {
+            inputs.push(f32::from_bits((u32::from(high) << 16) | low));
+        }
+    }
+    for device in [Device::cpu(), Device::gpu(0)] {
+        let x = Array::from_slice(&inputs, [inputs.len() as i32]);
+        for (src, start, step) in [
+            (x.clone(), 0, 1),
+            (x.i(1..), 1, 1),
+            (x.i((..).step(3)), 0, 3),
+        ] {
+            let out = on(device, || src.astype(DType::BF16));
+            let values = out.to_vec::<bf16>().unwrap();
+            assert_eq!(values.len(), (inputs.len() - start).div_ceil(step));
+            for (&x, y) in inputs[start..].iter().step_by(step).zip(values) {
+                let bits = x.to_bits();
+                if x.is_nan() {
+                    assert!(y.is_nan(), "{device:?} input {bits:#010x}");
+                    continue;
+                }
+                let high = (bits >> 16) as u16;
+                let low = bits as u16;
+                let up = low > 0x8000 || (low == 0x8000 && high & 1 == 1);
+                assert_eq!(
+                    y.to_bits(),
+                    high + u16::from(up),
+                    "{device:?} input {bits:#010x}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn bf16_widens_exactly() {
+    if common::require_gpu().is_none() {
+        return;
+    }
+    let inputs: Vec<_> = (0..=u16::MAX).map(bf16::from_bits).collect();
+    for device in [Device::cpu(), Device::gpu(0)] {
+        let out = on(device, || {
+            Array::from_slice(&inputs, [65536]).astype(DType::F32)
+        });
+        let values = out.to_vec::<f32>().unwrap();
+        assert_eq!(values.len(), inputs.len());
+        for (x, y) in inputs.iter().zip(values) {
+            if x.is_nan() {
+                assert!(y.is_nan());
+            } else {
+                assert_eq!(y.to_bits(), u32::from(x.to_bits()) << 16);
+            }
+        }
+    }
+}
+
 /// Flat arrays of 2^16 elements and more (the kernels that compute several elements per
 /// thread): lengths that end mid-thread, offset operands, scalars on either side, and
 /// element sizes from 1 to 8 bytes, for unary, binary, comparison, select, cast and fp8

@@ -37,11 +37,16 @@ from bench_parity import (
     REGRESSION,
     REPEATS,
     RUNS,
+    SMOKE_MODELS,
     add_to_index,
     archive_report,
     baseline_cells,
+    baseline_ratio,
+    best_ratio,
     machine_slug,
     pairs_of,
+    require_smoke,
+    samples,
     summary,
 )
 from release_evidence import digest, release_commit
@@ -138,6 +143,45 @@ class CandidateRegression(ValueError):
     """Complete measurements crossed the release regression limit."""
 
 
+def require_smoke_record(record: dict, baseline: str) -> None:
+    """Check all eight cells, including every sibling of a repeated measurement."""
+    settings = record["settings"]
+    control = settings["regression_baseline"]
+    threshold = control["threshold"]
+    if settings["tier"] != "smoke" or control["ref"] != baseline:
+        raise ValueError(f"expected smoke tier and baseline {baseline}")
+    if type(threshold) not in (int, float) or not REGRESSION <= threshold <= 1:
+        raise ValueError(f"invalid smoke threshold, minimum is {REGRESSION}")
+    passes, runs = settings["passes"], settings["runs_per_pass"]
+    if (type(passes) is not int or type(runs) is not int or passes < PASSES or runs < RUNS
+            or sorted(record["sections"]) != ["decode", "ttft"]
+            or settings["max_tokens"] != MAX_TOKENS or settings["decode_eos"] != "ignored"
+            or settings["legacy_repeats"] != REPEATS or settings["prompt_tokens"] != [2048]):
+        raise ValueError("unexpected smoke workload or sampling budget")
+    if sorted(m["id"] for m in record["models"]) != sorted(SMOKE_MODELS):
+        raise ValueError("smoke roster is incomplete or duplicated")
+    matched_workloads(record, require_control=True)
+    regressions = []
+    count = passes * runs
+    for model in record["models"]:
+        require_smoke(model, count)
+        repeated = {section for section, _, cell in baseline_cells(model)
+                    if best_ratio(section, cell, count) < threshold}
+        for section, key, cell in baseline_cells(model):
+            expected = count + (runs if section in repeated else 0)
+            for engine in ("nuvec", "mlx_lm", "baseline"):
+                values = samples(cell, engine)
+                if len(values) != expected or statistics.median(values) != cell[engine]["median"]:
+                    raise ValueError(f"{model['id']} {key}: expected {expected} matched {engine} samples and median")
+                if cell[engine]["unit"] != ("s" if section == "ttft" else "tok/s"):
+                    raise ValueError(f"{model['id']} {key}: unexpected unit")
+            ratio = baseline_ratio(section, cell)
+            if ratio < threshold:
+                regressions.append(f"{model['id']} {key} ({ratio:.6g})")
+    if regressions:
+        raise CandidateRegression("below the previous-release gate: " + ", ".join(regressions))
+
+
 def require_quick(record: dict, baseline: str) -> None:
     """A release decision needs each measured cell and its previous-release control."""
     if record["settings"].get("tier") != "quick" or record["settings"].get(
@@ -176,19 +220,15 @@ def require_quick(record: dict, baseline: str) -> None:
             if key in found:
                 raise ValueError(f"duplicate {key}")
             found.add(key)
+            measured = baseline_ratio(section, cell)
+            count = minimum[section]
+            if measured < threshold or best_ratio(section, cell, count) < threshold:
+                # A recovery also needs a complete matched repeat.
+                # Before balanced load orders, the repeat added a single sample.
+                warm = count if "warm_orders" in settings["load"] else 1
+                count += {"decode": runs, "ttft": runs, "load": warm}.get(section, 1)
             for side in ("nuvec", "mlx_lm", "baseline"):
-                values = (cell.get(side) or {}).get("samples", [])
-                if (not isinstance(values, list) or len(values) < minimum[section]
-                        or any(type(v) not in (int, float) or not math.isfinite(v) or v <= 0 for v in values)):
-                    raise ValueError(f"{model['id']}: missing or invalid {side} {key}")
-            ratio = cell.get("vs_baseline")
-            higher = section in ("decode", "concurrency")
-            best = max if higher else min
-            ours = best(cell["nuvec"]["samples"])
-            previous = best(cell["baseline"]["samples"])
-            measured = ours / previous if higher else previous / ours
-            if type(ratio) not in (int, float) or ratio != round(measured, 4):
-                raise ValueError(f"{model['id']}: inconsistent or missing ratio for {key}")
+                samples(cell, side, count)
             if measured < threshold:
                 regressions.append(f"{model['id']} {key} ({measured:.4f})")
         if required - found:
@@ -537,7 +577,9 @@ def main() -> int:
     ap.add_argument("paths", nargs="*", type=Path)
     ap.add_argument("--compare", nargs=2, type=Path, metavar=("BASE", "CANDIDATE"))
     ap.add_argument("--max-drop", type=float, default=0.02)
-    ap.add_argument("--require-quick", metavar="BASELINE", help="require a complete quick release gate")
+    gates = ap.add_mutually_exclusive_group()
+    gates.add_argument("--require-smoke", metavar="BASELINE", help="verify one complete smoke record offline")
+    gates.add_argument("--require-quick", metavar="BASELINE", help="require a complete quick release gate")
     ap.add_argument("--release-tag", help="verify the exact clean release and its numerical report")
     ap.add_argument("--numerics", type=Path, help="full numerical qualification report")
     ap.add_argument("--publish", action="store_true", help="index a verified release pair locally")
@@ -545,18 +587,23 @@ def main() -> int:
     if (args.release_tag or args.numerics or args.publish) and not (
             args.release_tag and args.numerics and args.require_quick and len(args.paths) == 1 and not args.compare):
         ap.error("release verification needs --release-tag TAG --numerics REPORT --require-quick BASE RECORD")
+    if args.require_smoke is not None and (not args.require_smoke or len(args.paths) != 1 or args.compare):
+        ap.error("--require-smoke needs one baseline and one record")
     if args.compare:
         return compare(*args.compare, args.max_drop)
     paths = args.paths or sorted(BENCH.rglob("*.json"))
     if validate(paths):
         return 1
-    if args.require_quick:
+    if args.require_quick or args.require_smoke:
         if not args.paths:
             ap.error("--require-quick needs a record path")
         for path in paths:
             try:
                 record = json.loads(path.read_bytes())
-                if args.release_tag:
+                if args.require_smoke:
+                    require_smoke_record(record, args.require_smoke)
+                    print(f"{path}: 8 smoke comparisons passed against {args.require_smoke}")
+                elif args.release_tag:
                     numerics = json.loads(args.numerics.read_bytes())
                     require_release(record, numerics, args.release_tag, args.require_quick)
                     if args.publish:
@@ -565,6 +612,9 @@ def main() -> int:
                     print(f"MLX cells below 0.98x: {record['summary']['below_gate']}")
                 else:
                     require_quick(record, args.require_quick)
+            except CandidateRegression as error:
+                print(f"{path}: {error}", file=sys.stderr)
+                return 4
             except (OSError, ValueError, KeyError, TypeError, ArithmeticError) as error:
                 print(f"{path}: {error}", file=sys.stderr)
                 return 1

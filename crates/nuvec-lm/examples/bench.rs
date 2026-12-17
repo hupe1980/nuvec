@@ -67,6 +67,22 @@ fn fail(msg: &str) -> ! {
     std::process::exit(1)
 }
 
+fn decode_rate(tokens: usize, seconds: f64) -> f64 {
+    if seconds > 0.0 {
+        tokens.saturating_sub(1) as f64 / seconds
+    } else {
+        0.0
+    }
+}
+
+#[test]
+fn decode_excludes_first_token() {
+    assert_eq!(decode_rate(0, 0.01), 0.0);
+    assert_eq!(decode_rate(1, 0.01), 0.0);
+    assert_eq!(decode_rate(3, 0.0), 0.0);
+    assert_eq!(decode_rate(3, 0.5), 4.0);
+}
+
 fn main() -> nuvec::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let value = |flag: &str| {
@@ -484,7 +500,7 @@ fn main() -> nuvec::Result<()> {
             nuvec::metal::profile::reset();
             let (first, decode_seconds, tokens) = run(&ids, options.clone())?;
             let prefill = ids.len() as f64 / first;
-            let decode = (tokens.max(2) - 1) as f64 / decode_seconds;
+            let decode = decode_rate(tokens, decode_seconds);
             // The one peak metric: allocator memory plus mapped weights (MLX's
             // `get_peak_memory` counts its copied weights).
             let peak = nuvec::memory::stats().peak_with_mapped;
@@ -508,8 +524,8 @@ fn main() -> nuvec::Result<()> {
             };
             println!(
                 "{{\"repeats\": {r}, \"prompt_tokens\": {}, \"prefill\": {prefill:.2}, \
-                 \"ttft_s\": {first:.4}, \"decode\": {decode:.2}, \"decode_s\": \
-                 {decode_seconds:.4}, \"tokens\": {tokens}, \"peak_bytes\": {peak}, \
+                 \"model_ready_s\": {model_ready:.6}, \"ttft_s\": {first:.6}, \"decode\": {decode:.2}, \"decode_s\": \
+                 {decode_seconds:.6}, \"tokens\": {tokens}, \"peak_bytes\": {peak}, \
                  \"drafted\": {}, \"accepted\": {}{details}}}",
                 ids.len(),
                 stats.drafted,

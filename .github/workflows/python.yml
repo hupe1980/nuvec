@@ -66,6 +66,13 @@ jobs:
           python -m pip install --only-binary=:all: dist/*.whl pytest
           python -c 'import nuvec as nv; assert nv.device_report()[2].status == "not_built"'
           python -m pytest -q python/tests
+      - name: Test optional BF16 interop
+        if: matrix.python == '3.11'
+        run: |
+          wheel=(dist/*.whl)
+          python -m pip install --only-binary=:all: "${wheel[0]}[bf16]"
+          python -c 'import nuvec as nv; print(nv.bfloat16)'
+          python -m pytest -q python/tests/test_bfloat16.py
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: python-wheel-${{ matrix.os }}-${{ matrix.python }}

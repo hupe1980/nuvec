@@ -1,6 +1,7 @@
 """Offline checks for the paid CUDA runner. No credentials or GPU required."""
 
 import os
+import signal
 import subprocess
 import tempfile
 import unittest
@@ -78,6 +79,94 @@ class RemoteTests(unittest.TestCase):
         self.assertEqual(remote.state()["id"], "ours")
         self.assertEqual(remote.state()["port"], 2222)
         self.assertEqual(self.api.call_count, 2)
+
+    def test_invalid_session_limits(self):
+        for option, values in (
+            ("--max-hourly", ["0", "-1", "nan", "inf"]),
+            ("--work-timeout", ["0", "-1", "1.5", "2147483648"]),
+        ):
+            for value in values:
+                with (
+                    patch(
+                        "sys.argv", ["remote", "session", option, value, "--", "true"]
+                    ),
+                    self.assertRaises(SystemExit) as error,
+                ):
+                    remote.main()
+                self.assertEqual(error.exception.code, 2)
+        self.api.assert_not_called()
+
+    def test_reject_rate_before_ssh(self):
+        for rate in (0.26, None, "invalid", True, float("nan"), -1):
+            self.api.side_effect = [
+                {
+                    "data": {
+                        "podFindAndDeployOnDemand": {"id": "ours", "costPerHr": rate}
+                    }
+                },
+                {"data": {"myself": {"pods": [{"id": "ours"}]}}},
+                {"data": {}},
+                {"data": {"myself": {"pods": []}}},
+            ]
+            with (
+                patch(
+                    "sys.argv",
+                    ["remote", "session", "--max-hourly", "0.25", "--", "true"],
+                ),
+                patch("subprocess.run") as probe,
+                self.assertRaises(SystemExit),
+            ):
+                remote.main()
+            probe.assert_not_called()
+            self.assertEqual(
+                self.api.call_args_list[-2].args[1], {"input": {"podId": "ours"}}
+            )
+            self.assertFalse(remote.state())
+
+    def test_work_deadline(self):
+        previous = signal.getsignal(signal.SIGALRM)
+        for stall in ("sync", "run", None):
+            self.api.side_effect = self.ready_endpoint()
+
+            def stage(name, stall=stall):
+                if name == stall:
+                    signal.raise_signal(signal.SIGALRM)
+                return 19
+
+            def cleanup():
+                self.assertIs(signal.getsignal(signal.SIGALRM), previous)
+                self.assertEqual(signal.alarm(0), 0)
+                self.assertEqual(remote.state()["id"], "ours")
+                remote.save({})
+
+            with (
+                patch(
+                    "sys.argv",
+                    [
+                        "remote",
+                        "session",
+                        "--max-hourly",
+                        "0.25",
+                        "--work-timeout",
+                        "60",
+                        "--",
+                        "true",
+                    ],
+                ),
+                patch(
+                    "subprocess.run", return_value=subprocess.CompletedProcess([], 0)
+                ),
+                patch.object(remote, "sync", side_effect=lambda: stage("sync")),
+                patch.object(
+                    remote, "run", side_effect=lambda cmd: stage("run")
+                ) as run,
+                patch.object(remote, "down", side_effect=cleanup) as down,
+                self.assertRaises(SystemExit) as result,
+            ):
+                remote.main()
+            self.assertEqual(result.exception.code, 124 if stall else 19)
+            down.assert_called_once()
+            self.assertEqual(run.call_count, int(stall != "sync"))
 
     def test_bad_ready_timeout(self):
         for value in ("0", "-1", "nan"):

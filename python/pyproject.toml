@@ -5,7 +5,7 @@ build-backend = "maturin"
 [project]
 name = "nuvec"
 dynamic = ["version", "readme"]
-description = "Lazy arrays, NumPy interoperability, autodiff and local inference on CPU and Apple Metal"
+description = "Lazy arrays, automatic differentiation and local inference for Python with NumPy, CPU and Apple Metal support"
 keywords = ["arrays", "autodiff", "numpy", "metal", "machine learning"]
 requires-python = ">=3.11"
 dependencies = ["numpy>=1.26"]
@@ -19,6 +19,9 @@ classifiers = [
     "Topic :: Scientific/Engineering",
     "Typing :: Typed",
 ]
+
+[project.optional-dependencies]
+bf16 = ["ml-dtypes>=0.5"]
 
 [project.urls]
 Homepage = "https://hupe1980.github.io/nuvec/"

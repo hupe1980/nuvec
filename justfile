@@ -138,6 +138,11 @@ bench-conv *filter:
 bench-special *filter:
     uv run scripts/benchmarks/special.py {{filter}}
 
+# Caller and worker times for a packed CPU projection (TSV).
+bench-packed:
+    cargo bench -q --locked -p nuvec-cpu --bench packed_submission
+
+
 # Paged decode attention (window and sinks) against the same keys stored contiguously.
 bench-paged:
     cargo bench -q -p nuvec-core --bench paged
@@ -289,8 +294,9 @@ determinism-xbuild:
     echo "✓ precompiled and runtime-compiled kernels agree"
 
 # Downloads MNIST and trains MLX's example model with nuvec and MLX (M1 exit criterion).
-mnist:
-    uv run scripts/mnist_vs_mlx.py
+[positional-arguments]
+mnist *args:
+    uv run scripts/mnist_vs_mlx.py "$@"
 
 # ── Constitution gates ────────────────────────────────────────────────────────
 

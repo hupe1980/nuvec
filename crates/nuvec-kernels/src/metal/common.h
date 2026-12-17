@@ -470,6 +470,15 @@ template <> struct To<complex64_t> {
 
 template <typename S, typename D> inline D convert(S x) { return To<D>::from(canon(x)); }
 
+// Native float-to-bfloat conversion can flush subnormals before rounding.
+// Round the stored word to nearest even and quiet NaNs without carrying into infinity.
+template <> inline bfloat convert<float, bfloat>(float x) {
+    uint bits = as_type<uint>(x);
+    uint high = bits >> 16;
+    uint rounded = (bits + 0x7fffu + (high & 1u)) >> 16;
+    return as_type<bfloat>(ushort((bits & 0x7fffffffu) > 0x7f800000u ? high | 0x40u : rounded));
+}
+
 // The element of a 3-D grid position in a layout of three dimensions (outermost first).
 inline long loc3(uint3 p, constant long* strides) {
     return long(p.z) * strides[0] + long(p.y) * strides[1] + long(p.x) * strides[2];

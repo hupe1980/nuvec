@@ -1877,3 +1877,53 @@ mod spec_210 {
     const _: NaxMode = NAX_MODE;
     const _: bool = matches!(NAX_MODE, NaxMode::Precompiled | NaxMode::RuntimeSource);
 }
+
+mod spec_231 {
+    use nuvec::data::{Batches, Shuffle};
+    use nuvec::{Array, Result};
+
+    const _: fn(usize) -> Batches = Batches::new;
+    const _: fn(Batches, u32) -> Batches = Batches::shuffle;
+    const _: fn(Batches) -> Batches = Batches::drop_last;
+    const _: fn(u32) -> Shuffle = Shuffle::new;
+    const _: fn(&mut Shuffle, &mut [usize]) = Shuffle::shuffle::<usize>;
+
+    fn epoch<'a>(
+        x: &'a Array,
+        y: &'a Array,
+    ) -> Result<impl ExactSizeIterator<Item = [Array; 2]> + 'a> {
+        Batches::new(32).iter([x, y])
+    }
+}
+
+mod spec_233 {
+    use nuvec::{Array, Result, data::Batches, io::NpyRows};
+    const _: fn(&NpyRows, std::ops::Range<usize>) -> Result<Array> = NpyRows::read;
+    const _: fn(&NpyRows) -> usize = NpyRows::row_bytes;
+    fn epoch<'a>(
+        x: &'a NpyRows,
+        y: &'a NpyRows,
+    ) -> Result<impl ExactSizeIterator<Item = Result<[Array; 2]>> + 'a> {
+        Batches::new(32).read_npy([x, y], 1 << 20)
+    }
+}
+
+mod spec_234 {
+    use nuvec::{Array, Result, data::Batches, io::NpyRows};
+    fn epoch<'a>(
+        x: &'a NpyRows,
+        y: &'a NpyRows,
+    ) -> Result<impl ExactSizeIterator<Item = Result<[Array; 2]>> + 'a> {
+        Batches::read_npy_by_bytes([x, y], 1 << 20)
+    }
+}
+
+mod spec_238 {
+    use nuvec::{Array, Result, data::Batches, io::NpyRows};
+    fn epoch<'a>(
+        x: &'a NpyRows,
+        y: &'a NpyRows,
+    ) -> Result<impl ExactSizeIterator<Item = Result<[Array; 2]>> + 'a> {
+        Batches::new(4096).read_npy_up_to([x, y], 16 << 20)
+    }
+}

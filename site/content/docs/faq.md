@@ -12,7 +12,7 @@ nuvec implements lazy arrays and transforms in Rust. It reaches Metal through Ap
 
 ## How does it compare with mlx-rs?
 
-[mlx-rs](https://github.com/oxiglade/mlx-rs) wraps MLX's C API, so it inherits MLX's behaviour and needs MLX's C++ build. nuvec reimplements the stack in Rust: no C++ toolchain, Rust errors and ownership throughout, and the freedom to change how evaluation, memory and kernels work.
+[mlx-rs](https://github.com/oxiglade/mlx-rs) wraps the MLX C API. nuvec provides its own Rust runtime and Metal kernels. The optional [Python BF16 extra](@/docs/python.md) uses ml-dtypes for NumPy interoperability.
 
 ## And with Candle or Burn?
 
@@ -36,11 +36,11 @@ Yes. Rust and Python use the CPU by default. [Experimental CUDA builds](@/docs/g
 
 ## Can I use it from Python?
 
-Yes. Install with `python -m pip install "nuvec>=0.20"` on CPython 3.11+. The [Python guide](@/docs/python.md) covers NumPy, gradients and local inference.
+Yes. Install with `python -m pip install "nuvec>=0.21"` on CPython 3.11+. The [Python guide](@/docs/python.md) covers NumPy, gradients and local inference.
 
 ## Can I train models?
 
-Use `nuvec-nn` to define layers and optimizers and `compile_mut` to compile a training step. For a loaded language model, the `lora` example supports LoRA, DoRA and full fine-tuning on text, chat or completion data. [Fine-tuning](@/docs/llm.md#fine-tuning)
+Use [`nuvec::data::Batches`](@/docs/io.md#how-do-i-batch-training-arrays) to shuffle arrays or stream NumPy files. Define layers and optimizers with `nuvec-nn` and compile training steps with `compile_mut`. For a loaded language model, the `lora` example supports LoRA, DoRA and full fine-tuning on text, chat or completion data. [Fine-tuning](@/docs/llm.md#fine-tuning)
 
 ## Is the API stable?
 

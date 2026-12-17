@@ -65,7 +65,7 @@ def test_execution_failure(monkeypatch, capsys, device, value):
     from nuvec.__main__ import main
 
     previous = nv.current_device()
-    output = Mock(device=device)
+    output = Mock(device=device, shape=(1, 1), dtype=nv.float32)
     if isinstance(value, Exception):
         output.item.side_effect = value
     else:
@@ -108,3 +108,69 @@ def test_packed_failure(monkeypatch, capsys):
     assert "private" not in raw
     assert json.loads(raw)["check"]["status"] == "failed"
     assert nv.current_device() == previous
+
+
+@pytest.mark.parametrize("mutation", ["reversed", "groups", "words"])
+def test_layout_failure(monkeypatch, capsys, mutation):
+    import nuvec.__main__ as cli
+
+    def corrupt(x, q):
+        words = q.weight.tolist()[0]
+        if mutation == "reversed":
+            words = [int(f"{w:08x}"[::-1], 16) for w in words]
+        elif mutation == "groups":
+            words = words[8:] + words[:8]
+        else:
+            words[0], words[1] = words[1], words[0]
+        return nv.quantized_matmul(
+            x, nv.Quantized(nv.array([words], dtype=nv.uint32), q.scales, q.biases)
+        )
+
+    monkeypatch.setattr(cli, "quantized_matmul", corrupt)
+    assert cli.main(["--check", "cpu", "--workload", "packed", "--json"]) == 1
+    check = json.loads(capsys.readouterr().out)["check"]
+    assert check["reason"] == "value"
+    assert "--check cpu" in check["action"] and "--workload packed" not in check["action"]
+
+
+@pytest.mark.parametrize("reason", ["shape", "dtype", "device", "execution"])
+def test_packed_reason(monkeypatch, capsys, reason):
+    import nuvec.__main__ as cli
+
+    output = Mock(device="cpu", shape=(1, 1), dtype=nv.float32)
+    output.item.return_value = 29932
+    if reason == "execution":
+        output.item.side_effect = RuntimeError("private")
+    else:
+        setattr(output, reason, "private")
+    monkeypatch.setattr(cli, "quantized_matmul", lambda *_: output)
+    assert cli.main(["--check", "cpu", "--workload", "packed"]) == 1
+    text = capsys.readouterr().out
+    assert reason in text and "private" not in text
+
+
+def test_unavailable_never_runs_fallback(monkeypatch, capsys):
+    import nuvec.__main__ as cli
+
+    verify = Mock(side_effect=AssertionError("unexpected computation"))
+    monkeypatch.setattr(cli, "_verify", verify)
+    cpu, metal, cuda = nv.device_report()
+    cuda = cuda._replace(status="not_built", selected=False)
+    monkeypatch.setattr(cli, "device_report", lambda: (cpu, metal, cuda))
+    for workload in ("matmul", "packed", "bf16"):
+        args = ["--check", "cuda", "--workload", workload]
+        assert cli.main(args) == 1
+        assert f"Try python -m nuvec --check cpu --workload {workload}" in capsys.readouterr().out
+        assert cli.main([*args, "--json"]) == 1
+        assert json.loads(capsys.readouterr().out)["check"] == {
+            "backend": "cuda",
+            "workload": workload,
+            "status": "unavailable",
+        }
+    cpu = cpu._replace(status="unsupported", selected=False)
+    metal = metal._replace(status="not_built", selected=False)
+    assert cli.main(["--check", "cuda"]) == 1
+    assert "Try python" not in capsys.readouterr().out
+    assert cli.main([]) == 0
+    assert "Try python" not in capsys.readouterr().out
+    verify.assert_not_called()

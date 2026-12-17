@@ -17,7 +17,7 @@ mod safetensors;
 mod tree;
 
 pub use idx::{parse_idx, read_idx};
-pub use npy::{load_npy, save_npy};
+pub use npy::{NpyRows, load_npy, save_npy};
 pub use safetensors::{
     Footprint, SafeTensors, SaveHandle, TensorInfo, align_safetensors, load_safetensors,
     load_safetensors_cached, load_safetensors_filtered, safetensors_footprint,

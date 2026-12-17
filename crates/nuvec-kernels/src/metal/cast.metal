@@ -29,6 +29,15 @@ template <typename S, typename D, int N = NUVEC_PER_THREAD(S)>
     uint index [[thread_position_in_grid]]) {
     device const S* x = a + a_off;
     uint i = index * N;
+    if constexpr (is_same_v<S, float> && is_same_v<D, bfloat> && N == 2) {
+        // Keep both loads independent. The scalar and odd tail use the bounded loop.
+        if (!a_scalar && i + 1 < size) {
+            float x0 = x[i], x1 = x[i + 1];
+            out[i] = convert<S, D>(x0);
+            out[i + 1] = convert<S, D>(x1);
+            return;
+        }
+    }
     uint end = min(i + N, size);
     for (; i < end; ++i) {
         out[i] = convert<S, D>(x[a_scalar ? 0 : i]);

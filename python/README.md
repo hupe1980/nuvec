@@ -2,15 +2,19 @@
 
 Build lazy array programs with NumPy inputs, differentiate them, and run them on the CPU or Apple Metal. The Rust runtime also provides rank-aware least squares and offline language model inference.
 
-Use CPython 3.11+ and NumPy 1.26+. Apple Silicon wheels support Metal on macOS 15+. Standard Linux wheels use the CPU.
+Use CPython 3.11+ and NumPy 1.26+. Apple Silicon wheels support Metal on macOS 15+. Standard Linux wheels use the CPU. [Verify a downloaded wheel](https://hupe1980.github.io/nuvec/docs/python/#how-do-i-verify-a-downloaded-wheel) before installing it manually.
 
 ```sh
-python -m pip install "nuvec>=0.20"
+python -m pip install "nuvec>=0.21"
 ```
+
+Run `python -m nuvec` to see which device is selected. [Check a packed product and evaluate two gradients](https://hupe1980.github.io/nuvec/docs/python/#run-your-first-calculation) offline.
+
+For [bfloat16 arrays](https://hupe1980.github.io/nuvec/docs/python/#how-do-i-use-bfloat16-in-python), run `python -m pip install "nuvec[bf16]>=0.21"`. The extra provides NumPy interoperability through `ml-dtypes`.
 
 For experimental NVIDIA support, [build a private `+cu13` wheel](https://hupe1980.github.io/nuvec/docs/python/#how-do-i-run-python-on-cuda). Default projections require x86_64 Linux, glibc 2.28+ and the NVIDIA driver. [Switch variants by wheel path](https://hupe1980.github.io/nuvec/docs/python/#how-do-i-switch-between-cpu-and-cuda-wheels) and keep using `import nuvec`.
 
-Local Apple Silicon builds default to macOS 15.0 in the package configuration. You can run `maturin build --release -m python/Cargo.toml` from the checkout without setting `MACOSX_DEPLOYMENT_TARGET`.
+## Compute a gradient
 
 ```python
 import nuvec as nv
@@ -50,11 +54,15 @@ For timing, start before the step and stop after evaluation. Measure host reads 
 
 Run `python -m nuvec` to see available devices. Use `python -m nuvec --check cpu --json` in CI to test a matrix product. Select a backend with [`nv.device("metal")`](https://hupe1980.github.io/nuvec/docs/python/#how-do-i-select-a-device) or `nv.device("cpu")`.
 
-Run `python -m nuvec --check cpu --workload packed --json` to verify a four-bit product with no model files. Substitute `metal` or `cuda` to test that device. The default check only covers dense multiplication.
+Run `python -m nuvec --check cpu --workload packed --json` to check four-bit packing order and group parameters offline. Substitute `metal` or `cuda` to test that device. The default check only covers dense multiplication.
 
 Use `nv.validate(gradient)` to check a pending graph and [`nv.guard_host_reads()`](https://hupe1980.github.io/nuvec/docs/python/#how-can-i-check-a-graph-without-running-it) to catch implicit NumPy conversions.
 
 ## Reuse packed weights
+
+[Join compatible projections](https://hupe1980.github.io/nuvec/docs/python/#how-do-i-combine-packed-projections) once with `nv.Quantized.concat_rows([q, k, v])`.
+
+[Compare batch sizes](https://hupe1980.github.io/nuvec/docs/benchmarks/#how-does-batch-size-affect-packed-projections) for a projection alone or with residual addition and ReLU.
 
 Pack a matrix once on CPU or Metal. A `Quantized` object keeps the group size and bit count with the codes, scales and biases. The default product transposes the weights.
 

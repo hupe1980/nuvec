@@ -221,6 +221,7 @@ pub use nuvec_core::__gpu_dispatches;
 pub use nuvec_io as io;
 pub use nuvec_macros as macros;
 
+pub mod data;
 pub mod memory;
 pub mod metal;
 

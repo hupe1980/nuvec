@@ -2517,6 +2517,25 @@ fn packed_cpu_row_views_and_gradients() {
 }
 
 #[test]
+fn packed_cpu_batch_heights_match_dense() {
+    with_stream(Device::cpu(), || {
+        let mut rng = Rng::new(0x241);
+        let x = random(&mut rng, &[33, 320], DType::F32);
+        let q = aq(&random(&mut rng, &[65, 320], DType::F32), 64, 4);
+        let dense = q.dequantize(None).t();
+        for m in 1..=32 {
+            let rows = x.i(1..m + 1);
+            let got = rows.quantized_matmul(&q, true).to_vec::<f32>().unwrap();
+            let want = rows.matmul(&dense).to_vec::<f32>().unwrap();
+            assert_eq!(got.len(), want.len());
+            for (i, (a, b)) in got.iter().zip(want).enumerate() {
+                assert_eq!(a.to_bits(), b.to_bits(), "rows={m}, output={i}");
+            }
+        }
+    });
+}
+
+#[test]
 fn packed_bytes() {
     with_stream(Device::cpu(), || {
         let q = aq(&ops::ones([2, 64], DType::F32), 64, 4);

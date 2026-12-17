@@ -17,6 +17,7 @@ crate-type = ["cdylib"]
 cuda = ["nuvec/cuda"]
 
 [dependencies]
+half.workspace = true
 nuvec = { workspace = true, features = ["accelerate"] }
 nuvec-lm = { path = "../crates/nuvec-lm" }
 numpy = { version = "0.30", features = ["half"] }

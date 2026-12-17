@@ -406,3 +406,76 @@ fn hostile_headers_are_errors() {
     idx.extend((1u32 << 30).to_be_bytes());
     assert!(nuvec_io::parse_idx(&idx).is_err());
 }
+
+#[test]
+fn numpy_row_ranges() -> nuvec_core::Result<()> {
+    use nuvec_io::NpyRows;
+    for name in ["c_f32.npy", "bool.npy", "mlx_f16.npy", "c64.npy"] {
+        let path = fixture(name);
+        let full = load_npy(&path)?;
+        let rows = NpyRows::open(&path)?;
+        assert_eq!(rows.dtype(), full.dtype());
+        assert_eq!(rows.len(), full.shape()[0] as usize);
+        assert_eq!(rows.row_bytes() * rows.len(), full.nbytes());
+        let last = rows.len() - 1..rows.len();
+        let actual = rows.read(last.clone())?;
+        let expected = full.i(last);
+        assert!(ops::array_equal(&actual, &expected, false).item::<bool>()?);
+        assert_eq!(rows.read(0..0)?.size(), 0);
+        assert!(rows.read(0..usize::MAX).is_err());
+    }
+    for name in ["fortran_i16.npy", "scalar_f64.npy"] {
+        assert!(NpyRows::open(fixture(name)).is_err());
+        assert!(load_npy(fixture(name)).is_ok());
+    }
+    Ok(())
+}
+
+#[test]
+fn reject_invalid_row_sources() {
+    use nuvec_io::NpyRows;
+    let path = temp("invalid-rows.npy");
+    let bytes = std::fs::read(fixture("c_f32.npy")).unwrap();
+    for header in [
+        "{'descr': '<f4', 'fortran_order': False, 'shape': (24)}",
+        "{'descr': '<f4', 'fortran_order': Maybe, 'shape': (2,3,4)}",
+        "{'descr': '<f4', 'fortran_order': False, 'shape': (2,,3,4)}",
+        "{'descr': '<f4', 'descr': '<f4', 'fortran_order': False, 'shape': (24,)}",
+        "{'descr': '|O', 'fortran_order': False, 'shape': (12,)}",
+        "{'descr': '<f4', 'fortran_order': False, 'shape': (2147483647,2147483647,64)}",
+    ] {
+        let mut bad = bytes.clone();
+        bad[10..128].fill(b' ');
+        bad[10..10 + header.len()].copy_from_slice(header.as_bytes());
+        std::fs::write(&path, bad).unwrap();
+        assert!(NpyRows::open(&path).is_err(), "{header}");
+        assert!(load_npy(&path).is_err());
+    }
+    for bad in [
+        &bytes[..9],
+        &bytes[..bytes.len() - 1],
+        b"\x93NUMPY\x02\x00\xff\xff\xff\xff",
+    ] {
+        std::fs::write(&path, bad).unwrap();
+        assert!(NpyRows::open(&path).is_err());
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn rows_survive_replacement_and_detect_truncation() -> nuvec_core::Result<()> {
+    let path = temp("row-handle.npy");
+    std::fs::copy(fixture("c_f32.npy"), &path).unwrap();
+    let source = nuvec_io::NpyRows::open(&path)?;
+    let first = source.read(0..1)?;
+    let original = temp("original-rows.npy");
+    std::fs::rename(&path, &original).unwrap();
+    std::fs::copy(fixture("bool.npy"), &path).unwrap();
+    assert_eq!(source.read(1..2)?.shape(), [1, 3, 4]);
+    std::fs::File::create(&original).unwrap();
+    assert!(source.read(1..2).is_err());
+    assert_eq!(first.to_vec::<f32>()?.len(), 12);
+    std::fs::remove_file(original).unwrap();
+    std::fs::remove_file(path).unwrap();
+    Ok(())
+}

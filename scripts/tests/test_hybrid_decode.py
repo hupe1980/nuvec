@@ -113,6 +113,10 @@ class Hybrid(unittest.TestCase):
         cell = r["quick"]["models"][0]["decode"][0]["tok_s"]
         cell["baseline"]["samples"] = [2 * max(cell["nuvec"]["samples"])] * 4
         cell["vs_baseline"] = 0.5
+        with self.assertRaisesRegex(ValueError, "samples"):
+            h.identities(r["quick"])
+        for side in ("nuvec", "mlx_lm", "baseline"):
+            cell[side]["samples"].extend(cell[side]["samples"][:2])
         self.assertIn("nuvec", h.identities(r["quick"]))
         cell["baseline"]["samples"].clear()
         with self.assertRaisesRegex(ValueError, "baseline"):

@@ -1,5 +1,7 @@
 """Lazy arrays, composable transforms and offline inference."""
 
+from typing import TYPE_CHECKING as _TYPE_CHECKING
+
 from numpy import bool_ as bool_
 from numpy import complex64 as complex64
 from numpy import float16 as float16
@@ -95,3 +97,19 @@ from ._transforms import vjp as vjp
 from ._transforms import vmap as vmap
 
 array = Array
+
+
+if _TYPE_CHECKING:
+    import numpy as _np
+
+    bfloat16: type[_np.generic]
+else:
+
+    def __getattr__(name: str) -> object:
+        if name == "bfloat16":
+            from ._array import _bfloat16
+
+            scalar = _bfloat16()
+            globals()[name] = scalar
+            return scalar
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

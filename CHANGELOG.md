@@ -6,6 +6,25 @@ All notable changes to nuvec are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Rust `nuvec::data::Batches` keeps training arrays aligned during shuffling and streams NumPy rows with row and byte limits. The MNIST and regression examples demonstrate both paths.
+- Python `Quantized.concat_rows` joins compatible packed weights without requantizing them.
+- Install `nuvec[bf16]` for NumPy bfloat16 conversion. Check a device with `python -m nuvec --check cpu --workload bf16`.
+- The Python CLI suggests a device check and gives a retry command when an accelerator is unavailable.
+- The packed benchmark supports selected row counts, residual blocks and MLX CPU and Metal comparisons. `just bench-packed` measures Rust caller and worker latency.
+
+### Changed
+
+- NPY readers require one array with a valid shape, explicit layout and exact payload length. Headers are limited to 10,000 bytes and ranks to 64.
+- Python release checks verify wheel contents and dependency metadata before publication. RunPod sessions accept hourly price and time limits.
+
+### Fixed
+
+- Metal rounds float32 subnormals consistently with the CPU during bfloat16 casts, including fused casts. Metal builds track shader changes across checkouts.
+- Packed diagnostics detect reversed codes and swapped groups. Private CUDA wheel checks reject mismatched versions and oversized copies.
+- The language model benchmark separates model load time and excludes the first token from decode throughput. Smoke and quick gates compare unrounded ratios and reject incomplete repeats.
+
 ## [0.20.0] - 2026-12-17
 
 ### Added

@@ -154,6 +154,24 @@ impl MappedFile {
         })
     }
 
+    /// Read one row-major array directly into owned storage at a byte offset.
+    /// The file cursor is unchanged. The caller validates the file layout.
+    pub fn read_array_at(
+        file: &std::fs::File,
+        offset: u64,
+        dtype: DType,
+        shape: &[usize],
+    ) -> Result<Array> {
+        let len = shape::checked_nbytes(shape, dtype.size())?;
+        if offset.checked_add(len as u64).is_none() {
+            return Err(Error::InvalidArgument("array file range overflows".into()));
+        }
+        let mut buffer = Buffer::try_alloc(len)?;
+        read_exact_at(file, buffer.bytes_mut(), offset)
+            .map_err(|e| Error::Io(format!("read at byte {offset}: {e}")))?;
+        Array::from_buffer(buffer, dtype, shape)
+    }
+
     /// A row-major array of `dtype` and `shape` stored at byte `offset`: a view of the file
     /// if `offset` is a multiple of the element size, otherwise a copy.
     pub fn array(&self, offset: usize, dtype: DType, shape: &[usize]) -> Result<Array> {

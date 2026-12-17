@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import builtins
+import importlib
 import math
 import operator
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
+from functools import cache
 from typing import Any, Self
 
 import numpy as np
@@ -52,8 +54,28 @@ def _axes(axes: Shape, rank: int) -> tuple[int, ...]:
     return result
 
 
+@cache
+def _bfloat16() -> type[np.generic]:
+    try:
+        scalar: type[np.generic] = importlib.import_module("ml_dtypes").bfloat16
+        if not isinstance(scalar, type) or not issubclass(scalar, np.generic):
+            raise TypeError("expected a NumPy scalar class")
+        dt = np.dtype(scalar)
+        if dt.type is not scalar or dt.name != "bfloat16" or dt.itemsize != 2 or not dt.isnative:
+            raise TypeError("expected a native two-byte bfloat16 dtype")
+    except (ImportError, AttributeError, OSError, TypeError, ValueError, RuntimeError) as exc:
+        raise ImportError(
+            "Cannot load bfloat16. Install nuvec[bf16] or check your ml-dtypes>=0.5 installation."
+        ) from exc
+    return scalar
+
+
 def _dtype(value: DTypeLike) -> np.dtype[Any]:
+    if isinstance(value, str) and value == "bfloat16":
+        return np.dtype(_bfloat16())
     dt = np.dtype(value).newbyteorder("=")
+    if dt.name == "bfloat16" and dt.type is _bfloat16():
+        return dt
     if dt.name not in {
         "bool",
         "int8",
@@ -133,7 +155,9 @@ class Array:
                 dt = np.dtype("int32")
         dt = _dtype(dt)
         flat = np.require(a, dtype=dt, requirements=["C", "A"]).reshape(-1)
-        if dt.kind == "b":
+        if dt.name == "bfloat16":
+            flat = flat.view(np.uint16)
+        elif dt.kind == "b":
             flat = flat.view(np.uint8)
         elif dt.kind == "c":
             flat = flat.view(np.float32)
@@ -159,7 +183,8 @@ class Array:
 
     @property
     def dtype(self) -> np.dtype[Any]:
-        return np.dtype(self._tensor.dtype)
+        name = self._tensor.dtype
+        return np.dtype(_bfloat16() if name == "bfloat16" else name)
 
     @property
     def nbytes(self) -> int:

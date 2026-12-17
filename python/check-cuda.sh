@@ -7,12 +7,18 @@ trap 'rm -rf "$out"' EXIT
 destination=
 wheel=
 mode=${1:-}
+target=$(bash "$(dirname "${BASH_SOURCE[0]}")/stage-cuda.sh" --version)
 if [[ $# == 3 && ( $mode == --driver-only || $mode == --no-driver ) ]]; then
     name=${2##*/}
     [[ $name =~ ^nuvec-[0-9]+\.[0-9]+\.[0-9]+\+cu13-cp[0-9]+-abi3-manylinux_2_28_x86_64\.whl$ ]] || fail "expected a +cu13 manylinux_2_28_x86_64 nuvec wheel"
     [[ -f $2 && ! -L $2 ]] || fail "expected a regular wheel file"
+    [[ ${name%%-cp*} == "nuvec-$target" ]] || fail "expected workspace version $target"
     wheel="$out/$name"
-    cp -- "$2" "$wheel"
+    limit=2147483648
+    size=$(wc -c < "$2")
+    (( size <= limit )) || fail "wheel exceeds size limit"
+    head -c "$limit" < "$2" > "$wheel"
+    (( $(wc -c < "$wheel") == size )) || fail "wheel changed size during copy"
     actual=$(sha256sum < "$wheel")
     [[ ${actual%% *} == "$3" ]] || fail "wheel SHA-256 mismatch"
     for tool in nvcc tileiras ptxas; do
@@ -43,7 +49,7 @@ if [[ -z ${wheel:-} ]]; then
     bash python/stage-cuda.sh "$out/source"
     export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
     maturin build --release --locked -m "$out/source/python/Cargo.toml" --features cuda --zig --auditwheel check --compatibility manylinux_2_28 -i python --out "$out"
-    wheels=("$out"/nuvec-*+cu13-cp*-abi3-manylinux_2_28_x86_64.whl)
+    wheels=("$out"/nuvec-"$target"-cp*-abi3-manylinux_2_28_x86_64.whl)
     [[ ${#wheels[@]} == 1 && -f ${wheels[0]} ]] || fail "expected one manylinux_2_28_x86_64 wheel"
     wheel=${wheels[0]}
     auditwheel show "$wheel"
@@ -61,14 +67,14 @@ if CUDA_VISIBLE_DEVICES="" python -m nuvec --check cuda --json > "$out/hidden.js
 else
     [[ $? == 1 ]] || fail "CUDA check did not report unavailability"
 fi
-CUDA_VISIBLE_DEVICES="" python -m pytest -q python/tests/test_cli.py::test_packed_check
+CUDA_VISIBLE_DEVICES="" python -m pytest -p no:cacheprovider -q python/tests/test_cli.py::test_packed_check
 python -m nuvec --check cpu --json
-CUDA_VISIBLE_DEVICES="" python - "$expected" "$out/hidden.json" "${wheel##*/}" <<'PY'
+CUDA_VISIBLE_DEVICES="" python - "$expected" "$out/hidden.json" "$target" <<'PY'
 import json
 from importlib.metadata import version
 import sys
 import nuvec as nv
-assert nv.__version__ == version("nuvec") == sys.argv[3].split("-")[1]
+assert nv.__version__ == version("nuvec") == sys.argv[3]
 assert nv.__version__.endswith("+cu13")
 reports = nv.device_report()
 with open(sys.argv[2]) as stream:
@@ -87,14 +93,24 @@ except RuntimeError as err:
 assert nv.current_device() == "cpu"
 assert (nv.array([2.0]) * 3).item() == 6.0
 PY
+# Require both failure modes before installing the optional provider.
+unset NUVEC_REQUIRE_GPU
+python -I -c 'from importlib.util import find_spec; assert find_spec("ml_dtypes") is None'
+bf16_cli=python/tests/test_bfloat16.py::test_installed_bfloat16_check
+CUDA_VISIBLE_DEVICES="" python -m pytest -p no:cacheprovider -q "$bf16_cli"
+python -m pip install -q --only-binary=:all: "${wheel}[bf16]"
+python -m pip check
+python -I -c 'import ml_dtypes, numpy, sys; print(sys.version, numpy.__version__, ml_dtypes.__version__)'
+CUDA_VISIBLE_DEVICES="" python -m pytest -p no:cacheprovider -q "$bf16_cli"
 if [[ $mode == --no-driver ]]; then
-    unset NUVEC_REQUIRE_GPU
     python -m pytest -p no:cacheprovider -q python/tests
     exit 0
 fi
 python -m nuvec --check cuda --json
 python -m nuvec --check cuda --workload packed --json
-NUVEC_REQUIRE_GPU=1 python -m pytest -q python/tests/test_cuda.py python/tests/test_cli.py::test_packed_check \
+python -m nuvec --check cuda --workload bf16 --json
+NUVEC_REQUIRE_GPU=1 python -m pytest -p no:cacheprovider -q python/tests/test_cuda.py python/tests/test_cli.py::test_packed_check \
+    python/tests/test_bfloat16.py::test_bfloat16_projection \
     python/tests/test_nuvec.py::test_device_report \
     python/tests/test_nuvec.py::test_causal_gqa \
     python/tests/test_nuvec.py::test_report_names_round_trip
