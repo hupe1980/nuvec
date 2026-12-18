@@ -12,6 +12,12 @@ name: release
 # Needs the repository secret CARGO_REGISTRY_TOKEN (a crates.io token with publish rights).
 
 on:
+  workflow_dispatch:
+    inputs:
+      npm_version:
+        description: Exact npm alpha version from npm/package.json
+        required: true
+        type: string
   push:
     tags: ["v*"]
 
@@ -27,7 +33,33 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  npm:
+    name: Publish npm alpha
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "26.15.0"
+          package-manager-cache: false
+      - name: Test and publish the same archive with npm trusted publishing
+        env:
+          VERSION: ${{ inputs.npm_version }}
+        run: |
+          bash npm/pack.sh "$VERSION" "$RUNNER_TEMP"
+          npm publish "$RUNNER_TEMP/nuvec-$VERSION.tgz" --tag alpha --access public \
+            --registry=https://registry.npmjs.org/ --ignore-scripts --provenance
+
   check:
+    if: github.event_name == 'push'
     name: Check tag, version and CI
     runs-on: ubuntu-latest
     timeout-minutes: 100

@@ -7,6 +7,12 @@
 
 Keep a separate Cargo target directory for each checkout. If a candidate used another tree’s target directory, rebuild in a fresh directory before recording results.
 
+## npm alpha
+
+Set the next alpha version in `npm/package.json`. From the repository root, test the archive with `bash npm/pack.sh "$version" "$(mktemp -d)"`. After the reviewed changes land on main, run `gh workflow run release.yml --ref main -f npm_version="$version"`. This dispatch publishes only the tested JavaScript archive under `alpha`. Verify `npm view nuvec@alpha version dist.attestations`.
+
+The npm trusted publisher must match `hupe1980/nuvec`, `release.yml` and the main-only `npm` environment. Authentication uses GitHub OIDC. Keep npm tokens out of the workflow.
+
 ## Python distributions
 
 Run `just python` with uv installed. The unpublished Cargo package inherits the workspace version. The reusable `python.yml` workflow tests the installed standard and free-threaded wheels for Apple Silicon and both Linux architectures, plus a clean installation from the source distribution. It checks the Python licenses against the repository and requires a precompiled Metal library on the macOS wheel runners.
