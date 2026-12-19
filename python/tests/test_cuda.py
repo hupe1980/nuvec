@@ -116,7 +116,12 @@ def test_strict_cuda_matches_admission() -> None:
             nv.eval_qualified_cuda(y)
             assert y.is_evaluated
         else:
-            assert decision.code in ("untested_host", "math_override", "platform", "missing_identity")
+            assert decision.code in (
+                "untested_host",
+                "math_override",
+                "platform",
+                "missing_identity",
+            )
             with pytest.raises(RuntimeError, match=decision.code):
                 nv.eval_qualified_cuda(y)
             assert nv.cuda_stats() == before and not y.is_evaluated
