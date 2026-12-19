@@ -2,8 +2,11 @@
 resolver = "3"
 members = ["crates/*", "python"]
 
+[workspace.metadata.cuda]
+tier = "experimental"
+
 [workspace.package]
-version = "0.21.0"
+version = "0.22.0"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT OR Apache-2.0"
@@ -16,16 +19,16 @@ categories = ["science", "mathematics"]
 exclude = ["tests/fixtures"]
 
 [workspace.dependencies]
-nuvec = { path = "crates/nuvec", version = "0.21.0" }
-nuvec-core = { path = "crates/nuvec-core", version = "0.21.0" }
-nuvec-compile = { path = "crates/nuvec-compile", version = "0.21.0" }
-nuvec-cpu = { path = "crates/nuvec-cpu", version = "0.21.0" }
-nuvec-distributed = { path = "crates/nuvec-distributed", version = "0.21.0" }
-nuvec-gpu = { path = "crates/nuvec-gpu", version = "0.21.0" }
-nuvec-io = { path = "crates/nuvec-io", version = "0.21.0" }
-nuvec-kernels = { path = "crates/nuvec-kernels", version = "0.21.0" }
-nuvec-nn = { path = "crates/nuvec-nn", version = "0.21.0" }
-nuvec-macros = { path = "crates/nuvec-macros", version = "0.21.0" }
+nuvec = { path = "crates/nuvec", version = "0.22.0" }
+nuvec-core = { path = "crates/nuvec-core", version = "0.22.0" }
+nuvec-compile = { path = "crates/nuvec-compile", version = "0.22.0" }
+nuvec-cpu = { path = "crates/nuvec-cpu", version = "0.22.0" }
+nuvec-distributed = { path = "crates/nuvec-distributed", version = "0.22.0" }
+nuvec-gpu = { path = "crates/nuvec-gpu", version = "0.22.0" }
+nuvec-io = { path = "crates/nuvec-io", version = "0.22.0" }
+nuvec-kernels = { path = "crates/nuvec-kernels", version = "0.22.0" }
+nuvec-nn = { path = "crates/nuvec-nn", version = "0.22.0" }
+nuvec-macros = { path = "crates/nuvec-macros", version = "0.22.0" }
 
 bytemuck = { version = "1", features = ["derive", "extern_crate_alloc"] }
 dispatch2 = { version = "0.3", default-features = false, features = ["std", "objc2", "block2"] }
@@ -42,7 +45,7 @@ unicode-normalization = { version = "0.1", default-features = false, features = 
 # Dense decompositions (QR, SVD, eigensolvers, LU, Cholesky) for `linalg`, pure Rust.
 faer = { version = "0.24.4", default-features = false, features = ["std", "linalg", "rayon"] }
 rayon = "1.12"
-gemm = { version = "0.19", default-features = false, features = ["std", "f16", "rayon"] }
+gemm = { version = "0.19", default-features = false, features = ["std", "f16"] }
 objc2 = "0.6"
 block2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSError", "NSProcessInfo", "NSURL"] }
@@ -79,6 +82,7 @@ syn = { version = "2", features = ["full", "visit"] }
 trybuild = "1"
 
 [workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(nuvec_dense_wasm)'] }
 missing_docs = "warn"
 unreachable_pub = "warn"
 unsafe_op_in_unsafe_fn = "deny"

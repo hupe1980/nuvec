@@ -1,16 +1,16 @@
 # nuvec for Python
 
-Build lazy array programs with NumPy inputs, differentiate them, and run them on the CPU or Apple Metal. The Rust runtime also provides rank-aware least squares and offline language model inference.
+Use NumPy inputs to build lazy arrays, compute gradients and run local inference. Reading a value evaluates the operations it depends on.
 
 Use CPython 3.11+ and NumPy 1.26+. Apple Silicon wheels support Metal on macOS 15+. Standard Linux wheels use the CPU. [Verify a downloaded wheel](https://hupe1980.github.io/nuvec/docs/python/#how-do-i-verify-a-downloaded-wheel) before installing it manually.
 
 ```sh
-python -m pip install "nuvec>=0.21"
+python -m pip install nuvec
 ```
 
-Run `python -m nuvec` to see which device is selected. [Check a packed product and evaluate two gradients](https://hupe1980.github.io/nuvec/docs/python/#run-your-first-calculation) offline.
+Run `python -m nuvec --check cpu` to verify a float32 matrix product. [Choose a device and workload](https://hupe1980.github.io/nuvec/#workloads) for packed weights or bfloat16.
 
-For [bfloat16 arrays](https://hupe1980.github.io/nuvec/docs/python/#how-do-i-use-bfloat16-in-python), run `python -m pip install "nuvec[bf16]>=0.21"`. The extra provides NumPy interoperability through `ml-dtypes`.
+For [bfloat16 arrays](https://hupe1980.github.io/nuvec/docs/python/#how-do-i-use-bfloat16-in-python), run `python -m pip install "nuvec[bf16]"`. The extra provides NumPy interoperability through `ml-dtypes`.
 
 For experimental NVIDIA support, [build a private `+cu13` wheel](https://hupe1980.github.io/nuvec/docs/python/#how-do-i-run-python-on-cuda). Default projections require x86_64 Linux, glibc 2.28+ and the NVIDIA driver. [Switch variants by wheel path](https://hupe1980.github.io/nuvec/docs/python/#how-do-i-switch-between-cpu-and-cuda-wheels) and keep using `import nuvec`.
 
@@ -50,11 +50,78 @@ assert loss.item() == 8
 
 For timing, start before the step and stop after evaluation. Measure host reads separately. [Compare eager and compiled runs](https://hupe1980.github.io/nuvec/docs/benchmarks/#when-does-compiling-a-gradient-help) over the number of steps you actually run.
 
+## Fit a dense layer
+
+Fit `y = x + 1` with a weight matrix shaped `[outputs, inputs]` and one bias per output. Select both arguments with `argnums` to get their derivatives in one reverse pass.
+
+```python
+import nuvec as nv
+
+x = nv.array([[0.0], [2.0]])
+target = nv.array([[1.0], [3.0]])
+
+
+def loss(weight, bias):
+    return nv.nn.mse_loss(nv.nn.Linear(weight, bias)(x), target)
+
+
+weight, bias = nv.zeros((1, 1)), nv.zeros((1,))
+step = nv.value_and_grad(loss, argnums=(0, 1))
+value, (dw, db) = step(weight, bias)
+weight, bias = weight - 0.125 * dw, bias - 0.125 * db
+print(value.item(), loss(weight, bias).item())  # 5.0 0.625
+```
+
+Mean squared error averages every element. Use floating-point arrays with identical, nonempty shapes. The learning rate here is specific to these two samples.
+
+For a batch of sequences, pass `[batch, length, inputs]` directly to `nv.nn.Linear`. The output is `[batch, length, outputs]`. All positions share the same weights.
+
+## How do I normalize a sequence?
+
+Apply a normalization layer to each token before the projection. The residual connection adds the input back to the result.
+
+```python
+import nuvec as nv
+
+x = nv.array([[[1.0, 3.0], [3.0, 1.0]]])
+branch = nv.nn.Sequential(
+    nv.nn.LayerNorm(),
+    nv.nn.Linear(nv.array([[1.0, 0.0], [0.0, 1.0]])),
+)
+y = x + branch(x)
+print(y.shape)  # (1, 2, 2)
+```
+
+`nv.nn.LayerNorm(weight, bias)` centers the last axis and uses population variance. `nv.nn.RMSNorm(weight)` uses the mean square without centering. Scale and bias are optional feature vectors. Both layers default to `eps=1e-5`. Pass `eps=1e-6` to match the default of the functional `nv.rms_norm`.
+
+## Causal attention
+
+Use `nv.scaled_dot_product_attention(q, k, v, causal=True)` with `[batch, heads, length, width]` inputs. Causal attention aligns the last query with the last key. A single query sees the entire prefix. Queries before the first key produce zeros.
+
+For multi-head projections, split features with `x.reshape(batch, tokens, heads, -1).transpose(0, 2, 1, 3)`. Exchange the middle axes again before merging heads.
+
+## Save and restore weights
+
+Use the fitted parameters above to create a Safetensors file. The functions exchange Python `bytes` and a dictionary of named arrays. They omit file metadata.
+
+```python
+from pathlib import Path
+
+path = Path("layer.safetensors")
+path.write_bytes(nv.save_safetensors({"weight": weight, "bias": bias}))
+restored = nv.nn.Linear(**nv.load_safetensors(path.read_bytes()))
+print(restored(x).tolist())  # [[0.5], [2.0]]
+```
+
+For browser use, keep weights in float32 and use the same names and shapes.
+
 ## Check your device
 
 Run `python -m nuvec` to see available devices. Use `python -m nuvec --check cpu --json` in CI to test a matrix product. Select a backend with [`nv.device("metal")`](https://hupe1980.github.io/nuvec/docs/python/#how-do-i-select-a-device) or `nv.device("cpu")`.
 
-Run `python -m nuvec --check cpu --workload packed --json` to check four-bit packing order and group parameters offline. Substitute `metal` or `cuda` to test that device. The default check only covers dense multiplication.
+Run `python -m nuvec --check cpu --workload packed --json` to check four-bit packing order and group parameters offline. Use `metal` on Apple Silicon or `cuda` with the experimental CUDA wheel.
+
+Development builds can inspect pending operations on CPU with `report = nv.cuda_profile(result)`. Use `nv.cuda_support(result)` for the host decision. Strict `nv.eval_qualified_cuda(result)` raises before dispatch on all current builds.
 
 Use `nv.validate(gradient)` to check a pending graph and [`nv.guard_host_reads()`](https://hupe1980.github.io/nuvec/docs/python/#how-can-i-check-a-graph-without-running-it) to catch implicit NumPy conversions.
 
@@ -87,7 +154,7 @@ Pass `packed` directly to `nv.validate` or `nv.eval`, including alongside other 
 
 Quantization is lossy. Compare against the original floating weights separately to measure the effect on your application. Reading `packed.nbytes` leaves pending work untouched. It counts the logical bytes of each component, including aliases. Temporary buffers and allocator overhead are separate.
 
-On little-endian CPUs, a contiguous float32 vector or single row with contiguous two-dimensional group-64 four-bit affine weights uses the default transposed product directly. A token shaped `[1, 1, K]` keeps both leading axes and returns `[1, 1, N]` without a dense weight copy. For larger batches like the example above, the CPU restores the matrix each call. If it fits, compare against restoring once and reusing `x @ dense.T`.
+For a single float32 row, little-endian CPUs can read contiguous, two-dimensional group-64 four-bit affine weights directly. For larger batches, [compare packed and dense products](https://hupe1980.github.io/nuvec/docs/benchmarks/#how-does-batch-size-affect-packed-projections). Restoring the weights once can save time if the dense matrix fits in memory.
 
 ## Fit a regression
 

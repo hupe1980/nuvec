@@ -1,7 +1,7 @@
 {
   "name": "nuvec",
   "short_name": "nuvec",
-  "description": "Lazy arrays, autodiff and local inference for Rust and Python on CPU and Apple Metal.",
+  "description": "Lazy arrays, autodiff and local inference for Rust, Python and JavaScript.",
   "start_url": "/nuvec/",
   "display": "standalone",
   "background_color": "#0a0b10",

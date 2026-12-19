@@ -1,0 +1,52 @@
+<figure class="window example">
+  <figcaption>Gradient of the sum of squares</figcaption>
+  <div class="tabs" role="group" aria-label="Example language">
+    <input type="radio" name="language" id="rust" checked>
+    <label for="rust">Rust</label>
+    <input type="radio" name="language" id="python">
+    <label for="python">Python</label>
+    <input type="radio" name="language" id="javascript">
+    <label for="javascript">JavaScript</label>
+    <div class="tab-panel" id="rust-code">
+      <a href="{{ get_url(path='@/docs/getting-started.md') }}">Rust 1.99+ guide →</a>
+      <pre><code>cargo add nuvec</code></pre>
+<pre><code><span class="k">use</span> nuvec::{grad, prelude::*};
+
+<span class="k">fn</span> main() -&gt; Result&lt;()&gt; {
+    <span class="k">let</span> x = array![1.0, 2.0, 3.0];
+    <span class="k">let</span> loss = |a: &amp;Array| a.multiply(a).sum(..);
+    <span class="k">let</span> dx = grad(loss)(&amp;x)?;
+    println!(<span class="s">"{:?}"</span>, dx.to_vec::&lt;f32&gt;()?);
+    Ok(())
+}</code></pre>
+    </div>
+    <div class="tab-panel" id="python-code">
+      <a href="{{ get_url(path='@/docs/python.md') }}">Python 3.11+ guide →</a>
+      <pre><code>python -m pip install nuvec</code></pre>
+<pre><code><span class="k">import</span> nuvec <span class="k">as</span> nv
+
+x = nv.array([1.0, 2.0, 3.0])
+
+<span class="k">def</span> loss(a):
+    <span class="k">return</span> (a * a).sum()
+
+dx = nv.grad(loss)(x)
+print(dx.tolist())</code></pre>
+    </div>
+    <div class="tab-panel" id="javascript-code">
+      <a href="{{ get_url(path='@/docs/javascript.md') }}">JavaScript guide →</a>
+      <pre><code>npm install nuvec</code></pre>
+<pre><code><span class="k">import</span> * <span class="k">as</span> nv <span class="k">from</span> <span class="s">"nuvec"</span>;
+
+<span class="k">const</span> x = nv.array([1, 2, 3]);
+
+<span class="k">function</span> loss(a) {
+  <span class="k">return</span> a.multiply(a).sum();
+}
+
+<span class="k">const</span> dx = nv.grad(loss)(x);
+console.log(dx.toList());</code></pre>
+    </div>
+  </div>
+  <div class="answer">Gradient <code>[2, 4, 6]</code></div>
+</figure>

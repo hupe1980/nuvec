@@ -163,4 +163,25 @@ jobs:
           toolchain: "1.99.0" # = rust-toolchain.toml
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "26.15.0"
+          package-manager-cache: false
+      - name: Check Wasm kernels and graph planning
+        run: |
+          rustup target add wasm32-unknown-unknown
+          cargo check --locked -p nuvec-cpu --target wasm32-unknown-unknown
+          cargo check --locked -p nuvec-nn --target wasm32-unknown-unknown
+          cargo test --locked --manifest-path javascript/rust/wasm/Cargo.toml
+          cargo check --locked --manifest-path javascript/rust/native/Cargo.toml
+      - name: Test npm archive offline
+        run: |
+          python3 scripts/checks/version.py
+          python3 -m unittest scripts.tests.release.test_npm_release
+          bash javascript/scripts/check-pack.sh
+      - name: Test CUDA evidence and benchmarks offline
+        run: |
+          cargo test --locked -p nuvec --example cuda_qualify
+          PYTHONPATH=scripts python3 -m unittest scripts.tests.gpu.test_cuda_evidence
+          PYTHONPATH=scripts python3 -m unittest scripts.tests.gpu.test_bench_cuda
       - run: cargo test -p nuvec-core -p nuvec-cpu -p nuvec-io -p nuvec-kernels -p nuvec-gpu

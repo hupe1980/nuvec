@@ -4,6 +4,9 @@
 //! dispatches to them. Inputs may have any layout (contiguous, transposed, sliced with
 //! negative steps, broadcast with zero strides); outputs are always row-contiguous.
 //!
+//! On wasm32, general matrix products use single-threaded SIMD128. The native
+//! decomposition module is unavailable on that target.
+//!
 //! **Stability:** no promise when this crate is depended on directly; depend on `nuvec`,
 //! whose re-exports are semver-tracked.
 
@@ -11,6 +14,7 @@
 mod few_rows;
 #[cfg(all(feature = "accelerate", target_vendor = "apple"))]
 mod lapack;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod linalg;
 mod matmul;
 

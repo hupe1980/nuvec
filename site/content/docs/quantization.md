@@ -1,6 +1,6 @@
 +++
 title = "Quantization"
-description = "MLX-compatible quantization in nuvec: affine packing of 1 to 6 or 8 bits, the MXFP4, MXFP8 and NVFP4 floating-point formats, quantized matrix products with MLX's kernels, and mixture-of-experts gather products."
+description = "Choose a weight format, pack an array and run quantized matrix products. Compare affine packing with MXFP4, MXFP8 and NVFP4."
 weight = 70
 [extra]
 group = "GPU"

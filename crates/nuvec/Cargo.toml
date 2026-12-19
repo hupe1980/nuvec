@@ -16,10 +16,12 @@ categories.workspace = true
 [dependencies]
 nuvec-core.workspace = true
 nuvec-compile.workspace = true
-nuvec-distributed.workspace = true
 nuvec-gpu.workspace = true
 nuvec-io.workspace = true
 nuvec-macros.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+nuvec-distributed.workspace = true
 
 [features]
 # Explicit experimental NVIDIA array execution (Linux only).
@@ -31,6 +33,8 @@ jaccl = ["nuvec-distributed/jaccl"]
 
 [dev-dependencies]
 trybuild.workspace = true
+# Compile the checked checkpoint example in the IO guide.
+sha2 = { version = "0.11", default-features = false }
 # `tests/api_surface.rs` pins the surfaces of nuvec-nn and nuvec-lm reached through the
 # facade. Path-only (no version), so the published package has no dependency cycle.
 nuvec-lm = { path = "../nuvec-lm" }

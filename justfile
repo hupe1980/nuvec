@@ -5,9 +5,17 @@ default:
 
 # ── Code quality ──────────────────────────────────────────────────────────────
 
-# Run offline script checks, optionally selecting a test filename pattern.
-test-scripts pattern='test_*.py':
-    PYTHONPATH=scripts uv run --python 3.13 --with-requirements scripts/tests/requirements.txt python -m unittest discover -s scripts/tests -p {{quote(pattern)}}
+# Run all script checks, a subject directory, or a filename pattern.
+test-scripts target='test_*.py':
+    #!/usr/bin/env bash
+    set -eu
+    suite=scripts/tests
+    pattern={{quote(target)}}
+    if [[ "$pattern" =~ ^[a-z]+$ && -d "$suite/$pattern" ]]; then
+        suite="$suite/$pattern"
+        pattern='test_*.py'
+    fi
+    PYTHONPATH=scripts:scripts/training:scripts/forecasting:scripts/benchmarks uv run --python 3.13 --with-requirements scripts/tests/requirements.txt python -m unittest discover -t . -s "$suite" -p "$pattern"
 
 fmt:
     cargo fmt --all
@@ -70,7 +78,7 @@ metal-check:
     # `just determinism-xbuild`).
     NUVEC_METALLIB=off cargo test -p nuvec-core --test determinism
     # A long decode loop leaves no Objective-C object outside an autorelease pool.
-    scripts/leak_check.sh
+    scripts/checks/leak_check.sh
 
 # Build the website (Zola) into site/public.
 site:
@@ -106,7 +114,7 @@ bench-mlx:
 # GPU GEMM shape matrix: nuvec vs MLX (TFLOP/s).
 [positional-arguments]
 bench-gemm *shapes:
-    uv run scripts/bench_gemm.py "$@"
+    uv run scripts/benchmarks/bench_gemm.py "$@"
 
 # Metal 4 TensorOps run on every Apple GPU of macOS 26.2, so the NAX kernels can be forced on.
 # NAX kernels forced on: equal to the CPU and SIMD kernels, they are the ones that run, minos ≤ 15.
@@ -120,7 +128,7 @@ nax-check:
 
 # On an M5-class Mac: the NAX report (correctness and speed vs SIMD and MLX) to attach to an issue.
 nax-report:
-    scripts/nax_report.sh
+    scripts/benchmarks/nax_report.sh
 
 # GPU quantized matrix products (4-bit decode and prefill shapes): nuvec vs MLX.
 bench-quant *filter:
@@ -211,10 +219,10 @@ training-capacity *args:
     #!/bin/sh
     for arg in "$@"; do
         case "$arg" in
-            --select|--select=*|-h|--help) exec python3 scripts/bench_lora.py --capacity "$@" ;;
+            --select|--select=*|-h|--help) exec python3 scripts/training/bench_lora.py --capacity "$@" ;;
         esac
     done
-    exec uv run --python 3.13 scripts/bench_lora.py --capacity "$@"
+    exec uv run --python 3.13 scripts/training/bench_lora.py --capacity "$@"
 
 # Inspect the published held-out adapter comparison offline, or collect a fresh one.
 [positional-arguments]
@@ -225,18 +233,18 @@ adapter-quality *args:
     fi
     if [ "$1" = collect ]; then
         for arg in "$@"; do
-            case "$arg" in -h|--help) exec python3 -S scripts/heldout_adapter.py "$@" ;; esac
+            case "$arg" in -h|--help) exec python3 -S scripts/training/heldout_adapter.py "$@" ;; esac
         done
-        exec uv run --python 3.13 scripts/heldout_adapter.py "$@"
+        exec uv run --python 3.13 scripts/training/heldout_adapter.py "$@"
     fi
-    exec python3 -S scripts/heldout_adapter.py "$@"
+    exec python3 -S scripts/training/heldout_adapter.py "$@"
 
 # Run public scorer controls, plan a paired study or check frozen answers.
 [positional-arguments]
 adapter-transfer *args:
     #!/bin/sh
     if [ "$#" -eq 0 ]; then set -- --help; fi
-    exec python3 -S scripts/adapter_transfer.py "$@"
+    exec python3 -S scripts/training/adapter_transfer.py "$@"
 
 # Inspect the measured Rust completions, rescore them, or run the paired trial.
 [positional-arguments]
@@ -245,7 +253,7 @@ rust-completions *args:
     if [ "$#" -eq 0 ]; then
         set -- check
     fi
-    exec python3 -S scripts/rust_completion_quality.py "$@"
+    exec python3 -S scripts/training/rust_completion_quality.py "$@"
 
 # Checkpoint loading (2 GiB safetensors, warm page cache): nuvec vs MLX.
 bench-load:
@@ -296,7 +304,7 @@ determinism-xbuild:
 # Downloads MNIST and trains MLX's example model with nuvec and MLX (M1 exit criterion).
 [positional-arguments]
 mnist *args:
-    uv run scripts/mnist_vs_mlx.py "$@"
+    uv run scripts/training/mnist_vs_mlx.py "$@"
 
 # ── Constitution gates ────────────────────────────────────────────────────────
 
@@ -308,12 +316,14 @@ deny:
 internal-paths:
     #!/usr/bin/env bash
     set -euo pipefail
-    if git ls-files -z --cached --others --exclude-standard | grep -zv '^\.gitignore$' \
-        | xargs -0 grep -nE '(^|[^[:alnum:]_.-])(concepts|specs|\.specify)/'; then
-        echo "✗ tracked files reference internal planning folders (above)" >&2
+    if git grep --untracked -nI -E '(^|[^[:alnum:]_.-])(concepts|specs|\.specify)/' -- . ':!.gitignore'; then
+        echo "✗ public files reference internal planning folders (above)" >&2
         exit 1
+    else
+        status=$?
+        if (( status != 1 )); then exit "$status"; fi
     fi
-    echo "✓ no internal planning paths in tracked files"
+    echo "✓ no internal planning paths in public files"
 
 # The crates CI builds on Linux (no Metal) compile without warnings there.
 portable-check:
@@ -342,6 +352,7 @@ layering:
     nuvec-lm -> nuvec
     nuvec-lm -> nuvec-nn
     nuvec-python -> nuvec
+    nuvec-python -> nuvec-nn
     nuvec-python -> nuvec-lm
     '
     edges=$(cargo metadata --format-version 1 --no-deps | jq -r '
@@ -378,7 +389,7 @@ api-hygiene:
         echo "✗ 0.3 tree/module API names (above)" >&2
         exit 1
     fi
-    scripts/check_no_op_try.sh
+    scripts/checks/check_no_op_try.sh
     echo "✓ API hygiene"
 
 # Models derive their trees: no hand-written `visit`/`visit_mut` in nuvec-nn and
@@ -418,12 +429,12 @@ docs-rs:
     DOCS_RS=1 PATH="$fake:$PATH" RUSTDOCFLAGS="-D warnings" CARGO_TARGET_DIR=target/docs-rs \
         cargo doc -q --workspace --no-deps --all-features
     [ ! -e "$fake/called" ] || { echo "✗ the docs build called xcrun" >&2; exit 1; }
-    scripts/check_docs_rs_meta.sh
+    scripts/checks/check_docs_rs_meta.sh
     echo "✓ docs.rs build"
 
 # Public docs make no claim the code does not keep (rejected phrases).
 docs-claims:
-    scripts/check_docs_claims.sh
+    scripts/checks/check_docs_claims.sh
 
 # Semver check of the published facade and nuvec-lm against crates.io (network).
 semver:
@@ -439,12 +450,14 @@ api-check:
 release version:
     #!/usr/bin/env bash
     set -euo pipefail
-    v="{{version}}"; prev=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+    v="{{version}}"
     [ -z "$(git status --porcelain)" ] || { echo "commit or stash your changes first"; exit 1; }
-    if [ "$prev" != "$v" ]; then
-        perl -pi -e "s/^version = \"\Q$prev\E\"/version = \"$v\"/; s/(path = \"crates\/nuvec[a-z-]*\", version = )\"\Q$prev\E\"/\${1}\"$v\"/" Cargo.toml
-        cargo update -w -q
-    fi
+    prev=$(sed -n 's|^\[Unreleased\]: .*/compare/v\([0-9.]*\)\.\.\.HEAD$|\1|p' CHANGELOG.md)
+    [ -n "$prev" ] || { echo "missing previous release link"; exit 1; }
+    python3 scripts/checks/version.py --set "$v"
+    for manifest in Cargo.toml javascript/rust/{native,wasm}/Cargo.toml; do
+        cargo update -w -q --manifest-path "$manifest"
+    done
     if ! grep -q "^## \[$v\]" CHANGELOG.md; then
         perl -0pi -e "s/^## \[Unreleased\]\n/## [Unreleased]\n\n## [$v] - $(date +%F)\n/m; s|^\[Unreleased\]: (.*)v\Q$prev\E\.\.\.HEAD|[Unreleased]: \${1}v$v...HEAD\n[$v]: \${1}v$prev...v$v|m" CHANGELOG.md
     fi
@@ -459,6 +472,7 @@ release version:
 
 # GPU tests fail instead of skipping without a Metal device (`NUVEC_REQUIRE_GPU=1`).
 ci:
+    python3 scripts/checks/version.py
     NUVEC_REQUIRE_GPU=1 just fmt-check lint test doc miri deny metallib-check metal-check nax-check internal-paths layering api-hygiene no-hand-visits notices docs-rs docs-claims portable-check
 
 # Compare the current MLX reference with nuvec on a physical Apple GPU.

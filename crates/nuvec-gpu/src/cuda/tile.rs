@@ -26,10 +26,17 @@ pub enum F32Mode {
     Tf32,
 }
 
+static MODE: std::sync::OnceLock<F32Mode> = std::sync::OnceLock::new();
+
 impl F32Mode {
+    /// Whether a previous product selected reduced precision. Inspection must
+    /// not freeze the environment before the first product.
+    pub fn reduced_precision_selected() -> bool {
+        MODE.get().is_some_and(|mode| *mode != Self::F32)
+    }
+
     /// From `NUVEC_CUDA_TF32` (read once).
     pub fn current() -> Self {
-        static MODE: std::sync::OnceLock<F32Mode> = std::sync::OnceLock::new();
         *MODE.get_or_init(|| match std::env::var("NUVEC_CUDA_TF32").as_deref() {
             Ok("1") => F32Mode::Tf32,
             Ok("3") => F32Mode::Split,
@@ -108,6 +115,8 @@ pub fn gemm(
         let cc = device.info().compute_capability;
         let (kernel, grid, threads) = if let Some(grid) = sgemm::blocks(m, n, k, cc) {
             (&*sgemm::KERNEL, grid, sgemm::THREADS)
+        } else if let Some(grid) = sgemm::tall_blocks(m, n, k, cc) {
+            (&*sgemm::TALL_KERNEL, grid, sgemm::THREADS)
         } else if let Some(grid) = sgemm::row_blocks(m, n, k, cc) {
             (&*sgemm::ROW_KERNEL, grid, sgemm::ROW_THREADS)
         } else {

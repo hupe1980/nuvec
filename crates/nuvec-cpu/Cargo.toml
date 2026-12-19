@@ -14,10 +14,15 @@ keywords.workspace = true
 categories.workspace = true
 
 [dependencies]
-faer.workspace = true
-gemm.workspace = true
 half.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+faer.workspace = true
+gemm = { workspace = true, features = ["rayon"] }
 rayon.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+gemm = { workspace = true, features = ["wasm-simd128-enable"] }
 
 [features]
 # Apple's LAPACK and dense f32 linear projections. Pure Rust on other targets.

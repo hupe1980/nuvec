@@ -33,20 +33,19 @@
 {% set docs = get_section(path="docs/_index.md") %}
 <div class="wrap docs-layout">
   <aside class="sidebar" aria-label="Documentation">
-    <label class="search">
-      <span class="visually-hidden">Search the docs</span>
-      <input id="search" type="search" placeholder="Search docs…  /" autocomplete="off">
-    </label>
-    <ul id="search-results" class="search-results" hidden></ul>
-    <nav>
-      {%- set group = "" %}
-      <ul>
-        {%- for p in docs.pages %}
-        {%- if p.extra.group and p.extra.group != group %}{% set_global group = p.extra.group %}<li class="nav-group">{{ group }}</li>{% endif %}
-        <li><a href="{{ p.permalink }}"{% if p.permalink == page.permalink %} aria-current="page"{% endif %}>{{ p.title }}</a></li>
-        {%- endfor %}
-      </ul>
-    </nav>
+    {% include "partials/search.html" %}
+    <details class="topics">
+      <summary>Browse documentation</summary>
+      <nav>
+        {%- set group = "" %}
+        <ul>
+          {%- for p in docs.pages %}
+          {%- if p.extra.group and p.extra.group != group %}{% set_global group = p.extra.group %}<li class="nav-group">{{ group }}</li>{% endif %}
+          <li><a href="{{ p.permalink }}"{% if p.permalink == page.permalink %} aria-current="page"{% endif %}>{{ p.title }}</a></li>
+          {%- endfor %}
+        </ul>
+      </nav>
+    </details>
   </aside>
   <article class="prose">
     <p class="breadcrumbs"><a href="{{ get_url(path='@/docs/_index.md') }}">Docs</a> / {{ page.title }}</p>

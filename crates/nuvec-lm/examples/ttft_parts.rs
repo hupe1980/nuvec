@@ -1,45 +1,90 @@
-//! The first token of a short prompt, part by part, in mlx-lm's `generate_step` order: the
-//! prompt but its last token (one chunk, evaluated with the cache), the cache clear, then the
-//! last token's step, the next step submitted, and the first token read. Pairs with
-//! `scripts/ttft_parts.py`, which times mlx-lm the same way.
+//! Measure one prefill chunk and the first completed token on Metal.
+//! Use the same prompt with `scripts/benchmarks/ttft_parts.py` for MLX.
 //!
 //! ```text
-//! cargo run --release -p nuvec-lm --example ttft_parts -- --model DIR [--tokens 25] [--runs 20] [--no-clear]
+//! cargo run --release -p nuvec-lm --example ttft_parts -- --model DIR [--tokens N | --ids-file FILE] [--runs N] [--generate | --no-clear]
 //! ```
-//!
-//! Prints one JSON line per run: milliseconds per part, the cache bytes before and after the
-//! clear, and the buffers the system made after it.
 
-use std::path::PathBuf;
+use std::io::Read;
 use std::time::Instant;
 
 use nuvec::{Array, Device, Stream, async_eval, eval, set_default_stream};
 use nuvec_lm::load_model;
 
-fn main() -> nuvec::Result<()> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let value = |flag: &str| {
-        args.iter()
-            .position(|a| a == flag)
-            .and_then(|i| args.get(i + 1))
-            .cloned()
-    };
-    let dir = PathBuf::from(value("--model").expect("--model DIR"));
-    let tokens: usize = value("--tokens").map_or(25, |v| v.parse().expect("a number"));
-    let runs: usize = value("--runs").map_or(20, |v| v.parse().expect("a number"));
-    let clear = !args.iter().any(|a| a == "--no-clear");
-    let whole = args.iter().any(|a| a == "--generate");
-    let wire = args.iter().any(|a| a == "--wire");
-    let decode: usize = value("--decode").map_or(8, |v| v.parse().expect("a number"));
+fn prompt_ids(input: impl Read) -> Result<Vec<u32>, &'static str> {
+    let mut row = String::new();
+    input
+        .take(32769)
+        .read_to_string(&mut row)
+        .map_err(|_| "cannot read prompt")?;
+    if row.len() > 32768 || row.lines().count() != 1 {
+        return Err("expected one prompt line up to 32 KiB");
+    }
+    let ids = row
+        .split(',')
+        .map(|s| {
+            let s = s.trim();
+            if !s.bytes().all(|b| b.is_ascii_digit()) {
+                return Err("expected decimal token IDs");
+            }
+            s.parse().map_err(|_| "invalid token ID")
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if !(2..=2049).contains(&ids.len()) {
+        return Err("expected 2 to 2049 tokens");
+    }
+    Ok(ids)
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut args = std::env::args().skip(1);
+    let mut dir = None;
+    let mut prompt = None;
+    let mut runs = 20usize;
+    let mut clear = true;
+    let mut whole = false;
+    while let Some(flag) = args.next() {
+        match flag.as_str() {
+            "--model" => dir = Some(args.next().ok_or("missing model path")?),
+            "--runs" => runs = args.next().ok_or("missing run count")?.parse()?,
+            "--generate" => whole = true,
+            "--no-clear" => clear = false,
+            "--tokens" | "--ids-file" if prompt.is_some() => {
+                return Err("choose one prompt source".into());
+            }
+            "--ids-file" => {
+                prompt = Some(prompt_ids(std::fs::File::open(
+                    args.next().ok_or("missing prompt file")?,
+                )?)?)
+            }
+            "--tokens" => {
+                let n: u32 = args.next().ok_or("missing token count")?.parse()?;
+                if !(2..=2049).contains(&n) {
+                    return Err("expected 2 to 2049 tokens".into());
+                }
+                prompt = Some((1000..1000 + n).collect());
+            }
+            _ => return Err("unknown option".into()),
+        }
+    }
+    if runs == 0 || (whole && !clear) {
+        return Err("use positive --runs and choose either --generate or --no-clear".into());
+    }
+    let prompt = prompt.unwrap_or_else(|| (1000..1025).collect());
+    let tokens = prompt.len();
     set_default_stream(Stream::default_for(Device::gpu(0)));
-    let model = load_model(&dir)?;
-    // Token ids 1000.. as the prompt: both engines see the same ids.
-    let prompt: Vec<u32> = (0..tokens as u32).map(|i| 1000 + i).collect();
+    let model = load_model(std::path::Path::new(&dir.ok_or("expected --model DIR")?))?;
+    if prompt
+        .iter()
+        .any(|&id| id as usize >= model.config.vocab_size)
+    {
+        return Err("token ID outside model vocabulary".into());
+    }
     let ms = |a: Instant, b: Instant| (b - a).as_secs_f64() * 1e3;
     if whole {
         // `generate` itself, timed as the parity record times it.
         let options = nuvec_lm::GenerateOptions {
-            max_tokens: 128,
+            max_tokens: 1,
             ignore_eos: true,
             ..Default::default()
         };
@@ -47,22 +92,14 @@ fn main() -> nuvec::Result<()> {
             let t0 = Instant::now();
             let mut g = nuvec_lm::generate(&model, &prompt, options.clone())?;
             let t1 = Instant::now();
-            let token = g.next().expect("a token")?;
+            let token = g.next().ok_or("no first token")??;
             let t2 = Instant::now();
-            for t in g.by_ref() {
-                t?;
-            }
-            let t3 = Instant::now();
-            drop(g);
-            let t4 = Instant::now();
             if run > 0 {
                 println!(
-                    "{{\"engine\":\"nuvec\",\"mode\":\"generate\",\"start_ms\":{:.3},\"next_ms\":{:.3},\"first_token_ms\":{:.3},\"decode_ms\":{:.3},\"drop_ms\":{:.3},\"token\":{token}}}",
+                    r#"{{"engine":"nuvec","mode":"generate","tokens":{tokens},"start_ms":{:.3},"next_ms":{:.3},"first_token_ms":{:.3},"token":{token}}}"#,
                     ms(t0, t1),
                     ms(t1, t2),
-                    ms(t0, t2),
-                    ms(t2, t3),
-                    ms(t3, t4),
+                    ms(t0, t2)
                 );
             }
         }
@@ -71,10 +108,10 @@ fn main() -> nuvec::Result<()> {
     for run in 0..=runs {
         let mut cache = model.new_cache();
         let t0 = Instant::now();
-        let wired = wire.then(nuvec_lm::WiredLimit::new);
+        let _wired = nuvec_lm::WiredLimit::new();
         let start = nuvec::memory::stats();
         let head = Array::from_slice(&prompt[..tokens - 1], [1, tokens as i32 - 1]);
-        let _ = model.forward(&head, &mut cache);
+        let _ = model.forward(&head, &mut cache).check()?;
         let state: Vec<_> = cache.iter().flat_map(|c| c.state()).collect();
         async_eval(&state)?;
         let encoded = Instant::now();
@@ -89,23 +126,10 @@ fn main() -> nuvec::Result<()> {
         let last = Array::from_slice(&prompt[tokens - 1..], [1, 1]);
         let y = step(&model, &last, &mut cache);
         async_eval(std::slice::from_ref(&y))?;
-        let next = step(&model, &y.reshape([1, 1]), &mut cache);
-        async_eval(std::slice::from_ref(&next))?;
         let t3 = Instant::now();
         let token = y.item::<u32>()?;
         let t4 = Instant::now();
         let made = nuvec::memory::stats().system_allocations - after.system_allocations;
-        // A few decode steps, as the parity record's generation continues after its first
-        // token, so each run starts from a cache in the same state.
-        let mut y = next;
-        for _ in 0..decode {
-            let n = step(&model, &y.reshape([1, 1]), &mut cache);
-            async_eval(std::slice::from_ref(&n))?;
-            y.item::<u32>()?;
-            y = n;
-        }
-        y.item::<u32>()?;
-        drop(wired);
         if run == 0 {
             continue;
         }
@@ -130,4 +154,14 @@ fn main() -> nuvec::Result<()> {
 fn step(model: &nuvec_lm::Model, x: &Array, cache: &mut [nuvec_lm::KvCache]) -> Array {
     let logits = model.forward(x, cache);
     logits.i((.., -1..)).reshape([1, -1]).argmax(-1)
+}
+
+#[test]
+fn one_prompt_chunk() {
+    assert_eq!(prompt_ids(&b"0, 7,9\r\n"[..]).unwrap(), [0, 7, 9]);
+    for row in ["", "1", "1,2\n3,4", "1,", "-1,1", "1,4294967296", "2,3.0"] {
+        assert!(prompt_ids(row.as_bytes()).is_err());
+    }
+    assert!(prompt_ids("1,2".repeat(2049).as_bytes()).is_err());
+    assert!(prompt_ids(format!("{}1,2", " ".repeat(32768)).as_bytes()).is_err());
 }

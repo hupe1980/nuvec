@@ -168,6 +168,21 @@ impl Device {
         &self.info
     }
 
+    /// The UUID of the selected CUDA device. Query only when correlating
+    /// devices across processes. Ordinals can change with device visibility.
+    pub fn uuid(&self) -> Result<[u8; 16]> {
+        let mut id = sys::CUuuid { bytes: [0; 16] };
+        // SAFETY: the live device owns this ordinal and id is writable for the call.
+        check("cuDeviceGetUuid_v2", unsafe {
+            sys::cuDeviceGetUuid_v2(&mut id, self.device.cu_device())
+        })?;
+        let bytes = id.bytes.map(|b| b as u8);
+        if bytes == [0; 16] {
+            return Err(CudaError::Unsupported("missing CUDA device UUID".into()));
+        }
+        Ok(bytes)
+    }
+
     /// Waits for every operation submitted to the stream.
     pub fn synchronize(&self) -> Result<()> {
         // SAFETY: the stream is live; waiting has no other precondition.

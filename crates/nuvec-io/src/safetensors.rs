@@ -72,7 +72,7 @@ fn name_of(dtype: DType) -> &'static str {
 
 fn usize_of(v: &Json, what: &str) -> Result<usize> {
     match v {
-        Json::Int(n) if *n >= 0 => Ok(*n as usize),
+        Json::Int(n) => usize::try_from(*n).map_err(|_| invalid(format!("{what} is out of range"))),
         _ => Err(invalid(format!("{what} must be a non-negative integer"))),
     }
 }
@@ -436,6 +436,8 @@ pub struct TensorInfo {
     pub dtype: DType,
     /// Its shape.
     pub shape: Vec<usize>,
+    /// Absolute byte offset of the tensor data from the start of the file.
+    pub offset: usize,
     /// Its bytes in the file.
     pub bytes: usize,
 }
@@ -461,6 +463,25 @@ pub fn safetensors_tensors(path: impl AsRef<Path>) -> Result<Vec<TensorInfo>> {
     Ok(tensor_info(header))
 }
 
+/// Validate an in-memory Safetensors header and list tensors in file order.
+///
+/// Supply the eight-byte size and complete JSON header in `prefix`. Tensor data
+/// can be omitted. Ranges are checked against the entire `file_len` in bytes.
+/// This checks structure only. Authenticate untrusted files separately.
+pub fn safetensors_header(prefix: &[u8], file_len: usize) -> Result<Vec<TensorInfo>> {
+    let size = prefix
+        .first_chunk::<8>()
+        .ok_or_else(|| invalid("missing header size"))?;
+    let start = header_end(*size, file_len)?;
+    let json = prefix
+        .get(8..start)
+        .ok_or_else(|| invalid("truncated header"))?;
+    if json.first() != Some(&b'{') {
+        return Err(invalid("expected a JSON object at the start of the header"));
+    }
+    Ok(tensor_info(parse_header(json, start, file_len)?))
+}
+
 fn tensor_info(header: Header) -> Vec<TensorInfo> {
     header
         .ranges
@@ -470,6 +491,7 @@ fn tensor_info(header: Header) -> Vec<TensorInfo> {
             name,
             dtype,
             shape,
+            offset: header.start + begin,
             bytes: end - begin,
         })
         .collect()
@@ -499,6 +521,62 @@ pub fn safetensors_layout(
 /// naming the file, with nothing mapped or allocated.
 pub fn load_safetensors(path: impl AsRef<Path>) -> Result<SafeTensors> {
     load_safetensors_filtered(path, |_| true)
+}
+
+/// Verify and load a single owned snapshot of a checkpoint.
+///
+/// Supply the exact byte count from a trusted manifest and a verifier that checks
+/// the complete file against a trusted digest. A size mismatch fails before allocation.
+/// Verification runs once before header parsing. The loader never reopens the path.
+///
+/// Unlike [`load_safetensors`], this reads the whole file into memory. Aligned tensors
+/// share the snapshot. Misaligned tensors need additional storage for their copies.
+pub fn load_safetensors_checked(
+    path: impl AsRef<Path>,
+    expected_len: usize,
+    verify: impl FnOnce(&[u8]) -> bool,
+) -> Result<SafeTensors> {
+    if expected_len < 8 {
+        return Err(invalid(
+            "expected file length is shorter than the header size",
+        ));
+    }
+    let file = MappedFile::read_snapshot(path, expected_len)?;
+    let bytes = file.bytes();
+    if !verify(bytes) {
+        return Err(invalid("checkpoint verification failed"));
+    }
+    restore(&file, snapshot_header(bytes)?)
+}
+
+/// Decode Safetensors bytes. The returned arrays own their storage independently
+/// of the input. The header and all byte ranges are checked before copying.
+pub fn decode_safetensors(bytes: &[u8]) -> Result<SafeTensors> {
+    let header = snapshot_header(bytes)?;
+    restore(&MappedFile::from_bytes(bytes)?, header)
+}
+
+fn snapshot_header(bytes: &[u8]) -> Result<Header> {
+    let prefix = bytes
+        .first_chunk()
+        .ok_or_else(|| invalid("missing header length"))?;
+    let start = header_end(*prefix, bytes.len())?;
+    parse_header(&bytes[8..start], start, bytes.len())
+}
+
+fn restore(file: &MappedFile, header: Header) -> Result<SafeTensors> {
+    let start = header.start;
+    let mut out = SafeTensors {
+        metadata: header.metadata,
+        ..SafeTensors::default()
+    };
+    for (begin, _, name, dtype, shape) in header.ranges {
+        if !name.starts_with(PAD) {
+            out.tensors
+                .insert(name, file.array(start + begin, dtype, &shape)?);
+        }
+    }
+    Ok(out)
 }
 
 /// [`load_safetensors`], returning only the tensors whose names `keep` accepts. In files
@@ -640,7 +718,10 @@ pub(crate) fn array_bytes(a: &Array) -> Result<Vec<u8>> {
 }
 
 /// The file's bytes for `tensors` (evaluating them) and `metadata`.
-fn encode(tensors: &[(&str, &Array)], metadata: &[(&str, &str)]) -> Result<Vec<u8>> {
+pub fn encode_safetensors(
+    tensors: &[(&str, &Array)],
+    metadata: &[(&str, &str)],
+) -> Result<Vec<u8>> {
     let mut sorted: Vec<&(&str, &Array)> = tensors.iter().collect();
     sorted.sort_by(|(ln, la), (rn, ra)| ra.dtype().size().cmp(&la.dtype().size()).then(ln.cmp(rn)));
     let mut header = Vec::new();
@@ -651,26 +732,44 @@ fn encode(tensors: &[(&str, &Array)], metadata: &[(&str, &str)]) -> Result<Vec<u
             .collect();
         header.push(format!("\"__metadata__\":{}", json::object(&map)));
     }
-    let mut data = Vec::new();
-    for (name, a) in sorted {
-        let bytes = array_bytes(a)?;
+    let mut names = BTreeSet::new();
+    let mut len = 0usize;
+    for &(name, a) in &sorted {
+        if *name == "__metadata__" || name.starts_with(PAD) || !names.insert(name) {
+            return Err(invalid(format!(
+                "reserved or duplicate tensor name `{name}`"
+            )));
+        }
+        let end = len
+            .checked_add(a.nbytes())
+            .ok_or_else(|| invalid("payload too large"))?;
         let shape: Vec<String> = a.shape().iter().map(i32::to_string).collect();
         header.push(format!(
             "{}:{{\"dtype\":\"{}\",\"shape\":[{}],\"data_offsets\":[{},{}]}}",
             json::quote(name),
             name_of(a.dtype()),
             shape.join(","),
-            data.len(),
-            data.len() + bytes.len()
+            len,
+            end
         ));
-        data.extend(bytes);
+        len = end;
     }
     let mut header = format!("{{{}}}", header.join(",")).into_bytes();
     header.resize(header.len().next_multiple_of(8), b' ');
-    let mut out = Vec::with_capacity(8 + header.len() + data.len());
+    if header.len() > MAX_HEADER {
+        return Err(invalid("header larger than 100 MB"));
+    }
+    let total = len
+        .checked_add(8 + header.len())
+        .ok_or_else(|| invalid("file too large"))?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(total)
+        .map_err(|_| Error::OutOfMemory(total))?;
     out.extend((header.len() as u64).to_le_bytes());
     out.extend(header);
-    out.extend(data);
+    for (_, a) in sorted {
+        out.extend(array_bytes(a)?);
+    }
     Ok(out)
 }
 
@@ -839,7 +938,7 @@ pub fn save_safetensors(
     tensors: &[(&str, &Array)],
     metadata: &[(&str, &str)],
 ) -> Result<()> {
-    write_atomically(path.as_ref(), &encode(tensors, metadata)?)
+    write_atomically(path.as_ref(), &encode_safetensors(tensors, metadata)?)
 }
 
 /// A background safetensors write ([`save_safetensors_async`]). [`SaveHandle::wait`]
@@ -916,7 +1015,7 @@ pub fn save_safetensors_async(
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
-        write_atomically(&path, &encode(&tensors, &metadata)?)
+        write_atomically(&path, &encode_safetensors(&tensors, &metadata)?)
     });
     SaveHandle {
         thread: Some(thread),
@@ -925,6 +1024,80 @@ pub fn save_safetensors_async(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn snapshots_are_owned_and_reject_ambiguous_names() {
+        let x = nuvec_core::array![1.0, 2.0];
+        let mut bytes = super::encode_safetensors(&[("x", &x)], &[("kind", "test")]).unwrap();
+        let state = super::decode_safetensors(&bytes).unwrap();
+        assert_eq!(state.metadata["kind"], "test");
+        for end in 0..bytes.len() {
+            assert!(super::decode_safetensors(&bytes[..end]).is_err());
+        }
+        bytes.fill(0);
+        assert_eq!(state.tensors["x"].to_vec::<f32>().unwrap(), [1., 2.]);
+        for name in ["x", "__metadata__", "__nuvec_pad_0"] {
+            assert!(super::encode_safetensors(&[("x", &x), (name, &x)], &[]).is_err());
+        }
+    }
+
+    #[test]
+    fn header_only_validates_the_entire_payload() {
+        let json = br#"{"b":{"dtype":"F32","shape":[],"data_offsets":[4,8]},"a":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#;
+        let mut bytes = (json.len() as u64).to_le_bytes().to_vec();
+        bytes.extend(json);
+        let start = bytes.len();
+        let info = super::safetensors_header(&bytes, start + 8).unwrap();
+        assert_eq!(info[0].name, "a");
+        assert_eq!(info[1].offset, start + 4);
+        for prefix in 0..start {
+            assert!(super::safetensors_header(&bytes[..prefix], start + 8).is_err());
+        }
+        for size in [start, start + 7, start + 9, usize::MAX] {
+            assert!(super::safetensors_header(&bytes, size).is_err());
+        }
+    }
+
+    #[test]
+    fn checked_snapshot_verifies_before_parsing() {
+        let path = std::env::temp_dir().join(format!("nuvec-checked-{}", std::process::id()));
+        std::fs::create_dir(&path).unwrap();
+        let file = path.join("model");
+        let load =
+            |len, verify: fn(&[u8]) -> bool| super::load_safetensors_checked(&file, len, verify);
+        std::fs::write(&file, [255; 8]).unwrap();
+        for n in [0, 7, 9, usize::MAX] {
+            assert!(load(n, |_| panic!("size not checked")).is_err());
+        }
+        let err = load(8, |_| false).unwrap_err();
+        assert!(err.to_string().contains("verification failed"));
+        assert!(load(8, |_| true).is_err());
+        for shift in [0, 1] {
+            let mut header = br#"{
+                "__metadata__":{"kind":"test"},
+                "__nuvec_pad_0":{"dtype":"U8","shape":[1],"data_offsets":[4,5]},
+                "x":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}
+            }"#
+            .to_vec();
+            header.resize(header.len().next_multiple_of(8) + shift, b' ');
+            let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+            bytes.extend(header);
+            bytes.extend(7f32.to_le_bytes());
+            bytes.push(0);
+            std::fs::write(&file, &bytes).unwrap();
+            let loaded = super::load_safetensors_checked(&file, bytes.len(), |snapshot| {
+                std::fs::remove_file(&file).unwrap();
+                std::fs::write(&file, vec![0; bytes.len()]).unwrap();
+                snapshot == bytes
+            })
+            .unwrap();
+            std::fs::remove_file(&file).unwrap();
+            assert_eq!(loaded.tensors.len(), 1);
+            assert_eq!(loaded.metadata["kind"], "test");
+            assert_eq!(loaded.tensors["x"].to_vec::<f32>().unwrap(), [7.]);
+        }
+        std::fs::remove_dir(path).unwrap();
+    }
+
     #[test]
     fn header_access_stops_before_payload() {
         let header = br#"{"x":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#;

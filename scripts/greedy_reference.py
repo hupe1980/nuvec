@@ -5,7 +5,7 @@
 """mlx-lm's greedy tokens for `examples/greedy_parity.rs`.
 
 `uv run scripts/greedy_reference.py MODEL [--out FILE] [--tokens 256] [--lengths 24,500,…]`
-writes a reference in mrun's format (`scripts/gen_reference.py` there): per prompt the ids
+writes one record per prompt. Each record contains the input ids
 (the model's chat template around a slice of nuvec's documentation), mlx-lm's greedy tokens
 as `generate_step` produces them (prefill in chunks of 2,048, the last prompt token fed
 alone, end tokens not stopping) and the two best tokens with their log-probabilities at each

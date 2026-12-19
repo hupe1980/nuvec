@@ -464,7 +464,7 @@ pub struct AttentionOptions<'a> {
 
 impl<'a> AttentionOptions<'a> {
     /// Causal masking: query `i` attends to keys `0..=i + Lk - Lq` (the queries are the last
-    /// `Lq` positions).
+    /// `Lq` positions). Queries before the first key yield zero.
     pub fn causal() -> Self {
         AttentionOptions {
             mask: AttentionMask::Causal,

@@ -140,10 +140,11 @@ class OutOfBudget(Exception):
 
 # ── Helpers ────────────────────────────────────────────────────────────────────────────
 
-def sh(*cmd: str) -> str:
+def sh(*cmd: str, timeout: float | None = None) -> str:
     try:
-        return subprocess.run(cmd, capture_output=True, text=True, check=False).stdout.strip()
-    except OSError:
+        result = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=timeout)
+        return result.stdout.strip() if result.returncode == 0 else ""
+    except (OSError, subprocess.TimeoutExpired):
         return ""
 
 
@@ -229,8 +230,8 @@ def environment(nuvec_ref: str | None) -> dict:
     swap = sh("sysctl", "-n", "vm.swapusage")
     m = re.search(r"used = ([\d.]+)M", swap)
     gpu = re.search(r"Total Number of Cores: (\d+)", sh("system_profiler", "SPDisplaysDataType"))
-    batt = sh("pmset", "-g", "batt")
-    low_power = re.search(r"\b(?:low)?powermode\s+(\d)", sh("pmset", "-g"))
+    batt = sh("pmset", "-g", "batt", timeout=2)
+    low_power = re.search(r"\b(?:low)?powermode\s+(\d)", sh("pmset", "-g", timeout=2))
     if nuvec_ref:
         commit, dirty = git("rev-parse", "--verify", "--end-of-options", nuvec_ref + "^{commit}"), False
         ver = re.search(r'^version = "([^"]+)"', git("show", f"{nuvec_ref}:Cargo.toml"),
@@ -412,6 +413,7 @@ class Runner:
         self.work = WORK
         self.bench = bench
         self.ref_tag = ref_tag  # "" for the working tree, "@<sha>" for --nuvec-ref
+        self.guarded = base is not None and getattr(args, "tier", None) == "smoke"
         self.base = base  # the baseline release's bench binary (`--baseline`)
         self.base_tag = base_tag
         self.extra = 0  # extra samples per cell while re-measuring suspected regressions
@@ -438,8 +440,10 @@ class Runner:
         name = "nuvec" if engine == "base" else engine
         return self.work / slug(model) / "jobs" / f"{name}{tag}-{key}.json"
 
-    def engines(self) -> list[str]:
+    def engines(self, pass_index: int = 0) -> list[str]:
         """The engines of one comparison, in the order they alternate."""
+        if self.guarded and self.base and pass_index % 2:
+            return ["base", "nuvec", "mlx"]
         return ["nuvec", *(["base"] if self.base else []), "mlx"]
 
     def cached(self, model: str, key: str, engines: list[str] | tuple[str, ...] | None = None) -> bool:
@@ -459,11 +463,15 @@ class Runner:
             raise OutOfBudget
         if not self.args.quiet:
             print(f"  {slug(model)}: {name}{tag} {key}", file=sys.stderr, flush=True)
+        if self.guarded:
+            check_smoke_host()
         if engine in ("nuvec", "base"):
             binary = self.bench if engine == "nuvec" else self.base
             out, maxrss, error = self.child([str(binary), *cmd])
         else:
             out, maxrss, error = self.child([sys.executable, __file__, "--mlx-worker", *cmd])
+        if self.guarded:
+            check_smoke_host()
         result = {"lines": out, "maxrss": maxrss, "error": error}
         write_atomic(path, result)
         return result
@@ -568,11 +576,12 @@ def run_model(r: Runner, model: str, kind: str, extras: list[int], sections: lis
 
     def both(key: str, nuvec_cmd: list[str], mlx_cmd: list[str], p: int):
         fresh = not r.cached(model, f"{key}-p{p}")
-        a = r.job(model, f"{key}-p{p}", "nuvec", nuvec_cmd, fresh)
+        jobs = {engine: r.job(model, f"{key}-p{p}", engine,
+                              mlx_cmd if engine == "mlx" else nuvec_cmd, fresh)
+                for engine in r.engines(p)}
         if r.base:
-            base.setdefault(key, []).append(r.job(model, f"{key}-p{p}", "base", nuvec_cmd,
-                                                  fresh))
-        b = r.job(model, f"{key}-p{p}", "mlx", mlx_cmd, fresh)
+            base.setdefault(key, []).append(jobs["base"])
+        a, b = jobs["nuvec"], jobs["mlx"]
         for e, res in (("nuvec", a), ("mlx-lm", b)):
             if res["error"]:
                 problems.append(f"{key} {e}: {res['error']}")
@@ -1223,10 +1232,19 @@ def compiler_activity() -> str:
 
 
 def paired_power():
-    batt = sh("pmset", "-g", "batt")
-    if "AC Power" in batt and re.search(r"\b(?:low)?powermode\s+0\b", sh("pmset", "-g")):
+    batt = sh("pmset", "-g", "batt", timeout=2)
+    if "AC Power" in batt and re.search(r"\b(?:low)?powermode\s+0\b", sh("pmset", "-g", timeout=2)):
         return "ac"
     return "battery" if "Battery Power" in batt else "unknown"
+
+
+def check_smoke_host() -> None:
+    """Keep probes outside the timed worker and refuse uncertain measurements."""
+    if paired_power() != "ac":
+        raise ValueError("smoke requires AC power and normal power mode")
+    activity = compiler_activity()
+    if activity != "clear":
+        raise ValueError(f"smoke compiler activity: {activity}. Pause builds and verify pgrep.")
 
 
 def replay_directory(raw: bytes) -> Path:
@@ -1467,6 +1485,12 @@ def main() -> int:
                 ap.error("candidate and regression baseline resolve to the same clean commit")
         except ValueError as error:
             ap.error(str(error))
+    if baseline and args.tier == "smoke":
+        try:
+            check_smoke_host()
+        except ValueError as error:
+            print(error, file=sys.stderr)
+            return 1
     bench, tag = build(args.nuvec_ref, args.no_build)
     base, base_tag = build(baseline) if baseline else (None, "")
     runner = Runner(args, bench, tag, base, base_tag)

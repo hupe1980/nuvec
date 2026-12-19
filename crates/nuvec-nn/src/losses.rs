@@ -2,6 +2,28 @@
 
 use nuvec::{Array, DType, fast, ops};
 
+/// Mean squared error over every element of two equal-shaped floating-point arrays.
+/// Rejects empty inputs and implicit target broadcasting.
+pub fn mse_loss(prediction: &Array, target: &Array) -> nuvec::Result<Array> {
+    for a in [prediction, target] {
+        if let Some(err) = a.error() {
+            return Err(err.clone());
+        }
+        if a.dtype().category() != nuvec::Category::Float {
+            return Err(nuvec::Error::InvalidArgument(
+                "mse_loss expects floating-point arrays".into(),
+            ));
+        }
+    }
+    if prediction.shape() != target.shape() || prediction.size() == 0 {
+        return Err(nuvec::Error::InvalidArgument(
+            "mse_loss expects equal, nonempty shapes".into(),
+        ));
+    }
+    let delta = prediction.subtract(target);
+    delta.multiply(&delta).mean(..).check()
+}
+
 /// How per-example losses are combined.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reduction {
@@ -25,7 +47,7 @@ pub fn cross_entropy(logits: &Array, targets: &Array, reduction: Reduction) -> A
     let valid = logits.ndim() > 0
         && targets.shape() == &logits.shape()[..logits.ndim() - 1]
         && is_index_dtype(targets.dtype());
-    let loss = if !valid || nuvec::default_device().kind == nuvec::DeviceKind::Gpu {
+    let loss = if !valid || nuvec::default_stream().device.kind == nuvec::DeviceKind::Gpu {
         // One fused kernel (and one for the gradient), as MLX on the GPU; it also reports
         // invalid arguments as a failed array.
         fast::cross_entropy(logits, targets).astype(logits.dtype())

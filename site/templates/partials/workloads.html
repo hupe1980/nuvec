@@ -1,0 +1,76 @@
+<section class="section" id="workloads" aria-labelledby="workload-title">
+  <div class="wrap two-col">
+    <div>
+      <p class="eyebrow">Python · Standard wheel</p>
+      <h2 class="section-title" id="workload-title">What can I run?</h2>
+      <p>Pick a workload and device. Each check verifies one operation. Run it locally after <a href="{{ get_url(path='@/docs/python.md') }}">installing nuvec</a>.</p>
+      <p>Metal requires Apple Silicon and macOS 15+.</p>
+      <div class="choices" hidden>
+        <fieldset>
+          <legend>Workload</legend>
+          <label><input type="radio" name="work" value="matmul" checked> Matrix product</label>
+          <label><input type="radio" name="work" value="packed"> Packed weights</label>
+          <label><input type="radio" name="work" value="bf16"> bfloat16</label>
+          <label><input type="radio" name="work" value="speech"> Whisper</label>
+        </fieldset>
+        <fieldset>
+          <legend>Device</legend>
+          <label><input type="radio" name="dev" value="cpu" checked> CPU</label>
+          <label><input type="radio" name="dev" value="metal"> Metal</label>
+          <label><input type="radio" name="dev" value="cuda"> CUDA</label>
+        </fieldset>
+      </div>
+    </div>
+    <div class="workload-result">
+      <div role="status" aria-atomic="true">
+        <div data-answer="matmul-cpu">
+          <h3>CPU · Matrix product</h3>
+          <p>Checks that a float32 product returns 11.</p>
+          <code>python -m nuvec --check cpu</code>
+          <p>Look for <samp>cpu FP32 matmul passed</samp>.</p>
+        </div>
+        <div data-answer="matmul-metal">
+          <h3>Metal · Matrix product</h3>
+          <p>Checks that a float32 product returns 11.</p>
+          <code>python -m nuvec --check metal</code>
+          <p>Look for <samp>metal FP32 matmul passed</samp>.</p>
+        </div>
+        <div data-answer="packed-cpu">
+          <h3>CPU · Packed weights</h3>
+          <p>Checks packing order and group parameters.</p>
+          <code>python -m nuvec --check cpu --workload packed</code>
+          <p>Look for <samp>cpu packed 4-bit product passed</samp>.</p>
+        </div>
+        <div data-answer="packed-metal">
+          <h3>Metal · Packed weights</h3>
+          <p>Checks packing order and group parameters.</p>
+          <code>python -m nuvec --check metal --workload packed</code>
+          <p>Look for <samp>metal packed 4-bit product passed</samp>.</p>
+        </div>
+        <div data-answer="bf16-cpu">
+          <h3>CPU · bfloat16 rounding</h3>
+          <p>Requires <a href="{{ get_url(path='@/docs/python.md') }}#how-do-i-use-bfloat16-in-python">nuvec[bf16]</a>. Checks rounding ties and subnormals.</p>
+          <code>python -m nuvec --check cpu --workload bf16</code>
+          <p>Look for <samp>cpu BF16 cast passed</samp>.</p>
+        </div>
+        <div data-answer="bf16-metal">
+          <h3>Metal · bfloat16 rounding</h3>
+          <p>Requires <a href="{{ get_url(path='@/docs/python.md') }}#how-do-i-use-bfloat16-in-python">nuvec[bf16]</a>. Checks rounding ties and subnormals.</p>
+          <code>python -m nuvec --check metal --workload bf16</code>
+          <p>Look for <samp>metal BF16 cast passed</samp>.</p>
+        </div>
+        <div data-answer="cuda">
+          <h3>CUDA requires a separate build</h3>
+          <p>Choose CPU to run this check with the standard wheel. For NVIDIA on Linux, see <a href="{{ get_url(path='@/docs/python.md') }}#how-do-i-run-python-on-cuda">experimental CUDA builds</a>.</p>
+        </div>
+        <div data-answer="speech">
+          <h3>Whisper · No built-in transcription</h3>
+          <p>The Python wheel has no speech command on CPU, Metal or CUDA. Use a dedicated transcription tool for audio.</p>
+        </div>
+        <p data-answer="unknown" hidden>Choose a listed workload and device.</p>
+      </div>
+      <button type="button" hidden>Copy check</button>
+      <output></output>
+    </div>
+  </div>
+</section>

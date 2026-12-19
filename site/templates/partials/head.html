@@ -1,5 +1,5 @@
 {%- if page and page.description %}{% set page_description = page.description %}{% elif section and section.description %}{% set page_description = section.description %}{% endif %}
-{%- if page and page.title %}{% set page_title = page.title ~ " · nuvec" %}{% elif section and section.title and section.path != "/" %}{% set page_title = section.title ~ " · nuvec" %}{% endif %}
+{%- if page and page.title %}{% set page_title = page.title ~ " · nuvec" %}{% elif section and section.title and section.path != "/" %}{% set page_title = section.title %}{% endif %}
 {%- if page %}{% set page_url = page.permalink %}{% elif section %}{% set page_url = section.permalink %}{% endif %}
 <title>{{ page_title }}</title>
 <meta name="description" content="{{ page_description }}">
@@ -17,11 +17,11 @@
 <meta property="og:image" content="{{ get_url(path='og.png') }}">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="nuvec — Lazy arrays for Rust and Python">
+<meta property="og:image:alt" content="nuvec — Lazy arrays for Rust, Python and JavaScript">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="{{ page_title }}">
 <meta name="twitter:description" content="{{ page_description }}">
-<meta name="twitter:image:alt" content="nuvec — Lazy arrays for Rust and Python">
+<meta name="twitter:image:alt" content="nuvec — Lazy arrays for Rust, Python and JavaScript">
 <meta name="twitter:image" content="{{ get_url(path='og.png') }}">
 <link rel="icon" href="{{ get_url(path='favicon.svg') }}" type="image/svg+xml">
 <link rel="apple-touch-icon" href="{{ get_url(path='apple-touch-icon.png') }}">

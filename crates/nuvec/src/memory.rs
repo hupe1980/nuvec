@@ -21,6 +21,8 @@ pub struct CudaDeviceInfo {
     pub total_bytes: u64,
     /// CUDA version supported by the driver, e.g. 13020 for 13.2.
     pub driver_version: u32,
+    /// Installed NVIDIA driver release, e.g. 595.112.07. Absent if NVML is unavailable.
+    pub driver_release: Option<String>,
 }
 
 /// Probe CUDA device zero without selecting it or evaluating pending work.
@@ -37,6 +39,7 @@ pub fn cuda_device_info() -> Result<CudaDeviceInfo> {
             compute_capability: info.compute_capability,
             total_bytes: info.total_memory,
             driver_version: info.driver_version,
+            driver_release: nuvec_gpu::cuda::driver_release(),
         })
     }
     #[cfg(not(all(feature = "cuda", target_os = "linux")))]

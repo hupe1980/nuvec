@@ -1,14 +1,56 @@
-//! CUDA measurements as JSON lines: element-wise bandwidth, a row reduction, and GEMM
-//! throughput. `scripts/bench_cuda.py` measures MLX on the same shapes.
+//! CUDA bandwidth, reduction, GEMM and attention measurements as JSON lines.
+//! `scripts/bench_cuda.py` measures MLX on the same shapes.
 
-#[cfg(not(target_os = "linux"))]
-fn main() {
-    eprintln!("cuda_bench: the CUDA runtime exists on Linux only");
+fn valid_args(args: &[&str]) -> bool {
+    match args {
+        [] | ["attention"] | ["gemm" | "sweep"] | ["gemm" | "sweep", "f32" | "f16" | "bf16"] => {
+            true
+        }
+        ["sweep", "f32" | "f16" | "bf16", side] => side.parse::<usize>().is_ok_and(|n| {
+            n > 0
+                && n.checked_mul(n)
+                    .and_then(|len| len.checked_mul(4))
+                    .is_some()
+        }),
+        _ => false,
+    }
 }
 
-#[cfg(target_os = "linux")]
 fn main() {
-    imp::main();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<_> = args.iter().map(String::as_str).collect();
+    if !valid_args(&args) {
+        eprintln!("usage: cuda_bench [attention | gemm [DTYPE] | sweep [DTYPE [SIZE]]]");
+        std::process::exit(2);
+    }
+    #[cfg(target_os = "linux")]
+    imp::run(&args);
+    #[cfg(not(target_os = "linux"))]
+    {
+        eprintln!("cuda_bench requires Linux with CUDA");
+        std::process::exit(1);
+    }
+}
+
+#[test]
+fn validate_modes_before_allocating() {
+    for args in [
+        &[][..],
+        &["attention"],
+        &["gemm", "f32"],
+        &["sweep", "bf16", "8192"],
+    ] {
+        assert!(valid_args(args));
+    }
+    for args in [
+        &["--attention"][..],
+        &["attention", "99"],
+        &["gemm", "f64"],
+        &["sweep", "f16", "0"],
+        &["sweep", "f16", "18446744073709551615"],
+    ] {
+        assert!(!valid_args(args));
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -49,12 +91,36 @@ mod imp {
         }
     }
 
-    pub(crate) fn main() {
-        // `cuda_bench` (everything), `cuda_bench gemm f32` (the GEMM rows of one dtype), or
-        // `cuda_bench sweep f16` (one 4096 GEMM row, for tile sweeps with NUVEC_CUDA_GEMM_TILES).
-        let args: Vec<String> = std::env::args().skip(1).collect();
-        let only = args.first().map(String::as_str);
-        let dtypes: Vec<DType> = match args.get(1).map(String::as_str) {
+    fn attention(d: &'static Device) {
+        const LEN: usize = 20 * 1500 * 64;
+        let inputs = [0, 1, 2].map(|seed: usize| {
+            let mut buffer = Buffer::new(d, LEN * 4).unwrap();
+            for (i, dst) in buffer.zeroed_mut().unwrap().chunks_exact_mut(4).enumerate() {
+                let x = (((i + 37 * seed) % 251) as f32 - 125.) / 128.;
+                dst.copy_from_slice(&x.to_le_bytes());
+            }
+            buffer
+        });
+        let mut out = Buffer::new(d, LEN * 4).unwrap();
+        let secs = time(d, 20, || {
+            kernels::attention(d, &mut out, inputs.each_ref(), (1, 20, 1500, 1500), 0.125).unwrap();
+        });
+        println!(
+            r#"{{"op":"Attention","route":"nuvec","dtype":"float32","shape":[1,20,1500,64],"output":"BLHD","ms":{:.6}}}"#,
+            secs * 1e3
+        );
+    }
+
+    pub(crate) fn run(args: &[&str]) {
+        let only = args.first().copied();
+        if only == Some("attention")
+            && (std::env::var_os("NUVEC_CUDA_TF32").is_some_and(|v| v != "0")
+                || std::env::var_os("NVIDIA_TF32_OVERRIDE").is_some())
+        {
+            eprintln!("use attention alone with TF32 disabled and NVIDIA_TF32_OVERRIDE unset");
+            std::process::exit(2);
+        }
+        let dtypes: Vec<DType> = match args.get(1).copied() {
             Some("f32") => vec![DType::F32],
             Some("f16") => vec![DType::F16],
             Some("bf16") => vec![DType::BF16],
@@ -74,14 +140,22 @@ mod imp {
         } else {
             &[1024, 2048, 4096, 8192]
         };
+        let tf32 = match tile::F32Mode::current() {
+            tile::F32Mode::F32 => "0",
+            tile::F32Mode::Tf32 => "1",
+            tile::F32Mode::Split => "3",
+        };
         let d = Device::shared().expect("a CUDA device");
         let info = d.info();
         println!(
-            "{{\"device\":\"{}\",\"arch\":\"{}\",\"driver\":{},\"tool\":\"nuvec\"}}",
+            "{{\"device\":\"{}\",\"arch\":\"{}\",\"driver\":{},\"tool\":\"nuvec\",\"tf32\":\"{tf32}\"}}",
             info.name,
             info.arch(),
             info.driver_version
         );
+        if only == Some("attention") {
+            return attention(d);
+        }
         let n = 1 << 26;
         for dtype in [DType::F32, DType::F16, DType::BF16] {
             if only.is_some() {
@@ -134,17 +208,18 @@ mod imp {
                 let mut out = Buffer::new(d, size * size * dtype.size()).unwrap();
                 let first = Instant::now();
                 tile::gemm(d, dtype, &mut out, &a, &b, (size, size, size)).unwrap();
-                let jit = first.elapsed().as_secs_f64();
+                d.synchronize().unwrap();
+                let first_call = first.elapsed().as_secs_f64();
                 let iters = if size >= 8192 { 5 } else { 20 };
                 let s = time(d, iters, || {
                     tile::gemm(d, dtype, &mut out, &a, &b, (size, size, size)).unwrap()
                 });
                 println!(
-                    "{{\"op\":\"Gemm\",\"dtype\":\"{}\",\"size\":{size},\"ms\":{:.4},\"tflops\":{:.2},\"first_call_s\":{:.2}}}",
+                    "{{\"op\":\"Gemm\",\"tf32\":\"{tf32}\",\"dtype\":\"{}\",\"size\":{size},\"ms\":{:.4},\"tflops\":{:.2},\"first_call_s\":{:.6}}}",
                     name(dtype),
                     s * 1e3,
                     2.0 * (size as f64).powi(3) / s / 1e12,
-                    jit
+                    first_call
                 );
             }
         }

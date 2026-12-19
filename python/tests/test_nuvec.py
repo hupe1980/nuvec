@@ -1254,3 +1254,44 @@ def test_causal_gqa(device, width, nq, nk):
     weights = np.exp(scores - scores.max(-1, keepdims=True))
     expected = (weights / weights.sum(-1, keepdims=True)) @ v.repeat(4, axis=1)
     np.testing.assert_allclose(actual, expected, atol=1e-5, rtol=2e-5)
+
+
+def test_offline_cuda_profile() -> None:
+    x = nv.array([[1, 2], [3, 4]], dtype=nv.float32)
+    y = (x @ x) + x
+    assert nv.cuda_profile(y).status == "candidate"
+    report = nv.cuda_profile((y, nv.sin(y)))
+    assert (report.status, report.operation, report.code) == (
+        "unsupported",
+        "sin",
+        "unsupported_operation",
+    )
+    assert report.remedy
+    assert nv.cuda_profile(x.sum(axis=0)).code == "unsupported_operation"
+    assert nv.cuda_profile(nv.broadcast_to(x, (1,) * 7 + (2, 2))).code == "invalid_layout"
+    assert nv.cuda_profile(nv.array([1], dtype=nv.int32)).code == "unsupported_dtype"
+    assert nv.cuda_profile().code == "empty_graph"
+    assert not y.is_evaluated
+    assert nv.array([1.0]).device == "cpu"
+    np.testing.assert_array_equal(y.numpy(), [[8, 12], [18, 26]])
+
+
+def test_strict_cuda_does_not_submit_cpu_arrays() -> None:
+    x = nv.array([[1.0, 2.0], [3.0, 4.0]])
+    y = x @ x
+    for bad, code in [
+        (nv.sin(y), "unsupported_operation"),
+        (y.sum(axis=0), "unsupported_operation"),
+    ]:
+        report = nv.cuda_support((y, bad))
+        assert (report.status, report.code) == ("outside_profile", code)
+        with pytest.raises(RuntimeError, match=code):
+            nv.eval_qualified_cuda((y, bad))
+        assert not bad.is_evaluated
+    host = nv.cuda_support(y)
+    assert host.status in ("unavailable", "outside_profile")
+    assert host.remedy and host.operation
+    with pytest.raises(RuntimeError, match=host.code):
+        nv.eval_qualified_cuda(y)
+    assert not y.is_evaluated and nv.current_device() == "cpu"
+    np.testing.assert_array_equal(y.numpy(), [[7, 10], [15, 22]])

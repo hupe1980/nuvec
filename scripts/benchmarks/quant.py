@@ -6,7 +6,7 @@
 
 Runs `cargo bench -p nuvec-core --bench quant` and the same cases in MLX with the same
 method (products submitted back to back with `async_eval` after a warm-up, best of three
-bursts), alternating the two programs twice, then prints microseconds per product, the
+bursts), running the two programs in both orders, then prints microseconds per product, the
 nuvec/MLX time ratio and its geometric mean per dtype.
 
 Each case is measured twice: one product per `async_eval` (a command buffer each, so the
@@ -70,6 +70,10 @@ SHAPES = [
     ("g26g-up", 64, 2816, 704, True, 4, 64),
     ("g26g-down", 64, 704, 2816, True, 4, 64),
     # Dense prefill (Qwen3-8B, 2,048 tokens).
+    ("q8b-square", 2047, 4096, 4096, True, 4, 64),
+    ("q8b-kv", 2047, 4096, 1024, True, 4, 64),
+    ("q8b-up", 2047, 4096, 12288, True, 4, 64),
+    ("q8b-down", 2047, 12288, 4096, True, 4, 64),
     ("qmm-2048x4096", 2048, 4096, 4096, True, 4, 64),
     ("qmm-2048x12288", 2048, 4096, 12288, True, 4, 64),
     ("qmm-2048-down", 2048, 12288, 4096, True, 4, 64),
@@ -147,7 +151,7 @@ SHAPES = [s for s in SHAPES if FILTER in s[0]]
 DTYPES = {"float16": mx.float16, "bfloat16": mx.bfloat16}
 
 
-def mlx_results() -> dict[tuple[str, str], float]:
+def mlx_results() -> dict[tuple[str, str], tuple[float, float]]:
     mx.set_default_device(mx.gpu)
     out = {}
     for label, dtype in DTYPES.items():
@@ -176,13 +180,12 @@ def mlx_results() -> dict[tuple[str, str], float]:
             def burst(count: int, per_eval: int) -> float:
                 t = time.perf_counter()
                 pending = []
-                for _ in range(count):
+                for i in range(count):
                     pending.append(product())
-                    if len(pending) == per_eval:
+                    if len(pending) == per_eval and i + 1 < count:
                         mx.async_eval(pending)
                         pending = []
                 mx.eval(pending)
-                mx.eval(product())
                 return (time.perf_counter() - t) / count
 
             def best(per_eval: int) -> float:
@@ -193,7 +196,7 @@ def mlx_results() -> dict[tuple[str, str], float]:
     return out
 
 
-def nuvec_results() -> dict[tuple[str, str], float]:
+def nuvec_results() -> dict[tuple[str, str], tuple[float, float]]:
     proc = subprocess.run(["cargo", "bench", "-q", "-p", "nuvec-core", "--bench", "quant"],
                           cwd=ROOT, capture_output=True, text=True, check=True,
                           env={**os.environ, "BENCH_FILTER": FILTER})
@@ -205,10 +208,14 @@ def nuvec_results() -> dict[tuple[str, str], float]:
 
 
 def main() -> None:
-    runs = [(nuvec_results(), mlx_results()) for _ in range(2)]
+    if not SHAPES:
+        raise SystemExit(f"No quantized products match {FILTER!r}")
+    first = nuvec_results(), mlx_results()
+    second_mlx = mlx_results()
+    runs = [first, (nuvec_results(), second_mlx)]
     best = lambda side, key, i: min(r[side][key][i] for r in runs)  # noqa: E731
     print(f"GPU quantized_matmul, {platform.machine()} {platform.mac_ver()[0]}; "
-          f"MLX {mx.__version__}; sustained throughput (best of 3 bursts x 2 alternating runs); "
+          f"MLX {mx.__version__}; sustained throughput (best of 3 bursts x 2 runs in reverse order); "
           "µs per product with 1 and 8 products per async_eval")
     print("| case | M×K×N | dtype | nuvec µs (1 / 8) | MLX µs (1 / 8) | nuvec / MLX (1 / 8) |")
     print("|---|---|---|---:|---:|---:|")

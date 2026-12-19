@@ -1,6 +1,6 @@
 +++
 title = "LLM runtime"
-description = "nuvec-lm runs Llama, Mistral, Qwen 2/3/3.5, gpt-oss, Gemma 4, Granite 4 and LFM2 text models on Apple Silicon. Load a local checkpoint, compare frozen token outputs, train routed adapters, and measure speculative decoding on your workload."
+description = "Load a local checkpoint with nuvec-lm, stream tokens, train adapters and measure decoding throughput on Apple Silicon."
 weight = 90
 [extra]
 group = "Libraries"
@@ -378,7 +378,7 @@ The `lora` example takes `mlx_lm.lora`'s options and defaults, and its YAML file
 
 With `--mask-prompt`, the loss counts only the last message of a chat row, or the completion. The keys can be renamed (`text_feature`, `chat_feature`, `prompt_feature`, `completion_feature` in the `--config` file). Rows, offsets and the batches' order (numpy's permutation from `--seed`) equal mlx-lm's (`Dataset::from_rows`, `Dataset::rows`). On chat rows with `--mask-prompt` (Qwen3-0.6B-4bit), the losses agree with `mlx_lm.lora`'s within 2.2e-3.
 
-The loss is computed over row chunks of the output head (`Model::token_losses`), so the `[tokens, vocab]` logits never exist, and each LoRA layer keeps only its input for the backward pass. Against `mlx_lm.lora` on an M4 Pro (batch 4): Qwen3-0.6B-4bit trains at 1.13× its speed at 0.42× its peak memory, Llama-3.2-3B-Instruct-4bit at 1.02× and 0.60×, and with rows of about 2,000 tokens and `--grad-checkpoint` in both, Qwen3-0.6B at 1.03× and 0.28× (`scripts/bench_lora.py`).
+The loss is computed over row chunks of the output head (`Model::token_losses`), so the `[tokens, vocab]` logits never exist, and each LoRA layer keeps only its input for the backward pass. Against `mlx_lm.lora` on an M4 Pro (batch 4): Qwen3-0.6B-4bit trains at 1.13× its speed at 0.42× its peak memory, Llama-3.2-3B-Instruct-4bit at 1.02× and 0.60×, and with rows of about 2,000 tokens and `--grad-checkpoint` in both, Qwen3-0.6B at 1.03× and 0.28× (`scripts/training/bench_lora.py`).
 
 A row of N real tokens supplies at most N−1 next-token targets. Padding and prompt-masked targets do not contribute to the loss. A batch that loses all supervised targets through masking or truncation fails before training. The [training capacity guide](@/docs/neural-networks.md#find-a-training-workload-that-fits) gives commands for measuring actual sequence-length and memory limits.
 

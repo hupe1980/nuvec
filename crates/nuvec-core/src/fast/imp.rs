@@ -3805,9 +3805,9 @@ fn attention_graph(
     };
     let mut live_rows = None;
     if let Some(m) = mask {
-        // For explicit masks an empty row has no probability mass. Substituting
+        // An empty row has no probability mass, including leading queries before key zero. Substituting
         // finite logits before the softmax also keeps its backward well-defined.
-        if has_mask && !has_sinks {
+        if !has_sinks && (has_mask || (causal && offset.unwrap_or(tail) < 0)) {
             let visible = if m.dtype() == DType::Bool {
                 m.clone()
             } else {

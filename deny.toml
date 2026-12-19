@@ -93,6 +93,8 @@ allow-build-scripts = [
     # Via `sha2`/`hmac` (distributed pre-shared-key authentication): a compiler version
     # probe that sets a cfg flag (`version_check`), no native code.
     { crate = "generic-array" },
+    # Chronos and IO guide SHA-256. Probes rustc target features and emits Rust cfg macros.
+    { crate = "cpufeatures@0.3.2" },
     # Via `gemm`'s `rayon` feature (multithreaded GEMM): compiler version/cfg probes only.
     { crate = "rayon-core" },
     { crate = "crossbeam-deque" },

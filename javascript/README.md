@@ -1,0 +1,311 @@
+# nuvec
+
+Build lazy float32 arrays and compute gradients in JavaScript or TypeScript. CPU execution uses WebAssembly in browsers and Node.js. Browser inference can also use WebGPU.
+
+```sh
+npm install nuvec
+```
+
+Use ES modules with Node.js 24+ or a modern browser. WebAssembly SIMD is included. [See how the runtimes share Rust code](https://hupe1980.github.io/nuvec/docs/architecture/).
+
+For browser GPU inference, [load the CPU runtime on demand](#how-do-i-avoid-downloading-the-cpu-runtime-for-webgpu) with `nuvec/lazy`.
+
+## Differentiate a function
+
+```js
+import * as nv from "nuvec";
+
+const x = nv.array([1, 2, 3]);
+const [value, gradient] = nv.valueAndGrad(a => a.multiply(a).sum())(x);
+console.log(value.item(), gradient.toList()); // 14 [2, 4, 6]
+```
+
+Use `nv.grad(fn)(x)` for the gradient alone. `nv.array` copies scalars, rectangular nested arrays and flat float32 buffers.
+
+The loss is the sum of squares. Its gradient is twice each input. Reading `item()` or `toList()` computes the result synchronously on CPU.
+
+## How do I run a projection off the main thread?
+
+A projection multiplies each row by a weight matrix and adds a bias. Build the expression first, then await the final result.
+
+```js
+import * as nv from "nuvec";
+
+const x = nv.array([[1, 2], [3, 4]]);
+const w = nv.array([[2], [1]]);
+const b = nv.array([1]);
+const y = x.matmul(w).add(b);
+
+const result = await y.eval(); // CPU, Float32Array [5, 11]
+```
+
+To use a GPU, call `await y.eval({ device: "gpu" })`. The same code works in a browser and a GPU-enabled Node.js build.
+
+| Runtime | CPU (default) | GPU |
+|---|---|---|
+| Browser | Wasm worker | WebGPU |
+| Portable Node.js | Wasm worker | Requires a native build |
+| Native Node.js on Apple Silicon | Wasm worker | Metal |
+| Native Node.js on Linux x64 | Wasm worker | CUDA |
+
+GPU graphs can combine up to 32 stages including matrix products, Linear layers, normalization and attention with residual additions. GPU projections support ReLU and GELU. Unsupported expressions and unavailable devices raise errors. Use CPU for gradients and standalone softmax.
+
+Reserve `evalSync()` for small CPU results. It blocks the calling thread.
+
+## Run a neural network
+
+This network computes XOR. The first layer compares the two inputs in both directions. ReLU keeps positive differences and the last layer sums them.
+
+```js
+import * as nv from "nuvec";
+
+const model = new nv.nn.Sequential(
+  new nv.nn.Linear([[1, -1], [-1, 1]]),
+  new nv.nn.ReLU(),
+  new nv.nn.Linear([[1, 1]])
+);
+const x = nv.array([[0, 0], [0, 1], [1, 0], [1, 1]]);
+const predictions = await model.forward(x).eval(); // Float32Array [0, 1, 1, 0]
+```
+
+`Linear(weight, bias?)` expects weights shaped `[outputs, inputs]` and an optional bias vector of length `outputs`. Use `nv.nn.GELU` or `nv.nn.Softmax` for other activations. Softmax operates along the last axis. On GPU, apply GELU to a `matmul` or `Linear` result. Standalone GELU requires CPU.
+
+### How do I run the network on WebGPU?
+
+Evaluate the complete network once per batch. The same call works in a GPU-enabled Node.js build. Intermediate arrays stay on the GPU and only the final output returns to JavaScript.
+
+```js
+const output = await model.forward(x).eval({ device: "gpu" });
+```
+
+## How do I add a GPU residual connection?
+
+Reuse the same tensor on both paths. This block expands two features to three, then projects back to two before adding the input.
+
+```js
+import * as nv from "nuvec";
+
+const x = nv.array([[1, 2]]);
+const up = new nv.nn.Linear([[1, 0], [0, 1], [1, 1]]);
+const down = new nv.nn.Linear([[1, 0, 1], [0, 1, 1]]);
+const branch = down.forward(up.forward(x).relu());
+const y = x.add(branch);
+console.log(await y.eval({ device: "gpu" })); // Float32Array [5, 7]
+```
+
+Either operand order works. The skip must reuse a projection input of matching shape. Recreating `x` from the same numbers creates a different tensor. Apply bias before the skip. Put `relu()` before or after the addition to choose which values it clips.
+
+## Can I reshape between GPU layers?
+
+Yes. Use `reshape` to regroup consecutive features between matrix products. WebGPU binds the previous output directly as the next input. A stored 2D weight can be transposed directly in `matmul` or `Linear`.
+
+```js
+import * as nv from "nuvec";
+
+const x = nv.array([[1, 2], [3, 4]]);
+const w = nv.array([[1, 0], [0, 1], [1, 1]]);
+const features = x.matmul(w.transpose()); // [2, 3]
+const totals = features.reshape([3, 2]).matmul([[1], [1]]);
+console.log(await totals.eval({ device: "gpu" })); // Float32Array [3, 6, 11]
+```
+
+Apply bias before changing the feature width. Use CPU for standalone reshapes and general permutations. Attention also supports the head swap shown below.
+
+## How do I process a batch of sequences?
+
+`Linear` applies one weight matrix to the last axis. The first two axes below are the batch and sequence length. One call processes all four tokens.
+
+```js
+import * as nv from "nuvec";
+
+const x = nv.array([
+  [[1, 2], [3, 4]],
+  [[5, 6], [7, 8]],
+]);
+const layer = new nv.nn.Linear([[2, 1]], [1]);
+const y = layer.forward(x);
+console.log(y.shape);  // [2, 2, 1]
+console.log(y.toList()); // [[[5], [11]], [[17], [23]]]
+```
+
+For large inputs, pass a flat `Float32Array` and shape to `nv.array(buffer, [batch, length, features])`. Use `await y.eval()` or `await y.eval({ device: "gpu" })` for a flat result in row-major order. `toList()` builds nested arrays on CPU and stops above 1,048,576 lists.
+
+Inputs can have one to eight axes. `x.matmul(w)` expects one shared matrix shaped `[inputs, outputs]`. `Linear` stores its weights as `[outputs, inputs]`. Both preserve all leading dimensions.
+
+## How do I normalize a sequence?
+
+Each token uses its own last-axis statistics. `LayerNorm` subtracts the mean and divides by the square root of the population variance plus `eps`. `RMSNorm` uses the mean square without centering.
+
+```js
+import * as nv from "nuvec";
+
+const x = nv.array([[[1, 3], [3, 1]]]);
+const branch = new nv.nn.Sequential(
+  new nv.nn.LayerNorm(),
+  new nv.nn.Linear([[1, 0], [0, 1]]),
+);
+const y = x.add(branch.forward(x));
+console.log(y.shape); // [1, 2, 2]
+const output = await y.eval({ device: "gpu" });
+```
+
+The addition keeps the original input as a residual connection. Use `new nv.nn.LayerNorm(weight, bias, eps)` or `new nv.nn.RMSNorm(weight, eps)` for saved parameters. Scale and bias are optional vectors with one value per feature. Both layers default to `eps = 1e-5`.
+
+CPU, WebGPU and Node Metal support both layers. The Node CUDA build accepts RMSNorm only. For GPU execution, use a positive, normal float32 epsilon and pass saved vectors directly. WebGPU dispatches one workgroup per row, so split large batches if the row count exceeds the adapter limit.
+
+## How do I avoid downloading the CPU runtime for WebGPU?
+
+Import `nuvec/lazy` in your browser app. You can load Safetensors, build a model and run it on WebGPU without downloading the CPU evaluator or autodiff code.
+
+```js
+import * as nv from "nuvec/lazy";
+
+const x = nv.array([[1, 2], [3, 4]]);
+const y = x.matmul([[2], [1]]).add([1]);
+console.log(await y.eval({ device: "gpu" })); // Float32Array [5, 11]
+```
+
+- `await y.eval()` loads the CPU runtime on first use.
+- Call `await nv.ready()` before taking gradients or reading computed results synchronously with `evalSync()`, `item()` or `toList()`.
+- Use `nuvec` for immediate synchronous access. Importing it anywhere on the same page prepares the CPU runtime. Node.js loads the binary on demand with either import.
+
+## How do I run causal attention?
+
+Use `[batch, heads, length, width]` tensors. Here two query heads share one key/value head. With uniform scores, the first query averages the first two values and the last query averages all three.
+
+```js
+import * as nv from "nuvec";
+
+const q = nv.array([0, 0, 0, 0], [1, 2, 2, 1]);
+const k = nv.array([0, 0, 0], [1, 1, 3, 1]);
+const v = nv.array([2, 4, 12], [1, 1, 3, 1]);
+const y = nv.scaledDotProductAttention(q, k, v, { causal: true });
+console.log(await y.eval()); // Float32Array [3, 6, 3, 6]
+```
+
+The query head count must be a multiple of the key/value head count. The default scale is `1 / Math.sqrt(q.shape[3])`. Causal attention aligns the sequence ends. Queries before the first key return zeros. The output uses the query shape with the value width.
+
+For GPU inference, use stored keys and values, reuse a single tensor, or project the same input three ways as shown below. Use CPU for gradients and for projections of different inputs. The 64 MiB graph limit includes one score per query and key in each head.
+
+WebGPU accepts up to 2,048 keys per head. Node Metal supports different query and value widths. Node CUDA requires matching widths of 64, 128 or 256 and at least as many keys as queries for causal attention.
+
+## How do I split and merge attention heads?
+
+Project the same input into queries, keys and values. Split the feature dimension with `reshape`, then move heads before tokens with `transpose`.
+
+```js
+import * as nv from "nuvec";
+
+const x = nv.array([1, 2, 3, 1, 1, 0], [1, 3, 2]);
+const project = w => x.matmul(w).reshape([1, -1, 2, 1]).transpose([0, 2, 1, 3]);
+const q = project([[1, 1], [1, -1]]);
+const k = project([[0, 1], [1, 0]]);
+const v = project([[1, 0], [0, 1]]);
+const y = nv.scaledDotProductAttention(q, k, v, { causal: true });
+const out = x.add(y.transpose([0, 2, 1, 3]).reshape(x.shape));
+console.log(out.shape); // [1, 3, 2]
+await out.eval({ device: "gpu" });
+```
+
+Nuvec combines equal-width `matmul` or `Linear` projections with matching head layouts into one GPU product. For biased projections, pass the bias to `Linear`. Reuse the weights and a `withDevice` scope across calls to avoid repacking them.
+
+The second transpose restores token order before the residual addition. `reshape` preserves element count and can infer one dimension marked `-1`. `transpose()` reverses all axes. A permutation must list each axis once, with `-1` referring to the last axis. Both operations are lazy and differentiable. Use `await out.eval()` to run the same graph on CPU.
+
+## How do I add a transformer feed-forward layer?
+
+Normalize each token, expand its features, apply GELU and project back to the original width. Add the input as a residual. This example uses small weights so you can check the output.
+
+```js
+import * as nv from "nuvec";
+
+const x = nv.array([[[1, 3], [3, 1]]]);
+const ff = new nv.nn.Sequential(
+  new nv.nn.LayerNorm(),
+  new nv.nn.Linear([[1, 0], [0, 1], [-1, 0], [0, -1]]),
+  new nv.nn.GELU(),
+  new nv.nn.Linear([[1, 0, -1, 0], [0, 1, 0, -1]])
+);
+const y = x.add(ff.forward(x));
+console.log(await y.eval({ device: "gpu" })); // approximately [0, 4, 4, 0]
+```
+
+For a full block, use the attention output from the previous example as `x` before calling `eval`. WebGPU applies GELU as it writes the first projection. Use WebGPU or Node Metal for this LayerNorm example.
+
+## Fit a dense layer
+
+Fit `y = x + 1` by updating a weight and bias together. Pass their argument positions to `valueAndGrad` to compute both derivatives in one CPU pass.
+
+```js
+import * as nv from "nuvec";
+
+const x = nv.array([[0], [2]]);
+const target = nv.array([[1], [3]]);
+const loss = (w, b) => nv.nn.mseLoss(new nv.nn.Linear(w, b).forward(x), target);
+
+let w = nv.array([[0]]);
+let b = nv.array([0]);
+const step = nv.valueAndGrad(loss, [0, 1]);
+for (let i = 0; i < 100; i++) {
+  const [, [dw, db]] = step(w, b);
+  w = w.subtract(dw.multiply(0.125)).materialize();
+  b = b.subtract(db.multiply(0.125)).materialize();
+}
+console.log(loss(w, b).item() < 1e-8); // true
+```
+
+Call `materialize()` after each update to keep the current values and shape without retaining earlier steps. It runs synchronously on CPU. For long training loops in a browser, use a worker.
+
+`grad` and `valueAndGrad` default to the first argument. An index such as `1` returns a single gradient. A list such as `[1, 0]` returns gradients in that order. Indices must be distinct. Unused arguments get zero gradients.
+
+`mseLoss` averages squared differences across all elements and requires matching shapes. `mean()` and `sum()` reduce an entire tensor to a scalar. Elementwise `add`, `subtract`, `multiply` and `divide` accept equal shapes, scalars or a matching row vector.
+
+## Save Safetensors weights
+
+After fitting the layer, save its parameters as a `Uint8Array`. The shape of `weight` stays `[outputs, inputs]`.
+
+```js
+const bytes = nv.saveSafetensors(new Map([["weight", w], ["bias", b]]));
+const saved = nv.loadSafetensors(bytes);
+const restored = new nv.nn.Linear(saved.get("weight"), saved.get("bias"));
+console.log(restored.forward(x).toList());
+```
+
+Saving evaluates lazy tensors synchronously on CPU. Both operations use the limits below and exchange named tensors only. Store the model architecture and any file metadata separately.
+
+## Load Safetensors weights
+
+Pass trusted checkpoint bytes as a `Uint8Array`. For a file containing `weight` shaped `[1, 2]` and `bias` shaped `[1]`, apply the saved layer like this.
+
+```js
+import * as nv from "nuvec";
+
+const weights = nv.loadSafetensors(bytes);
+const layer = new nv.nn.Linear(weights.get("weight"), weights.get("bias"));
+const output = await layer.forward(nv.array([[1, 2], [3, 4]])).eval();
+```
+
+The loader returns a `Map` of independent tensors. It accepts nonempty F32 tensors with zero to eight axes, up to 4,096 tensors, a 1 MiB header and a 64 MiB file. Loading is synchronous. Verify the source before loading and use a worker for large files.
+
+## Reuse weights on WebGPU
+
+```js
+await nv.withDevice("gpu", async device => {
+  console.log(device.backend);
+  for (const batch of [x, x]) {
+    const values = await batch.matmul(w).add(b).eval({ device });
+    console.log(values);
+  }
+});
+```
+
+WebGPU allows one active scope at a time. For repeated calls, keep it open and await each operation. WebGPU and native Node builds reuse weights when the layer sequence, parameter arrays and batch shape stay the same. Choose `"cpu"` to reuse a CPU worker. A scope expires when its callback returns or throws. Pass `{ device, signal }` to cancel. Native work already submitted finishes before the promise rejects. After active cancellation open a fresh scope.
+
+Deploy the workers and `.wasm` file from the same build and origin. Use HTTPS or loopback and serve `.wasm` as `application/wasm` without redirects. Enable Brotli or gzip for both JavaScript and Wasm. Vite resolves the assets automatically.
+
+Allow same-origin requests under `connect-src`, Wasm compilation under `script-src` and same-origin and blob workers under `worker-src`.
+
+Synchronous CPU graphs allow up to 16,777,216 multiply-adds. Worker and native calls allow up to 2³⁰ and 64 MiB combined tensor storage. WebGPU includes readback buffers and padded work in its limits. Split large inputs along independent batch boundaries.
+
+## Run on Metal or CUDA in Node.js
+
+The npm package runs on CPU in Node.js. Metal and CUDA require a separate native Node build. Use `nv.withDevice("gpu", ...)` to run multiple batches with the same model. Browser GPU calls always use WebGPU.

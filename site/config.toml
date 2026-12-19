@@ -1,6 +1,6 @@
 base_url = "https://hupe1980.github.io/nuvec"
-title = "nuvec — Lazy arrays and autodiff for Rust and Python"
-description = "Build and train models in Rust or Python with lazy arrays, automatic differentiation and NumPy interoperability. Run on CPU or Apple Metal."
+title = "nuvec — Lazy arrays and autodiff for Rust, Python and JavaScript"
+description = "Nuvec is a machine learning library for Rust, Python and JavaScript. Train on CPU or Metal and run neural networks in browsers with WebAssembly or WebGPU."
 default_language = "en"
 compile_sass = true
 minify_html = true
@@ -30,4 +30,4 @@ index_format = "elasticlunr_json"
 [extra]
 repo = "https://github.com/hupe1980/nuvec"
 docs_rs = "https://docs.rs/nuvec"
-tagline = "Lazy arrays and autodiff for Rust and Python."
+tagline = "Lazy arrays and autodiff for Rust, Python and JavaScript."

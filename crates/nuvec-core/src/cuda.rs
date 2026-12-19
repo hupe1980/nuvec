@@ -1,16 +1,15 @@
 //! Checked Linux CUDA evaluation. Published arrays contain only completed writes.
-use std::sync::Arc;
 
 use nuvec_gpu::cuda::{
     Buffer, CudaError, Device,
     kernels::{self, View},
-    ptx::{DType as Ty, MAX_DIMS, Op},
+    ptx::{DType as Ty, Op},
     tile,
 };
 
 use crate::{
-    BackendStatus, DType, DeviceKind, Error, Result,
-    array::{Data, Node, Output, State},
+    BackendStatus, DType, Error, Result,
+    array::{Data, Output},
     buffer::Buffer as Storage,
     cuda_update::{self, Update},
     fast::FastOp,
@@ -67,137 +66,6 @@ pub(crate) fn upload(src: &[u8], dtype: DType, shape: &[usize]) -> Result<Data> 
     let mut buffer = Buffer::new(runtime()?, bytes).map_err(error)?;
     buffer.copy_from_host(src).map_err(error)?;
     Ok(Data::new(Storage::from_cuda(buffer)))
-}
-
-/// Validate the full pending tape before any compute node is claimed.
-pub(crate) fn validate(order: &[Arc<Node>]) -> Result<()> {
-    for node in order {
-        let device = node.stream.device;
-        let state = node.lock();
-        let State::Pending {
-            primitive: op,
-            inputs,
-        } = &*state
-        else {
-            continue;
-        };
-        if device.kind != DeviceKind::Cuda
-            && !inputs.iter().any(|a| a.device().kind == DeviceKind::Cuda)
-        {
-            continue;
-        }
-        let out = &node.outputs[0];
-        let invalid =
-            |why: &str| Error::Backend(format!("CUDA {} {:?}: {why}", op.name(), out.shape));
-        if device.kind != DeviceKind::Cuda || inputs.iter().any(|a| a.device() != device) {
-            return Err(invalid(
-                "mixed devices; create all inputs in the same CUDA scope",
-            ));
-        }
-        if device.index != 0
-            || node.stream.index != 0
-            || node.is_tracer()
-            || node.outputs.len() != 1
-        {
-            return Err(invalid(
-                "requires an untransformed graph on cuda:0 stream 0",
-            ));
-        }
-        if out.shape.len() > MAX_DIMS
-            || out.size > i32::MAX as usize
-            || out.strides.iter().any(|&s| i32::try_from(s).is_err())
-        {
-            return Err(invalid(
-                "layout exceeds PTX indexing limits; reduce the rank or extent",
-            ));
-        }
-        // Typed operations are deliberately narrow. The remaining kernels
-        // below assume four bytes per floating element.
-        match op {
-            Primitive::QuantizedMatmul {
-                quant, transpose, ..
-            } => {
-                if !crate::quantized::cuda_affine4(inputs, *quant, *transpose, out.dtype) {
-                    return Err(invalid(
-                        "requires contiguous f32 or bf16 operands and transposed 2D affine u32 weights, group 64, 4 bits",
-                    ));
-                }
-                continue;
-            }
-            Primitive::AsType(_)
-                if matches!(
-                    (inputs[0].dtype(), out.dtype),
-                    (DType::F32, DType::BF16) | (DType::BF16, DType::F32)
-                ) && inputs[0].flags().row_contiguous =>
-            {
-                continue;
-            }
-            Primitive::Squeeze(_) | Primitive::ExpandDims(_) | Primitive::Slice { .. }
-                if matches!(out.dtype, DType::BF16 | DType::U32) && out.flags.row_contiguous =>
-            {
-                continue;
-            }
-            _ => {}
-        }
-        if out.dtype != DType::F32 || inputs.iter().any(|x| x.dtype() != DType::F32) {
-            return Err(invalid(
-                "requires f32 outside packed projection and contiguous bf16 conversions",
-            ));
-        }
-        match op {
-            Primitive::Binary(BinaryOp::Add | BinaryOp::Multiply | BinaryOp::Maximum)
-            | Primitive::Unary(UnaryOp::Exp | UnaryOp::Sigmoid)
-            | Primitive::Fast(FastOp::RmsNorm { .. })
-            | Primitive::Copy
-            | Primitive::Concatenate { .. }
-            | Primitive::Slice { .. }
-            | Primitive::Broadcast(_)
-            | Primitive::Transpose(_)
-            | Primitive::Squeeze(_)
-            | Primitive::ExpandDims(_)
-            | Primitive::Reshape(_)
-            | Primitive::StopGradient => {}
-            Primitive::SliceUpdate { start, step, len } => {
-                if cuda_update::plan(&out.shape, start, step, len).is_none() {
-                    return Err(invalid("requires a unit-step interval along one axis"));
-                }
-            }
-            Primitive::Fast(FastOp::Attention {
-                causal,
-                mask,
-                sinks,
-                window,
-                ..
-            }) => {
-                if *mask
-                    || *sinks
-                    || *window != 0
-                    || inputs.len() != 3
-                    || (*causal && inputs[0].shape()[2] > inputs[1].shape()[2])
-                    || !matches!(inputs[0].shape()[3], 64 | 128 | 256)
-                    || inputs.iter().any(|a| {
-                        a.shape()[3] != inputs[0].shape()[3] || a.size() > i32::MAX as usize
-                    })
-                {
-                    return Err(invalid(
-                        "requires unmasked or causal grouped attention with width 64/128/256",
-                    ));
-                }
-            }
-            Primitive::Matmul
-                if inputs.iter().all(|a| a.ndim() == 2) && inputs[0].shape()[1] != 0 => {}
-            Primitive::Reduce {
-                op: ReduceOp::Sum,
-                axes,
-            } if inputs[0].ndim() == 2 && axes.as_slice() == [1] => {}
-            _ => {
-                return Err(invalid(
-                    "unsupported operation or axes; use CPU or a supported CUDA operation",
-                ));
-            }
-        }
-    }
-    Ok(())
 }
 
 fn strides(meta: &Output) -> Result<Vec<i32>> {
@@ -460,6 +328,7 @@ pub(crate) fn compute(op: &Primitive, inputs: &[Operand<'_>], out: &Output) -> R
             }
             Primitive::Binary(BinaryOp::Add) => elementwise(d, Op::Add, &mut result, inputs)?,
             Primitive::Binary(BinaryOp::Multiply) => elementwise(d, Op::Mul, &mut result, inputs)?,
+            Primitive::Unary(UnaryOp::Erf) => elementwise(d, Op::Erf, &mut result, inputs)?,
             Primitive::Unary(UnaryOp::Exp) => elementwise(d, Op::Exp, &mut result, inputs)?,
             Primitive::Unary(UnaryOp::Sigmoid) => elementwise(d, Op::Sigmoid, &mut result, inputs)?,
             Primitive::Copy | Primitive::Reshape(_) => {
@@ -497,9 +366,12 @@ pub(crate) mod tests {
             let projection = || (x.matmul(&w) + &bias).sum(1);
             let initial = runtime.memory().active;
             for _ in 0..8 {
+                let launches = runtime.kernel_launches();
                 FAIL_COMPLETION.set(true);
                 let failed = projection();
                 assert!(failed.eval().unwrap_err().to_string().contains("injected"));
+                assert!(!FAIL_COMPLETION.get());
+                assert!(runtime.kernel_launches() > launches);
                 assert!(failed.to_vec::<f32>().is_err());
                 drop(failed);
                 assert_eq!(runtime.memory().active, initial);
@@ -512,6 +384,17 @@ pub(crate) mod tests {
             assert_eq!(READS.get(), 0);
             assert_eq!(output.to_vec::<f32>().unwrap(), [10.; 3]);
             assert_eq!(READS.get(), 0);
+            drop(output);
+            assert_eq!(runtime.memory().active, initial);
+            use sha2::{Digest, Sha256};
+            let digest = Sha256::digest(runtime.uuid().unwrap());
+            use std::fmt::Write;
+            let mut hex = String::with_capacity(64);
+            for byte in digest {
+                write!(hex, "{byte:02x}").unwrap();
+            }
+            eprintln!("nuvec gpu {hex}");
+            eprintln!("nuvec completion faults=8 recovery=ok");
         });
     }
 }

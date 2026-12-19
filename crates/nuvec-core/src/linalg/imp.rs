@@ -3,8 +3,11 @@
 //! transpose of the reverse rule, which is linear in the cotangents).
 
 use crate::array::Data;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::buffer::Buffer;
-use crate::kernels::{Operand, contiguous};
+use crate::kernels::Operand;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::kernels::contiguous;
 use crate::{Array, DType, Ellipsis, Error, IntoResult, Result, ops};
 
 /// A decomposition, inverse or solve over the last two axes (batched over the others).
@@ -131,6 +134,15 @@ impl LinalgOp {
         })
     }
 
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn eval_cpu(&self, _: &[Operand<'_>]) -> Result<Vec<Data>> {
+        Err(Error::Backend(format!(
+            "{} requires native linear algebra",
+            self.name()
+        )))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     /// Evaluates the operation on the CPU, one matrix at a time.
     pub(crate) fn eval_cpu(&self, operands: &[Operand<'_>]) -> Result<Vec<Data>> {
         match operands[0].0.dtype {
@@ -139,6 +151,7 @@ impl LinalgOp {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn run<T: nuvec_cpu::linalg::Real + bytemuck::Pod>(
         &self,
         operands: &[Operand<'_>],

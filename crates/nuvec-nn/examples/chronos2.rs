@@ -1,13 +1,13 @@
 //! Chronos-2 on two independent groups, each a target and a known weather series.
 //!
 //! `chronos2 model.safetensors cpu|metal output.npy [iterations] [--controls]`
-//! writes FP32 [group, target, quantile, time] to a fresh path. See scripts/chronos2.py
+//! writes FP32 [group, target, quantile, time] to a fresh path. See scripts/forecasting/chronos2.py
 //! for the official pipeline comparison. Architecture follows Amazon's Chronos-2
 //! (Apache-2.0, chronos-forecasting 2.3.2, chronos/chronos2/{model,layers}.py).
 
 use std::collections::BTreeMap;
+use std::fmt::Write;
 use std::fs::File;
-use std::io::Read;
 use std::time::Instant;
 
 use nuvec::{Array, Device, Stream, default_device, fast, io, ops, set_default_stream};
@@ -27,20 +27,12 @@ const TOKENS: usize = PAST + 1 + FUTURE;
 const LEVELS: usize = 21;
 const OUTPUT: [usize; 4] = [2, 1, LEVELS, HORIZON];
 
-fn verify(mut reader: impl Read) -> Result<()> {
-    let mut hasher = Sha256::new();
-    let mut buf = [0; 65536];
-    loop {
-        let n = reader.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
+fn verify(bytes: &[u8]) -> bool {
+    let mut hex = String::with_capacity(64);
+    for byte in Sha256::digest(bytes) {
+        write!(hex, "{byte:02x}").unwrap();
     }
-    if format!("{:x}", hasher.finalize()) != SHA256 {
-        return Err("wrong Chronos-2 checkpoint SHA-256".into());
-    }
-    Ok(())
+    hex == SHA256
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -258,12 +250,7 @@ fn main() -> Result<()> {
         _ => return Err("expected cpu or metal".into()),
     };
     set_default_stream(Stream::default_for(device));
-    let weights = File::open(&args[0])?;
-    if weights.metadata()?.len() != 477_930_472 {
-        return Err("wrong Chronos-2 checkpoint length".into());
-    }
-    verify(weights)?;
-    let model = Model(io::load_safetensors(&args[0])?.tensors);
+    let model = Model(io::load_safetensors_checked(&args[0], 477_930_472, verify)?.tensors);
     let run = || checked_output(model.predict(fixture(Case::Baseline))?);
     let mut output = run()?;
     let setup_ns = setup.elapsed().as_nanos();
@@ -294,7 +281,7 @@ mod tests {
     // threatspec: verifies 143-regression-forecast/SR-001
     #[test]
     fn rejects_wrong_checkpoint_and_bad_predictions() {
-        assert!(verify(&b"not Chronos-2"[..]).is_err());
+        assert!(!verify(b"not Chronos-2"));
         assert!(checked_output(Array::from_slice(&[0f32], [1])).is_err());
         let mut y = vec![0f32; OUTPUT.iter().product()];
         y[0] = f32::NAN;

@@ -49,6 +49,15 @@ pub fn blocks(m: usize, n: usize, k: usize, cc: (u32, u32)) -> Option<u32> {
     Some(((m / 64) * (n / 64)) as u32)
 }
 
+/// Tall products with a partial final tile. Each store group owns four rows.
+/// Check the rounded extent too, since inactive threads compute output addresses.
+pub fn tall_blocks(m: usize, n: usize, k: usize, cc: (u32, u32)) -> Option<u32> {
+    if m < 1024 || n < 1024 || k < 1024 || !m.is_multiple_of(4) || m.is_multiple_of(64) {
+        return None;
+    }
+    blocks(m.checked_next_multiple_of(64)?, n, k, cc)
+}
+
 /// Threads per block in a 32 × 32 tile.
 pub const ROW_THREADS: u32 = 64;
 
@@ -73,20 +82,23 @@ pub fn row_blocks(m: usize, n: usize, k: usize, cc: (u32, u32)) -> Option<u32> {
 }
 
 /// Complete 64 × 64 tiles.
-pub static KERNEL: LazyLock<Kernel> = LazyLock::new(|| generate(false));
+pub static KERNEL: LazyLock<Kernel> = LazyLock::new(|| generate(64, false));
 
 /// Vectorized 32 × 32 tiles with a row tail.
-pub static ROW_KERNEL: LazyLock<Kernel> = LazyLock::new(|| generate(true));
+pub static ROW_KERNEL: LazyLock<Kernel> = LazyLock::new(|| generate(32, true));
+
+/// Full-width tiles with guarded four-row stores in both halves.
+pub static TALL_KERNEL: LazyLock<Kernel> = LazyLock::new(|| generate(64, true));
 
 // A is transposed into shared storage with four words of padding per row.
 // B stays in row order. Each thread stages a vector of four from each matrix.
-fn generate(tail: bool) -> Kernel {
-    let (name, threads, shift, rows) = if tail {
-        ("nuvec_row_sgemm", ROW_THREADS, 5, 4)
-    } else {
-        ("nuvec_sgemm", THREADS, 6, 8)
+fn generate(width: usize, tail: bool) -> Kernel {
+    let (name, threads, shift, rows) = match (width, tail) {
+        (32, true) => ("nuvec_row_sgemm", ROW_THREADS, 5, 4),
+        (64, true) => ("nuvec_tall_sgemm", THREADS, 6, 8),
+        (64, false) => ("nuvec_sgemm", THREADS, 6, 8),
+        _ => unreachable!(),
     };
-    let width = 1 << shift;
     let a_stride = (width + 4) * 4;
     let b_stride = width * 4;
     let a_bytes = 8 * a_stride;
@@ -201,7 +213,7 @@ LOOP:
             a_stride * p
         )
         .unwrap();
-        if !tail {
+        if rows == 8 {
             writeln!(
                 s,
                 "    ld.shared.v4.f32 {{a4,a5,a6,a7}}, [ra+{}];",
@@ -237,6 +249,11 @@ LOOP:
     for i in 0..rows {
         // The second patch begins at row 32, following row 3.
         if i == 4 {
+            if tail {
+                s.push_str(
+                    "    add.u32 row, row, 32;\n    setp.gt.u32 more, row, m;\n    @more ret;\n",
+                );
+            }
             s.push_str("    mul.wide.u32 off, pitch, 29;\n    add.u64 z, z, off;\n    cvt.u64.u32 off, pitch;\n");
         } else if i != 0 {
             s.push_str("    add.u64 z, z, off;\n");
@@ -301,6 +318,34 @@ mod tests {
         }
         assert_eq!(blocks(64, 64, 8, (9, 0)), None);
         assert_eq!(KERNEL.ptx.matches("fma.rn.f32").count(), 256);
+    }
+
+    #[test]
+    fn tall_tiles_cover_only_four_row_groups() {
+        let cc = (8, 6);
+        for m in (1025..1088).chain([1500]) {
+            assert_eq!(
+                tall_blocks(m, 1280, 1280, cc),
+                (m % 4 == 0).then_some((m.div_ceil(64) * 20) as u32)
+            );
+        }
+        for (m, n, k) in [
+            (0, 1280, 1280),
+            (1024, 1280, 1280),
+            (1500, 1290, 1280),
+            (1500, 1280, 1281),
+            (1500, 512, 1280),
+            (1500, 1280, 512),
+            (usize::MAX - 3, 1280, 1280),
+            (1 << 22, 1280, 1280),
+        ] {
+            assert_eq!(tall_blocks(m, n, k, cc), None);
+        }
+        assert_eq!(tall_blocks(1500, 1280, 1280, (8, 9)), None);
+        let ptx = &TALL_KERNEL.ptx;
+        assert_eq!(ptx.matches("bar.sync").count(), 2);
+        assert_eq!(ptx.matches("@more ret;").count(), 2);
+        assert!(ptx.rfind("bar.sync").unwrap() < ptx.find("@more ret;").unwrap());
     }
 
     #[test]

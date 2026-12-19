@@ -1,6 +1,6 @@
 +++
 title = "Speculative decoding"
-description = "Speculative decoding in nuvec-lm: DFlash and DSpark block drafters, draft trees, the model's own multi-token-prediction head, prompt lookup and SuffixDecoding drafts, verified in one forward pass, with output identical to plain decoding on request — up to 2.8× faster."
+description = "Choose a draft method for nuvec-lm, verify generated tokens and compare throughput with ordinary decoding on the same prompt."
 weight = 100
 [extra]
 group = "Libraries"

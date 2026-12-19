@@ -19,6 +19,7 @@ Commit changes before syncing. Sync omits unrelated core and LM binary test fixt
 import argparse
 import base64
 import fcntl
+import hashlib
 import json
 import math
 import os
@@ -280,13 +281,14 @@ def export_sources(dest: Path) -> None:
     optional = [
         "scripts/cuda_projection.py",
         "scripts/benchmarks/packed.py",
-        "scripts/chronos_patch.py",
-        "scripts/chronos_forecast.py",
-        "scripts/chronos2.py",
-        "scripts/chronos_evidence.py",
-        "scripts/chronos_profile.py",
-        "scripts/measure_process.py",
     ]
+    # HEAD may predate the forecasting directory. Keep both lists explicit.
+    forecasting = (
+        "chronos_patch.py", "chronos_forecast.py", "chronos2.py",
+        "chronos_evidence.py", "chronos_profile.py", "measure_process.py",
+    )
+    for directory in ("scripts/forecasting", "scripts"):
+        optional.extend(f"{directory}/{name}" for name in forecasting)
     present = subprocess.check_output(
         ["git", "-C", SRC, "ls-tree", "--name-only", revision, *optional], text=True
     ).splitlines()
@@ -300,16 +302,43 @@ def export_sources(dest: Path) -> None:
         subprocess.run(["tar", "-xf", "-", "-C", dest], stdin=archive, check=True)
 
 
+def source_checksums(root: Path) -> bytes:
+    """Build a GNU sha256sum checklist for the committed upload."""
+    lines = []
+    for path in sorted(root.rglob("*")):
+        name = path.relative_to(root).as_posix()
+        if (
+            path.is_symlink()
+            or any(c in name for c in "\r\n\\")
+            or path.name.startswith(".env")
+            or path.name.endswith(".pem")
+            or name == "target"
+        ):
+            raise ValueError(f"Unexpected CUDA source path: {name!r}")
+        if path.is_dir():
+            continue
+        if not path.is_file():
+            raise ValueError(f"Expected regular file: {name!r}")
+        with path.open("rb") as source:
+            digest = hashlib.file_digest(source, "sha256").hexdigest()
+        lines.append(f"{digest}  ./{name}\n")
+    if not lines:
+        raise ValueError("Empty CUDA source export")
+    return "".join(lines).encode()
+
+
 def sync() -> None:
     s = state()
     subprocess.run(ssh_args(s) + [f"mkdir -p {REMOTE}"], check=True)
     ssh = shlex.join(ssh_args(s)[:-1])
     with tempfile.TemporaryDirectory() as tmp:
         export_sources(Path(tmp))
+        checksums = source_checksums(Path(tmp))
         subprocess.run(
             [
                 "rsync",
                 "-az",
+                "--checksum",
                 "--delete",
                 "--safe-links",
                 "-e",
@@ -323,6 +352,12 @@ def sync() -> None:
                 f"{tmp}/",
                 f"root@{s['ip']}:{REMOTE}/",
             ],
+            check=True,
+        )
+
+        subprocess.run(
+            ssh_args(s) + [f"cd {REMOTE} && sha256sum --check --strict --quiet -"],
+            input=checksums,
             check=True,
         )
 

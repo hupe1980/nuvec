@@ -10,6 +10,48 @@ group = "Libraries"
 
 The [Chronos-2 example](@/docs/forecasting.md#forecast-with-chronos-2) combines linear layers, rotary embeddings and attention over time and related series.
 
+## Fit a dense layer
+
+`Linear::forward` applies the same weights along the last axis. An input shaped `[batch, length, inputs]` produces `[batch, length, outputs]`. Gradients for shared weights accumulate across all positions.
+
+Use `Linear::from_weights` for explicit parameters. The weight shape is `[outputs, inputs]` and an optional bias has one entry per output. The same example is available in [Python](@/docs/python.md#fit-a-dense-layer) and [JavaScript](@/docs/javascript.md#fit-a-dense-layer).
+
+```rust
+use nuvec::{Array, Result, array, value_and_grad_flat};
+use nuvec_nn::{Linear, losses::mse_loss};
+
+fn main() -> Result<()> {
+    let x = array![[0.], [2.]];
+    let target = array![[1.], [3.]];
+    let loss = |args: &[Array]| {
+        let layer = Linear::from_weights(args[0].clone(), Some(args[1].clone()))?;
+        mse_loss(&layer.forward(&x), &target)
+    };
+    let params = [array![[0.]], array![0.]];
+    let (value, g) = value_and_grad_flat(loss, &[0, 1])(&params)?;
+    let next = [&params[0] - &g[0] * 0.125, &params[1] - &g[1] * 0.125];
+    assert_eq!(value.item::<f32>()?, 5.);
+    assert_eq!(loss(&next)?.item::<f32>()?, 0.625);
+    Ok(())
+}
+```
+
+`mse_loss` requires equal, nonempty shapes and floating-point values. It averages squared differences over all elements.
+
+## How do I normalize a sequence?
+
+`LayerNorm::new(features)` centers each token and scales it using the population variance. `RmsNorm::new(features)` uses the mean square without centering. Both normalize the last axis and default to `eps = 1e-5`.
+
+For checkpoint parameters, use `nuvec::fast::layer_norm(&x, &weight, &bias, eps)` or `nuvec::fast::rms_norm(&x, &weight, eps)`. Keep one scale and optional shift per feature. See the residual examples in [Python](@/docs/python.md#how-do-i-normalize-a-sequence) and [JavaScript](@/docs/javascript.md#how-do-i-normalize-a-sequence).
+
+## How do I share attention heads?
+
+Use `[batch, heads, length, width]` tensors. Four query heads and two key/value heads give each consecutive pair of queries a shared key/value head. With causal masking, the last query sees every key. An empty row contributes zero to the output and gradients.
+
+Use `nuvec::fast::scaled_dot_product_attention` with `AttentionOptions::causal()` in Rust, `nv.scaled_dot_product_attention(q, k, v, causal=True)` in Python or [JavaScript attention](@/docs/javascript.md#how-do-i-run-causal-attention).
+
+To [split and merge heads](@/docs/javascript.md#how-do-i-split-and-merge-attention-heads), reshape each projection from `[batch, tokens, features]` to `[batch, tokens, heads, width]`, then exchange the middle axes. Undo the exchange before flattening the features. Reshaping alone would mix tokens. For JavaScript self-attention, pass the same input tensor to all three equal-width projections so Nuvec can combine them on GPU. Chain a [GELU feed-forward layer](@/docs/javascript.md#how-do-i-add-a-transformer-feed-forward-layer) before evaluating the block.
+
 ## Modules
 
 ```rust
@@ -297,6 +339,6 @@ just adapter-transfer check manifest.json --sha256 "$MANIFEST_SHA" \
   --answers answers.json --answers-sha256 "$ANSWERS_SHA"
 ```
 
-The manifest holds `cases` and the file hashes `training_sha256`, `vectors_sha256` and `scorer_sha256` for the training inventory, private vectors and `scripts/rust_completion_quality.py`. Each inventory entry has an ID, a near-duplicate group, a requirement, an author, a source and a license. Cases add a family, argument names, a correct expression and a deliberately wrong expression. The test fixture in `scripts/tests/test_adapter_transfer.py` shows the JSON fields. Private vectors map each case ID to rows of unsigned 64-bit inputs followed by the expected output.
+The manifest holds `cases` and the file hashes `training_sha256`, `vectors_sha256` and `scorer_sha256` for the training inventory, private vectors and `scripts/training/rust_completion_quality.py`. Each inventory entry has an ID, a near-duplicate group, a requirement, an author, a source and a license. Cases add a family, argument names, a correct expression and a deliberately wrong expression. The test fixture in `scripts/tests/training/test_adapter_transfer.py` shows the JSON fields. Private vectors map each case ID to rows of unsigned 64-bit inputs followed by the expected output.
 
 The answer file binds `manifest_sha256` to an `observations` array. Include exactly one record with `id`, `arm`, `text` and `status` for each case and arm (`base`, `source`, `task`). The checker independently reproduces each status (`correct`, `wrong-result`, `empty`, `unsupported`, `trap` or `timeout`) before computing paired results. Preflight rejects public self-test IDs, matching prompts after case and whitespace normalization, and complete public vector sets even when reordered. Review authorship, rights, paraphrases, partial overlap and training settings separately. The synthetic checks establish no adapter quality result.

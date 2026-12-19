@@ -101,6 +101,35 @@ impl std::fmt::Debug for Scheduled {
 }
 
 impl Scheduled {
+    /// Inspect pending operations for default CUDA eligibility without dispatch,
+    /// device discovery or transfers. CPU graphs can be inspected offline.
+    /// Already evaluated inputs are treated as leaves. Check before evaluation.
+    pub fn cuda_profile(&self) -> Result<crate::CudaProfile> {
+        crate::cuda_check::profile(&self.arrays, &self.order)
+    }
+
+    /// Check graph eligibility first, then current CUDA availability and release
+    /// qualification. May initialize the backend. Never dispatches the graph.
+    pub fn cuda_support(&self) -> Result<crate::CudaSupport> {
+        Ok(crate::cuda_support::check(
+            self.cuda_profile()?,
+            &self.arrays,
+        ))
+    }
+
+    /// Evaluate only if CUDA support is qualified at submission time.
+    /// No current build is qualified. A refusal leaves pending work untouched.
+    pub fn eval_qualified_cuda(self) -> Result<()> {
+        let decision = self.cuda_support()?;
+        if decision.status != "qualified" {
+            return Err(Error::Backend(format!(
+                "CUDA {} [{}]: {}",
+                decision.operation, decision.code, decision.remedy
+            )));
+        }
+        self.eval()
+    }
+
     /// The scheduled arrays.
     pub fn arrays(&self) -> &[Array] {
         &self.arrays
@@ -114,7 +143,7 @@ impl Scheduled {
             return Err(err);
         }
         #[cfg(all(feature = "cuda", target_os = "linux"))]
-        crate::cuda::validate(&self.order)?;
+        crate::cuda_check::validate(&self.order)?;
         Ok(())
     }
 
@@ -122,7 +151,7 @@ impl Scheduled {
     pub fn async_eval(self) -> Result<()> {
         let arrays = self.arrays.clone();
         #[cfg(all(feature = "cuda", target_os = "linux"))]
-        crate::cuda::validate(&self.order)?;
+        self.validate()?;
         self.submit().commit();
         match arrays.iter().find_map(Array::slot_error) {
             Some(err) => Err(err),
@@ -133,9 +162,8 @@ impl Scheduled {
     /// Evaluates the arrays and waits for them, as [`eval`].
     pub fn eval(self) -> Result<()> {
         let arrays = self.arrays.clone();
-        // Errors are reported through the arrays' slots below.
         #[cfg(all(feature = "cuda", target_os = "linux"))]
-        crate::cuda::validate(&self.order)?;
+        self.validate()?;
         let _ = self.submit().flush();
         wait(&arrays)
     }

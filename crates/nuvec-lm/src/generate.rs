@@ -7,7 +7,7 @@
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use nuvec::{Array, DeviceKind, Result, async_eval, default_device, eval};
+use nuvec::{Array, DeviceKind, Result, async_eval, default_stream, eval};
 
 use crate::model::{KvCache, KvQuant, Model};
 use crate::sample::Sampler;
@@ -232,7 +232,10 @@ fn wired() -> MutexGuard<'static, Wired> {
 impl WiredLimit {
     /// Raises the wired limit to the recommended working set.
     pub fn new() -> Self {
-        let info = nuvec::metal::device_info().filter(|_| default_device().kind == DeviceKind::Gpu);
+        if default_stream().device.kind != DeviceKind::Gpu {
+            return WiredLimit { active: false };
+        }
+        let info = nuvec::metal::device_info();
         let Some(info) = info else {
             return WiredLimit { active: false };
         };
@@ -526,6 +529,13 @@ mod tests {
     use std::cell::Cell;
 
     use super::Wired;
+
+    #[test]
+    fn cpu_stream_leaves_wired_limit_alone() {
+        nuvec::with_stream(nuvec::Device::cpu(), || {
+            assert!(!super::WiredLimit::new().active);
+        });
+    }
 
     /// Two overlapping holders raise the limit once and restore the original only after
     /// both ended, whatever order they end in.

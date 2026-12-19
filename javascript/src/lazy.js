@@ -1,0 +1,18 @@
+import { createAPI } from "./core.js";
+
+async function openGPU(signal) {
+  const { createSession } = await import("./webgpu/index.js");
+  return createSession({ backend: "webgpu", signal });
+}
+
+export const {
+  ready,
+  array,
+  grad,
+  valueAndGrad,
+  withDevice,
+  nn,
+  loadSafetensors,
+  saveSafetensors,
+  scaledDotProductAttention,
+} = createAPI(openGPU);

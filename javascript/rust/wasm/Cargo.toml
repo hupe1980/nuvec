@@ -1,0 +1,24 @@
+[workspace]
+[package]
+name = "nuvec-wasm"
+version = "0.22.0"
+edition = "2024"
+publish = false
+[lib]
+crate-type = ["cdylib"]
+[features]
+planner = []
+
+[dependencies]
+nuvec = {path = "../../../crates/nuvec"}
+nuvec-nn = {path = "../../../crates/nuvec-nn"}
+[profile.release]
+opt-level = "s"
+lto = true
+panic = "abort"
+strip = true
+codegen-units = 32
+
+[profile.release.package.nuvec-io]
+opt-level = "z"
+codegen-units = 1

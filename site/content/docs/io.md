@@ -1,10 +1,41 @@
 +++
 title = "Training data and checkpoints"
-description = "Load NumPy, IDX and safetensors files in Rust. Batch training arrays by byte budget or row count, shuffle in memory and save model checkpoints."
+description = "Exchange Safetensors weights between Rust, Python and JavaScript. Batch NumPy and IDX training data in Rust."
 weight = 110
 [extra]
 group = "Libraries"
 +++
+
+## How do I share weights across languages?
+
+Safetensors stores named arrays. Rebuild the model with the same layer shapes and parameter names when loading. A dense weight uses `[outputs, inputs]` in all three languages.
+
+| Interface | Save | Restore |
+|---|---|---|
+| Rust | `nuvec::io::encode_safetensors` | `nuvec::io::decode_safetensors` |
+| [Python](@/docs/python.md#save-and-restore-weights) | `nv.save_safetensors` | `nv.load_safetensors` |
+| [JavaScript](@/docs/javascript.md#save-safetensors-weights) | `nv.saveSafetensors` | `nv.loadSafetensors` |
+
+```rust
+use nuvec::{array, io, Result};
+
+fn main() -> Result<()> {
+    let weight = array![[0.75]];
+    let bias = array![0.5];
+    let bytes = io::encode_safetensors(&[("weight", &weight), ("bias", &bias)], &[])?;
+    let state = io::decode_safetensors(&bytes)?;
+    assert_eq!(state.tensors["bias"].item::<f32>()?, 0.5);
+    Ok(())
+}
+```
+
+For interoperability use nonempty float32 tensors with zero to eight axes. JavaScript accepts up to 4,096 tensors, a 1 MiB header and 64 MiB total. Avoid the reserved name `__metadata__` and prefix `__nuvec_pad_`. Rust preserves metadata in the decoded state. Python and JavaScript return tensors only.
+
+## Can I inspect a checkpoint without reading its tensors?
+
+Rust `nuvec::io::safetensors_header(&prefix, file_len)` accepts the eight-byte size prefix and complete JSON header. It checks the tensor ranges against the full file length and returns names, shapes, dtypes, absolute offsets and byte counts.
+
+JavaScript [loads Safetensors weights](@/docs/javascript.md#load-safetensors-weights) from a `Uint8Array`. Both interfaces validate the layout. Your application verifies authenticity.
 
 ## How do I batch training arrays?
 
@@ -88,6 +119,24 @@ Files whose tensors are not aligned to their element size are not mapped. mlx-co
 - `align_safetensors(src, dst)` writes a copy of a file with every tensor at a multiple of 256 bytes, which then maps without a copy. `load_safetensors_cached(path, cache_dir, keep)` loads an unaligned file through such a copy in `cache_dir`, written on first use and rewritten when the source's size or modification time changes.
 - `safetensors_tensors(path)` lists a file's tensors (name, dtype, shape, bytes) from its header alone.
 - `safetensors_footprint(path)` reads only the headers of a file or a directory and reports what loading will hold: the bytes kept mapped, the bytes read into memory, and the transient peak (their sum). `safetensors_footprint_filtered(path, keep)` does the same for a filtered load. A load whose transient would pass the memory limit fails before mapping or reading anything.
+
+## How do I verify a checkpoint before loading it?
+
+With the development checkout, use `load_safetensors_checked` when you have an expected length and digest from a trusted source. The loader checks the size, reads the file into owned memory and calls your verifier before parsing the header. Replacing the path later cannot change the loaded tensors.
+
+```rust,no_run
+use nuvec::io::{SafeTensors, load_safetensors_checked};
+use sha2::{Digest, Sha256};
+
+fn load_pinned(path: &str, bytes: usize, digest: [u8; 32]) -> nuvec::Result<SafeTensors> {
+    load_safetensors_checked(path, bytes, |data| {
+        let actual: [u8; 32] = Sha256::digest(data).into();
+        actual == digest
+    })
+}
+```
+
+This example uses `sha2` 0.11. Budget memory for the whole file plus copies of misaligned tensors. For trusted immutable files where you only need some tensors, use `load_safetensors_filtered`.
 
 ## Saving
 

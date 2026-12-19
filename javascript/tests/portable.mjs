@@ -1,0 +1,1065 @@
+import assert from "node:assert/strict";
+// Import must work during server rendering without browser APIs or network access.
+for (const name of ["fetch", "Worker", "navigator"]) {
+  Object.defineProperty(globalThis, name, {
+    get() {
+      throw new Error("Unexpected access to " + name);
+    },
+  });
+}
+const lazy = await import("nuvec/lazy");
+const nv = await import("nuvec");
+assert.equal(nv.array, lazy.array);
+assert.equal(nv.nn, lazy.nn);
+await Promise.all([lazy.ready(), nv.ready()]);
+
+// Load the browser entry directly. GPU planning and checkpoint I/O must work
+// before CPU initialization, even with no browser globals or network.
+const browser = await import(
+  new URL("./lazy.js", import.meta.resolve("nuvec"))
+);
+const lazyInput = browser.array([
+  [1, 2],
+  [3, 4],
+]);
+const prediction = lazyInput.matmul([[2], [1]]).add([1]);
+const lazyFile = browser.saveSafetensors(new Map([["x", lazyInput]]));
+assert.deepEqual(browser.loadSafetensors(lazyFile).get("x").toList(), [
+  [1, 2],
+  [3, 4],
+]);
+assert.throws(() => prediction.evalSync(), /nv.ready/);
+await assert.rejects(prediction.eval({ device: "gpu" }), {
+  code: "unavailable",
+});
+assert.throws(() => prediction.evalSync(), /nv.ready/);
+await assert.rejects(browser.ready(), { code: "asset_origin" });
+assert.deepEqual(Object.keys(nv), [
+  "array",
+  "grad",
+  "loadSafetensors",
+  "nn",
+  "ready",
+  "saveSafetensors",
+  "scaledDotProductAttention",
+  "valueAndGrad",
+  "withDevice",
+]);
+function projection({ x, weights, bias, shape: [m, k, n] }) {
+  return nv
+    .array(x, [m, k])
+    .matmul(nv.array(weights, [k, n]))
+    .add(bias)
+    .evalSync();
+}
+
+const input = {
+  x: new Float32Array([0, 1, 2, 3, 4]).subarray(1),
+  weights: new Float32Array([2, 1]),
+  bias: new Float32Array([1]),
+  shape: [2, 2, 1],
+};
+
+assert.deepEqual(projection(input), new Float32Array([5, 11]));
+assert.deepEqual(
+  projection({
+    ...input,
+    weights: new Float32Array([2, -1, 1, 2]),
+    bias: new Float32Array([1, 2]),
+    shape: [2, 2, 2],
+  }),
+  new Float32Array([5, 5, 11, 7]),
+);
+for (const shape of [
+  [0, 2, 1],
+  [1, 1, 1],
+  [1, 1, 2 ** 30],
+  [2, 2.1, 1],
+]) {
+  assert.throws(() => projection({ ...input, shape }), RangeError);
+}
+assert.throws(() => projection({ ...input, x: {} }), TypeError);
+
+const backing = new Float32Array([42, 3, 5, 7, 11, 99]);
+const weights = backing.subarray(1, 5);
+const result = projection({
+  ...input,
+  weights,
+  bias: new Float32Array([0, 0]),
+  shape: [2, 2, 2],
+});
+assert.deepEqual(result, new Float32Array([17, 27, 37, 59]));
+result.fill(0);
+assert.deepEqual(backing, new Float32Array([42, 3, 5, 7, 11, 99]));
+
+const { runInNewContext } = await import("node:vm");
+const foreign = runInNewContext("new Float32Array([1, 2, 3, 4])");
+assert.deepEqual(
+  projection({ ...input, x: foreign }),
+  new Float32Array([5, 11]),
+);
+const fake = Object.create(Float32Array.prototype, {
+  length: { value: 4 },
+  [Symbol.toStringTag]: { value: "Float32Array" },
+});
+assert.throws(() => projection({ ...input, x: fake }), TypeError);
+const short = Object.defineProperty(new Float32Array(2), "length", {
+  value: 4,
+});
+assert.throws(() => projection({ ...input, x: short }), RangeError);
+const detached = new Float32Array(4);
+structuredClone(detached.buffer, { transfer: [detached.buffer] });
+assert.throws(() => projection({ ...input, x: detached }), RangeError);
+assert.throws(
+  () =>
+    nv
+      .array(new Float32Array(97 * 257), [97, 257])
+      .matmul(nv.array(new Float32Array(257 * 673), [257, 673]))
+      .evalSync(),
+  /smaller/,
+);
+assert.throws(
+  () =>
+    nv
+      .array(new Float32Array(4097), [4097, 1])
+      .matmul(nv.array(new Float32Array(4097), [1, 4097])),
+  /64 MiB/,
+);
+assert.equal(
+  projection({
+    x: new Float32Array(256 * 256),
+    weights: new Float32Array(256 * 256),
+    bias: new Float32Array(256),
+    shape: [256, 256, 256],
+  }).length,
+  256 * 256,
+);
+
+// Include a scalar tail. Intermediate float32 rounding would lose the unit.
+assert.deepEqual(
+  projection({
+    x: new Float32Array([1, -(2 ** 24)]),
+    weights: new Float32Array(10).fill(1),
+    bias: new Float32Array(5).fill(2 ** 24),
+    shape: [1, 2, 5],
+  }),
+  new Float32Array(5).fill(1),
+);
+
+const { createSession: openGPU } = await import(
+  new URL("./webgpu/index.js", import.meta.resolve("nuvec"))
+);
+await assert.rejects(openGPU({ backend: "gpu" }), { code: "backend" });
+await assert.rejects(openGPU({ backend: "webgpu" }), { code: "unavailable" });
+const { createSession } = await import(
+  new URL("./wasm/index.js", import.meta.resolve("nuvec"))
+);
+await assert.rejects(createSession({ backend: "gpu" }), { code: "backend" });
+await assert.rejects(
+  createSession({ backend: "wasm", signal: AbortSignal.abort() }),
+  { code: "cancelled" },
+);
+
+// Exercise the exact Wasm payload installed from the tarball without a browser.
+const { readFile } = await import("node:fs/promises");
+const { createHash } = await import("node:crypto");
+const entry = new URL("./wasm/index.js", import.meta.resolve("nuvec"));
+const source = await readFile(entry, "utf8");
+async function asset(name) {
+  const bytes = await readFile(new URL(name, entry));
+  const digest = createHash("sha256").update(bytes).digest("hex");
+  assert.ok(source.includes(JSON.stringify([bytes.length, digest])), name);
+  return bytes;
+}
+await asset("worker.js");
+await asset("cpu.wasm");
+const v = nv.array([1, 2, 3]);
+const [loss, dx] = nv.valueAndGrad((x) => x.multiply(x).sum())(v);
+assert.equal(loss.item(), 14);
+assert.deepEqual(dx.toList(), [2, 4, 6]);
+assert.equal("tolist" in dx, false);
+assert.deepEqual(
+  nv
+    .grad((x) => x.multiply(x).add(x).sum())(v)
+    .toList(),
+  [3, 5, 7],
+);
+assert.deepEqual(
+  nv
+    .grad(() => nv.array(1))(v)
+    .toList(),
+  [0, 0, 0],
+);
+const matrix = nv.array(foreign, [2, 2]);
+const w = nv.array([[2], [1]]);
+const y = matrix.matmul(w).add([1]);
+foreign.fill(0);
+assert.deepEqual(y.shape, [2, 1]);
+assert.equal(y.dtype, "float32");
+assert.deepEqual(y.toList(), [[5], [11]]);
+matrix.evalSync().fill(42);
+assert.deepEqual(matrix.toList(), [
+  [1, 2],
+  [3, 4],
+]);
+assert.deepEqual(
+  nv
+    .grad((x) => x.matmul(w).sum())(matrix)
+    .toList(),
+  [
+    [2, 1],
+    [2, 1],
+  ],
+);
+assert.deepEqual(
+  nv
+    .grad((x) => matrix.matmul(x).sum())(w)
+    .toList(),
+  [[4], [6]],
+);
+assert.deepEqual(
+  nv
+    .grad((x) => matrix.multiply(x).sum())(nv.array([0, 1]))
+    .toList(),
+  [4, 6],
+);
+assert.equal(
+  nv
+    .grad((x) => x.add(matrix).sum())(nv.array(1))
+    .item(),
+  4,
+);
+assert.throws(() => nv.array([[1], [1, 2]]), /rows/);
+assert.throws(() => nv.array([1, "1"]), TypeError);
+assert.throws(() => nv.array([1], [1, 2]), RangeError);
+assert.throws(() => matrix.matmul(v), /matmul/);
+assert.throws(() => matrix.add(v), /matching/);
+assert.throws(() => v.item(), /one element/);
+assert.throws(() => nv.grad((x) => x)(v), /scalar/);
+for (const device of ["wasm", "webgpu", "cuda", "metal", "unknown"]) {
+  await assert.rejects(y.eval({ device }), /Choose/);
+  await assert.rejects(
+    nv.withDevice(device, () => {}),
+    /Choose/,
+  );
+}
+await assert.rejects(v.sum().eval({ device: "gpu" }), /matmul/);
+await assert.rejects(y.eval({ device: "cpu", signal: AbortSignal.abort() }), {
+  name: "AbortError",
+});
+await assert.rejects(y.eval({ device: "gpu" }), /native Node archive/);
+assert.deepEqual(await y.eval(), Float32Array.of(5, 11));
+let stale;
+await nv.withDevice("cpu", async (device) => {
+  stale = device;
+  assert.equal(device.backend, "wasm");
+  assert.equal(device.name, "cpu");
+  assert.deepEqual(
+    await matrix.multiply(matrix).add([2, 3]).sum().eval({ device }),
+    Float32Array.of(40),
+  );
+  await assert.rejects(y.eval(), { code: "busy" });
+});
+await assert.rejects(y.eval({ device: stale }), /live/);
+await assert.rejects(y.eval({ device: { name: "cpu" } }), /live/);
+assert.deepEqual(await y.eval(), y.evalSync());
+
+// Exercise the README shipped to registry users from the installed package.
+const readme = await readFile(
+  new URL("./README.md", import.meta.resolve("nuvec")),
+  "utf8",
+);
+assert.match(readme, /^npm install nuvec$/m);
+assert.doesNotMatch(readme, /rustup|pack\.sh|\.tgz/);
+const { execFileSync } = await import("node:child_process");
+const examples = [...readme.matchAll(/```js\n([\s\S]*?)\n```/g)];
+assert.ok(examples.length >= 3);
+const runExample = (code) =>
+  execFileSync(process.execPath, ["--input-type=module", "-e", code], {
+    encoding: "utf8",
+    timeout: 30000,
+  });
+runExample(`
+  import * as nv from "nuvec/lazy";
+  Uint8Array.fromHex=undefined;
+  const file=nv.saveSafetensors(new Map([["x",nv.array([14])]]));
+  if(nv.loadSafetensors(file).get("x").item()!==14)throw Error("planner decode");
+  const x=nv.array([[2,3]]).matmul([[1],[4]]);
+  if((await x.eval())[0]!==14||x.item()!==14)throw Error("lazy CPU");
+`);
+assert.equal(runExample(examples[0][1]).trim(), "14 [ 2, 4, 6 ]");
+assert.equal(
+  runExample(examples[1][1] + "\nconsole.log(String(result));").trim(),
+  "5,11",
+);
+
+assert.equal(
+  runExample(examples[2][1] + "\nconsole.log(String(predictions));").trim(),
+  "0,1,1,0",
+);
+const model = new nv.nn.Sequential(
+  new nv.nn.Linear(
+    [
+      [1, -1],
+      [-1, 1],
+    ],
+    [0, 0],
+  ),
+  new nv.nn.ReLU(),
+  new nv.nn.Linear([[1, 1]], [0]),
+);
+const xorInputs = nv.array([
+  [0, 0],
+  [0, 1],
+  [1, 0],
+  [1, 1],
+]);
+const predictions = model.forward(xorInputs);
+assert.deepEqual(predictions.toList(), [[0], [1], [1], [0]]);
+assert.deepEqual(await predictions.eval(), Float32Array.of(0, 1, 1, 0));
+const scores = nv.array([
+  [1000, 1000],
+  [-1000, -1000],
+]);
+assert.deepEqual(new nv.nn.Softmax().forward(scores).toList(), [
+  [0.5, 0.5],
+  [0.5, 0.5],
+]);
+const softmaxGrad = nv.grad((x) => x.softmax().multiply([1, 0]).sum());
+assert.deepEqual(softmaxGrad(scores).toList(), [
+  [0.25, -0.25],
+  [0.25, -0.25],
+]);
+const geluGrad = nv
+  .grad((x) => x.gelu().sum())(nv.array([-1, 0, 1]))
+  .toList();
+for (const [i, expected] of [-0.08331547, 0.5, 1.08331547].entries()) {
+  assert.ok(Math.abs(geluGrad[i] - expected) < 1e-6);
+}
+assert.ok(Math.abs(nv.array(1).gelu().item() - 0.8413447) < 1e-6);
+assert.deepEqual(
+  nv
+    .grad((x) => x.relu().sum())(nv.array([-1, 1]))
+    .toList(),
+  [0, 1],
+);
+assert.deepEqual(
+  nv
+    .grad((x) => model.forward(x).sum())(nv.array([[1, 0]]))
+    .toList(),
+  [[1, -1]],
+);
+assert.throws(() => new nv.nn.Linear([[1, 2]], [1, 2]), /bias/);
+assert.throws(() => model.forward(nv.array([[1]])), /inputs/);
+function checkpoint(header, data = [2, 1, 2]) {
+  const json = new TextEncoder().encode(header);
+  const bytes = new Uint8Array(9 + json.length + data.length * 4).subarray(1);
+  const view = new DataView(bytes.buffer, 1);
+  view.setBigUint64(0, BigInt(json.length), true);
+  bytes.set(json, 8);
+  data.forEach((v, i) => view.setFloat32(8 + json.length + 4 * i, v, true));
+  return bytes;
+}
+const weightHeader =
+  '"weight":{"dtype":"F32","shape":[1,2],"data_offsets":[0,8]}';
+const biasHeader = '"bias":{"dtype":"F32","shape":[1],"data_offsets":[8,12]}';
+const header = "{" + biasHeader + "," + weightHeader + "}";
+const sourceBytes = checkpoint(header);
+const tensors = nv.loadSafetensors(sourceBytes);
+sourceBytes.fill(0);
+const restored = new nv.nn.Linear(tensors.get("weight"), tensors.get("bias"));
+if (
+  String(
+    await restored
+      .forward(
+        nv.array([
+          [1, 2],
+          [3, 4],
+        ]),
+      )
+      .eval(),
+  ) !== "6,12"
+)
+  throw Error("checkpoint");
+for (const invalid of [
+  header.replace("[0,8]", "[4294967296,4294967304]"),
+  header.replace("[0,8]", "[1,9]"),
+  header.replace("[1,2]", "[4294967297,2]"),
+  header.replace("[1,2]", "[1,1,1,1,1,1,1,1,2]"),
+  header.replace("F32", "I32"),
+  header.replace("bias", "weight"),
+  header.replace("8,12", "4,8"),
+  header.replace('{"dtype"', '{"dtype":"F32","dtype"'),
+  " " + header,
+])
+  assert.throws(() => nv.loadSafetensors(checkpoint(invalid)), RangeError);
+assert.throws(
+  () => nv.loadSafetensors(checkpoint(header).subarray(0, -1)),
+  RangeError,
+);
+assert.throws(
+  () => nv.loadSafetensors(checkpoint(header, [2, 1, 2, 3])),
+  RangeError,
+);
+assert.throws(
+  () => nv.loadSafetensors(new Uint8Array(10).fill(255)),
+  RangeError,
+);
+assert.throws(
+  () => nv.loadSafetensors(new Uint8Array(new SharedArrayBuffer(12))),
+  TypeError,
+);
+assert.throws(() => nv.loadSafetensors(new Float32Array(20)), TypeError);
+assert.throws(
+  () =>
+    nv.loadSafetensors(
+      checkpoint(
+        "{" +
+          Array.from(
+            { length: 4097 },
+            (_, i) =>
+              '"' +
+              i +
+              '":{"dtype":"F32","shape":[],"data_offsets":[' +
+              i * 4 +
+              "," +
+              (i + 1) * 4 +
+              "]}",
+          ).join(",") +
+          "}",
+        Array(4097).fill(1),
+      ),
+    ),
+  /4096/,
+);
+const special = nv.loadSafetensors(
+  checkpoint(
+    header
+      .replace("bias", "__proto__")
+      .replace("[1]", "[]")
+      .replace("weight", "π"),
+  ),
+);
+assert.equal(special.get("__proto__").item(), 2);
+assert.deepEqual(special.get("π").toList(), [[2, 1]]);
+assert.equal(nv.loadSafetensors(checkpoint(header)).size, 2);
+
+const trainX = nv.array([[1], [2]]);
+const target = nv.array([[2], [4]]);
+const fitLoss = (weight) =>
+  nv.nn.mseLoss(new nv.nn.Linear(weight).forward(trainX), target);
+const initial = nv.array([[0]]);
+const [cost, slope] = nv.valueAndGrad(fitLoss)(initial);
+assert.equal(cost.item(), 10);
+assert.deepEqual(slope.toList(), [[-10]]);
+const updated = initial.subtract(slope.multiply(0.2));
+assert.equal((await fitLoss(updated).eval())[0], 0);
+const sample = nv.array([
+  [1, 2],
+  [3, 4],
+]);
+assert.equal(
+  nv.nn
+    .mseLoss(
+      sample,
+      nv.array([
+        [0, 0],
+        [0, 0],
+      ]),
+    )
+    .item(),
+  7.5,
+);
+const normalize = (v) => v.subtract([1, 2]).divide(2).mean();
+assert.equal(normalize(sample).item(), 0.5);
+assert.deepEqual(nv.grad(normalize)(sample).toList(), [
+  [0.125, 0.125],
+  [0.125, 0.125],
+]);
+assert.equal(nv.array(7).mean().item(), 7);
+assert.throws(() => sample.divide([1, 2, 3]), /equal shapes/);
+assert.throws(() => nv.nn.mseLoss(trainX, nv.array([2, 4])), /equal shapes/);
+assert.throws(() => nv.nn.mseLoss(trainX, [2, 4]), /two tensors/);
+
+// Parameter positions remain independent even if values alias or share a graph.
+{
+  const x = nv.array([[0], [2]]);
+  const y = nv.array([[1], [3]]);
+  const w = nv.array([[0]]);
+  const b = nv.array([0]);
+  let calls = 0;
+  const objective = (weight, bias) => {
+    calls++;
+    return nv.nn.mseLoss(new nv.nn.Linear(weight, bias).forward(x), y);
+  };
+  const indices = [1, 0];
+  const step = nv.valueAndGrad(objective, indices);
+  indices.reverse();
+  const [value, [db, dw]] = step(w, b);
+  assert.equal(calls, 1);
+  assert.equal(value.item(), 5);
+  assert.deepEqual(dw.toList(), [[-6]]);
+  assert.deepEqual(db.toList(), [-4]);
+  const next = step(
+    w.subtract(dw.multiply(0.125)),
+    b.subtract(db.multiply(0.125)),
+  );
+  assert.equal(next[0].item(), 0.625);
+  assert.deepEqual(nv.grad(objective, 1)(w, b).toList(), [-4]);
+  assert.deepEqual(nv.grad(objective)(w, b).toList(), [[-6]]);
+  const z = nv.array(3);
+  const partials = nv.grad((a, b) => a.multiply(2).add(b), [0, 1]);
+  assert.deepEqual(
+    partials(z, z).map((t) => t.item()),
+    [2, 1],
+  );
+  assert.deepEqual(
+    partials(z, z.multiply(2)).map((t) => t.item()),
+    [2, 1],
+  );
+  assert.equal(
+    nv
+      .grad((a) => a.add(z))(z)
+      .item(),
+    1,
+  );
+  assert.deepEqual(
+    nv
+      .grad(
+        (a) => a,
+        [0],
+      )(z)
+      .map((t) => t.item()),
+    [1],
+  );
+  assert.deepEqual(
+    nv
+      .grad(() => z, [0, 1])(z, v)
+      .map((t) => t.toList()),
+    [0, [0, 0, 0]],
+  );
+  for (const bad of [[], [0, 0], -1, 1.5, NaN, "0", [2], Array(65537)]) {
+    assert.throws(() => nv.grad(objective, bad)(w, b), RangeError);
+  }
+  assert.equal(calls, 4);
+  assert.throws(() => step(w, null), TypeError);
+  assert.deepEqual(dw.toList(), [[-6]]);
+}
+
+{
+  const x = nv.array([[0], [2]]);
+  const target = nv.array([[1], [3]]);
+  const loss = (w, b) =>
+    nv.nn.mseLoss(new nv.nn.Linear(w, b).forward(x), target);
+  const step = nv.valueAndGrad(loss, [0, 1]);
+  let w = nv.array([[0]]);
+  let b = nv.array([0]);
+  for (let i = 0; i < 100; i++) {
+    const [, [dw, db]] = step(w, b);
+    w = w.subtract(dw.multiply(0.125)).materialize();
+    b = b.subtract(db.multiply(0.125)).materialize();
+  }
+  assert.ok(loss(w, b).item() < 1e-8);
+  assert.equal(w.materialize(), w);
+  const source = x.add(1);
+  const saved = source.materialize();
+  saved.evalSync().fill(42);
+  assert.deepEqual(saved.toList(), [[1], [3]]);
+  assert.deepEqual(source.toList(), saved.toList());
+  assert.throws(() => nv.grad((t) => t.sum().materialize())(x), /outside/);
+  const large = nv.array(new Float32Array(257 * 257), [257, 257]);
+  assert.throws(() => large.matmul(large).materialize(), /smaller/);
+  assert.equal(saved.sum().materialize().item(), 4);
+}
+
+{
+  const state = new Map([
+    ["weight", nv.array([[1]]).multiply(0.75)],
+    ["bias", nv.array([0.5])],
+    ["__proto__", nv.array(-0)],
+    ["θ.1", nv.array(2)],
+    ["1", nv.array(3)],
+  ]);
+  const bytes = nv.saveSafetensors(state);
+  const loaded = nv.loadSafetensors(bytes);
+  bytes.fill(0);
+  const layer = new nv.nn.Linear(loaded.get("weight"), loaded.get("bias"));
+  assert.deepEqual(layer.forward(nv.array([[0], [2]])).toList(), [[0.5], [2]]);
+  assert.ok(Object.is(loaded.get("__proto__").item(), -0));
+  assert.equal(loaded.get("θ.1").item(), 2);
+  assert.equal(loaded.get("1").item(), 3);
+  assert.throws(() => nv.saveSafetensors({}), TypeError);
+  const save = (k, v) => nv.saveSafetensors(new Map([[k, v]]));
+  assert.throws(() => save("w", 3), TypeError);
+  assert.throws(() => save(0, nv.array(1)), TypeError);
+  for (const key of ["__metadata__", "__nuvec_pad_0", "é".repeat(1 << 19)])
+    assert.throws(() => save(key, nv.array(1)), RangeError);
+  const vector = nv.array(new Float32Array(4096));
+  const many = new Map(
+    Array.from({ length: 4096 }, (_, i) => [String(i), vector]),
+  );
+  assert.throws(() => nv.saveSafetensors(many), /64 MiB/);
+  many.set("last", vector);
+  assert.throws(() => nv.saveSafetensors(many), /4096/);
+}
+
+{
+  const x = nv.array([
+    [
+      [1, 2],
+      [3, 4],
+    ],
+    [
+      [5, 6],
+      [7, 8],
+    ],
+  ]);
+  const w = nv.array([[2, 1]]),
+    b = nv.array([1]);
+  const layer = new nv.nn.Linear(w, b);
+  const y = layer.forward(x);
+  assert.deepEqual(y.shape, [2, 2, 1]);
+  assert.deepEqual(y.toList(), [
+    [[5], [11]],
+    [[17], [23]],
+  ]);
+  assert.deepEqual(await y.eval(), Float32Array.of(5, 11, 17, 23));
+  assert.deepEqual(
+    x
+      .matmul([[2], [1]])
+      .add(b)
+      .toList(),
+    y.toList(),
+  );
+  assert.deepEqual(layer.forward(nv.array([1, 2])).toList(), [5]);
+  assert.deepEqual(
+    nv
+      .array([1, 2])
+      .matmul([[2], [1]])
+      .toList(),
+    [4],
+  );
+  const loss = (x, w, b) => new nv.nn.Linear(w, b).forward(x).sum();
+  const [dx, dw, db] = nv.grad(loss, [0, 1, 2])(x, w, b);
+  assert.deepEqual(dx.toList(), [
+    [
+      [2, 1],
+      [2, 1],
+    ],
+    [
+      [2, 1],
+      [2, 1],
+    ],
+  ]);
+  assert.deepEqual(dw.toList(), [[16, 20]]);
+  assert.deepEqual(db.toList(), [4]);
+  assert.equal(nv.nn.mseLoss(y, y.materialize()).item(), 0);
+  assert.deepEqual(
+    x.subtract(x).softmax().toList(),
+    Array(2).fill([
+      [0.5, 0.5],
+      [0.5, 0.5],
+    ]),
+  );
+  const flat = nv.array(x.evalSync(), [4, 2]);
+  assert.throws(() => x.add(flat), /equal shapes/);
+  assert.throws(
+    () =>
+      x.add([
+        [1, 2],
+        [3, 4],
+      ]),
+    /equal shapes/,
+  );
+  assert.throws(() => nv.nn.mseLoss(x, flat), /equal shapes/);
+  assert.throws(() => x.matmul(x), /matmul/);
+  assert.throws(() => layer.forward(nv.array(1)), /inputs/);
+  assert.throws(() => nv.array([[[1]], [[2, 3]]]), /rows/);
+  const cycle = [];
+  cycle.push(cycle);
+  assert.throws(() => nv.array(cycle), /eight/);
+  assert.throws(() => nv.array([1], Array(9).fill(1)), /eight/);
+  const shape = [1, 1, 1, 1, 1, 2, 2, 2];
+  const high = nv.array(x.evalSync(), shape);
+  const data = nv.saveSafetensors(
+    new Map([
+      ["seq", x],
+      ["high", high],
+    ]),
+  );
+  const loaded = nv.loadSafetensors(data);
+  assert.deepEqual(loaded.get("seq").toList(), x.toList());
+  assert.deepEqual(loaded.get("high").shape, shape);
+  assert.deepEqual(layer.forward(loaded.get("high")).evalSync(), y.evalSync());
+  const big = nv.array(new Float32Array(2 * 128 * 256), [2, 128, 256]);
+  const wide = nv.array(new Float32Array(256 * 257), [256, 257]);
+  assert.throws(() => big.matmul(wide).evalSync(), /smaller/);
+  assert.throws(
+    () => nv.array(new Float32Array(1 << 20), [1024, 1024, 1]).toList(),
+    /flat buffer/,
+  );
+}
+
+{
+  let reads = 0;
+  const shape = new Proxy([2, 1, 2], {
+    get(target, key) {
+      if (key === "length") reads++;
+      return target[key];
+    },
+  });
+  const a = nv.array([1, 2, 3, 4], shape);
+  assert.equal(reads, 1);
+  assert.deepEqual(a.toList(), [[[1, 2]], [[3, 4]]]);
+  assert.deepEqual(nv.array([3], []).toList(), 3);
+}
+
+{
+  const x = nv.array([
+    [
+      [1, 2, -1],
+      [0.5, -1, 3],
+    ],
+  ]);
+  const w = nv.array([2, -1, 0.5]);
+  const b = nv.array([0.25, 1, -2]);
+  const eps = 0.125;
+  for (const center of [false, true]) {
+    const layer = (scale, shift) =>
+      center
+        ? new nv.nn.LayerNorm(scale, shift, eps)
+        : new nv.nn.RMSNorm(scale, eps);
+    const args = center ? [x, w, b] : [x, w];
+    function reference([values, scale, shift]) {
+      const out = [];
+      for (let i = 0; i < values.length; i += 3) {
+        const row = values.slice(i, i + 3);
+        const mean = center ? row.reduce((a, b) => a + b, 0) / 3 : 0;
+        const inv =
+          1 / Math.sqrt(row.reduce((a, v) => a + (v - mean) ** 2, 0) / 3 + eps);
+        row.forEach((v, j) =>
+          out.push(v + (v - mean) * inv * scale[j] + (shift?.[j] ?? 0)),
+        );
+      }
+      return out;
+    }
+    const block = (a, weight, bias) => a.add(layer(weight, bias).forward(a));
+    await checkDerivatives(block, args, reference, x.shape);
+  }
+  for (const Norm of [nv.nn.RMSNorm, nv.nn.LayerNorm]) {
+    assert.deepEqual(new Norm().forward(nv.array([0, 0])).toList(), [0, 0]);
+    assert.throws(() => new Norm([[1]]), /vector/);
+    assert.throws(() => new Norm([1]).forward(x), /axis/);
+    assert.throws(() => new Norm().forward(nv.array(1)), /axis/);
+  }
+  for (const bad of [0, -1, NaN, Infinity, 1e-100, 1e100, "1"]) {
+    assert.throws(() => new nv.nn.LayerNorm(w, b, bad), /eps/);
+    assert.throws(() => new nv.nn.RMSNorm(w, bad), /eps/);
+  }
+  assert.throws(() => new nv.nn.LayerNorm(w, [0]), /width/);
+  assert.deepEqual(
+    new nv.nn.LayerNorm(undefined, b).forward(nv.array([9, 9, 9])).toList(),
+    b.toList(),
+  );
+  const tokens = nv.array([
+    [1, 3],
+    [2, -1],
+  ]);
+  for (const layer of [new nv.nn.LayerNorm(), new nv.nn.RMSNorm([1, 1])]) {
+    await assert.rejects(
+      tokens.add(layer.forward(tokens)).eval({ device: "gpu" }),
+      /native Node archive/,
+    );
+  }
+  await assert.rejects(
+    new nv.nn.RMSNorm(undefined, 1e-40).forward(tokens).eval({ device: "gpu" }),
+    /epsilon/,
+  );
+  const ln = new nv.nn.LayerNorm([1, 1], [0, 0]);
+  assert.deepEqual(ln.forward(nv.array([1, 1])).toList(), [0, 0]);
+}
+
+{
+  const q = nv.array([0, 0, 0, 0], [1, 2, 2, 1]);
+  const k = nv.array([0, 0, 0], [1, 1, 3, 1]);
+  const v = nv.array([2, 4, 12], [1, 1, 3, 1]);
+  const attend = nv.scaledDotProductAttention;
+  const causal = (value) => attend(q, k, value, { causal: true });
+  assert.deepEqual(causal(v).shape, q.shape);
+  const closeAttention = (actual, expected) =>
+    assert.ok(
+      actual.length === expected.length &&
+        actual.every((x, i) => Math.abs(x - expected[i]) < 2e-5),
+      String(actual),
+    );
+  closeAttention(await causal(v).eval(), [3, 6, 3, 6]);
+  closeAttention(attend(q, k, v).evalSync(), [6, 6, 6, 6]);
+  closeAttention(
+    nv
+      .grad((value) => causal(value).sum())(v)
+      .evalSync(),
+    [5 / 3, 5 / 3, 2 / 3],
+  );
+  for (const options of [
+    { scale: NaN },
+    { scale: 1e90 },
+    { causal: 1 },
+    { mask: v },
+  ])
+    assert.throws(() => attend(q, k, v, options), TypeError);
+  assert.throws(() => attend(k, q, q), RangeError);
+  assert.throws(() => attend(k, k, q), RangeError);
+  assert.throws(() => attend(q, k, []), TypeError);
+  await assert.rejects(
+    causal(v).eval({ device: "gpu" }),
+    /native Node archive/,
+  );
+  await assert.rejects(attend(q, k.relu(), v).eval({ device: "gpu" }), /CPU/);
+  const short = nv.array([1], [1, 1, 1, 1]);
+  closeAttention(
+    attend(q, short, short, { causal: true }).evalSync(),
+    [0, 1, 0, 1],
+  );
+  const large = nv.array(new Float32Array(4096), [1, 1, 4096, 1]);
+  assert.throws(() => attend(large, large, large).evalSync(), /64 MiB/);
+  const wide = nv.array(new Float32Array(512 * 64), [1, 1, 512, 64]);
+  assert.throws(() => attend(wide, wide, wide).evalSync(), /Matrix work/);
+}
+
+async function checkDerivatives(block, args, reference, shape) {
+  const state = args.map((t) => Array.from(t.evalSync()));
+  const y = block(...args);
+  assert.deepEqual(y.shape, shape);
+  const expected = reference(state);
+  for (const values of [y.evalSync(), await y.eval()])
+    values.forEach((v, i) => assert.ok(Math.abs(v - expected[i]) < 2e-5));
+  const gradients = nv.grad(
+    (...a) => block(...a).sum(),
+    args.map((_, i) => i),
+  )(...args);
+  const sum = () => reference(state).reduce((a, b) => a + b, 0);
+  gradients.forEach((g, i) =>
+    g.evalSync().forEach((actual, j) => {
+      const v = state[i][j];
+      const h = 1e-4;
+      state[i][j] = v + h;
+      const plus = sum();
+      state[i][j] = v - h;
+      const minus = sum();
+      state[i][j] = v;
+      assert.ok(Math.abs(actual - (plus - minus) / (2 * h)) < 2e-3);
+    }),
+  );
+}
+
+// Two batches, two query heads sharing one KV head and unequal feature widths.
+for (const options of [{}, { causal: true, scale: 0.5 }]) {
+  const args = [
+    [2, 2, 2, 2],
+    [2, 1, 3, 2],
+    [2, 1, 3, 3],
+  ].map((shape, index) =>
+    nv.array(
+      Float32Array.from({ length: shape.reduce((x, y) => x * y) }, (_, i) =>
+        Math.sin(i + index),
+      ),
+      shape,
+    ),
+  );
+  function reference([q, k, v]) {
+    const out = [];
+    for (let b = 0; b < 2; b++)
+      for (let row = 0; row < 4; row++) {
+        const qi = (4 * b + row) * 2;
+        const weights = Array.from(
+          { length: options.causal ? 2 + (row % 2) : 3 },
+          (_, j) => {
+            const ki = (3 * b + j) * 2;
+            return Math.exp(
+              (q[qi] * k[ki] + q[qi + 1] * k[ki + 1]) *
+                (options.scale ?? Math.SQRT1_2),
+            );
+          },
+        );
+        const total = weights.reduce((x, y) => x + y);
+        for (let col = 0; col < 3; col++)
+          out.push(
+            weights.reduce(
+              (acc, w, j) => acc + w * v[(3 * b + j) * 3 + col],
+              0,
+            ) / total,
+          );
+      }
+    return out;
+  }
+  await checkDerivatives(
+    (q, k, v) => nv.scaledDotProductAttention(q, k, v, options),
+    args,
+    reference,
+    [2, 2, 2, 3],
+  );
+}
+
+{
+  const x = nv.array([1, 2, 3, 1, 1, 0], [1, 3, 2]);
+  const w = nv.array([
+    [1, 1],
+    [1, -1],
+  ]);
+  const block = (input, weight) => {
+    const h = input
+      .matmul(weight)
+      .reshape([1, -1, 2, 1])
+      .transpose([0, 2, 1, 3]);
+    return input.add(
+      nv
+        .scaledDotProductAttention(h, h, h, { causal: true })
+        .transpose([0, 2, 1, 3])
+        .reshape(input.shape),
+    );
+  };
+  function reference([values, weight]) {
+    const out = [];
+    for (let i = 0; i < 3; i++)
+      for (let head = 0; head < 2; head++) {
+        const project = (j) =>
+          values[2 * j] * weight[head] + values[2 * j + 1] * weight[2 + head];
+        let sum = 0,
+          total = 0;
+        for (let j = 0; j <= i; j++) {
+          const score = Math.exp(project(i) * project(j));
+          sum += score * project(j);
+          total += score;
+        }
+        out.push(values[2 * i + head] + sum / total);
+      }
+    return out;
+  }
+  await checkDerivatives(block, [x, w], reference, x.shape);
+  const dims = [2, -1],
+    axes = [-1, 0];
+  const z = x.reshape(dims).transpose(axes);
+  dims[0] = 1;
+  axes[0] = 0;
+  assert.deepEqual(z.toList(), [
+    [1, 1],
+    [2, 1],
+    [3, 0],
+  ]);
+  assert.deepEqual(z.transpose().reshape([-1]).toList(), [1, 2, 3, 1, 1, 0]);
+  assert.equal(nv.array([4]).reshape([]).transpose().item(), 4);
+  assert.deepEqual(nv.array(4).reshape([1]).toList(), [4]);
+  const eight = x.reshape([1, 1, 1, 1, 1, 1, 3, 2]);
+  assert.deepEqual(
+    eight.transpose([6, 0, 1, 2, 3, 4, 5, 7]).reshape([3, 2]).toList(),
+    x.toList()[0],
+  );
+  for (const shape of [
+    [0],
+    [-1, -1],
+    [4, -1],
+    [2],
+    [NaN],
+    [1.5, 4],
+    Array(9).fill(1),
+    [],
+  ])
+    assert.throws(() => x.reshape(shape), RangeError);
+  for (const order of [
+    [0, 0, 1],
+    [-1, 0, 2],
+    [0, 2],
+    [0, 1, 3],
+    [-4, 1, 2],
+    [0, 1, 1.5],
+  ])
+    assert.throws(() => x.transpose(order), RangeError);
+  await assert.rejects(z.eval({ device: "gpu" }), /CPU/);
+}
+
+// A valid layout reaches device selection after Wasm planning, even on CPU-only Node.
+{
+  const x = nv.array([
+    [1, 2],
+    [3, 4],
+  ]);
+  const w = nv.array([
+    [1, 0],
+    [0, 1],
+    [1, 1],
+  ]);
+  const features = x.matmul(w.transpose());
+  const totals = features.reshape([3, 2]).matmul([[1], [1]]);
+  assert.deepEqual(totals.evalSync(), Float32Array.of(3, 6, 11));
+  await assert.rejects(totals.eval({ device: "gpu" }), /native Node archive/);
+  await assert.rejects(features.transpose().eval({ device: "gpu" }), /CPU/);
+  await assert.rejects(
+    features.reshape([3, 2]).add([1, 2]).eval({ device: "gpu" }),
+    /CPU/,
+  );
+}
+
+{
+  const x = nv.array([[1, 2]]);
+  const up = new nv.nn.Linear([
+    [1, 0],
+    [0, 1],
+    [1, 1],
+  ]);
+  const down = new nv.nn.Linear([
+    [1, 0, 1],
+    [0, 1, 1],
+  ]);
+  const branch = down.forward(up.forward(x).relu());
+  const y = x.add(branch);
+  assert.deepEqual(y.evalSync(), Float32Array.of(5, 7));
+  for (const graph of [y, branch.add(x)])
+    await assert.rejects(graph.eval({ device: "gpu" }), /native Node archive/);
+  const copy = nv.array([[1, 2]]);
+  await assert.rejects(branch.add(copy).eval({ device: "gpu" }), /CPU/);
+  await assert.rejects(y.add(x).eval({ device: "gpu" }), /CPU/);
+}
+
+{
+  const x = nv.array([1, 2, 3, 1, 1, 0], [1, 3, 2]);
+  const heads = (w) =>
+    x.matmul(w).reshape([1, 3, 2, 1]).transpose([0, 2, 1, 3]);
+  const q = heads([
+      [1, 1],
+      [1, -1],
+    ]),
+    k = heads([
+      [0, 1],
+      [1, 0],
+    ]),
+    v = heads([
+      [1, 0],
+      [0, 1],
+    ]);
+  const out = x.add(
+    nv
+      .scaledDotProductAttention(q, k, v, { causal: true })
+      .transpose([0, 2, 1, 3])
+      .reshape(x.shape),
+  );
+  assert.deepEqual((await out.eval()).slice(0, 2), Float32Array.of(2, 4));
+  await assert.rejects(out.eval({ device: "gpu" }), /native Node archive/);
+}
+{
+  const x = nv.array([[1, -1]]);
+  const y = new nv.nn.Sequential(
+    new nv.nn.Linear([
+      [1, 0],
+      [0, 1],
+    ]),
+    new nv.nn.GELU(),
+  ).forward(x);
+  await assert.rejects(y.eval({ device: "gpu" }), /native Node archive/);
+  for (const graph of [
+    x.gelu(),
+    y.gelu(),
+    y.relu(),
+    new nv.nn.LayerNorm().forward(x).gelu(),
+  ])
+    await assert.rejects(graph.eval({ device: "gpu" }), /CPU/);
+}

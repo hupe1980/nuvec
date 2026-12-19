@@ -15,9 +15,14 @@ on:
   workflow_dispatch:
     inputs:
       npm_version:
-        description: Exact npm alpha version from npm/package.json
+        description: Shared version from Cargo.toml
         required: true
         type: string
+      npm_publish_sha256:
+        description: Leave blank to verify only. Supply the reviewed archive SHA-256 to publish.
+        required: false
+        type: string
+        default: ""
   push:
     tags: ["v*"]
 
@@ -33,15 +38,16 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  npm:
-    name: Publish npm alpha
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+  npm-package:
+    name: Test npm archive
+    if: github.repository == 'hupe1980/nuvec' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    environment: npm
     permissions:
       contents: read
-      id-token: write
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+      digest: ${{ steps.pack.outputs.digest }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -50,12 +56,81 @@ jobs:
         with:
           node-version: "26.15.0"
           package-manager-cache: false
-      - name: Test and publish the same archive with npm trusted publishing
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: "1.99.0"
+          targets: wasm32-unknown-unknown
+      - id: pack
         env:
           VERSION: ${{ inputs.npm_version }}
         run: |
-          bash npm/pack.sh "$VERSION" "$RUNNER_TEMP"
-          npm publish "$RUNNER_TEMP/nuvec-$VERSION.tgz" --tag alpha --access public \
+          python3 scripts/checks/version.py
+          mkdir dist
+          bash javascript/scripts/pack.sh "$VERSION" dist
+          echo "digest=$(shasum -a 256 "dist/nuvec-$VERSION.tgz" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: npm-package
+          path: dist/*.tgz
+          if-no-files-found: error
+
+  npm-verify:
+    name: Verify npm handoff
+    needs: npm-package
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - &download-npm
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.npm-package.outputs.artifact }}
+          merge-multiple: true
+          path: approved
+      - &verify-npm
+        name: Check archive against the package job
+        env:
+          VERSION: ${{ inputs.npm_version }}
+          EXPECTED: ${{ needs.npm-package.outputs.digest }}
+          ARTIFACT: ${{ needs.npm-package.outputs.artifact }}
+          APPROVED: ${{ inputs.npm_publish_sha256 }}
+        run: |
+          archive="approved/nuvec-$VERSION.tgz"
+          actual=$(shasum -a 256 "$archive" | cut -d' ' -f1)
+          if [[ ! "$EXPECTED" =~ ^[a-f0-9]{64}$ || "$actual" != "$EXPECTED" ]]; then
+            echo "Missing or mismatched npm archive digest" >&2
+            exit 1
+          fi
+          if [[ -n "$APPROVED" && "$actual" != "$APPROVED" ]]; then
+            echo "Archive differs from the reviewed npm rehearsal" >&2
+            exit 1
+          fi
+          echo "Verified nuvec@$VERSION artifact $ARTIFACT SHA-256 $actual" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  npm:
+    name: Publish reviewed npm release
+    needs: [npm-package, npm-verify]
+    if: inputs.npm_publish_sha256 != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: npm
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "26.15.0"
+          package-manager-cache: false
+      - *download-npm
+      - *verify-npm
+      - name: Publish with npm trusted publishing
+        env:
+          VERSION: ${{ inputs.npm_version }}
+        run: |
+          npm publish "approved/nuvec-$VERSION.tgz" --tag latest --access public \
             --registry=https://registry.npmjs.org/ --ignore-scripts --provenance
 
   check:
@@ -73,7 +148,7 @@ jobs:
         id: version
         run: |
           tag="${GITHUB_REF_NAME#v}"
-          version="$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)"
+          version="$(python3 scripts/checks/version.py)"
           if [[ "${tag%%-rc.*}" != "${version}" ]]; then
             echo "tag ${GITHUB_REF_NAME} does not match the workspace version ${version}" >&2; exit 1
           fi
@@ -134,9 +209,49 @@ jobs:
     permissions:
       contents: read
 
+  cuda:
+    name: Verify the declared CUDA support tier
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: policy
+        env:
+          EVIDENCE_RUN: ${{ vars.CUDA_RELEASE_RUN }}
+        run: |
+          tier=$(python3 scripts/cuda_evidence.py --tier)
+          if [[ "$tier" == stable && ! "$EVIDENCE_RUN" =~ ^[1-9][0-9]*$ ]]; then
+            echo "Stable CUDA requires a numeric CUDA_RELEASE_RUN" >&2
+            exit 1
+          fi
+          echo "tier=$tier" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: steps.policy.outputs.tier == 'stable'
+        with:
+          name: cuda-evidence
+          run-id: ${{ vars.CUDA_RELEASE_RUN }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/cuda-evidence
+      - env:
+          CUDA_RELEASE_SIGNER: ${{ vars.CUDA_RELEASE_SIGNER }}
+          TIER: ${{ steps.policy.outputs.tier }}
+        run: |
+          if [[ "$TIER" == stable ]]; then
+            python3 scripts/cuda_evidence.py "$RUNNER_TEMP/cuda-evidence"
+          else
+            python3 scripts/cuda_evidence.py
+          fi
+
   distributions:
-    name: Require Python approval before Cargo publication
-    needs: [check, python]
+    name: Require distribution checks before Cargo publication
+    needs: [check, python, cuda]
     runs-on: ubuntu-latest
     permissions: {}
     steps:

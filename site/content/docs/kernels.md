@@ -1,6 +1,6 @@
 +++
 title = "Fused and custom Metal kernels"
-description = "nuvec's fast module: fused RMSNorm, LayerNorm, RoPE, attention, cross entropy (also chunked over an output head) and Gated DeltaNet kernels, plus custom Metal kernels written from source."
+description = "Use fused attention, normalization and cross entropy, or write a custom Metal kernel for Apple Silicon."
 weight = 60
 [extra]
 group = "GPU"

@@ -214,6 +214,20 @@ impl Tensor {
     fn rms_norm(&self, weight: Option<&Tensor>, eps: f32) -> PyResult<Self> {
         wrap(nuvec::fast::rms_norm(&self.0, weight.map(|w| &w.0), eps))
     }
+    #[pyo3(signature = (weight, bias, eps))]
+    fn layer_norm(
+        &self,
+        weight: Option<&Tensor>,
+        bias: Option<&Tensor>,
+        eps: f32,
+    ) -> PyResult<Self> {
+        wrap(nuvec::fast::layer_norm(
+            &self.0,
+            weight.map(|w| &w.0),
+            bias.map(|b| &b.0),
+            eps,
+        ))
+    }
     fn attention(&self, k: &Tensor, v: &Tensor, scale: f32, causal: bool) -> PyResult<Self> {
         let options = if causal {
             nuvec::fast::AttentionOptions::causal()
@@ -224,9 +238,22 @@ impl Tensor {
             &self.0, &k.0, &v.0, scale, &options,
         ))
     }
+    #[pyo3(signature = (weight, bias=None))]
+    fn linear(&self, weight: &Tensor, bias: Option<&Tensor>) -> PyResult<Self> {
+        let layer = nuvec_nn::Linear::from_weights(weight.0.clone(), bias.map(|b| b.0.clone()))
+            .map_err(error)?;
+        wrap(layer.forward(&self.0))
+    }
+    fn mse_loss(&self, target: &Tensor) -> PyResult<Self> {
+        nuvec_nn::losses::mse_loss(&self.0, &target.0)
+            .map(Tensor)
+            .map_err(error)
+    }
     fn unary(&self, op: &str) -> PyResult<Self> {
         let a = &self.0;
         wrap(match op {
+            "relu" => nuvec_nn::relu(a),
+            "gelu" => nuvec_nn::gelu(a),
             "neg" => a.negative(),
             "abs" => a.abs(),
             "exp" => a.exp(),
@@ -415,6 +442,37 @@ fn select(condition: &Tensor, a: &Tensor, b: &Tensor) -> PyResult<Tensor> {
     wrap(ops::where_(&condition.0, &a.0, &b.0))
 }
 #[pyfunction]
+fn cuda_profile(
+    py: Python<'_>,
+    xs: Vec<Py<Tensor>>,
+) -> PyResult<(&'static str, &'static str, &'static str, &'static str)> {
+    let a = arrays(xs);
+    let r = py
+        .detach(|| nuvec::schedule(&a).cuda_profile())
+        .map_err(error)?;
+    Ok((r.status, r.code, r.operation, r.remedy))
+}
+
+#[pyfunction]
+fn cuda_support(
+    py: Python<'_>,
+    xs: Vec<Py<Tensor>>,
+) -> PyResult<(&'static str, &'static str, &'static str, &'static str)> {
+    let a = arrays(xs);
+    let r = py
+        .detach(|| nuvec::schedule(&a).cuda_support())
+        .map_err(error)?;
+    Ok((r.status, r.code, r.operation, r.remedy))
+}
+
+#[pyfunction]
+fn eval_qualified_cuda(py: Python<'_>, xs: Vec<Py<Tensor>>) -> PyResult<()> {
+    let a = arrays(xs);
+    py.detach(|| nuvec::schedule(&a).eval_qualified_cuda())
+        .map_err(error)
+}
+
+#[pyfunction]
 fn validate(py: Python<'_>, xs: Vec<Py<Tensor>>) -> PyResult<()> {
     let a = arrays(xs);
     py.detach(|| nuvec::schedule(&a).validate()).map_err(error)
@@ -577,6 +635,36 @@ fn metal_allocator() -> (u64, usize) {
     (stats.system_allocations, stats.peak_with_mapped)
 }
 
+#[pyfunction]
+fn save_safetensors<'py>(
+    py: Python<'py>,
+    tensors: std::collections::BTreeMap<String, Py<Tensor>>,
+) -> PyResult<Bound<'py, pyo3::types::PyBytes>> {
+    let entries: Vec<_> = tensors
+        .iter()
+        .map(|(name, tensor)| (name.as_str(), &tensor.get().0))
+        .collect();
+    let bytes = py
+        .detach(|| nuvec::io::encode_safetensors(&entries, &[]))
+        .map_err(error)?;
+    Ok(pyo3::types::PyBytes::new(py, &bytes))
+}
+
+#[pyfunction]
+fn load_safetensors(
+    py: Python<'_>,
+    data: &[u8],
+) -> PyResult<std::collections::BTreeMap<String, Tensor>> {
+    let state = py
+        .detach(|| nuvec::io::decode_safetensors(data))
+        .map_err(error)?;
+    Ok(state
+        .tensors
+        .into_iter()
+        .map(|(k, v)| (k, Tensor(v)))
+        .collect())
+}
+
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
@@ -585,11 +673,16 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Compiled>()?;
     macro_rules! export {($($f:ident),*)=>{$(m.add_function(wrap_pyfunction!($f,m)?)?;)*}}
     export!(
+        load_safetensors,
+        save_safetensors,
         inspect,
         from_numpy,
         fill,
         join,
         select,
+        cuda_profile,
+        cuda_support,
+        eval_qualified_cuda,
         validate,
         evaluate,
         transform,

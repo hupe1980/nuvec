@@ -1,6 +1,6 @@
 +++
 title = "Frequently asked questions"
-description = "Compare nuvec with MLX, Candle and Burn. Check hardware requirements, Python support, training options and licensing."
+description = "Compare Nuvec with MLX, Candle and Burn. Find hardware requirements, browser support, training options and license terms."
 weight = 150
 [extra]
 group = "Project"
@@ -14,13 +14,13 @@ nuvec implements lazy arrays and transforms in Rust. It reaches Metal through Ap
 
 [mlx-rs](https://github.com/oxiglade/mlx-rs) wraps the MLX C API. nuvec provides its own Rust runtime and Metal kernels. The optional [Python BF16 extra](@/docs/python.md) uses ml-dtypes for NumPy interoperability.
 
-## And with Candle or Burn?
+## How does Nuvec compare with Candle and Burn?
 
 [Candle](https://github.com/huggingface/candle) uses eager tensors. [Burn](https://github.com/tracel-ai/burn) provides a deep learning framework with interchangeable backends. nuvec builds lazy arrays and combines function transforms such as `grad`, `vmap` and `compile`.
 
 ## Why `Array` and not `Tensor`?
 
-nuvec follows MLX, JAX and NumPy, where gradients come from transforming functions (`grad(f)`), not from `.backward()` on a value. The type is the same thing PyTorch calls a tensor; [Arrays and tensors](@/docs/arrays.md#arrays-and-tensors) maps PyTorch habits to nuvec.
+An `Array` represents an n-dimensional tensor. Use `grad(loss)` to turn a loss function into a gradient function. [Arrays and tensors](@/docs/arrays.md#arrays-and-tensors) maps common PyTorch operations to Nuvec.
 
 ## How fast is it?
 
@@ -36,7 +36,11 @@ Yes. Rust and Python use the CPU by default. [Experimental CUDA builds](@/docs/g
 
 ## Can I use it from Python?
 
-Yes. Install with `python -m pip install "nuvec>=0.21"` on CPython 3.11+. The [Python guide](@/docs/python.md) covers NumPy, gradients and local inference.
+Yes. Install with `python -m pip install nuvec` on CPython 3.11+. The [Python guide](@/docs/python.md) covers NumPy, gradients and local inference.
+
+## Can I run a neural network in the browser?
+
+Yes. The [JavaScript guide](@/docs/javascript.md#run-a-neural-network) shows a two-layer classifier. Use Wasm for CPU evaluation and gradients. WebGPU runs dense inference with optional bias and ReLU. A browser cannot select CUDA or Metal directly.
 
 ## Can I train models?
 

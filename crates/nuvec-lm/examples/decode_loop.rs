@@ -1,5 +1,5 @@
 //! A long greedy decode loop on a non-main thread, for leak checks
-//! (`scripts/leak_check.sh`): a thread other than the main one has no autorelease pool of
+//! (`scripts/checks/leak_check.sh`): a thread other than the main one has no autorelease pool of
 //! its own, so Objective-C objects that Metal autoreleases there pile up unless nuvec
 //! drains them.
 //!

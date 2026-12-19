@@ -1,6 +1,6 @@
 +++
 title = "Distributed"
-description = "nuvec::distributed runs one program across processes or Macs with MLX's collectives (all_sum, all_gather, sum_scatter, send, recv) over MLX's TCP ring or, experimentally, JACCL over Thunderbolt 5 RDMA, and splits linear layers for tensor parallelism."
+description = "Run a Rust program across processes or Macs. Configure a TCP ring, exchange arrays and split linear layers for tensor parallelism."
 weight = 115
 [extra]
 group = "Libraries"

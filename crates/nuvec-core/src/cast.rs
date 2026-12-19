@@ -132,6 +132,17 @@ pub(crate) fn convert<S: Scalar, D: Scalar>(x: S) -> D {
 macro_rules! with_type {
     ($dtype:expr, $T:ident => $body:expr) => {
         match $dtype {
+            #[cfg(all(target_arch = "wasm32", nuvec_dense_wasm))]
+            dtype
+                if !matches!(
+                    dtype,
+                    $crate::DType::F32 | $crate::DType::Bool | $crate::DType::I32
+                ) =>
+            {
+                return Err($crate::Error::InvalidArgument(
+                    "unsupported dense dtype".into(),
+                ));
+            }
             $crate::DType::Bool => {
                 type $T = $crate::cast::B8;
                 $body

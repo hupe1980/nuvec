@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" viewBox="0 0 640 374" role="img" aria-labelledby="title description">
+  <title id="title">How Nuvec runs an expression</title>
+  <desc id="description">Rust, Python and JavaScript share Rust libraries. Native execution uses CPU, Metal or CUDA. Browsers use Wasm on CPU and WebGPU on GPU.</desc>
+  <style>
+    text { font: 500 20px system-ui, sans-serif; text-anchor: middle; fill: #f7f8ff }
+    .heading { font-weight: 700 }
+    .detail { fill: #d3dbed; font-size: 18px }
+    .label { font-size: 18px; font-weight: 650; fill: #ffc599 }
+  </style>
+  <rect width="640" height="374" rx="18" fill="#121622"/>
+  <path d="M108 60V80H532V60M320 60V100M320 224V246M164 272V246H476V272" stroke="#ad9bff" stroke-width="2" fill="none"/>
+  <g fill="#282e40">
+    <rect x="20" y="16" width="176" height="44" rx="10"/>
+    <rect x="232" y="16" width="176" height="44" rx="10"/>
+    <rect x="444" y="16" width="176" height="44" rx="10"/>
+  </g>
+  <text x="108" y="45">Rust</text>
+  <text x="320" y="45">Python</text>
+  <text x="532" y="45">JavaScript</text>
+  <rect x="20" y="100" width="600" height="124" rx="12" fill="#302952" stroke="#ad9bff"/>
+  <text x="320" y="133" class="heading">Nuvec Rust core</text>
+  <text x="320" y="168" class="detail">Lazy graphs · Autodiff · Graph optimization</text>
+  <text x="320" y="198" class="detail">Neural networks · Model loading · Memory management</text>
+  <g fill="#282e40">
+    <rect x="20" y="272" width="288" height="84" rx="12"/>
+    <rect x="332" y="272" width="288" height="84" rx="12"/>
+  </g>
+  <text x="164" y="302" class="label">Native</text>
+  <text x="164" y="335">CPU · Metal · CUDA</text>
+  <text x="476" y="302" class="label">Browser</text>
+  <text x="476" y="335">CPU (Wasm) · WebGPU</text>
+</svg>

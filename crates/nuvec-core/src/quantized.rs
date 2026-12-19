@@ -557,7 +557,6 @@ pub(crate) fn quantized_product(
 
 /// CUDA subset after the primitive's shape and group checks. A normalized
 /// vector has an added row dimension. Batch axes belong to activations only.
-#[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
 pub(crate) fn cuda_affine4(inputs: &[Array], quant: Quant, transpose: bool, out: DType) -> bool {
     let [x, w, scales, biases] = inputs else {
         return false;

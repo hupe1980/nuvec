@@ -283,7 +283,8 @@ thread_local! {
     static DEFAULT_STREAM: Cell<Option<Stream>> = const { Cell::new(None) };
 }
 
-/// The default device: the GPU when Metal is available, else the CPU (as in MLX).
+/// The initial device, Metal when available and CPU otherwise.
+/// Inside [`with_stream`], use [`default_stream`]`().device` for current placement.
 pub fn default_device() -> Device {
     if crate::gpu::available() {
         Device::gpu(0)

@@ -1,0 +1,46 @@
+{
+  "name": "nuvec",
+  "version": "0.22.0",
+  "description": "Lazy float32 arrays, neural networks and automatic differentiation in JavaScript with WebAssembly SIMD and WebGPU dense layers.",
+  "license": "(MIT OR Apache-2.0)",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/hupe1980/nuvec.git",
+    "directory": "javascript"
+  },
+  "homepage": "https://hupe1980.github.io/nuvec",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "node": "./node.js",
+      "default": "./index.js"
+    },
+    "./lazy": {
+      "types": "./index.d.ts",
+      "node": "./node.js",
+      "default": "./lazy.js"
+    }
+  },
+  "files": [
+    "core.js",
+    "node.js",
+    "index.js",
+    "lazy.js",
+    "host.js",
+    "wasm/cpu.wasm",
+    "index.d.ts",
+    "wasm/execute.js",
+    "wasm/index.js",
+    "wasm/worker.js",
+    "webgpu/index.js",
+    "webgpu/limits.js",
+    "webgpu/worker.js",
+    "LICENSE-MIT",
+    "LICENSE-APACHE"
+  ],
+  "publishConfig": {
+    "tag": "latest",
+    "access": "public"
+  }
+}

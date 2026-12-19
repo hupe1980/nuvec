@@ -1,6 +1,6 @@
 +++
 title = "Testing against MLX"
-description = "How nuvec verifies correctness: differential tests replaying recorded MLX results across dtypes, strides and gradients, reference models from mlx-lm, and Miri for undefined behaviour."
+description = "Replay MLX results for array layouts, dtypes and gradients. Check language model outputs and run Rust memory safety tests with Miri."
 weight = 130
 [extra]
 group = "Project"

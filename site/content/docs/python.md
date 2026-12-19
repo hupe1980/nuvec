@@ -1,6 +1,6 @@
 +++
-title = "Python API and NumPy interoperability"
-description = "Install nuvec for Python, convert NumPy and bfloat16 arrays, compile gradients and fit least squares models. Check CPU, Metal and experimental CUDA support."
+title = "Python and NumPy"
+description = "Work with NumPy arrays and bfloat16, compile gradients and check which devices your wheel supports."
 weight = 11
 [extra]
 group = "Start"
@@ -11,7 +11,7 @@ group = "Start"
 Use CPython 3.11+ and NumPy 1.26+. The standard Python package runs on the CPU on Linux and supports Metal on Apple Silicon with macOS 15+.
 
 ```sh
-python -m pip install "nuvec>=0.21"
+python -m pip install nuvec
 python -m nuvec
 ```
 
@@ -21,7 +21,7 @@ Apple Silicon builds target macOS 15.0 by default.
 
 ## Run your first calculation
 
-Find the device marked `(selected)` in the report. Then check one four-bit matrix product on CPU, even if a GPU is selected.
+The [workload guide](../../#workloads) lists the checks for dense matrices, packed weights and bfloat16. To try a four-bit product on CPU, run the following command even if Metal is selected.
 
 ```sh
 python -m nuvec --check cpu --workload packed
@@ -44,6 +44,74 @@ with nv.device("cpu"):
 ```
 
 `nv.eval` completes all three arrays. Only `value.item()` reads a numerical result into Python. Leaving the block restores the previous device.
+
+## Fit a dense layer
+
+Fit `y = x + 1` with a weight matrix shaped `[outputs, inputs]` and one bias per output. Select both arguments with `argnums` to get their derivatives in one reverse pass.
+
+```python
+import nuvec as nv
+
+x = nv.array([[0.0], [2.0]])
+target = nv.array([[1.0], [3.0]])
+
+def loss(weight, bias):
+    return nv.nn.mse_loss(nv.nn.Linear(weight, bias)(x), target)
+
+weight, bias = nv.zeros((1, 1)), nv.zeros((1,))
+step = nv.value_and_grad(loss, argnums=(0, 1))
+value, (dw, db) = step(weight, bias)
+weight, bias = weight - 0.125 * dw, bias - 0.125 * db
+print(value.item(), loss(weight, bias).item())  # 5.0 0.625
+```
+
+Mean squared error averages every element. Use floating-point arrays with identical, nonempty shapes. The learning rate here is specific to these two samples.
+
+For a batch of sequences, pass `[batch, length, inputs]` directly to `nv.nn.Linear`. The output is `[batch, length, outputs]`. All positions share the same weights.
+
+## How do I normalize a sequence?
+
+Apply a normalization layer to each token before the projection. The residual connection adds the input back to the result.
+
+```python
+import nuvec as nv
+
+x = nv.array([[[1.0, 3.0], [3.0, 1.0]]])
+branch = nv.nn.Sequential(
+    nv.nn.LayerNorm(),
+    nv.nn.Linear(nv.array([[1.0, 0.0], [0.0, 1.0]])),
+)
+y = x + branch(x)
+print(y.shape)  # (1, 2, 2)
+```
+
+`nv.nn.LayerNorm(weight, bias)` centers the last axis and uses population variance. `nv.nn.RMSNorm(weight)` uses the mean square without centering. Scale and bias are optional feature vectors. Both layers default to `eps=1e-5`. Pass `eps=1e-6` to match the default of the functional `nv.rms_norm`.
+
+## Save and restore weights
+
+Use the fitted parameters above to create a Safetensors file. The functions exchange Python `bytes` and a dictionary of named arrays. They omit file metadata.
+
+```python
+from pathlib import Path
+
+path = Path("layer.safetensors")
+path.write_bytes(nv.save_safetensors({"weight": weight, "bias": bias}))
+restored = nv.nn.Linear(**nv.load_safetensors(path.read_bytes()))
+print(restored(x).tolist())  # [[0.5], [2.0]]
+```
+
+For browser use, keep weights in float32 and use the same names and shapes.
+
+### How do I combine layers?
+
+`Sequential` passes the output of each callable to the next. Use the updated parameters above to apply the fitted layer followed by ReLU.
+
+```python
+model = nv.nn.Sequential(nv.nn.Linear(weight, bias), nv.nn.ReLU())
+print(model(x).tolist())  # [[0.5], [2.0]]
+```
+
+Use `nv.nn.GELU()` for exact GELU or `nv.nn.Softmax(axis=-1)` to normalize scores. For repeated steps, compile the loss and its gradient together with `nv.compile(step)`.
 
 ## How do I verify a downloaded wheel?
 
@@ -101,7 +169,7 @@ The private wheel targets x86_64 Linux with glibc 2.28+ (`getconf GNU_LIBC_VERSI
 
 ### How do I switch between CPU and CUDA wheels?
 
-Both wheels install `nuvec`. The private CUDA 13 build adds `+cu13` to the version, for example `0.21.0+cu13`. Install one trusted local wheel and verify the backend in the same environment.
+Both wheels install `nuvec`. The private CUDA 13 build adds `+cu13` to the version, for example `0.22.0+cu13`. Install one trusted local wheel and verify the backend in the same environment.
 
 ```sh
 python -m pip install target/cuda-wheels/nuvec-*+cu13-*.whl
@@ -117,10 +185,10 @@ python -m nuvec --check cuda --workload bf16 --json
 
 This command checks six conversion results. The build rehearsal also tests widening and a packed projection. Validate your own graph separately.
 
-To switch back, install the standard Linux wheel by path. A version requirement such as `nuvec==0.21.0` also matches `0.21.0+cu13`. If you only need a CPU calculation, use `with nv.device("cpu"):` without reinstalling.
+To switch back, install the standard Linux wheel by path. A version requirement such as `nuvec==0.22.0` also matches `0.22.0+cu13`. If you only need a CPU calculation, use `with nv.device("cpu"):` without reinstalling.
 
 ```sh
-python -m pip install /path/to/standard/nuvec-0.21.0-*.whl
+python -m pip install /path/to/standard/nuvec-0.22.0-*.whl
 python -m nuvec --check cpu
 ```
 
@@ -241,7 +309,9 @@ For the experimental [CUDA path](@/docs/gpu.md#can-i-run-a-quantized-decoder-on-
 
 ## How do I run causal attention?
 
-Use `nv.scaled_dot_product_attention(q, k, v, causal=True)` for a decoder prefix. For three queries and seven keys, the queries see five, six and seven keys respectively. Multiple consecutive query heads can share one key and value head. The default remains bidirectional. See [CUDA scope](@/docs/gpu.md#can-i-run-a-quantized-decoder-on-cuda) for device limits.
+Use `nv.scaled_dot_product_attention(q, k, v, causal=True)` for a decoder prefix. For three queries and seven keys, the queries see five, six and seven keys respectively. Queries before the first key produce zeros. Multiple consecutive query heads can share one key and value head. The default remains bidirectional. See [CUDA scope](@/docs/gpu.md#can-i-run-a-quantized-decoder-on-cuda) for device limits.
+
+For a projection shaped `[batch, tokens, features]`, use `x.reshape(batch, tokens, heads, -1).transpose(0, 2, 1, 3)`. Merge the attention result with `y.transpose(0, 2, 1, 3).reshape(batch, tokens, -1)`.
 
 ## How do I run bidirectional attention?
 
@@ -333,6 +403,27 @@ np.testing.assert_array_equal(host, [2.0, 4.0])
 ```
 
 The guard catches implicit conversions such as `np.asarray(y)` and scalar truth tests such as `if score:`. Use `y.numpy()` or `score.item()` when you intend to read values. The guard follows the current Python context and restores the previous setting on exit. Explicit reads and supported lazy NumPy operations still work. It does not intercept every internal data transfer.
+
+### Can I check CUDA compatibility without an NVIDIA driver?
+
+Development builds include `nv.cuda_profile`. Inspect the pending graph before reading the result.
+
+```python
+import nuvec as nv
+
+with nv.device("cpu"):
+    x = nv.array([[1, 2], [3, 4]], dtype=nv.float32)
+    y = x @ x
+    assert nv.cuda_profile(y).status == "candidate"
+    report = nv.cuda_profile(nv.sin(y))
+    assert report.code == "unsupported_operation"
+    print(report.operation, report.remedy)
+    assert not y.is_evaluated
+```
+
+The [three profile statuses](@/docs/gpu.md#can-i-inspect-cuda-operations-on-a-cpu-machine) describe the recorded operations under default settings. A CPU expression can expand differently on CUDA. Check the actual GPU with `python -m nuvec --check cuda`.
+
+Use `nv.cuda_support(y)` to check the [host and release](@/docs/gpu.md#how-do-i-require-qualified-cuda-execution). To require qualification, call `nv.eval_qualified_cuda(y)`. It rechecks before dispatch and raises `RuntimeError` on refusal. All current builds are experimental. A refusal leaves `y` pending.
 
 ## Differentiate a function
 
@@ -446,7 +537,7 @@ Printing an array shows shape, dtype, device and evaluation state without readin
 
 ## How do I use bfloat16 in Python?
 
-Run `python -m pip install "nuvec[bf16]>=0.21"`. For a local wheel, append `[bf16]` to the wheel path. The extra supplies [ml-dtypes](https://github.com/jax-ml/ml_dtypes) for NumPy interoperability. Nuvec stores BF16 values in two bytes and runs `astype` on the selected backend. Rust applications need no Python packages.
+Run `python -m pip install "nuvec[bf16]"`. For a local wheel, append `[bf16]` to the wheel path. The extra supplies [ml-dtypes](https://github.com/jax-ml/ml_dtypes) for NumPy interoperability. Nuvec stores BF16 values in two bytes and runs `astype` on the selected backend. Rust applications need no Python packages.
 
 ```python
 import nuvec as nv

@@ -6,6 +6,29 @@ All notable changes to nuvec are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Rust, Python and JavaScript share one release version. All three support explicit dense weights, mean squared error and Safetensors byte round trips.
+- JavaScript supports lazy float32 arrays, multi-argument gradients and neural networks through Rust compiled to WebAssembly. Use `materialize()` to keep CPU values and release the graph.
+- Run dense networks and attention on WebGPU with reusable weights and one final readback. Import `nuvec/lazy` to defer the CPU evaluator. Serve the CPU binary as `application/wasm`.
+- Native Node.js builds support Metal and CUDA. Both support RMSNorm. LayerNorm requires Metal or WebGPU for GPU execution.
+- Python adds callable layers, LayerNorm and RMSNorm.
+- Rust and Python can inspect pending CUDA operations with `cuda_profile` and require a qualified device with `eval_qualified_cuda`. CUDA remains experimental.
+- Rust adds checked Safetensors loading, CUDA float32 `erf` and standalone SIMD128 CPU matrix kernels for Wasm.
+
+### Changed
+
+- On generation 16 Apple GPUs, large bfloat16 prompt projections reuse four-bit weights across 64 rows for groups of 64.
+- Single-row contiguous float32 products in the standalone CPU kernels avoid heap scratch space.
+- CUDA uses 64 × 64 tiles for eligible tall float32 products with partial final rows on compute capability 8.6.
+
+### Fixed
+
+- The Nuvec and MLX quantization benchmarks now wait for the final measured product without launching an extra one.
+- Fully masked leading rows in causal attention now return zero and contribute no gradient when queries outnumber keys.
+- CUDA benchmarks record TF32 settings. The Rust benchmark waits for the first matrix product to finish before reporting its time.
+- Cross-entropy dispatch and generation memory limits now follow the active stream inside `with_stream`.
+
 ## [0.21.0] - 2026-12-17
 
 ### Added

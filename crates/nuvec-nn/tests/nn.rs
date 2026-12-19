@@ -135,6 +135,16 @@ fn linear_cross_entropy_reduces_as_cross_entropy() {
 }
 
 #[test]
+fn cross_entropy_on_an_explicit_cpu_stream() {
+    nuvec::with_stream(nuvec::Device::cpu(), || {
+        let logits = array![[2.0, -1.0], [-1.0, 2.0]];
+        let loss = cross_entropy(&logits, &array![0, 1], Reduction::Mean);
+        assert_eq!(loss.device(), nuvec::Device::cpu());
+        close(&values(&loss), &[0.04858732968568802], "cpu mean");
+    });
+}
+
+#[test]
 fn cross_entropy_equals_mlx() {
     let logits = array![[2.0, -1.0], [-1.0, 2.0]];
     let targets = array![0, 1];

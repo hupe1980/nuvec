@@ -48,6 +48,8 @@ pub enum Op {
     Maximum,
     /// `eᵃ`.
     Exp,
+    /// Gaussian error function.
+    Erf,
     /// Logistic sigmoid, evaluated without positive exponential overflow.
     Sigmoid,
 }
@@ -57,7 +59,7 @@ impl Op {
     pub fn arity(self) -> usize {
         match self {
             Self::Add | Self::Mul | Self::Maximum => 2,
-            Self::Copy | Self::Exp | Self::Sigmoid => 1,
+            Self::Copy | Self::Exp | Self::Erf | Self::Sigmoid => 1,
         }
     }
 
@@ -68,6 +70,7 @@ impl Op {
             Self::Mul => "mul",
             Self::Maximum => "maximum",
             Self::Exp => "exp",
+            Self::Erf => "erf",
             Self::Sigmoid => "sigmoid",
         }
     }
@@ -266,6 +269,56 @@ impl Builder {
         y
     }
 
+    // Same piecewise polynomial as kernels::erf in nuvec-core. In the outer
+    // interval exp(r) is below 0.2, so 1 - exp(r) avoids cancellation.
+    fn erf(&mut self, x: &str) -> String {
+        let c = |v: f32| format!("0f{:08X}", v.to_bits());
+        let (t, s, r) = (self.f(), self.f(), self.f());
+        let (outer, tail, done) = (self.p(), self.label(), self.label());
+        self.i(format!("abs.f32 {t}, {x}"));
+        self.i(format!("setp.gt.f32 {outer}, {t}, {}", c(0.927_734_4)));
+        self.i(format!("@{outer} bra {tail}"));
+        self.i(format!("mul.rn.f32 {s}, {x}, {x}"));
+        self.i(format!("mov.f32 {r}, {}", c(-5.967_617e-4)));
+        for a in [
+            4.991_194_2e-3,
+            -2.676_813_5e-2,
+            1.128_199_3e-1,
+            -3.761_253_4e-1,
+            1.283_791_7e-1,
+        ] {
+            self.i(format!("fma.rn.f32 {r}, {r}, {s}, {}", c(a)));
+        }
+        self.i(format!("fma.rn.f32 {r}, {r}, {x}, {x}"));
+        self.i(format!("bra {done}"));
+        self.at(&tail);
+        // erf(4) rounds to 1 in f32. Clamp before squaring, including infinity.
+        self.i(format!("min.f32 {t}, {t}, {}", c(4.0)));
+        self.i(format!("mul.rn.f32 {s}, {t}, {t}"));
+        let u = self.f();
+        self.i(format!(
+            "fma.rn.f32 {r}, {}, {t}, {}",
+            c(-1.728_534_7e-5),
+            c(3.831_971_3e-4)
+        ));
+        self.i(format!(
+            "fma.rn.f32 {u}, {}, {t}, {}",
+            c(-3.883_964_4e-3),
+            c(2.425_462_2e-2)
+        ));
+        self.i(format!("fma.rn.f32 {r}, {r}, {s}, {u}"));
+        for a in [-1.067_778_8e-1, -6.348_467e-1, -1.287_175_1e-1] {
+            self.i(format!("fma.rn.f32 {r}, {r}, {t}, {}", c(a)));
+        }
+        self.i(format!("neg.f32 {u}, {t}"));
+        self.i(format!("fma.rn.f32 {r}, {r}, {t}, {u}"));
+        let exp = self.exp(&r);
+        self.i(format!("sub.rn.f32 {r}, {}, {exp}", c(1.0)));
+        self.i(format!("copysign.f32 {r}, {x}, {r}"));
+        self.at(&done);
+        r
+    }
+
     fn apply(&mut self, op: Op, args: &[String]) -> String {
         match op {
             Op::Add | Op::Mul => {
@@ -281,6 +334,7 @@ impl Builder {
             }
             Op::Copy => args[0].clone(),
             Op::Exp => self.exp(&args[0]),
+            Op::Erf => self.erf(&args[0]),
             Op::Sigmoid => {
                 // For negative x use t / (1 + t), otherwise 1 / (1 + t).
                 // t = exp(-abs(x)) keeps representable negative tails.
@@ -699,6 +753,7 @@ mod tests {
             Op::Mul,
             Op::Maximum,
             Op::Exp,
+            Op::Erf,
             Op::Sigmoid,
         ] {
             for dtype in [DType::F32, DType::F16, DType::BF16] {

@@ -1,4 +1,4 @@
-//! GEMM shape matrix on the GPU, compared against MLX by `scripts/bench_gemm.py`
+//! GEMM shape matrix on the GPU, compared against MLX by `scripts/benchmarks/bench_gemm.py`
 //! (`just bench-gemm`). Prints `name<TAB>dtype<TAB>us_per_product` per case; the shape list
 //! and method are the same in both programs: sustained throughput (products submitted
 //! back to back with `async_eval` after a warm-up), which keeps the GPU at full clocks.

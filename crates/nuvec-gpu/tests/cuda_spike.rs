@@ -89,6 +89,7 @@ fn reference(op: Op, a: f32, b: f32) -> f32 {
             }
         }
         Op::Exp => a.exp(),
+        Op::Erf => libm::erf(f64::from(a)) as f32,
         Op::Sigmoid => (1.0 / (1.0 + (-f64::from(a)).exp())) as f32,
     }
 }
@@ -114,7 +115,7 @@ fn elementwise_matches_the_cpu() {
     let Some(d) = device() else { return };
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
     for dtype in DTYPES {
-        for op in [Op::Add, Op::Mul, Op::Maximum, Op::Exp, Op::Sigmoid] {
+        for op in [Op::Add, Op::Mul, Op::Maximum, Op::Exp, Op::Erf, Op::Sigmoid] {
             for n in [1usize, 255, 1000, (1 << 20) + 3] {
                 let a: Vec<f32> = (0..n).map(|_| round(dtype, rng.next() * 20.0)).collect();
                 let b: Vec<f32> = (0..n).map(|_| round(dtype, rng.next())).collect();
@@ -138,9 +139,9 @@ fn elementwise_matches_the_cpu() {
                 // 2 ulps of f32 (then rounded to the type).
                 let ulps = match (op, dtype) {
                     (Op::Exp, DType::F32) => 2.0,
-                    (Op::Sigmoid, DType::F32) => 3.0,
+                    (Op::Erf | Op::Sigmoid, DType::F32) => 3.0,
                     // One rounding boundary of the half type apart, at most.
-                    (Op::Exp | Op::Sigmoid, _) => 1.0,
+                    (Op::Exp | Op::Erf | Op::Sigmoid, _) => 1.0,
                     _ => 0.0,
                 };
                 for i in 0..n {
@@ -155,12 +156,17 @@ fn elementwise_matches_the_cpu() {
             }
         }
     }
-    // exp's edges: overflow, underflow to subnormals and zero, NaN.
+    // Exercise the erf branch boundary and saturation, and exp underflow and overflow.
     let edge = [
         0.0f32,
         -0.0,
         1.0,
         -1.0,
+        0.927_734_4f32.next_down(),
+        0.927_734_4,
+        0.927_734_4f32.next_up(),
+        -4.0,
+        4.0,
         88.0,
         88.8,
         89.5,
@@ -174,6 +180,29 @@ fn elementwise_matches_the_cpu() {
     ];
     let ba = upload(d, DType::F32, &edge);
     let mut out = Buffer::new(d, edge.len() * 4).unwrap();
+    kernels::elementwise(
+        d,
+        Op::Erf,
+        DType::F32,
+        &mut out,
+        &[View {
+            buffer: &ba,
+            offset: 0,
+            strides: &[],
+        }],
+        edge.len(),
+    )
+    .unwrap();
+    for (&x, y) in edge.iter().zip(download(d, DType::F32, &out)) {
+        let want = reference(Op::Erf, x, 0.0);
+        assert!(
+            close(DType::F32, y, want, 3.0),
+            "erf({x}) = {y}, want {want}"
+        );
+        if x == 0.0 {
+            assert_eq!(y.to_bits(), x.to_bits());
+        }
+    }
     kernels::elementwise(
         d,
         Op::Exp,
@@ -492,6 +521,35 @@ fn full_precision_gemm_reuses_tiles() {
 }
 
 #[test]
+fn tall_projection_row_tails() {
+    let Some(d) = device() else { return };
+    if tile::F32Mode::current() != tile::F32Mode::F32 {
+        return;
+    }
+    let ty = DType::F32;
+    // The last tile contains 4, 32, 36 or 60 valid rows. Only the last two
+    // cases write from the second patch. Check the guard area after the output.
+    for m in [1028, 1056, 1060, 1084] {
+        let (n, k) = (1024, 1024);
+        let mut a = vec![0f32; m * k];
+        for i in 0..m {
+            a[i * k + i % k] = 1.;
+        }
+        let b: Vec<_> = (0..k * n).map(|i| (i + 1) as f32).collect();
+        let x = upload(d, ty, &a);
+        let y = upload(d, ty, &b);
+        let mut out = upload(d, ty, &vec![-1.; (m + 64) * n]);
+        tile::gemm(d, ty, &mut out, &x, &y, (m, n, k)).unwrap();
+        let got = download(d, ty, &out);
+        for (i, row) in got[..m * n].chunks_exact(n).enumerate() {
+            let start = i % k * n;
+            assert_eq!(row, &b[start..start + n]);
+        }
+        assert!(got[m * n..].iter().all(|&x| x == -1.));
+    }
+}
+
+#[test]
 fn patch_projection_row_tails() {
     let Some(d) = device() else { return };
     if tile::F32Mode::current() == tile::F32Mode::F32 {
@@ -550,6 +608,65 @@ fn encoder_input_bounds() {
         download(d, DType::F32, &joined),
         [2., -3., 2., -3., -1., 1.]
     );
+}
+
+#[test]
+fn attention_row_tails() {
+    let Some(d) = device() else { return };
+    let mut rng = Rng(0x75b4);
+    for n in [1, 3, 4, 5, 15, 16, 17, 1499, 1500, 1501] {
+        let (batch, heads) = if n < 32 { (2, 3) } else { (1, 1) };
+        let len = batch * heads * n * 64;
+        let [mut q, mut k, v] =
+            std::array::from_fn(|_| (0..len).map(|_| rng.next() * 0.5).collect::<Vec<_>>());
+        if n == 17 {
+            // Equal logits followed by a large new maximum in the last tile.
+            q[..64].fill(1.);
+            k[..16 * 64].fill(-100.);
+            k[16 * 64..17 * 64].fill(100.);
+        }
+        let buffers = [&q, &k, &v].map(|x| upload(d, DType::F32, x));
+        let mut out = upload(d, DType::F32, &vec![-9.; len + 256]);
+        kernels::attention(d, &mut out, buffers.each_ref(), (batch, heads, n, n), 0.125).unwrap();
+        let got = download(d, DType::F32, &out);
+        assert!(got[len..].iter().all(|&x| x == -9.));
+        // Independent dense f64 softmax. Input BHLD, output BLHD.
+        for (row, query) in q.chunks_exact(64).enumerate() {
+            let group = row / n;
+            let start = group * n * 64;
+            let mut scores: Vec<f64> = k[start..start + n * 64]
+                .chunks_exact(64)
+                .map(|key| {
+                    query
+                        .iter()
+                        .zip(key)
+                        .map(|(&a, &b)| f64::from(a) * f64::from(b))
+                        .sum::<f64>()
+                        * 0.125
+                })
+                .collect();
+            let peak = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            for score in &mut scores {
+                *score = (*score - peak).exp();
+            }
+            let denom = scores.iter().sum::<f64>();
+            let dst = ((group / heads * n + row % n) * heads + group % heads) * 64;
+            let mut expected = [0.; 64];
+            for (value, score) in v[start..start + n * 64].chunks_exact(64).zip(scores) {
+                for (sum, &x) in expected.iter_mut().zip(value) {
+                    *sum += f64::from(x) * score;
+                }
+            }
+            for (i, sum) in expected.into_iter().enumerate() {
+                let want = sum / denom;
+                let delta = (f64::from(got[dst + i]) - want).abs();
+                assert!(
+                    delta <= 1e-4 * (1. + want.abs()),
+                    "n={n} row={row} lane={i} delta={delta}"
+                );
+            }
+        }
+    }
 }
 
 #[test]

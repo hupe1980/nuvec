@@ -20,7 +20,7 @@ nuvec.workspace = true
 accelerate = ["nuvec/accelerate"]
 
 [dev-dependencies]
-sha2.workspace = true
+sha2 = { version = "0.11", default-features = false }
 
 [package.metadata.docs.rs]
 targets = ["aarch64-apple-darwin"]

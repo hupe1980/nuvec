@@ -6,11 +6,11 @@ weight = 20
 group = "Core"
 +++
 
-An `Array` is a cheap handle to a node in a computation graph. Cloning it shares the node; operations return new handles immediately and compute nothing until a value is needed.
+An `Array` is a handle to a graph node. Cloning the handle shares the node. Most operations record work until you request a result.
 
 ## Arrays and tensors
 
-An `Array` is what PyTorch, Candle and Burn call a tensor: an n-dimensional value with a shape and a dtype. The name follows MLX, JAX and NumPy, whose model nuvec shares: gradients come from transforming functions, not from a tape on each value, and nothing runs until a result is read. Coming from PyTorch:
+Nuvec calls an n-dimensional tensor an `Array`. Its shape gives the length of each axis and its dtype describes each element. To differentiate a computation, pass the function to `grad`.
 
 | PyTorch | nuvec |
 |---|---|
@@ -19,7 +19,7 @@ An `Array` is what PyTorch, Candle and Burn call a tensor: an n-dimensional valu
 | `x.detach()` | `x.stop_gradient()` |
 | `with torch.no_grad():` | not needed: only the function given to `grad` is differentiated |
 | each operation runs at once | operations run at `eval`, `item` or `to_vec` |
-| `x.to("mps")`, `x.cpu()` | no copies (unified memory); choose where work runs with `with_stream(Device::cpu(), …)` |
+| `x.to("mps")`, `x.cpu()` | choose the execution device with `with_stream(Device::cpu(), …)`. CPU and Metal share memory on Apple Silicon |
 | `x.view(shape)`, `x.contiguous()` | `x.reshape(shape)` (a view when the layout allows), `x.contiguous()` |
 | `x.item()`, `x.tolist()` | `x.item::<f32>()?`, `x.to_vec::<f32>()?` |
 | `torch.func.vmap(f)`, `torch.compile(f)` | `vmap(f)`, `compile(f)` |
@@ -178,7 +178,9 @@ The portable backend uses `faer`. It selects bidiagonal QR for SVD to preserve s
 
 ## Convolutions
 
-The convolutions take MLX's layout and arguments: the input is channels last (`[N, spatial…, C_in]`) and the weight `[C_out, kernel…, C_in / groups]`. An argument per spatial axis is one value for every axis (`1`) or one each (`[2, 1]`). `conv_general` adds asymmetric and negative padding (a crop measured in positions of the dilated input), input dilation and flipped kernels (`ConvOptions`); the transposed convolutions are flipped convolutions of the input dilated by the stride, as in MLX.
+For `conv2d`, use channels-last images `[N, H, W, C]` and kernels `[out, height, width, in / groups]`. Convert NCHW images and OIHW kernels with the same permutation, `ops::transpose(&tensor, [0, 2, 3, 1])`. Convert fixed weights once at load time. A reshape alone leaves the channels in the wrong order.
+
+Pass one stride or padding value for both axes, or a pair such as `[2, 1]` for height and width. `conv_general` also supports asymmetric padding, negative padding to crop a dilated input, input dilation and flipped kernels.
 
 ```rust
 # use nuvec::prelude::*;
@@ -195,7 +197,7 @@ assert_eq!(down.shape(), [1, 4, 6, 16]);
 assert_eq!(z.shape(), [1, 5, 7, 16]);
 ```
 
-On the GPU they run MLX's Metal kernels as MLX routes them: implicit GEMM (with its small-channel and small-filter loaders, and a general kernel for strides, dilations and flips), Winograd F(6×6, 3×3) for wide 3 × 3 layers, depthwise kernels, and an unfold and a GEMM where MLX unfolds. Every convolution is differentiable. On an M4 Pro (`scripts/benchmarks/conv.py`), nuvec takes 0.97–1.07× MLX's time on vision shapes: patch embeddings, ResNet blocks and stems, 1 × 1, depthwise 3 × 3 and 7 × 7, transposed and 3-D convolutions.
+On Metal, the runtime selects implicit GEMM, Winograd, depthwise or unfold plus GEMM according to shape. All convolutions support differentiation.
 
 Two results differ from MLX's, in favour of accuracy:
 - **Winograd keeps float32 tiles for half-precision inputs.** MLX rounds the transformed tiles to the input type and loses up to 2% (float16) and 13% (bfloat16) of the output's scale. nuvec's error is the direct convolution's (one rounding), at 1.2–1.6× MLX's time on the wide 3 × 3 layers where MLX takes Winograd. `NUVEC_CONV_WINOGRAD=fast` takes MLX's half-precision tiles instead (its bits, 1.04–1.14× its time); `NUVEC_CONV_WINOGRAD=0` turns Winograd off, as MLX's `MLX_CONV_WINOGRAD=0`.

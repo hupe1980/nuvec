@@ -18,6 +18,7 @@ from numpy import uint64 as uint64
 
 from . import linalg as linalg
 from . import lm as lm
+from . import nn as nn
 from ._array import Array as Array
 from ._array import arange as arange
 from ._array import argmax as argmax
@@ -34,6 +35,7 @@ from ._array import exp as exp
 from ._array import expand_dims as expand_dims
 from ._array import flatnonzero as flatnonzero
 from ._array import guard_host_reads as guard_host_reads
+from ._array import load_safetensors as load_safetensors
 from ._array import log as log
 from ._array import log1p as log1p
 from ._array import masked_select as masked_select
@@ -51,6 +53,7 @@ from ._array import relu as relu
 from ._array import reshape as reshape
 from ._array import rms_norm as rms_norm
 from ._array import rsqrt as rsqrt
+from ._array import save_safetensors as save_safetensors
 from ._array import scaled_dot_product_attention as scaled_dot_product_attention
 from ._array import sigmoid as sigmoid
 from ._array import silu as silu
@@ -85,7 +88,12 @@ from ._quantized import Quantized as Quantized
 from ._quantized import dequantize as dequantize
 from ._quantized import quantize as quantize
 from ._quantized import quantized_matmul as quantized_matmul
+from ._results import CudaProfile as CudaProfile
+from ._results import CudaSupport as CudaSupport
+from ._results import cuda_profile as cuda_profile
+from ._results import cuda_support as cuda_support
 from ._results import eval as eval
+from ._results import eval_qualified_cuda as eval_qualified_cuda
 from ._results import validate as validate
 from ._transforms import CacheInfo as CacheInfo
 from ._transforms import Compiled as Compiled

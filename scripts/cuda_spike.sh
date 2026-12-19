@@ -2,12 +2,20 @@
 # The CUDA runtime on a GPU pod: differential tests, nuvec's benchmark (with a
 # GEMM tile sweep) and MLX's on the same GPU. Run through
 # `scripts/cuda_remote.py session -- bash scripts/cuda_spike.sh` (TESTS_ONLY=1: the tests and
-# memcheck only). Every step has a timeout.
+# sanitizer checks only). Every step has a timeout.
 set -euo pipefail
 export NUVEC_REQUIRE_GPU=1 NUVEC_CUDA_TF32=0
 unset NUVEC_CUDA_GEMM_TILES
+if [[ -n ${NVIDIA_TF32_OVERRIDE+x} && ${TESTS_ONLY:-0} != 1 ]]; then
+  echo "unset NVIDIA_TF32_OVERRIDE before comparing TF32 modes" >&2
+  exit 1
+fi
 # A misspelled Rust test filter succeeds with zero cases. Fail before timing.
 require_case() {
+  if grep -Fxq "$1: test" <<< "$ignored"; then
+    echo "ignored CUDA test: $1" >&2
+    exit 1
+  fi
   grep -Fxq "$1: test" <<< "$tests" || { echo "missing CUDA test: $1" >&2; exit 1; }
 }
 timeout 30 nvidia-smi --query-gpu=name,driver_version,compute_cap,memory.total --format=csv
@@ -19,7 +27,8 @@ print(path)')
 test -x "$T"
 echo "== tests (one process each)"
 tests=$(timeout 60 "$T" --list)
-for t in elementwise_matches_the_cpu strided_and_broadcast_operands_match_the_cpu row_sums_match_the_cpu tile_gemm_matches_the_cpu invalid_views_fail_before_dispatch projection_bias_and_row_sum_match_the_cpu full_precision_gemm_reuses_tiles patch_projection_row_tails attention_bounds packed_bounds cached_grouped_attention; do
+ignored=$(timeout 60 "$T" --list --ignored)
+for t in elementwise_matches_the_cpu strided_and_broadcast_operands_match_the_cpu row_sums_match_the_cpu tile_gemm_matches_the_cpu invalid_views_fail_before_dispatch projection_bias_and_row_sum_match_the_cpu full_precision_gemm_reuses_tiles patch_projection_row_tails tall_projection_row_tails encoder_input_bounds attention_row_tails attention_bounds packed_bounds cached_grouped_attention; do
   require_case "$t"
   timeout 600 "$T" "$t" --exact --nocapture
 done
@@ -27,9 +36,11 @@ echo "== tests in one process"
 timeout 600 "$T" --test-threads=1
 echo "== compute-sanitizer memcheck (FR-014)"
 timeout 900 compute-sanitizer --tool memcheck --error-exitcode 42 --print-limit 5 "$T" --test-threads=1
-for tool in synccheck racecheck; do
-  timeout 600 compute-sanitizer --tool "$tool" --error-exitcode 42 --print-limit 5 \
-    "$T" full_precision_gemm_reuses_tiles --exact
+for tool in initcheck synccheck racecheck; do
+  for case_name in full_precision_gemm_reuses_tiles tall_projection_row_tails attention_row_tails; do
+    timeout 600 compute-sanitizer --tool "$tool" --error-exitcode 42 --print-limit 5 \
+      "$T" "$case_name" --exact
+  done
 done
 echo "== CUDA arrays and completion failures"
 for target in cuda_arrays lib worker_device; do
@@ -43,8 +54,9 @@ for target in cuda_arrays lib worker_device; do
 path, = [m["executable"] for m in map(json.loads, sys.stdin) if m.get("executable")]
 print(path)')
   tests=$(timeout 60 "$T" --list)
+  ignored=$(timeout 60 "$T" --list --ignored)
   if [[ $target == cuda_arrays ]]; then
-    for name in hidden_device packed_projection cache_writes rejects_before_launch upload_checks_extent_and_owns_bytes \
+    for name in hidden_device profile_attention readback_snapshots packed_projection cache_writes rejects_before_launch upload_checks_extent_and_owns_bytes \
                 upload_from_mapped_offset refused_upload_is_a_failed_array \
                 allocation_failure_does_not_poison_next_graph views_and_empty_rows reuses_weights_across_requests projection_oracle; do
       require_case "hardware::$name"
@@ -77,9 +89,9 @@ sweep() { # sweep <dtype> <env> <tiles...>
 sweep f16 "" 128,128,32 128,64,32 64,128,32 128,128,16 64,64,32
 sweep f32 "NUVEC_CUDA_TF32=1" 64,64,32 64,128,32 128,64,32 128,128,16 64,64,16
 sweep f32 "" 64,64,32 64,128,32 128,64,32 128,128,16 64,64,16
-echo "== MLX benchmark"
+echo "== MLX benchmark (full f32)"
 timeout 120 python3 -m venv /root/mlx >/dev/null
-timeout 600 /root/mlx/bin/pip install -q 'mlx[cuda13]==0.32.5' 2>&1 | tail -2
-timeout 900 /root/mlx/bin/python scripts/bench_cuda.py 2>&1 | grep Gemm
-echo "== MLX, TF32 off"
-MLX_ENABLE_TF32=0 timeout 600 /root/mlx/bin/python scripts/bench_cuda.py 2>&1 | grep -E 'Gemm.*float32'
+timeout 600 /root/mlx/bin/pip install -q 'mlx[cuda13]==0.33.0' 2>&1 | tail -2
+MLX_ENABLE_TF32=0 timeout 900 /root/mlx/bin/python scripts/bench_cuda.py --gemm all
+echo "== MLX, TF32 enabled"
+MLX_ENABLE_TF32=1 timeout 600 /root/mlx/bin/python scripts/bench_cuda.py --gemm float32

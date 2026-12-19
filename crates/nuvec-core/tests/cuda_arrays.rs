@@ -55,6 +55,16 @@ mod hardware {
             let graph = nuvec_core::schedule(&[pending.clone(), bad.clone()]);
             let device = Runtime::shared().unwrap();
             let before = device.memory().active;
+            let launches = device.kernel_launches();
+            assert_eq!(graph.cuda_profile().unwrap().code, "unsupported_operation");
+            let allocations = device.memory().system_allocations;
+            assert_eq!(graph.cuda_support().unwrap().code, "unsupported_operation");
+            assert!(
+                nuvec_core::schedule(std::slice::from_ref(&bad))
+                    .eval_qualified_cuda()
+                    .is_err()
+            );
+            assert_eq!(device.memory().system_allocations, allocations);
             let err = graph.validate().unwrap_err();
             assert!(err.to_string().contains("sin"));
             assert_eq!(graph.validate().unwrap_err(), err);
@@ -70,13 +80,63 @@ mod hardware {
                 assert_eq!(graph.validate().unwrap_err(), invalid.eval().unwrap_err());
             }
             let valid = nuvec_core::schedule(std::slice::from_ref(&result));
+            assert_eq!(valid.cuda_profile().unwrap().status, "candidate");
+            let allocations = device.memory().system_allocations;
+            let decision = valid.cuda_support().unwrap();
+            assert!(matches!(
+                decision.code,
+                "unqualified_build" | "math_override" | "platform"
+            ));
+            assert!(
+                nuvec_core::schedule(std::slice::from_ref(&result))
+                    .eval_qualified_cuda()
+                    .is_err()
+            );
+            assert_eq!(device.memory().system_allocations, allocations);
             valid.validate().unwrap();
             assert!(!result.is_evaluated());
+            assert_eq!(device.kernel_launches(), launches);
             valid.eval().unwrap();
             assert_eq!(result.to_vec::<f32>().unwrap(), [7., 10., 15., 22.]);
             assert!(Array::from([1_i32]).eval().is_err());
             assert!(x.i(9).eval().is_err());
             assert!(x.matmul(&Array::from([1_f32; 3])).eval().is_err());
+        });
+    }
+
+    #[test]
+    fn profile_attention() {
+        use nuvec_core::{
+            fast::{AttentionOptions, scaled_dot_product_attention},
+            schedule,
+        };
+        run(|| {
+            let q = Array::from_slice(&[1_f32; 256], [1, 2, 2, 64]);
+            let make =
+                |opts: &AttentionOptions<'_>| scaled_dot_product_attention(&q, &q, &q, 0.125, opts);
+            let result = make(&AttentionOptions::default());
+            let causal = make(&AttentionOptions::causal());
+            let mask = Array::from_slice(&[0_f32; 4], [2, 2]);
+            let bad = make(&AttentionOptions::default().mask(&mask));
+            let device = Runtime::shared().unwrap();
+            let launches = device.kernel_launches();
+            let graph = schedule(&[result.clone(), bad]);
+            assert!(graph.cuda_profile().is_err());
+            assert!(graph.eval().is_err());
+            assert!(!result.is_evaluated());
+            assert_eq!(
+                schedule(&[causal]).cuda_profile().unwrap().code,
+                "experimental_attention"
+            );
+            assert_eq!(
+                schedule(std::slice::from_ref(&result))
+                    .cuda_profile()
+                    .unwrap()
+                    .status,
+                "candidate"
+            );
+            assert_eq!(device.kernel_launches(), launches);
+            assert_eq!(result.to_vec::<f32>().unwrap(), [1.; 256]);
         });
     }
 
@@ -416,4 +476,102 @@ mod hardware {
             }
         });
     }
+}
+
+#[test]
+fn offline_cuda_profile() {
+    use nuvec_core::{Array, default_stream, schedule};
+    let before = default_stream();
+    let x = Array::from_slice(&[1_f32, 2., 3., 4.], [2, 2]);
+    let y = (x.matmul(&x) + Array::from([1_f32, 2.])).sigmoid().sum(1);
+    let check = |a: &Array| schedule(std::slice::from_ref(a)).cuda_profile().unwrap();
+    assert_eq!(check(&y).status, "candidate");
+    let bad = check(&y.sin());
+    assert_eq!(
+        (bad.status, bad.code, bad.operation),
+        ("unsupported", "unsupported_operation", "sin")
+    );
+    assert!(!bad.remedy.is_empty());
+    assert_eq!(check(&x.sum(0)).code, "unsupported_operation");
+    assert_eq!(
+        check(&x.broadcast_to([1, 1, 1, 1, 1, 1, 1, 2, 2])).code,
+        "invalid_layout"
+    );
+    assert_eq!(check(&Array::from([1_i32])).code, "unsupported_dtype");
+    assert_eq!(
+        check(&x.astype(nuvec_core::DType::BF16)).status,
+        "experimental"
+    );
+    assert_eq!(schedule(&[]).cuda_profile().unwrap().code, "empty_graph");
+    assert!(!y.is_evaluated());
+    assert_eq!(before, default_stream());
+    assert_eq!(x.sum(0).to_vec::<f32>().unwrap(), [4., 6.]);
+}
+
+#[test]
+fn offline_cuda_refusal_overrides_experimental_prefix() {
+    use nuvec_core::{Array, ops, schedule};
+
+    let x = Array::from_slice(&[1_f32, 2., 3., 4.], [1, 2, 2, 1]);
+    let features = ops::concatenate(&[x.clone(), x], 3);
+    let pooled = features.max([1, 2]);
+    let inspect = |a: &Array| schedule(std::slice::from_ref(a)).cuda_profile().unwrap();
+    assert_eq!(inspect(&features).status, "experimental");
+    let refusal = inspect(&pooled);
+    assert_eq!(
+        (refusal.status, refusal.code, refusal.operation),
+        ("unsupported", "unsupported_operation", "max")
+    );
+    assert!(!features.is_evaluated() && !pooled.is_evaluated());
+    assert_eq!(pooled.to_vec::<f32>().unwrap(), [4., 4.]);
+}
+
+#[test]
+fn strict_cuda_never_submits_or_moves_cpu_work() {
+    use nuvec_core::{Array, DeviceReport, default_stream, schedule, with_stream};
+    with_stream(Device::cpu(), || {
+        let before = default_stream();
+        let x = Array::from_slice(&[1_f32, 2., 3., 4.], [2, 2]);
+        let projection = x.matmul(&x);
+        let inspect = |a: &Array| schedule(std::slice::from_ref(a));
+        for (a, code) in [
+            (projection.sin(), "unsupported_operation"),
+            (projection.sum(0), "unsupported_operation"),
+            (
+                projection.astype(nuvec_core::DType::BF16),
+                "experimental_dtype",
+            ),
+        ] {
+            let r = inspect(&a).cuda_support().unwrap();
+            assert_eq!((r.status, r.code), ("outside_profile", code));
+            assert!(
+                inspect(&a)
+                    .eval_qualified_cuda()
+                    .unwrap_err()
+                    .to_string()
+                    .contains(code)
+            );
+            assert!(!a.is_evaluated());
+        }
+        let _gradient = nuvec_core::grad(|input: &Array| {
+            let square = input * input;
+            assert_eq!(inspect(&square).cuda_support()?.code, "placement");
+            assert!(inspect(&square).eval_qualified_cuda().is_err());
+            assert!(!square.is_evaluated());
+            Ok(square)
+        })(&Array::from(2_f32))
+        .unwrap();
+        let host = DeviceReport::cuda();
+        let r = inspect(&projection).cuda_support().unwrap();
+        if host.is_ready() {
+            assert_eq!(r.code, "cuda_placement");
+        } else {
+            assert_eq!((r.status, r.code), ("unavailable", host.status.code()));
+        }
+        assert!(!r.remedy.is_empty());
+        assert!(inspect(&projection).eval_qualified_cuda().is_err());
+        assert!(!projection.is_evaluated());
+        assert_eq!(default_stream(), before);
+        assert_eq!(projection.to_vec::<f32>().unwrap(), [7., 10., 15., 22.]);
+    });
 }

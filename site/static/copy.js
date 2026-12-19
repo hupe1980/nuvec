@@ -1,17 +1,22 @@
-// Adds a copy button to every code block in the docs.
-(function () {
-  document.querySelectorAll(".prose pre").forEach((pre) => {
+// Read the code element so repeated copies never include button text.
+if (navigator.clipboard?.writeText) {
+  document.querySelectorAll(".prose pre > code, .example pre > code").forEach((code) => {
     const button = document.createElement("button");
     button.className = "copy";
     button.type = "button";
     button.textContent = "Copy";
-    button.setAttribute("aria-label", "Copy code to clipboard");
-    button.addEventListener("click", () => {
-      navigator.clipboard.writeText(pre.innerText.replace(/Copy$/, "").trimEnd()).then(() => {
+    button.setAttribute("aria-live", "polite");
+    let reset;
+    button.addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(code.innerText.trimEnd());
         button.textContent = "Copied";
-        setTimeout(() => { button.textContent = "Copy"; }, 1500);
-      });
+      } catch {
+        button.textContent = "Select code to copy";
+      }
+      clearTimeout(reset);
+      reset = setTimeout(() => { button.textContent = "Copy"; }, 1800);
     });
-    pre.appendChild(button);
+    code.after(button);
   });
-})();
+}

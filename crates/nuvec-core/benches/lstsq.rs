@@ -1,4 +1,4 @@
-//! Tall f64 regression. Run scripts/bench_lstsq.py for isolated peak resident sizes.
+//! Tall f64 regression. Run scripts/forecasting/bench_lstsq.py for isolated peak resident sizes.
 use std::time::Instant;
 
 use nuvec_core::{Array, Result, linalg};

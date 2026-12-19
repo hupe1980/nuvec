@@ -1,5 +1,7 @@
 """Bounded result trees for joint execution and compiled output layouts."""
 
+from typing import NamedTuple
+
 from . import _native
 from ._array import Array
 from ._quantized import Quantized
@@ -65,6 +67,48 @@ def _handles(arrays: tuple[_Result, ...], operation: str) -> list[_native.Tensor
             expanded = True
             _collect(value, handles, None, operation, f"args[{i}]")
     return handles
+
+
+class CudaProfile(NamedTuple):
+    """Static CUDA eligibility for pending operations under default settings."""
+
+    status: str
+    code: str
+    operation: str
+    remedy: str
+
+
+def cuda_profile(*arrays: _Result) -> CudaProfile:
+    """Inspect pending operations offline. Evaluated arrays count as inputs.
+
+    Returns candidate, experimental or unsupported. Check device readiness separately.
+    """
+    return CudaProfile(*_native.cuda_profile(_handles(arrays, "cuda_profile")))
+
+
+class CudaSupport(NamedTuple):
+    """Current CUDA admission decision for a graph and host."""
+
+    status: str
+    code: str
+    operation: str
+    remedy: str
+
+
+def cuda_support(*arrays: _Result) -> CudaSupport:
+    """Check graph, host and release support without submitting work.
+
+    May initialize CUDA. A compatible graph alone cannot establish qualification.
+    """
+    return CudaSupport(*_native.cuda_support(_handles(arrays, "cuda_support")))
+
+
+def eval_qualified_cuda(*arrays: _Result) -> None:
+    """Recheck CUDA support and raise RuntimeError before submission on refusal.
+
+    No current build is qualified. Never changes the device or retries on CPU.
+    """
+    _native.eval_qualified_cuda(_handles(arrays, "eval_qualified_cuda"))
 
 
 def validate(*arrays: _Result) -> None:

@@ -68,6 +68,10 @@ impl MappedFile {
     /// The bytes that may still be mapped or allocated before the GPU's memory limit
     /// (`memory_limit − active − mapped`), or `None` without a GPU.
     pub fn headroom() -> Option<u64> {
+        // Miri uses host buffers and cannot query the Metal allocator.
+        if cfg!(miri) {
+            return None;
+        }
         let m = nuvec_gpu::Device::shared()?.memory();
         Some(m.memory_limit.saturating_sub(m.active_with_mapped) as u64)
     }
@@ -85,6 +89,38 @@ impl MappedFile {
     /// The file's bytes.
     pub fn bytes(&self) -> &[u8] {
         self.buffer.bytes()
+    }
+
+    /// Copy an in-memory file into owned storage for immutable array views.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        let len = bytes.len();
+        if Self::headroom().is_some_and(|room| Self::copy_size(len as u64) > room) {
+            return Err(Error::OutOfMemory(len));
+        }
+        let mut buffer = Buffer::try_alloc(len)?;
+        buffer.bytes_mut()[..len].copy_from_slice(bytes);
+        Ok(Self {
+            buffer: Arc::new(buffer),
+        })
+    }
+
+    /// Read one regular file of a known size into owned array storage.
+    /// The caller can authenticate the returned bytes before using any arrays.
+    pub fn read_snapshot(path: impl AsRef<Path>, len: usize) -> Result<Self> {
+        let io = |e: std::io::Error| Error::Io(e.to_string());
+        let file = std::fs::File::open(path).map_err(io)?;
+        let meta = file.metadata().map_err(io)?;
+        if !meta.is_file() || meta.len() != len as u64 || len > isize::MAX as usize {
+            return Err(Error::Io(format!("expected a regular file of {len} bytes")));
+        }
+        if Self::headroom().is_some_and(|room| Self::copy_size(len as u64) > room) {
+            return Err(Error::OutOfMemory(len));
+        }
+        let mut buffer = Buffer::try_alloc(len)?;
+        read_parallel(&file, buffer.bytes_mut(), &[(0, 0, len)]).map_err(io)?;
+        Ok(Self {
+            buffer: Arc::new(buffer),
+        })
     }
 
     /// Reads parts of the file at `path` into new array storage of `len` bytes, without
@@ -376,6 +412,11 @@ fn read_parallel(
 
 /// Fills `buf` with the file's bytes from `offset` (a positioned read: the file's cursor is
 /// neither used nor moved, so threads read one file concurrently).
+#[cfg(not(any(unix, windows)))]
+fn read_exact_at(_: &std::fs::File, _: &mut [u8], _: u64) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
 #[cfg(unix)]
 fn read_exact_at(file: &std::fs::File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
     std::os::unix::fs::FileExt::read_exact_at(file, buf, offset)

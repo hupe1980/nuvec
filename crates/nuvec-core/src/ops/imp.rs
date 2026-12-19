@@ -549,7 +549,13 @@ pub(crate) fn mean(a: &Array, axes: &[isize], keepdims: bool) -> Result<Array> {
         .iter()
         .map(|&d| a.dims()[d])
         .product();
-    let scale = astype(&Array::from(1.0 / count as f64), dtype)?;
+    // Round once at construction so an F32 reduction needs no F64 cast kernel.
+    let reciprocal = 1.0 / count as f64;
+    let scale = if dtype == DType::F32 {
+        Array::from(reciprocal as f32)
+    } else {
+        astype(&Array::from(reciprocal), dtype)?
+    };
     multiply(&sum(a, axes, keepdims)?, &scale)
 }
 

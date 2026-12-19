@@ -1,12 +1,12 @@
 +++
 title = "Getting started with Rust"
-description = "Install nuvec, run your first lazy array computation on CPU or Apple Metal, take a gradient and generate text with an mlx-community model."
+description = "Create a Rust project, evaluate a lazy array, compute a gradient and generate text on CPU or Apple Metal."
 weight = 10
 [extra]
 group = "Start"
 +++
 
-For Python installation, NumPy examples and automatic differentiation, see the [Python guide](@/docs/python.md).
+Start with the `nuvec` crate for arrays and gradients. Add layers and language models only when you need them.
 
 ## Requirements
 
@@ -19,12 +19,16 @@ Linux uses the CPU by default. Enable the [experimental CUDA feature](@/docs/gpu
 ## Install
 
 ```sh
-cargo add nuvec        # arrays, transforms, Metal kernels, I/O
+cargo new first-array
+cd first-array
+cargo add nuvec
 cargo add nuvec-nn     # optional: layers and optimizers
 cargo add nuvec-lm     # optional: the LLM runtime
 ```
 
 ## Your first computation
+
+Replace `src/main.rs` with this example and run `cargo run`.
 
 ```rust
 use nuvec::prelude::*;
@@ -32,10 +36,9 @@ use nuvec::grad;
 
 fn main() -> Result<()> {
     let x = array![1.0, 2.0, 3.0];          // float32, shape [3]
-    let y = (&x * 2.0 + 1.0) * &x;          // records a graph; nothing runs yet
-    assert_eq!(y.to_vec::<f32>()?, [3.0, 10.0, 21.0]); // evaluates on the selected device
+    let y = (&x * 2.0 + 1.0) * &x;
+    assert_eq!(y.to_vec::<f32>()?, [3.0, 10.0, 21.0]);
 
-    // Gradients are functions that return lazy arrays too.
     let f = |x: &Array| x.multiply(x).sum(..); // sum(x²) over all axes
     assert_eq!(grad(f)(&x)?.to_vec::<f32>()?, [2.0, 4.0, 6.0]);
     Ok(())

@@ -69,3 +69,8 @@ __pycache__/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+
+# Local npm consumers and package rehearsals
+node_modules/
+/javascript/dist/
+nuvec-*.tgz

@@ -1,6 +1,6 @@
 +++
 title = "Transforms: grad, vjp, jvp and vmap"
-description = "Composable function transforms in nuvec: reverse- and forward-mode autodiff, higher derivatives, vectorizing map, custom rules and gradient checkpointing."
+description = "Differentiate Rust functions, batch them with vmap and trade computation for memory with gradient checkpointing."
 weight = 30
 [extra]
 group = "Core"

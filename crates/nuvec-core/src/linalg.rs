@@ -25,8 +25,10 @@
 //! ```
 
 pub(crate) mod imp;
+#[cfg(not(target_arch = "wasm32"))]
 mod least_squares;
 
+#[cfg(not(target_arch = "wasm32"))]
 pub use least_squares::{LeastSquares, LeastSquaresOptions, lstsq, weighted_lstsq};
 
 use std::panic::Location;

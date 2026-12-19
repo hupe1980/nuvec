@@ -1,0 +1,139 @@
+/** Prepare CPU execution before synchronous reads or gradients in a lazy browser import. */
+export function ready(): Promise<void>;
+export type NestedInput = number | readonly NestedInput[];
+export type TensorList = number | TensorList[];
+export type ArrayLikeInput = NestedInput | Float32Array;
+export type Device = "cpu" | "gpu";
+export interface Tensor {
+  readonly shape: readonly number[];
+  readonly dtype: "float32";
+  /** GPU dense layers can add a vector bias or reuse a matching layer input. */
+  add(other: Tensor | ArrayLikeInput): Tensor;
+  subtract(other: Tensor | ArrayLikeInput): Tensor;
+  divide(other: Tensor | ArrayLikeInput): Tensor;
+  multiply(other: Tensor | ArrayLikeInput): Tensor;
+  /** Infer one dimension with -1. GPU dense chains can regroup activations. */
+  reshape(shape: readonly number[]): Tensor;
+  /** Reverse axes by default. GPU products accept transposed 2D weights. Attention can swap heads and tokens. */
+  transpose(axes?: readonly number[]): Tensor;
+  matmul(other: Tensor | ArrayLikeInput): Tensor;
+  sum(): Tensor;
+  mean(): Tensor;
+  relu(): Tensor;
+  /** Error-function GELU. On GPU, apply to a matmul or Linear result. */
+  gelu(): Tensor;
+  softmax(): Tensor;
+  /** Keep CPU values without the lazy graph. Blocks the calling thread. */
+  materialize(): Tensor;
+  item(): number;
+  toList(): TensorList;
+  /** Evaluate off the calling thread. Defaults to CPU. */
+  eval(options?: {
+    device?: Device | DeviceScope;
+    signal?: AbortSignal;
+  }): Promise<Float32Array>;
+  /** Read a small CPU result synchronously. */
+  evalSync(): Float32Array;
+}
+export function array(input: ArrayLikeInput, shape?: readonly number[]): Tensor;
+/** Load a local F32 checkpoint. Tensor storage is independent of the source. */
+export function loadSafetensors(bytes: Uint8Array): Map<string, Tensor>;
+/** Attention over [batch, heads, length, width]. Causal sequences align at the end. GPU self-attention can pack three equal-width projections of one input. */
+export function scaledDotProductAttention(
+  query: Tensor,
+  key: Tensor,
+  value: Tensor,
+  options?: { scale?: number; causal?: boolean },
+): Tensor;
+
+/** Evaluate named tensors on CPU and return independent Safetensors bytes. */
+export function saveSafetensors(
+  tensors: ReadonlyMap<string, Tensor>,
+): Uint8Array;
+type LossArgs<A extends Tensor[]> = A extends [] ? Tensor[] : A;
+type Gradients<I extends readonly number[]> = {
+  -readonly [K in keyof I]: Tensor;
+};
+/** Return a scalar loss and its CPU gradient. Defaults to the first argument. */
+export function valueAndGrad<A extends Tensor[]>(
+  loss: (...args: A) => Tensor,
+  argnums?: number,
+): (...args: LossArgs<A>) => [Tensor, Tensor];
+/** Compute the selected gradients together, in the order requested. */
+export function valueAndGrad<
+  A extends Tensor[],
+  const I extends readonly number[],
+>(
+  loss: (...args: A) => Tensor,
+  argnums: I,
+): (...args: LossArgs<A>) => [Tensor, Gradients<I>];
+export function grad<A extends Tensor[]>(
+  loss: (...args: A) => Tensor,
+  argnums?: number,
+): (...args: LossArgs<A>) => Tensor;
+export function grad<A extends Tensor[], const I extends readonly number[]>(
+  loss: (...args: A) => Tensor,
+  argnums: I,
+): (...args: LossArgs<A>) => Gradients<I>;
+
+declare const token: unique symbol;
+export interface DeviceScope {
+  readonly name: Device;
+  readonly backend: string;
+  readonly [token]: true;
+}
+export function withDevice<T>(
+  name: Device,
+  fn: (device: DeviceScope) => T,
+  options?: { signal?: AbortSignal },
+): Promise<Awaited<T>>;
+
+export namespace nn {
+  /** Mean squared error over all elements. Shapes must match exactly. */
+  function mseLoss(prediction: Tensor, target: Tensor): Tensor;
+  interface Layer {
+    forward(x: Tensor): Tensor;
+  }
+  class Linear implements Layer {
+    constructor(
+      weight: Tensor | ArrayLikeInput,
+      bias?: Tensor | ArrayLikeInput,
+    );
+    readonly weight: Tensor;
+    readonly bias?: Tensor;
+    forward(x: Tensor): Tensor;
+  }
+  /** Normalize the last axis by root mean square. Epsilon defaults to 1e-5. */
+  class RMSNorm implements Layer {
+    constructor(weight?: Tensor | ArrayLikeInput, eps?: number);
+    readonly weight?: Tensor;
+    readonly eps: number;
+    forward(x: Tensor): Tensor;
+  }
+  /** Normalize the last axis by population variance. Epsilon defaults to 1e-5. */
+  class LayerNorm implements Layer {
+    constructor(
+      weight?: Tensor | ArrayLikeInput,
+      bias?: Tensor | ArrayLikeInput,
+      eps?: number,
+    );
+    readonly weight?: Tensor;
+    readonly bias?: Tensor;
+    readonly eps: number;
+    forward(x: Tensor): Tensor;
+  }
+  class Sequential implements Layer {
+    constructor(...layers: Layer[]);
+    readonly layers: readonly Layer[];
+    forward(x: Tensor): Tensor;
+  }
+  class ReLU implements Layer {
+    forward(x: Tensor): Tensor;
+  }
+  class GELU implements Layer {
+    forward(x: Tensor): Tensor;
+  }
+  class Softmax implements Layer {
+    forward(x: Tensor): Tensor;
+  }
+}

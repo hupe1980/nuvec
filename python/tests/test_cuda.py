@@ -1,6 +1,8 @@
 """Installed-wheel CUDA checks. Qualification requires a real NVIDIA GPU."""
 
 import os
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 
 import numpy as np
 import pytest
@@ -85,12 +87,37 @@ def test_cuda_validation() -> None:
         x = nv.array([[1.0, 2.0]])
         y = x + x
         for bad, reason in [(y + cpu, "mixed devices"), (y.sum(axis=0), "axes")]:
+            counters = nv.cuda_stats()
+            report = nv.cuda_profile(bad)
+            assert report.status == "unsupported"
+            assert report.code == (
+                "mixed_device" if reason == "mixed devices" else "unsupported_operation"
+            )
+            assert nv.cuda_support(bad).code == report.code
+            with pytest.raises(RuntimeError, match=report.code):
+                nv.eval_qualified_cuda(bad)
             with pytest.raises(RuntimeError, match=reason) as rejected:
                 nv.validate(bad)
             with pytest.raises(RuntimeError) as direct:
                 bad.eval()
             assert str(rejected.value) == str(direct.value)
+            assert report.code in str(direct.value)
+            assert counters == nv.cuda_stats()
             assert not y.is_evaluated and nv.current_device() == "cuda"
+
+
+def test_strict_cuda_refusal_preserves_experimental_execution() -> None:
+    with nv.device("cuda"):
+        x = nv.array([[1.0, 2.0], [3.0, 4.0]])
+        y = x @ x
+        before = nv.cuda_stats()
+        decision = nv.cuda_support(y)
+        assert decision.code in ("unqualified_build", "math_override", "platform")
+        with pytest.raises(RuntimeError, match=decision.code):
+            nv.eval_qualified_cuda(y)
+        assert nv.cuda_stats() == before and not y.is_evaluated
+        for result in (y, x @ x):
+            np.testing.assert_array_equal(result.numpy(), [[7, 10], [15, 22]])
 
 
 def test_cuda_readback() -> None:
@@ -284,3 +311,28 @@ def test_packed_weights() -> None:
         np.testing.assert_array_equal(y.numpy(), [[48.0]] * 3)
         with pytest.raises(RuntimeError):
             nv.validate(nv.dequantize(weights))
+
+
+def test_cuda_concurrent_preflight() -> None:
+    start = Barrier(2)
+
+    def serve(index: int) -> None:
+        with nv.device("cuda"):
+            w = nv.array(np.eye(64, dtype=np.float32))
+            inputs = [nv.array(np.full((m, 64), 2, dtype=np.float32)) for m in (1, 1024)]
+            start.wait(timeout=30)
+            for i in range(500):
+                y = inputs[(i + index) % 2] @ w
+                assert nv.cuda_profile(y).status == "candidate"
+                assert not y.is_evaluated
+                assert np.all(y.numpy() == 2)
+        assert nv.current_device() == "cpu"
+
+    with nv.device("cuda"):
+        before = nv.cuda_stats()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            list(pool.map(serve, range(2)))
+        after = nv.cuda_stats()
+        assert before is not None and after is not None
+        assert after.active_bytes == before.active_bytes
+        assert after.kernel_launches >= before.kernel_launches + 1000

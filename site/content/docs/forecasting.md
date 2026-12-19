@@ -1,6 +1,6 @@
 +++
 title = "Regression and forecasting"
-description = "Fit a tall f64 design, reject unidentified regressions and check Chronos-2 quantile forecasts on CPU, Metal and CUDA."
+description = "Fit a least squares model, check its numerical rank and generate Chronos-2 quantile forecasts."
 weight = 85
 [extra]
 group = "Libraries"
@@ -61,8 +61,8 @@ Pass a finite float64 vector of length `m` to `linalg::weighted_lstsq(&a, &b, &w
 ### Measure a tall fit
 
 ```sh
-uv run scripts/bench_lstsq.py --accelerate
-uv run scripts/bench_lstsq.py
+uv run scripts/forecasting/bench_lstsq.py --accelerate
+uv run scripts/forecasting/bench_lstsq.py
 ```
 
 The benchmark uses 34,888 quarter hours starting at 2025-01-01 00:00 UTC and ending at 2025-12-30 10:00 UTC, exclusive. The 285 columns comprise 168 weekday-hour indicators, three temperature powers for each hour, a constant and three temperature powers for each month after January, and a linear trend. For zero-based interval i, temperature is (8 sin(0.117 i) + cos(0.031 i)) / 10 and the response is 20 + sin(0.07 i).
@@ -78,11 +78,11 @@ The fixed example runs all 12 encoder blocks and predicts 21 quantiles. Use Rust
 From a checkout, run the comparison with [uv](https://docs.astral.sh/uv/). The first run downloads the official [amazon/chronos-2 checkpoint](https://huggingface.co/amazon/chronos-2/tree/29ec3766d36d6f73f0696f85560a422f50e8498c) and Python reference dependencies. The Rust example itself reads local safetensors weights and uses no Python.
 
 ```sh
-uv run scripts/chronos2.py --accelerate --output .qualification/forecast
-uv run --offline scripts/chronos2.py --check .qualification/forecast
+uv run scripts/forecasting/chronos2.py --accelerate --output .qualification/forecast
+uv run --offline scripts/forecasting/chronos2.py --check .qualification/forecast
 ```
 
-With `--output`, keep `report.json` alongside the nine raw arrays for a two-device run. It records the release and delivery times, 21 levels, checkpoint and file hashes, FP32 errors, control maxima, warmed timings and peak RSS. The second command rechecks each file, group isolation, response to weather, per-level errors and throughput arithmetic. It uses no model weights. Timings and peak memory remain observations from the original machine. To verify with only NumPy installed, run `python3.12 scripts/chronos2.py --check .qualification/forecast`.
+With `--output`, keep `report.json` alongside the nine raw arrays for a two-device run. It records the release and delivery times, 21 levels, checkpoint and file hashes, FP32 errors, control maxima, warmed timings and peak RSS. The second command rechecks each file, group isolation, response to weather, per-level errors and throughput arithmetic. It uses no model weights. Timings and peak memory remain observations from the original machine. To verify with only NumPy installed, run `python3.12 scripts/forecasting/chronos2.py --check .qualification/forecast`.
 
 On Apple targets, `--accelerate` enables CPU BLAS for dense linear projections. Omit it to measure the portable CPU path. Choose a new output directory to keep the raw arrays, or omit `--output` to use temporary files. Use `--devices cpu` on a machine without Metal. To run just the Rust model with a local copy of the pinned weights, choose a fresh output filename.
 
@@ -95,14 +95,14 @@ cargo run --release -p nuvec-nn --example chronos2 -- model.safetensors metal pr
 Install NumPy and safetensors alongside [nuvec](@/docs/python.md#how-do-i-install-nuvec-for-python). Pass that environment’s Python interpreter to the comparison. The official pipeline runs separately on CPU. Use a fresh output directory.
 
 ```sh
-uv run scripts/chronos2.py --wheel-python .venv/bin/python --devices cuda --output .qualification/wheel-forecast
-uv run --offline scripts/chronos2.py --check .qualification/wheel-forecast
+uv run scripts/forecasting/chronos2.py --wheel-python .venv/bin/python --devices cuda --output .qualification/wheel-forecast
+uv run --offline scripts/forecasting/chronos2.py --check .qualification/wheel-forecast
 ```
 
 On Apple Silicon, use `--devices cpu metal`. The wheel determines the build features. Reserve `--accelerate` for Rust builds. A CUDA run writes `wheel-cuda.npy`, two control arrays and `wheel-cuda.stats.json`. The counters bracket the timed requests after warmup. Keep the process records and CUDA stats with the raw files. Schema 2 binds each worker’s raw files, timing boundary, binary digest and hardware to its own run ID. The checker recomputes launch and allocation deltas. Use one visible GPU and ensure `nvidia-smi` is available.
 
 ```sh
-python scripts/chronos2.py --check .qualification/wheel-forecast --require-evidence
+python scripts/forecasting/chronos2.py --check .qualification/wheel-forecast --require-evidence
 ```
 
 This offline check needs NumPy. It verifies internal consistency. It cannot authenticate the recorded machine or prove the origin of the files. Omit `--require-evidence` to replay schema 1 numerical results.
@@ -111,7 +111,7 @@ To inspect hidden states with a local checkpoint, run the wheel directly. The op
 
 ```sh
 mkdir -p .qualification/trace
-.venv/bin/python scripts/chronos_forecast.py cuda model.safetensors .qualification/trace --trace
+.venv/bin/python scripts/forecasting/chronos_forecast.py cuda model.safetensors .qualification/trace --trace
 ```
 
 The [stage benchmark](@/docs/benchmarks.md#how-do-i-check-group-isolation) isolates embedding, attention and the first block.

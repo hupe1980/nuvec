@@ -7859,6 +7859,25 @@ mod metal {
                         return self.counted();
                     }
                 }
+                // M4 long prefill. The reduction and output-column tiles stay at 32.
+                if item >= 1024
+                    && k >= 4096
+                    && n >= 1024
+                    && aligned == 1
+                    && group_size == 64
+                    && bits == Some(4)
+                    && out.dtype == DType::BF16
+                    && self
+                        .device()
+                        .is_some_and(|d| d.info().generation == Some(16))
+                {
+                    return self.dispatch_groups(
+                        "nuvec_affine_qmm_t_bfloat16_gs64_b4_al1_batch0_m64",
+                        &args,
+                        [n_tiles, m.div_ceil(64), 1],
+                        [32, 2, 2],
+                    );
+                }
                 let name = format!("nuvec_affine_qmm_t_{base}_al{aligned}_batch0");
                 return self.dispatch_groups(&name, &args, [n_tiles, m_tiles, 1], [32, 2, 2]);
             }

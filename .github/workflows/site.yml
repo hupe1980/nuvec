@@ -15,6 +15,9 @@ on:
       - "crates/nuvec-nn/examples/chronos2.rs"
       - "scripts/**"
       - "site/**"
+      - "README.md"
+      - "javascript/README.md"
+      - "python/README.md"
   pull_request:
     paths: *site_paths
   workflow_dispatch:
@@ -51,6 +54,10 @@ jobs:
           python3 -S scripts/fixtures/qualification/completions/mlx_oracle.py site/static/experiments/moe-rust-completions-mlx-m4-pro.json --rescore
       - name: Validate the benchmark records
         run: uv run scripts/validate_parity.py
+      - name: Check documentation and internal links
+        run: |
+          bash scripts/checks/check_docs_claims.sh
+          zola --root site check --skip-external-links
       - name: Build
         run: zola --root site build
       - uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3.0.1

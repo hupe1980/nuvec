@@ -1,0 +1,26 @@
+[workspace]
+
+[package]
+name = "nuvec-node"
+version = "0.22.0"
+edition = "2024"
+publish = false
+license = "MIT OR Apache-2.0"
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+cuda = ["nuvec/cuda"]
+
+[dependencies]
+nuvec-nn = { path = "../../../crates/nuvec-nn" }
+nuvec = { path = "../../../crates/nuvec" }
+napi = { version = "3", default-features = false, features = ["napi8"] }
+napi-derive = "3"
+
+[build-dependencies]
+napi-build = "2"
+
+[profile.release]
+strip = "symbols"

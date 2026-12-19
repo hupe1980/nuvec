@@ -129,3 +129,6 @@ NUVEC_QMV_MMA_GS(bfloat16, bfloat16_t)
 NUVEC_QMV_ROWS_GS(float32, float)
 NUVEC_QMV_ROWS_GS(float16, half)
 NUVEC_QMV_ROWS_GS(bfloat16, bfloat16_t)
+
+// Long BF16 prefixes reuse each decoded weight tile across 64 rows.
+NUVEC_Q(qmm_t, bfloat16, bfloat16_t, 64, 4, "_al1_batch0_m64", true, false, false, 64, 32, 32)

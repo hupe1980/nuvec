@@ -9,6 +9,7 @@
 //! over a causal key prefix padded by masked keys equals attention over the prefix alone.
 //! Each weight is read once for all rows.
 
+#[cfg(not(target_arch = "wasm32"))]
 use rayon::prelude::*;
 
 use crate::matmul::MatView;
@@ -103,6 +104,33 @@ pub fn affine_row(
     Ok(())
 }
 
+/// A single contiguous row needs neither packed inputs nor a transposed output.
+/// Keep the same eight fused partials per column as the batched path.
+#[cfg(any(target_arch = "wasm32", all(test, not(miri))))]
+fn dense_row(x: &[f32], weights: &[f32], dst: &mut [f32]) {
+    let n = dst.len();
+    for (block, out) in dst.chunks_mut(L).enumerate() {
+        let j = block * L;
+        let mut sums = [[0.0; L]; L];
+        for (p, (&v, row)) in x.iter().zip(weights.chunks_exact(n)).enumerate() {
+            let lane = &mut sums[p % L];
+            // Keep the full-width loop bound constant in size-optimized Wasm builds.
+            if out.len() == L {
+                for (acc, &value) in lane.iter_mut().zip(&row[j..j + L]) {
+                    *acc = v.mul_add(value, *acc);
+                }
+            } else {
+                for (acc, &value) in lane.iter_mut().zip(&row[j..]) {
+                    *acc = v.mul_add(value, *acc);
+                }
+            }
+        }
+        for (i, dst) in out.iter_mut().enumerate() {
+            *dst = combine(&std::array::from_fn(|l| sums[l][i]));
+        }
+    }
+}
+
 /// `dst (row-major m × n) = a · b` for `1 ≤ m ≤ EXACT_ROWS`. The views must be in bounds
 /// (checked by [`crate::matmul`]) and `k > 0`.
 pub(crate) fn rows(
@@ -114,6 +142,13 @@ pub(crate) fn rows(
     dst: &mut [f32],
 ) {
     debug_assert!((1..=EXACT_ROWS).contains(&m) && k > 0 && dst.len() == m * n);
+    #[cfg(target_arch = "wasm32")]
+    if m == 1 && a.col_stride == 1 && b.col_stride == 1 && b.row_stride == n as isize {
+        let x = &a.data[a.offset as usize..][..k];
+        let weights = &b.data[b.offset as usize..][..k * n];
+        dense_row(x, weights, dst);
+        return;
+    }
     let at = |v: &MatView<'_, f32>, i: usize, j: usize| {
         v.data[(v.offset + i as isize * v.row_stride + j as isize * v.col_stride) as usize]
     };
@@ -157,14 +192,17 @@ pub(crate) fn rows(
 
 /// Fills `t` (column-major outputs) by blocks of [`COLUMNS`] columns: `f(j0, block)`.
 fn run(t: &mut [f32], m: usize, parallel: bool, f: impl Fn(usize, &mut [f32]) + Sync) {
+    #[cfg(not(target_arch = "wasm32"))]
     if parallel {
         t.par_chunks_mut(COLUMNS * m)
             .enumerate()
             .for_each(|(c, block)| f(c * COLUMNS, block));
-    } else {
-        for (c, block) in t.chunks_mut(COLUMNS * m).enumerate() {
-            f(c * COLUMNS, block);
-        }
+        return;
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = parallel;
+    for (c, block) in t.chunks_mut(COLUMNS * m).enumerate() {
+        f(c * COLUMNS, block);
     }
 }
 
@@ -398,6 +436,47 @@ mod tests {
         let mut out = vec![0.0; m * n];
         rows(m, n, k, a, b, &mut out);
         out
+    }
+
+    #[test]
+    fn wasm_dense_row_matches_strided_reduction() {
+        for (k, n) in [
+            (1, 1),
+            (7, 9),
+            (8, 8),
+            (9, 70),
+            (127, 63),
+            (128, 64),
+            (513, 257),
+        ] {
+            let input = values(k + 3, 0.125);
+            let weights = values(k * n + 4, 1.25);
+            let mut out = vec![f32::NAN; n + 2];
+            let x = &input[3..];
+            let w = &weights[4..];
+            dense_row(x, w, &mut out[1..=n]);
+            assert!(out[0].is_nan() && out[n + 1].is_nan());
+            for (data, offset, rs, cs) in layouts(k, n, w) {
+                let expected = run(1, n, k, x, (&data, offset, rs, cs));
+                for (a, b) in out[1..=n].iter().zip(expected) {
+                    assert_eq!(a.to_bits(), b.to_bits(), "k={k} n={n}");
+                }
+            }
+        }
+        let eps = f32::EPSILON;
+        for (w, c, expected) in [
+            (1. - eps, -1., -eps * eps),
+            (1.5, -2.0_f32.powi(-55), 1.5 + eps),
+        ] {
+            let mut x = [0.; 9];
+            x[0] = c;
+            x[8] = 1. + eps;
+            let mut weights = [1.; 9 * 9];
+            weights[8 * 9..].fill(w);
+            let mut y = [0.; 9];
+            dense_row(&x, &weights, &mut y);
+            assert_eq!(y, [expected; 9]);
+        }
     }
 
     #[test]

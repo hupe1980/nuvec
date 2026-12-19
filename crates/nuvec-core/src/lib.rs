@@ -82,8 +82,11 @@ mod conv;
 mod creation;
 #[cfg(all(feature = "cuda", target_os = "linux"))]
 mod cuda;
-#[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
+mod cuda_check;
+mod cuda_support;
 mod cuda_update;
+pub use cuda_check::CudaProfile;
+pub use cuda_support::CudaSupport;
 mod custom;
 mod derivatives;
 mod device;

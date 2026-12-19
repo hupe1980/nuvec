@@ -19,9 +19,10 @@ mod tree;
 pub use idx::{parse_idx, read_idx};
 pub use npy::{NpyRows, load_npy, save_npy};
 pub use safetensors::{
-    Footprint, SafeTensors, SaveHandle, TensorInfo, align_safetensors, load_safetensors,
-    load_safetensors_cached, load_safetensors_filtered, safetensors_footprint,
-    safetensors_footprint_filtered, safetensors_layout, safetensors_tensors, save_safetensors,
+    Footprint, SafeTensors, SaveHandle, TensorInfo, align_safetensors, decode_safetensors,
+    encode_safetensors, load_safetensors, load_safetensors_cached, load_safetensors_checked,
+    load_safetensors_filtered, safetensors_footprint, safetensors_footprint_filtered,
+    safetensors_header, safetensors_layout, safetensors_tensors, save_safetensors,
     save_safetensors_async,
 };
 pub use tree::{load_into, save};

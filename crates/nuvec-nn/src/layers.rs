@@ -44,6 +44,30 @@ pub struct Linear {
 }
 
 impl Linear {
+    /// Build a layer from a nonempty `[outputs, inputs]` weight and optional `[outputs]` bias.
+    /// This shares the supplied arrays without drawing random parameters.
+    pub fn from_weights(weight: Array, bias: Option<Array>) -> nuvec::Result<Self> {
+        let weight = weight.check()?;
+        let bias = bias.map(Array::check).transpose()?;
+        if weight.ndim() != 2 || weight.size() == 0 {
+            return Err(nuvec::Error::InvalidArgument(
+                "Linear weight must have nonempty shape [outputs, inputs]".into(),
+            ));
+        }
+        if bias
+            .as_ref()
+            .is_some_and(|b| b.shape() != [weight.shape()[0]])
+        {
+            return Err(nuvec::Error::InvalidArgument(
+                "Linear expects one bias per output".into(),
+            ));
+        }
+        Ok(Self {
+            weight: Param::new(weight),
+            bias: bias.map(Param::new),
+        })
+    }
+
     /// A layer with a bias, initialised as MLX's `nn.Linear`: weight, then bias, drawn
     /// uniformly from `[-1/√input, 1/√input)`.
     #[track_caller]

@@ -978,3 +978,17 @@ def argmax(x: Array, axis: int | None = None, keepdims: bool = False) -> Array:
 def argmin(x: Array, axis: int | None = None, keepdims: bool = False) -> Array:
     """First minimum index along an axis or in flattened order."""
     return x.argmin(axis, keepdims)
+
+
+def save_safetensors(tensors: dict[str, Array]) -> bytes:
+    """Evaluate named arrays and return a Safetensors snapshot without metadata."""
+    if not isinstance(tensors, dict) or not all(isinstance(t, Array) for t in tensors.values()):
+        raise TypeError("expected a dictionary of named nuvec arrays")
+    return _native.save_safetensors({key: value._tensor for key, value in tensors.items()})
+
+
+def load_safetensors(data: bytes) -> dict[str, Array]:
+    """Restore named arrays from Safetensors bytes. File metadata is ignored."""
+    if not isinstance(data, bytes):
+        raise TypeError("expected Safetensors bytes")
+    return {key: Array._wrap(t) for key, t in _native.load_safetensors(data).items()}

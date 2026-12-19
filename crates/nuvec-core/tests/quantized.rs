@@ -416,6 +416,24 @@ mod gpu {
     }
 
     #[test]
+    fn long_bf16_prefill_matches_two_shorter_products() {
+        if crate::common::require_gpu().is_none() {
+            return;
+        }
+        on(Device::gpu(0), || {
+            // One row in the final 64-row tile. Both halves use the 32-row kernel.
+            let mut rng = Rng::new(0x64);
+            let x = random(&mut rng, &[1025, 4096], DType::BF16);
+            let weights = aq(&random(&mut rng, &[1056, 4096], DType::BF16), 64, 4);
+            let full = bits_of(&x.quantized_matmul(&weights, true));
+            let mut split = bits_of(&x.i((..512, ..)).quantized_matmul(&weights, true));
+            split.extend(bits_of(&x.i((512.., ..)).quantized_matmul(&weights, true)));
+            assert_eq!(full.len(), split.len());
+            assert_eq!(full.iter().zip(split).position(|(a, b)| *a != b), None);
+        });
+    }
+
+    #[test]
     fn quantized_matmul_matches_the_cpu_across_kernels() {
         if crate::common::require_gpu().is_none() {
             return;

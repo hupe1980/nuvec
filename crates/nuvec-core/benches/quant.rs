@@ -56,6 +56,10 @@ const SHAPES: &[(&str, usize, usize, usize, bool, i32, i32)] = &[
     ("g26g-up", 64, 2816, 704, true, 4, 64),
     ("g26g-down", 64, 704, 2816, true, 4, 64),
     // Dense prefill (Qwen3-8B, 2,048 tokens).
+    ("q8b-square", 2047, 4096, 4096, true, 4, 64),
+    ("q8b-kv", 2047, 4096, 1024, true, 4, 64),
+    ("q8b-up", 2047, 4096, 12288, true, 4, 64),
+    ("q8b-down", 2047, 12288, 4096, true, 4, 64),
     ("qmm-2048x4096", 2048, 4096, 4096, true, 4, 64),
     ("qmm-2048x12288", 2048, 4096, 12288, true, 4, 64),
     ("qmm-2048-down", 2048, 12288, 4096, true, 4, 64),
@@ -219,21 +223,20 @@ fn main() -> Result<()> {
                     false => x.quantized_matmul(&wq, transpose),
                 }
             };
-            // About 0.1 s of work per measurement (at least 20 products).
+            // Keep at least 20 products per burst. Wait on the last group, even when full.
             let bytes = k * n * bits as usize / 8;
             let reps = (40_000_000_000 / 10 / (bytes + 2 * m * k * n).max(1)).clamp(20, 4000);
             let burst = |count: usize, per_eval: usize| -> Result<f64> {
                 let t = Instant::now();
                 let mut pending: Vec<Array> = Vec::new();
-                for _ in 0..count {
+                for i in 0..count {
                     pending.push(product());
-                    if pending.len() == per_eval {
+                    if pending.len() == per_eval && i + 1 < count {
                         async_eval(&pending)?;
                         pending.clear();
                     }
                 }
                 nuvec_core::eval(&pending)?;
-                nuvec_core::eval(&[product()])?;
                 Ok(t.elapsed().as_secs_f64() / count as f64)
             };
             let best = |per_eval: usize| -> Result<f64> {

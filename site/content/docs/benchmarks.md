@@ -1,12 +1,56 @@
 +++
 title = "Benchmarks"
-description = "Measure CPU projection latency, Metal memory use and language model throughput. Compare nuvec with MLX on the same Mac."
+description = "Time lazy Rust arrays on CPU, Metal and CUDA. Measure projection latency, memory use and model throughput. Compare nuvec with MLX on the same Mac."
 weight = 120
 [extra]
 group = "Project"
 +++
 
 For tall regression and raw quantile forecasts see [Regression and forecasting](@/docs/forecasting.md).
+
+## How do I compare browser projections?
+
+Check identical float32 inputs against an independent float64 reference. For the [browser worker](@/docs/javascript.md#how-do-i-run-a-projection-off-the-main-thread), time the first call through the first correct result. Then use `nv.withDevice` and await each projection, including copies and messaging. For dense networks, compare one evaluation of the full graph with separate evaluations of each layer. Count readbacks, parameter uploads and changes in batch size.
+
+| Question | Measurement |
+|---|---|
+| How much work fits in a second? | Time a batch of completed calls. Divide the count by elapsed seconds. |
+| How long does one call take? | Report individual median and p95 with timer resolution. A zero tick means the duration was below the clock’s resolution. |
+| Can the page keep drawing? | Compare frame intervals in a visible tab at idle and under load, then reverse the order. Discard runs interrupted by visibility changes. |
+| How quickly can I cancel? | Time abort through rejection. Measure opening a fresh session separately. |
+
+A batch average hides slow calls. A frame gap alone cannot identify its cause. When comparing GPU implementations, separate weight uploads from reuse and include final readback.
+
+For Rust on Wasm, build the [standalone CPU kernels](https://github.com/hupe1980/nuvec/tree/main/crates/nuvec-cpu) with `cargo build --release -p nuvec-cpu --target wasm32-unknown-unknown`. Use a runtime with SIMD128. This target excludes native decompositions and the full lazy array API.
+
+For a single float32 row, keep the input contiguous and the weights in row-major order. This lets the kernel borrow the input and write directly to the result. Benchmark transposed weights separately. Include any layout conversion that happens on every call.
+
+## How do I time a lazy array?
+
+Evaluate the inputs once. Build a fresh result inside each timed iteration and stop the clock after `eval()` returns. Reusing an evaluated result measures a cache hit.
+
+```rust
+use nuvec::prelude::*;
+use std::time::Instant;
+
+# fn main() -> nuvec::Result<()> {
+let x = array![[1.0, 2.0], [3.0, 4.0]];
+x.eval()?;
+for _ in 0..3 {
+    let start = Instant::now();
+    let y = x.matmul(&x);
+    y.eval()?;
+    let elapsed = start.elapsed();
+    assert_eq!(y.to_vec::<f32>()?, [7.0, 10.0, 15.0, 22.0]);
+    println!("{elapsed:?}");
+}
+# Ok(())
+# }
+```
+
+This includes graph construction and execution. Move the host read inside the timer to measure time until the values are usable on the CPU. For multiple outputs, wait for the whole result with `nuvec::eval(&outputs)?`.
+
+Report the first call separately from warm runs. When profiling individual stages, compare the total against a run with only the final wait. Intermediate waits can change GPU scheduling.
 
 ## How much time does a packed CPU projection spend inside the worker pool?
 
@@ -75,7 +119,7 @@ Repeat on Metal using a fresh directory. Remove the contrast filter for release,
 With nuvec, NumPy, safetensors and Python 3.11+ installed, run the residual projection on 208 masked time-series patches. Supply the [pinned checkpoint](@/docs/forecasting.md) from Amazon's Chronos-2 revision `29ec3766d36d6f73f0696f85560a422f50e8498c`.
 
 ```sh
-python scripts/chronos_patch.py cpu /path/to/model.safetensors
+python scripts/forecasting/chronos_patch.py cpu /path/to/model.safetensors
 ```
 
 Choose `cpu`, `metal` or `cuda` and at most one option. Each mode starts with prepared patches and resident weights. The script checks every output against float64 NumPy and reports medians over 15 warm requests. Total time includes input placement, evaluation and host export. Process RSS includes reference calculations.
@@ -91,7 +135,7 @@ Choose `cpu`, `metal` or `cuda` and at most one option. Each mode starts with pr
 ### How do I check group isolation?
 
 ```sh
-python scripts/chronos_patch.py cuda /path/to/model.safetensors --block
+python scripts/forecasting/chronos_patch.py cuda /path/to/model.safetensors --block
 ```
 
 At each timestamp, one target and its weather series form a pair. The block processes 106 independent pairs. After timing, the script sets the first group’s future temperature to zero and checks the result against a separate masked calculation. In the JSON `isolation` object, `paired_target_max_delta` must be positive and `other_group_max_delta` must be zero. Use the [wheel comparison](@/docs/forecasting.md#how-do-i-check-a-python-wheel) to check raw quantiles after all 12 blocks on CPU, Metal or experimental CUDA.
@@ -114,20 +158,20 @@ for i in 1 2 3; do
   c="results/$card/c$i"
   d="results/$card/d$i"
   mkdir -p "$c" "$d"
-  python scripts/chronos_forecast.py cuda "$weights" "$c" --iterations 15 --wheel "$wheel"
+  python scripts/forecasting/chronos_forecast.py cuda "$weights" "$c" --iterations 15 --wheel "$wheel"
   nsys profile --sample=none --cpuctxsw=none --trace=cuda,nvtx \
     --cuda-trace-all-apis=true --export=sqlite --output="run$i" \
-    python scripts/chronos_forecast.py cuda "$weights" "$d" \
+    python scripts/forecasting/chronos_forecast.py cuda "$weights" "$d" \
       --iterations 1 --wheel "$wheel" --profile-control "$c"
-  python scripts/chronos_profile.py "$d" --sqlite "run$i.sqlite"
+  python scripts/forecasting/chronos_profile.py "$d" --sqlite "run$i.sqlite"
 done
 ```
 
 Keep profiler databases local. Combine the two results subdirectories on the analysis machine. Attach the official CPU files once from a [schema 2 comparison](@/docs/forecasting.md#how-do-i-check-a-python-wheel). Subsequent replays only read those files.
 
 ```sh
-python scripts/chronos_profile.py results --reference .qualification/wheel-forecast
-python scripts/chronos_profile.py results
+python scripts/forecasting/chronos_profile.py results --reference .qualification/wheel-forecast
+python scripts/forecasting/chronos_profile.py results
 ```
 
 Host intervals include time waiting for the GPU. Device intervals count overlapping activity once. Read each breakdown separately in nanoseconds. Projection covers matrix products across the whole model. Pointwise includes RMS normalization and the operations composing rotations. The diagnostic batch includes profiler overhead. A recommendation identifies one experiment to test with profiling disabled.
@@ -179,18 +223,39 @@ cargo run --release --locked -p nuvec-lm --example bench -- \
 
 Each JSON line reports the same process load time (`model_ready_s`) and a per-request time to first token (`ttft_s`). Compare `ids` before comparing speed. The first token belongs to prefill. With fewer than two generated tokens, `decode` is zero. `peak_bytes` includes mapped weights and can reflect earlier requests in the process. Use separate processes to isolate memory peaks.
 
-## Run a comparison
+## Where does first-token time go?
 
-Install `uv` and cache the Qwen3-8B-4bit and Qwen3-30B-A3B-4bit checkpoints from `mlx-community`. Run the smoke tier on an Apple Silicon Mac. The quick tier adds Qwen3.5 and gpt-oss.
+On Apple Silicon, use a local Qwen3 checkpoint and one line of 2 to 2,049 comma-separated token IDs (32 KiB maximum). Both commands warm up on that prompt and report one JSON row per measured run. Model loading is outside the timer.
 
 ```sh
-just bench-parity --tier smoke --baseline v0.19.0 --out target/smoke.json
-just bench-validate --require-smoke v0.19.0 target/smoke.json
+cargo run --release -p nuvec-lm --example ttft_parts -- --model "$MODEL" --ids-file "$IDS" --runs 3
+uv run scripts/benchmarks/ttft_parts.py "$MODEL" --ids-file "$IDS" --runs 3
+```
+
+Check `tokens` and the output `token` before comparing times. Add `--generate` to both commands to measure the public generation APIs. Use fresh processes and reverse the order for a second pass.
+
+In the phase report, `chunk_ms` covers the prompt prefix, including `encode_ms`. Add only `clear_ms`, `submit_ms` and `wait_ms` to recover `first_token_ms`. Use `--no-clear` to isolate allocator reuse. This diagnostic uses one prefix chunk and a same-prompt warmup. The smoke comparison uses a different warmup.
+
+### How do I isolate four-bit projections?
+
+Run `just bench-quant q8b-` on Apple Silicon. No model download is needed. The test uses synthetic inputs with the dimensions of Qwen3 8B’s square, key/value, expansion and contraction matrices. A 2,048-token prompt has 2,047 prefix rows because the last input token runs separately.
+
+Read the two timings as microseconds per product with one or eight products per submission. Each burst waits for its last group. A Nuvec/MLX time ratio below one favors Nuvec. Use the full prompt replay to check the effect on first-token latency.
+
+## Run a comparison
+
+Install `uv` and cache the Qwen3-8B-4bit and Qwen3-30B-A3B-4bit checkpoints from `mlx-community`. Use an Apple Silicon Mac on AC power in normal power mode. Pause builds before measuring. The quick tier adds Qwen3.5 and gpt-oss.
+
+```sh
+just bench-parity --tier smoke --baseline v0.21.0 --out target/smoke.json
+just bench-validate --require-smoke v0.21.0 target/smoke.json
 just bench-parity --tier quick --out target/quick.json
 just bench-validate target/quick.json
 ```
 
-Use the same baseline tag for both commands. The offline check verifies the eight smoke comparisons, including every engine in a repeated section. Exit status 1 means incomplete or inconsistent evidence. Status 4 means a confirmed regression.
+Use the same baseline tag for both commands. The two smoke passes swap which Rust build runs first. The runner samples power and compiler activity before and after each worker. If a probe interrupts the run, restore normal conditions and repeat the first command with `--resume`. Incomplete rounds run again.
+
+The table shows median values side by side. The release ratio compares the best samples from each build. The offline check verifies the eight smoke comparisons, including every engine in a repeated section. Exit status 1 means incomplete or inconsistent evidence. Status 4 means a confirmed regression.
 
 The runner uses identical prompt token IDs for every engine. Warm-load comparisons run all six orders of nuvec, the previous release and MLX. Decode measures output tokens per second after prefill. Time to first token includes prefill. Warm load starts with cached files and ends at the first generated token. Each record identifies the model, builds, hardware and samples. [Benchmark archive](/nuvec/benchmarks/index.json)
 

@@ -28,15 +28,16 @@
 
 {% block content %}
 <div class="wrap docs-index">
-  <p class="eyebrow">Documentation</p>
+  <p class="eyebrow">Guides and reference</p>
   <h1>{{ section.title }}</h1>
   <div class="prose wide">{{ section.content | safe }}</div>
+  <div class="guide-search">{% include "partials/search.html" %}</div>
   {%- set group = "" %}
   {%- for p in section.pages %}
   {%- if p.extra.group and p.extra.group != group %}
   {%- if group != "" %}</div>{% endif %}
   {% set_global group = p.extra.group %}
-  <h2 class="group-title">{{ group }}</h2>
+  <h2 class="group-title">{% if group == "Start" %}Choose your language{% else %}{{ group }}{% endif %}</h2>
   <div class="cards">
   {%- endif %}
     <a class="card card-link" href="{{ p.permalink }}">
@@ -47,3 +48,8 @@
   </div>
 </div>
 {% endblock content %}
+
+{% block scripts %}
+<script src="{{ get_url(path='elasticlunr.min.js') }}" defer></script>
+<script src="{{ get_url(path='search.js', cachebust=true) }}" defer></script>
+{% endblock scripts %}

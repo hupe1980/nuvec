@@ -8,8 +8,8 @@
 //! ```
 //!
 //! The reference holds `cases`: `prompt` (ids), `tokens` (mlx-lm's greedy ids) and `top2`
-//! (per step, mlx-lm's two best `[id, logprob]`), as mrun's `scripts/gen_reference.py` writes
-//! it. Prints one line per case: identical, or the first differing step with mlx-lm's
+//! (per step, mlx-lm's two best `[id, logprob]`), from `scripts/greedy_reference.py`.
+//! Prints one line per case with the first differing step, if any, and mlx-lm's
 //! margin between its two best tokens and nuvec's; then a summary. `--dump` writes each
 //! step's logits (float32) for comparison. With `--jsonl --inspect-step N`, also print
 //! the two highest raw logits and normalized scores at zero-based step `N` on a shared prefix.

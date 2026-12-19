@@ -1,4 +1,5 @@
 //! Lazy arrays and automatic differentiation for Rust on CPU and Apple Metal.
+//! On Linux, the experimental `cuda` feature supports selected NVIDIA GPU operations.
 //! The optional `accelerate` feature uses Apple’s system BLAS and LAPACK.
 //!
 //! ```
@@ -11,9 +12,9 @@
 //! assert_eq!(y.to_vec::<f32>().unwrap(), [10.0, 26.0, 12.0, 28.0, 14.0, 30.0]);
 //! ```
 //!
-//! Operations are methods that chain and never return `Result`: an invalid call gives a
-//! *failed array* that remembers the operation, your source location and the reason, and the
-//! error surfaces where you read results (`check()?`, `eval()?`, `item()?`, `to_vec()?`):
+//! Array methods record operations lazily. An invalid operation produces a failed array
+//! that preserves the operation, source location and cause. Use `check()?` to catch a
+//! recorded error before evaluation. Reading or evaluating the array also reports it.
 //!
 //! ```
 //! use nuvec::prelude::*;
@@ -183,15 +184,15 @@ pub use nuvec_core::tree::{
     LeafKind, Leaves, LoadMode, Param, Static, Tree, TreeDef, Visit, VisitMut, Visitor, VisitorMut,
 };
 pub use nuvec_core::{
-    Array, ArrayIndex, At, Axes, Axis, BackendStatus, Category, Complex64, CustomFunction,
-    CustomFunctionFlat, DType, Device, DeviceKind, DeviceReport, Element, Ellipsis, Error,
-    GatherQmm, GradOutput, InAxes, InAxis, IntoResult, IntoShape, NewAxis, OpErrorKind, OutAxes,
-    QqmmWeight, Quant, QuantMode, Quantized, Result, Scalar, ScalarOperand, ScalarOrArray,
-    ScanOptions, Scheduled, Step, Stepped, Stream, VarOptions, Vmap, array, async_eval,
-    at_least_float, bf16, checkpoint, checkpoint_flat, custom_function, custom_function_flat,
-    default_device, default_stream, device_report, eval, f16, grad, grad_flat, jvp, jvp_flat,
-    promote_types, schedule, set_default_stream, value_and_grad, value_and_grad_flat, vjp,
-    vjp_flat, vmap, vmap_flat, with_stream,
+    Array, ArrayIndex, At, Axes, Axis, BackendStatus, Category, Complex64, CudaProfile,
+    CudaSupport, CustomFunction, CustomFunctionFlat, DType, Device, DeviceKind, DeviceReport,
+    Element, Ellipsis, Error, GatherQmm, GradOutput, InAxes, InAxis, IntoResult, IntoShape,
+    NewAxis, OpErrorKind, OutAxes, QqmmWeight, Quant, QuantMode, Quantized, Result, Scalar,
+    ScalarOperand, ScalarOrArray, ScanOptions, Scheduled, Step, Stepped, Stream, VarOptions, Vmap,
+    array, async_eval, at_least_float, bf16, checkpoint, checkpoint_flat, custom_function,
+    custom_function_flat, default_device, default_stream, device_report, eval, f16, grad,
+    grad_flat, jvp, jvp_flat, promote_types, schedule, set_default_stream, value_and_grad,
+    value_and_grad_flat, vjp, vjp_flat, vmap, vmap_flat, with_stream,
 };
 pub use nuvec_core::{
     ROW_INDEPENDENT_ROWS, fast, graph, linalg, ops, random, row_exact, speculative, tree,
@@ -207,7 +208,9 @@ pub mod distributed {
     pub use nuvec_core::distributed::*;
     /// **Experimental:** MLX's JACCL backend, RDMA over Thunderbolt 5 (feature `jaccl`).
     #[cfg(feature = "jaccl")]
+    #[cfg(not(target_arch = "wasm32"))]
     pub use nuvec_distributed::jaccl;
+    #[cfg(not(target_arch = "wasm32"))]
     pub use nuvec_distributed::{Backend, Options, init, init_backend, init_with, is_available};
 }
 pub use nuvec_macros::{Static, Tree};

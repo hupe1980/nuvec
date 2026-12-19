@@ -223,7 +223,10 @@ macro_rules! impl_gemm {
                         false,
                         false,
                         false,
+                        #[cfg(not(target_arch = "wasm32"))]
                         gemm::Parallelism::Rayon(0),
+                        #[cfg(target_arch = "wasm32")]
+                        gemm::Parallelism::None,
                     );
                 }
             }

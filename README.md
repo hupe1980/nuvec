@@ -2,7 +2,7 @@
 
 # ⚡ nuvec
 
-**Lazy arrays, autodiff and local inference for Rust and Python.**
+**Lazy arrays, autodiff and local inference for Rust, Python and JavaScript.**
 
 [![CI](https://github.com/hupe1980/nuvec/actions/workflows/ci.yml/badge.svg)](https://github.com/hupe1980/nuvec/actions/workflows/ci.yml)
 [![Docs](https://img.shields.io/badge/docs-hupe1980.github.io%2Fnuvec-blue)](https://hupe1980.github.io/nuvec)
@@ -10,21 +10,28 @@
 ![Rust 1.99+](https://img.shields.io/badge/rust-1.99%2B-orange)
 ![Apple Silicon](https://img.shields.io/badge/platform-Apple%20Silicon%20%C2%B7%20Metal-black)
 
-[Documentation](https://hupe1980.github.io/nuvec/docs/) · [Rust quick start](https://hupe1980.github.io/nuvec/docs/getting-started/) · [Python guide](https://hupe1980.github.io/nuvec/docs/python/) · [Benchmarks](https://hupe1980.github.io/nuvec/docs/benchmarks/)
+[Documentation](https://hupe1980.github.io/nuvec/docs/) · [Rust quick start](https://hupe1980.github.io/nuvec/docs/getting-started/) · [Python guide](https://hupe1980.github.io/nuvec/docs/python/) · [JavaScript guide](javascript/README.md) · [Benchmarks](https://hupe1980.github.io/nuvec/docs/benchmarks/)
 
 </div>
 
-nuvec builds computation graphs and runs them on the CPU or Apple Metal. Use `grad` for derivatives, `vmap` for batching and `compile` for fusion. Metal requires Apple Silicon and macOS 15+. Linux defaults to CPU.
+Nuvec records array operations in a graph. Reading a result runs the operations it depends on. Start with [Rust](#rust-quick-start), [Python](#python-quick-start) or [JavaScript](#javascript-and-typescript-quick-start).
 
-[Experimental CUDA](https://hupe1980.github.io/nuvec/docs/gpu/#does-nuvec-support-cuda) supports selected float32 operations on Linux. Use the Rust `cuda` feature or [build a private Python wheel](https://hupe1980.github.io/nuvec/docs/python/#how-do-i-run-python-on-cuda).
+## How Nuvec runs your code
+
+![Rust, Python and JavaScript share Nuvec’s Rust core. Native targets use CPU, Metal or CUDA. Browsers use Wasm on CPU and WebGPU on GPU.](site/static/architecture.svg)
+
+- **Rust and Python** default to CPU on Linux. Metal requires Apple Silicon and macOS 15+. [Experimental CUDA](https://hupe1980.github.io/nuvec/docs/gpu/#does-nuvec-support-cuda) supports selected operations on Linux.
+- **JavaScript** runs [float32 arrays and gradients](javascript/README.md) on CPU through Wasm in browsers and Node.js. Dense networks can use [WebGPU in browsers](javascript/README.md#how-do-i-run-the-network-on-webgpu) or [Metal and CUDA in native Node.js builds](javascript/README.md#run-on-metal-or-cuda-in-nodejs).
+
+For Rust on Wasm, the [standalone CPU kernels](crates/nuvec-cpu) support `wasm32-unknown-unknown` with SIMD128. Use contiguous row-major weights for single-row float32 projections.
 
 ## Python quick start
 
-Install with `python -m pip install "nuvec>=0.21"` on CPython 3.11+.
+Install with `python -m pip install nuvec` on CPython 3.11+.
 
-Run `python -m nuvec` to see which device is selected. [Check a packed product and evaluate two gradients](https://hupe1980.github.io/nuvec/docs/python/#run-your-first-calculation) offline.
+Run `python -m nuvec --check cpu` to verify a float32 matrix product. [Choose a device and workload](https://hupe1980.github.io/nuvec/#workloads) for packed weights or bfloat16.
 
-For [bfloat16 arrays](https://hupe1980.github.io/nuvec/docs/python/#how-do-i-use-bfloat16-in-python), run `python -m pip install "nuvec[bf16]>=0.21"`. The extra provides NumPy interoperability through `ml-dtypes`.
+For [bfloat16 arrays](https://hupe1980.github.io/nuvec/docs/python/#how-do-i-use-bfloat16-in-python), run `python -m pip install "nuvec[bf16]"`. The extra provides NumPy interoperability through `ml-dtypes`.
 
 ```python
 import nuvec as nv
@@ -38,6 +45,24 @@ assert gradient.tolist() == [2.0, 4.0, 6.0]
 [Check the installed wheel](https://hupe1980.github.io/nuvec/docs/python/#how-do-i-check-an-installed-wheel) with `python -m nuvec`.
 
 [Python guide](https://hupe1980.github.io/nuvec/docs/python/) · [Compile a loss and gradients](https://hupe1980.github.io/nuvec/docs/python/#how-do-i-compile-a-loss-and-its-gradients) · [PyPI](https://pypi.org/project/nuvec/)
+
+## JavaScript and TypeScript quick start
+
+Use the [JavaScript API](javascript/README.md) with ES modules in Node.js 24+ or a browser with WebAssembly SIMD.
+
+```sh
+npm install nuvec
+```
+
+```js
+import * as nv from "nuvec";
+
+const x = nv.array([1, 2, 3]);
+const [value, gradient] = nv.valueAndGrad(a => a.multiply(a).sum())(x);
+console.log(value.item(), gradient.toList()); // 14 [2, 4, 6]
+```
+
+Gradients run on CPU. For browser inference, [load the CPU runtime on demand](javascript/README.md#how-do-i-avoid-downloading-the-cpu-runtime-for-webgpu), [run causal attention](javascript/README.md#how-do-i-split-and-merge-attention-heads) or [share Safetensors weights with Rust and Python](https://hupe1980.github.io/nuvec/docs/io/#how-do-i-share-weights-across-languages).
 
 ## Rust quick start
 
@@ -61,31 +86,15 @@ fn main() -> Result<()> {
 
 Array operations build a graph. Reading a result with `item()` or `to_vec()` evaluates it and reports shape or dtype errors with the original call site. [Arrays and indexing](https://hupe1980.github.io/nuvec/docs/arrays/) · [Dtype conversion and promotion](https://hupe1980.github.io/nuvec/docs/arrays/#data-types)
 
-## Regression and forecasting
+For image models, see [convolution layouts and weight conversion](https://hupe1980.github.io/nuvec/docs/arrays/#convolutions).
 
-Use `linalg::lstsq` for one or more responses. The fit includes numerical rank, singular values and residual sums. For row weights, use Rust’s `linalg::weighted_lstsq` or Python’s `nv.linalg.lstsq(x, y, sample_weight=w)`.
+## Training and regression
 
-```rust
-use nuvec::{Array, Result, linalg};
+Fit the same dense layer in [Rust](https://hupe1980.github.io/nuvec/docs/neural-networks/#fit-a-dense-layer), [Python](https://hupe1980.github.io/nuvec/docs/python/#fit-a-dense-layer) or [JavaScript](https://hupe1980.github.io/nuvec/docs/javascript/#fit-a-dense-layer). All three compute weight and bias gradients in one reverse pass. The JavaScript example uses `materialize()` to keep only the current parameters across 100 updates.
 
-fn main() -> Result<()> {
-    let x = Array::from_slice(&[1.0f64, 0.0, 1.0, 1.0, 1.0, 2.0], [3, 2]);
-    let y = Array::from([1.0f64, 3.0, 5.0]);
-    let fit = linalg::lstsq(&x, &y, Default::default())?;
-    assert!(fit.is_full_rank());
-    println!("coefficients {:?}", fit.coefficients.to_vec::<f64>()?);
-    println!("singular values {:?}", fit.singular_values.to_vec::<f64>()?);
-    Ok(())
-}
-```
-
-[Regression and forecasting](https://hupe1980.github.io/nuvec/docs/forecasting/) covers rank tolerance, the tall benchmark and Chronos-2 inference. Run the [12-block Python forecast](https://hupe1980.github.io/nuvec/docs/forecasting/#how-do-i-check-a-python-wheel) on CPU, Metal or experimental CUDA and compare all 21 quantiles with the official pipeline. [Use your own observations and weather](https://hupe1980.github.io/nuvec/docs/forecasting/#how-do-i-forecast-my-own-delivery-window) to get 96 delivery intervals in the requested quantile order.
-
-## Training data
-
-[Batch aligned training arrays](https://hupe1980.github.io/nuvec/docs/io/#how-do-i-batch-training-arrays) with `nuvec::data::Batches`. For larger inputs, [read NumPy rows](https://hupe1980.github.io/nuvec/docs/io/#how-do-i-read-numpy-files-larger-than-memory) with `Batches::new(4096).read_npy_up_to([&x, &y], 16 << 20)?` to limit both rows and bytes. See [one-pass linear regression](crates/nuvec/examples/stream_regression.rs) for a complete training loop.
-
-The [MNIST example](crates/nuvec-nn/examples/mnist.rs) shuffles resident arrays by default. [Stream NumPy inputs](https://hupe1980.github.io/nuvec/docs/neural-networks/#how-do-i-stream-mnist-from-numpy) with optional one-batch prefetch.
+- [Batch aligned arrays](https://hupe1980.github.io/nuvec/docs/io/#how-do-i-batch-training-arrays) with `nuvec::data::Batches`. [Stream NumPy rows](https://hupe1980.github.io/nuvec/docs/io/#how-do-i-read-numpy-files-larger-than-memory) when the dataset exceeds memory.
+- [Train a digit classifier](crates/nuvec-nn/examples/mnist.rs) with shuffled samples.
+- [Fit a regression or forecast a time series](https://hupe1980.github.io/nuvec/docs/forecasting/). Use `linalg::lstsq` for least squares or `linalg::weighted_lstsq` for row weights.
 
 ## Models
 
@@ -118,9 +127,13 @@ Use `Prompt::Raw` for preformatted input or `model.generate_text` to collect the
 
 ## Which device will run my arrays?
 
-Run `python -m nuvec` or call `nuvec::device_report()` in Rust. Select a ready backend with `nv.device("cpu")` in Python or `with_stream` in Rust. [Device guide](https://hupe1980.github.io/nuvec/docs/gpu/#which-backend-is-selected) · [CUDA limits](https://hupe1980.github.io/nuvec/docs/gpu/#can-i-run-a-quantized-decoder-on-cuda)
+Run `python -m nuvec` or call `nuvec::device_report()` in Rust. [Choose a ready device](https://hupe1980.github.io/nuvec/docs/gpu/#which-backend-is-selected) with `nv.device("cpu")` in Python or `with_stream` in Rust.
 
-Use `nuvec::schedule(&outputs).validate()?` or `nv.validate(result)` to check a graph before running it. In Python, `nv.eval(result)` waits for every output in a gradient tuple.
+For experimental CUDA, [inspect the graph offline](https://hupe1980.github.io/nuvec/docs/gpu/#can-i-inspect-cuda-operations-on-a-cpu-machine) and [verify a projection on the GPU](https://hupe1980.github.io/nuvec/docs/gpu/#does-nuvec-support-cuda). A `candidate` graph fits the operation profile. [Qualified-only execution](https://hupe1980.github.io/nuvec/docs/gpu/#how-do-i-require-qualified-cuda-execution) currently refuses all CUDA builds.
+
+Use `nuvec::schedule(&outputs).validate()?` or `nv.validate(result)` to check a graph before running it. In Python, `nv.eval(result)` waits for every output in a gradient tuple. [Time a lazy array](https://hupe1980.github.io/nuvec/docs/benchmarks/#how-do-i-time-a-lazy-array) with a fresh result on each iteration.
+
+For a pinned Rust checkpoint, [verify the exact bytes you load](https://hupe1980.github.io/nuvec/docs/io/#how-do-i-verify-a-checkpoint-before-loading-it) with `nuvec::io::load_safetensors_checked`.
 
 ### Reuse packed weights
 
@@ -136,11 +149,13 @@ cd nuvec
 just ci
 ```
 
-Install `just`, `cargo-deny`, `jq` and nightly Miri to run the local CI checks. Rustup selects the pinned compiler. Install Apple's Metal toolchain with `xcodebuild -downloadComponent MetalToolchain` for ahead-of-time kernel compilation. Without it, the first GPU operation can spend considerable time compiling embedded shaders. Use `NUVEC_REQUIRE_METALLIB=1` when building to require precompilation. [Check your build mode](https://hupe1980.github.io/nuvec/docs/llm/#first-gpu-request)
+Install `just`, `cargo-deny`, `jq` and nightly Miri. Rustup selects the pinned compiler.
+
+On macOS, run `xcodebuild -downloadComponent MetalToolchain` to compile shaders at build time. Set `NUVEC_REQUIRE_METALLIB=1` to require precompilation and [avoid a slow first GPU request](https://hupe1980.github.io/nuvec/docs/llm/#first-gpu-request).
 
 Use `just test-scripts` for script checks. With Nuvec and NumPy installed, run `python scripts/benchmarks/packed.py cpu --rows 1 2 4 8` to compare packed and dense projections. See the [script guide](scripts/README.md) for other benchmarks and focused tests.
 
-[Testing guide](https://hupe1980.github.io/nuvec/docs/testing/) · [Benchmark guide](https://hupe1980.github.io/nuvec/docs/benchmarks/)
+[Testing guide](https://hupe1980.github.io/nuvec/docs/testing/) · [Benchmark four-bit projections](https://hupe1980.github.io/nuvec/docs/benchmarks/#how-do-i-isolate-four-bit-projections) · [Compare decode speed](https://hupe1980.github.io/nuvec/docs/benchmarks/#run-a-comparison) · [Profile the first token](https://hupe1980.github.io/nuvec/docs/benchmarks/#where-does-first-token-time-go)
 
 ## API stability
 
