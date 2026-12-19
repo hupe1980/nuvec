@@ -7,7 +7,7 @@ Rust, Python and JavaScript share the workspace version. Run `python3 scripts/ch
 3. Run `just release X.Y.Z`. It updates workspace versions and the changelog, runs CI, verifies all packages with a publish dry run, checks the public API, and creates the release commit and local tag.
 4. Push `main` and `vX.Y.Z` to `origin`. The release workflow checks the tagged commit’s CI, publishes the workspace to crates.io, and creates the GitHub release. Verify the workflow and package versions before announcing the release.
 
-Rust 1.97.0 is the release compiler. Run `just msrv` to test an independent consumer. If a release fails because of 1.97, restore 1.99 across the workspace, toolchain, workflows, remote builder and docs before retrying. Rebuild and verify all artifacts together.
+Rust 1.97.0 is the release compiler. Install stable Rust alongside it for the API comparison. Both sides use stable rustdoc because the published 0.22.0 requires Rust 1.99. Run `just msrv` to test an independent consumer. If a release fails because of 1.97, restore 1.99 across the workspace, toolchain, workflows, remote builder and docs before retrying. Rebuild and verify all artifacts together.
 
 Keep a separate Cargo target directory for each checkout. If a candidate used another tree’s target directory, rebuild in a fresh directory before recording results.
 

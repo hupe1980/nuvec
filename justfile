@@ -458,9 +458,9 @@ docs-rs:
 docs-claims:
     scripts/checks/check_docs_claims.sh
 
-# Semver check of the published facade and nuvec-lm against crates.io (network).
+# Stable rustdoc can read published baselines whose MSRV exceeds the current minimum.
 semver:
-    cargo semver-checks --package nuvec --package nuvec-lm
+    cargo +stable semver-checks --package nuvec --package nuvec-lm
 
 # The release's API gate: the pinned surface, then semver.
 api-check:
