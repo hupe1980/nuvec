@@ -11,6 +11,13 @@ archive="$work/nuvec-$version.tgz"
 digest=$(shasum -a 256 "$archive" | cut -d' ' -f1)
 check() { echo "$digest  $archive" | shasum -a 256 -c -; }
 check
+# A bare owner/file argument is GitHub shorthand to npm.
+(
+  cd "$work"
+  mkdir approved
+  cp "$archive" approved/
+  npm publish "./approved/nuvec-$version.tgz" --dry-run --offline --ignore-scripts --access public
+)
 printf 'unexpected' >> "$archive"
 if check 2>/dev/null >/dev/null; then
   echo "accepted changed archive" >&2

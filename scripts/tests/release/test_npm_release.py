@@ -100,7 +100,7 @@ class NpmRelease(unittest.TestCase):
         self.assertEqual(publish.count("npm publish "), 1)
         self.assertLess(
             publish.index("*verify-npm"),
-            publish.index('npm publish "approved/nuvec-$VERSION.tgz"'),
+            publish.find('npm publish "./approved/nuvec-$VERSION.tgz"'),
         )
         self.assertIn("--tag latest", publish)
         self.assertIn("--ignore-scripts --provenance", publish)
@@ -111,6 +111,7 @@ class NpmRelease(unittest.TestCase):
     def test_reject_weaker_workflows(self):
         for old, new in [
             ("if: inputs.npm_publish_sha256 != ''", "if: always()"),
+            ('npm publish "./approved/', 'npm publish "approved/'),
             ("*verify-npm", "*download-npm"),
             ("APPROVED: ${{ inputs.npm_publish_sha256 }}", "APPROVED: ''"),
             ("github.ref == 'refs/heads/main'", "true"),

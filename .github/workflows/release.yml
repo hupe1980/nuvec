@@ -130,7 +130,7 @@ jobs:
         env:
           VERSION: ${{ inputs.npm_version }}
         run: |
-          npm publish "approved/nuvec-$VERSION.tgz" --tag latest --access public \
+          npm publish "./approved/nuvec-$VERSION.tgz" --tag latest --access public \
             --registry=https://registry.npmjs.org/ --ignore-scripts --provenance
 
   check:
