@@ -75,10 +75,37 @@ mod hardware {
             nuvec_core::schedule(&[]).validate().unwrap();
             let a = Array::from_slice(&[1_f32, 2., 3., 4.], [2, 2]);
             let result = a.matmul(&a);
-            for invalid in [&x + &cpu, result.sum(0), x.i(9)] {
+            let refuse = |array: &Array, code: &str| {
+                let graph = nuvec_core::schedule(std::slice::from_ref(array));
+                let before = device.memory().system_allocations;
+                let count = device.kernel_launches();
+                assert_eq!(graph.cuda_support().unwrap().code, code);
+                assert!(graph.eval_qualified_cuda().is_err());
+                assert_eq!(device.memory().system_allocations, before);
+                assert_eq!(device.kernel_launches(), count);
+                assert!(!array.is_evaluated());
+            };
+            for (invalid, code) in [
+                (&x + &cpu, "mixed_device"),
+                (result.sum(0), "unsupported_operation"),
+            ] {
+                refuse(&invalid, code);
                 let graph = nuvec_core::schedule(std::slice::from_ref(&invalid));
                 assert_eq!(graph.validate().unwrap_err(), invalid.eval().unwrap_err());
             }
+            let invalid = x.i(9);
+            assert_eq!(
+                nuvec_core::schedule(std::slice::from_ref(&invalid))
+                    .validate()
+                    .unwrap_err(),
+                invalid.eval().unwrap_err()
+            );
+            let _gradient = nuvec_core::grad(|input: &Array| {
+                let square = input * input;
+                refuse(&square, "placement");
+                Ok(square)
+            })(&Array::from(2_f32))
+            .unwrap();
             let valid = nuvec_core::schedule(std::slice::from_ref(&result));
             assert_eq!(valid.cuda_profile().unwrap().status, "candidate");
             let allocations = device.memory().system_allocations;
@@ -91,6 +118,11 @@ mod hardware {
             if decision.status == "qualified" {
                 strict.unwrap();
                 assert!(result.is_evaluated());
+                let next = a.matmul(&a);
+                nuvec_core::schedule(std::slice::from_ref(&next))
+                    .eval_qualified_cuda()
+                    .unwrap();
+                assert_eq!(next.to_vec::<f32>().unwrap(), [7., 10., 15., 22.]);
             } else {
                 assert!(matches!(
                     decision.code,
@@ -378,6 +410,10 @@ mod hardware {
             let bits = [0x80000000, 0x7fc01234, 1, 0x7f800000];
             let a = Array::from(bits.map(f32::from_bits));
             let tail = a.i(1..);
+            let mut dst = [0f32; 5];
+            tail.copy_to_slice(&mut dst[1..4]).unwrap();
+            assert_eq!(dst.map(f32::to_bits), [0, bits[1], bits[2], bits[3], 0]);
+            dst.fill(0.);
             let mut first = tail.to_vec::<f32>().unwrap();
             first.fill(0.);
             let second = tail.to_vec::<f32>().unwrap();
@@ -390,6 +426,17 @@ mod hardware {
             assert_eq!(a.i(0).item::<f32>().unwrap().to_bits(), bits[0]);
             assert!(a.i(2..2).to_vec::<f32>().unwrap().is_empty());
             assert!(tail.to_vec::<u32>().is_err());
+            let pending = &a + &a;
+            let device = Runtime::shared().unwrap();
+            let launches = device.kernel_launches();
+            assert!(pending.copy_to_slice(&mut dst).is_err());
+            assert!(pending.copy_to_slice(&mut [0u32; 4]).is_err());
+            assert!(!pending.is_evaluated());
+            assert_eq!(launches, device.kernel_launches());
+            let x = Array::from_slice(&[1f32, 2., 3., 4.], [2, 2]);
+            x.t().copy_to_slice(&mut dst[..4]).unwrap();
+            assert_eq!(dst, [1., 3., 2., 4., 0.]);
+            x.i(0..0).copy_to_slice::<f32>(&mut []).unwrap();
         });
     }
 

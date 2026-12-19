@@ -311,6 +311,17 @@ pub fn grouped_attention(
         k.device_ptr(),
         v.device_ptr(),
     );
+    // Only the A40 encoder shape has paired latency and accuracy measurements.
+    let (code, blocks) = if [batch, heads, kv_heads, queries, keys, width]
+        == [1, 20, 20, 1500, 1500, 64]
+        && !causal
+        && device.info().compute_capability == (8, 6)
+        && device.info().name == "NVIDIA A40"
+    {
+        (ptx::ATTENTION64_GROUPED, nh * nq.div_ceil(16))
+    } else {
+        (code, total.div_ceil(4))
+    };
     let f = device.function(code, "attention")?;
     let mut args = [
         (&raw mut dst).cast(),
@@ -325,7 +336,7 @@ pub fn grouped_attention(
         (&raw mut masked).cast(),
         (&raw mut scale).cast(),
     ];
-    device.launch(&f, total.div_ceil(4), 128, 0, &mut args)
+    device.launch(&f, blocks, 128, 0, &mut args)
 }
 
 fn dense_ptr((buffer, offset): (&Buffer, usize), len: usize, bytes: usize) -> Result<u64> {

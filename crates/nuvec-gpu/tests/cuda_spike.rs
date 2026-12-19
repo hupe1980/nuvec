@@ -611,6 +611,26 @@ fn encoder_input_bounds() {
 }
 
 #[test]
+fn attention_encoder_layout() {
+    let Some(d) = device() else { return };
+    let (heads, n) = (20, 1500);
+    let len = heads * n * 64;
+    // Equal scores give a uniform mean. Encode the head and lane in every value.
+    let zeros = upload(d, DType::F32, &vec![0.; len]);
+    let values: Vec<_> = (0..len)
+        .map(|i| (i / (n * 64) * 64 + i % 64) as f32)
+        .collect();
+    let v = upload(d, DType::F32, &values);
+    let mut out = upload(d, DType::F32, &vec![-1.; len + 256]);
+    kernels::attention(d, &mut out, [&zeros, &zeros, &v], (1, heads, n, n), 0.125).unwrap();
+    let got = download(d, DType::F32, &out);
+    for row in got[..len].chunks_exact(heads * 64) {
+        assert!(row.iter().enumerate().all(|(i, &x)| x == i as f32));
+    }
+    assert!(got[len..].iter().all(|&x| x == -1.));
+}
+
+#[test]
 fn attention_row_tails() {
     let Some(d) = device() else { return };
     let mut rng = Rng(0x75b4);

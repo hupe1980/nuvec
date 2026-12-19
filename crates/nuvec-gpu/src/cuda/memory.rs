@@ -270,26 +270,42 @@ impl Buffer {
     /// The requested range must contain initialized values valid for `T`.
     /// All writes must have completed and no writer may race this read.
     pub unsafe fn read_to_vec<T: Copy>(&self, offset: usize, count: usize) -> Result<Vec<T>> {
-        let (start, bytes) = crate::cuda_bounds::readback(self.len, offset, count, size_of::<T>())
+        let (_, bytes) = crate::cuda_bounds::readback(self.len, offset, count, size_of::<T>())
             .ok_or_else(|| CudaError::InvalidArgument("CUDA read exceeds storage".into()))?;
-        if count == 0 {
-            return Ok(Vec::new());
+        let mut host = Vec::<T>::new();
+        host.try_reserve_exact(count)
+            .map_err(|_| CudaError::OutOfMemory(bytes))?;
+        // SAFETY: the source is complete and valid for T. The spare slots accept
+        // arbitrary bytes, and become visible only after a successful copy.
+        unsafe {
+            self.read_into(offset, &mut host.spare_capacity_mut()[..count])?;
+            host.set_len(count);
+        }
+        Ok(host)
+    }
+
+    /// Synchronously copy a contiguous range into existing host storage.
+    /// The offset counts elements of `T`.
+    ///
+    /// # Safety
+    /// The source must be initialized and free of concurrent writers. Every
+    /// bit pattern must be valid for `T`, including after a partial copy.
+    pub unsafe fn read_into<T: Copy>(&self, offset: usize, dst: &mut [T]) -> Result<()> {
+        let (start, bytes) =
+            crate::cuda_bounds::readback(self.len, offset, dst.len(), size_of::<T>())
+                .ok_or_else(|| CudaError::InvalidArgument("CUDA read exceeds storage".into()))?;
+        if dst.is_empty() {
+            return Ok(());
         }
         self.device
             .device
             .bind_to_thread()
             .map_err(super::error::driver("cuCtxSetCurrent"))?;
-        let mut host = Vec::<T>::new();
-        host.try_reserve_exact(count)
-            .map_err(|_| CudaError::OutOfMemory(bytes))?;
-        // SAFETY: the source is complete and in bounds. The reservation covers
-        // exactly the requested bytes or more. DtoH completes before returning.
+        // SAFETY: the checked range fits the source and the exclusive destination.
+        // Synchronous DtoH completes before the destination borrow ends.
         check("cuMemcpyDtoH", unsafe {
-            sys::cuMemcpyDtoH_v2(host.as_mut_ptr().cast(), self.ptr + start as u64, bytes)
-        })?;
-        // SAFETY: a successful copy initialized count valid values of T.
-        unsafe { host.set_len(count) };
-        Ok(host)
+            sys::cuMemcpyDtoH_v2(dst.as_mut_ptr().cast(), self.ptr + start as u64, bytes)
+        })
     }
 
     /// Replace the entire allocation from a borrowed host slice.

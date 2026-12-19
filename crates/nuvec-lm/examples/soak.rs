@@ -1,4 +1,4 @@
-//! A server-like soak test: requests (a chunked prefill, up to 256 decode steps, a custom
+//! A macOS Metal soak test: requests (a chunked prefill, up to 256 decode steps, a custom
 //! Metal kernel, a compiled sampler, a periodic cache clear, a 1 GiB cache limit) on a
 //! thread of the caller's own, for hours, sampling the process's physical footprint and the allocator's
 //! statistics every minute.
@@ -14,17 +14,16 @@
 //! request. `--model` defaults to `mlx-community/Qwen3-0.6B-4bit` (from the Hugging Face
 //! cache); `--fixture` uses the tiny `qwen3_f32` test model instead.
 
-use std::io::Write as _;
-use std::path::PathBuf;
-use std::time::{Duration, Instant};
+#[cfg(not(target_os = "macos"))]
+fn main() -> Result<(), &'static str> {
+    Err("This soak test requires Metal and macOS process memory accounting")
+}
 
-use nuvec::fast::{KernelConfig, MetalKernel};
-use nuvec::{Array, DType, Device, Stream, set_default_stream};
-use nuvec_lm::{GenerateOptions, generate, load, load_model};
-
-const GROWTH_LIMIT: u64 = 64 << 20;
+#[cfg(target_os = "macos")]
+use std::time::Duration;
 
 /// The process's physical footprint (what the system charges it), in bytes.
+#[cfg(target_os = "macos")]
 fn phys_footprint() -> u64 {
     let mut info = std::mem::MaybeUninit::<libc::rusage_info_v4>::zeroed();
     let pid = std::process::id() as libc::pid_t;
@@ -45,6 +44,7 @@ fn phys_footprint() -> u64 {
     unsafe { info.assume_init() }.ri_phys_footprint
 }
 
+#[cfg(target_os = "macos")]
 fn main() -> nuvec::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let value = |flag: &str| {
@@ -62,7 +62,16 @@ fn main() -> nuvec::Result<()> {
         .expect("the soak thread does not panic")
 }
 
+#[cfg(target_os = "macos")]
 fn soak(run: Duration, fixture: bool, model_id: &str) -> nuvec::Result<()> {
+    use std::{io::Write as _, path::PathBuf, time::Instant};
+
+    use nuvec::fast::{KernelConfig, MetalKernel};
+    use nuvec::{Array, DType, Device, Stream, set_default_stream};
+    use nuvec_lm::{GenerateOptions, generate, load, load_model};
+
+    const GROWTH_LIMIT: u64 = 64 << 20;
+
     set_default_stream(Stream::default_for(Device::gpu(0)));
     assert!(nuvec::metal::is_available(), "a Metal device");
     // A server bounds the buffer cache (by default it may grow to the memory limit, as

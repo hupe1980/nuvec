@@ -186,6 +186,16 @@ fn header_end(size: [u8; 8], file_len: usize) -> Result<usize> {
 /// Parses and validates the JSON header (`json`, the bytes after the size) of a file of
 /// `file_len` bytes whose data starts at `start`.
 fn parse_header(json_bytes: &[u8], start: usize, file_len: usize) -> Result<Header> {
+    let (header, declared) = parse_layout(json_bytes, start)?;
+    if declared != file_len {
+        return Err(invalid(
+            "the tensors do not cover the data to the end of the file",
+        ));
+    }
+    Ok(header)
+}
+
+fn parse_layout(json_bytes: &[u8], start: usize) -> Result<(Header, usize)> {
     let Json::Object(entries) = json::parse(json_bytes)? else {
         return Err(invalid("the header must be a JSON object"));
     };
@@ -263,16 +273,17 @@ fn parse_header(json_bytes: &[u8], start: usize, file_len: usize) -> Result<Head
         }
         at = *end;
     }
-    if start.checked_add(at) != Some(file_len) {
-        return Err(invalid(
-            "the tensors do not cover the data to the end of the file",
-        ));
-    }
-    Ok(Header {
-        metadata,
-        ranges,
-        start,
-    })
+    let declared = start
+        .checked_add(at)
+        .ok_or_else(|| invalid("file length overflow"))?;
+    Ok((
+        Header {
+            metadata,
+            ranges,
+            start,
+        },
+        declared,
+    ))
 }
 
 /// Reads and validates a file's header with ordinary reads (nothing is mapped), returning
@@ -469,17 +480,56 @@ pub fn safetensors_tensors(path: impl AsRef<Path>) -> Result<Vec<TensorInfo>> {
 /// can be omitted. Ranges are checked against the entire `file_len` in bytes.
 /// This checks structure only. Authenticate untrusted files separately.
 pub fn safetensors_header(prefix: &[u8], file_len: usize) -> Result<Vec<TensorInfo>> {
+    Ok(safetensors_header_with_metadata(prefix, file_len)?.0)
+}
+
+/// Validate the same prefix as [`safetensors_header`] and retain file metadata.
+pub fn safetensors_header_with_metadata(
+    prefix: &[u8],
+    file_len: usize,
+) -> Result<(Vec<TensorInfo>, BTreeMap<String, String>)> {
+    let layout = safetensors_prefix(prefix)?;
+    if layout.file_len != file_len {
+        return Err(invalid(
+            "the tensors do not cover the data to the end of the file",
+        ));
+    }
+    Ok((layout.tensors, layout.metadata))
+}
+
+/// A validated Safetensors index for a stream whose body has yet to arrive.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct SafetensorsPrefix {
+    /// Expected total bytes including header and padding.
+    pub file_len: usize,
+    /// Tensor ranges in file order, excluding padding.
+    pub tensors: Vec<TensorInfo>,
+    /// String metadata from the file header.
+    pub metadata: BTreeMap<String, String>,
+}
+
+/// Inspect the eight-byte size and complete JSON header before reading the payload.
+/// Cap the declared length before allocation and verify the actual length at EOF.
+/// This validates the layout only. Authenticate untrusted files separately.
+pub fn safetensors_prefix(prefix: &[u8]) -> Result<SafetensorsPrefix> {
     let size = prefix
         .first_chunk::<8>()
         .ok_or_else(|| invalid("missing header size"))?;
-    let start = header_end(*size, file_len)?;
+    let start = header_end(*size, prefix.len())?;
     let json = prefix
         .get(8..start)
         .ok_or_else(|| invalid("truncated header"))?;
     if json.first() != Some(&b'{') {
         return Err(invalid("expected a JSON object at the start of the header"));
     }
-    Ok(tensor_info(parse_header(json, start, file_len)?))
+    let (mut header, file_len) = parse_layout(json, start)?;
+    let metadata = std::mem::take(&mut header.metadata);
+    Ok(SafetensorsPrefix {
+        file_len,
+        tensors: tensor_info(header),
+        metadata,
+    })
 }
 
 fn tensor_info(header: Header) -> Vec<TensorInfo> {
@@ -1104,6 +1154,12 @@ mod tests {
         let mut file = (header.len() as u64).to_le_bytes().to_vec();
         file.extend(header);
         let boundary = file.len();
+        let layout = safetensors_prefix(&file).unwrap();
+        assert_eq!(layout.file_len, boundary + 4);
+        assert_eq!(layout.tensors[0].offset, boundary);
+        assert!(safetensors_prefix(&file[..boundary - 1]).is_err());
+        assert!(safetensors_header(&file, boundary + 3).is_err());
+        assert!(safetensors_header(&file, boundary + 5).is_err());
         file.extend([1, 2, 3, 4]);
         let mut reader = std::io::Cursor::new(&file);
         super::header_from(&mut reader, std::path::Path::new("fixture"), file.len()).unwrap();

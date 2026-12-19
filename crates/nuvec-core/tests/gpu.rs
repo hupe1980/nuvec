@@ -1627,3 +1627,20 @@ fn block_masked_mm_matches_the_cpu() {
         }
     }
 }
+
+#[test]
+fn reusable_readback_matches_metal_views() {
+    if crate::common::require_gpu().is_none() {
+        return;
+    }
+    on(Device::gpu(0), || {
+        let y = array![[1f32, 2.], [3., 4.]].multiply(2.);
+        async_eval(&y).unwrap();
+        let mut dst = [0f32; 4];
+        y.copy_to_slice(&mut dst).unwrap();
+        assert_eq!(dst, [2., 4., 6., 8.]);
+        y.t().copy_to_slice(&mut dst).unwrap();
+        assert_eq!(dst, [2., 6., 4., 8.]);
+        assert_eq!(y.i((1, 0)).item::<f32>().unwrap(), 6.);
+    });
+}

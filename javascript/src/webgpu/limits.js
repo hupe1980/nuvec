@@ -13,12 +13,16 @@ export const minimum = {
 };
 export const guard = 32;
 // threatspec: verifies 272-webgpu-session/SR-001
-export function checkShape(shape, limits, norm = false, attention) {
+export function checkShape(shape, limits, norm = false, attention, affine = false) {
   if (!Array.isArray(shape) || shape.length !== 3) throw fail("shape");
   const [m, k, n] = shape;
   let input = m * k;
   let weights = norm ? n : k * n,
     bias = n;
+  if (affine) {
+    if (k % 64 || norm || attention !== undefined) throw fail("shape");
+    weights = (k / 64) * n * 10;
+  }
   if (attention !== undefined) {
     if (
       norm ||
@@ -75,6 +79,7 @@ export function checkShape(shape, limits, norm = false, attention) {
     maxBufferSize: 4 * Math.max(...lengths),
     maxStorageBufferBindingSize: 4 * Math.max(...lengths),
     maxComputeWorkgroupsPerDimension:
+      affine ? Math.max(m, Math.ceil(n / 4)) :
       norm || attention ? m : Math.ceil(Math.max(m, n) / 32),
   };
   for (const [key, value] of Object.entries(required))
@@ -93,7 +98,7 @@ export function checkPlan(layers, limits) {
     scores = 0,
     work = 0;
   const counts = layers.map(
-    ({ shape, flags, eps, bias, attention, weights }, i) => {
+    ({ shape, flags, eps, bias, attention, weights, packed, qkv }, i) => {
       const norm = eps !== undefined;
       if (
         norm &&
@@ -103,7 +108,11 @@ export function checkPlan(layers, limits) {
           (!(flags & 1) && bias !== undefined))
       )
         throw fail("shape");
-      const lengths = checkShape(shape, limits, norm, attention);
+      if (packed !== layers[0].packed ||
+          (packed !== undefined && (packed !== true || (flags !== 0 && flags !== 2 && flags !== 1024) ||
+            qkv || (i && (shape?.[0] !== rows || shape?.[1] !== width)))))
+        throw fail("shape");
+      const lengths = checkShape(shape, limits, norm, attention, packed);
       const [m, k, n] = shape;
       if (
         (i && lengths[0] !== rows * width) ||
@@ -152,4 +161,19 @@ export function checkPlan(layers, limits) {
     },
   );
   return { counts, bytes, output: rows * width };
+}
+
+// Called only after checkPlan. A 16-lane reduction consumes 64 features per step.
+export function smallBatch({ shape: [m, k, n], flags, eps, attention }, limits) {
+  return (
+    eps === undefined &&
+    attention === undefined &&
+    (flags === 1 || flags === 3) &&
+    m <= 4 &&
+    k >= 512 &&
+    k % 64 === 0 &&
+    n >= 256 &&
+    n % 4 === 0 &&
+    n / 4 <= limits.maxComputeWorkgroupsPerDimension
+  );
 }

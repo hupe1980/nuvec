@@ -8,6 +8,7 @@ on:
     paths: &site_paths
       - ".github/workflows/site.yml"
       - "justfile"
+      - "THIRD_PARTY_NOTICES"
       - "rust-toolchain.toml"
       - "crates/nuvec-lm/examples/generate.rs"
       - "crates/nuvec-lm/examples/lora.rs"
@@ -59,7 +60,11 @@ jobs:
           bash scripts/checks/check_docs_claims.sh
           zola --root site check --skip-external-links
       - name: Build
-        run: zola --root site build
+        run: just site
+      - name: Compare the built browser demo with Python
+        run: |
+          uv run --python 3.13 site/demo/verify.py
+          uv run --python 3.13 site/demo/test_browser.py --cpu-only
       - uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3.0.1
         with:
           path: site/public

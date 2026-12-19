@@ -58,12 +58,7 @@ impl Buffer {
     }
 
     #[cfg(all(feature = "cuda", target_os = "linux"))]
-    #[allow(unsafe_code)]
-    pub(crate) fn read_cuda<T: crate::Element>(
-        &self,
-        offset: isize,
-        count: usize,
-    ) -> Result<Vec<T>> {
+    fn cuda_read_offset<T: crate::Element>(offset: isize) -> Result<usize> {
         let offset = usize::try_from(offset)
             .map_err(|_| Error::Backend("negative CUDA read offset".into()))?;
         if !matches!(
@@ -72,6 +67,26 @@ impl Buffer {
         ) {
             return Err(Error::unsupported_dtype("CUDA readback", T::DTYPE));
         }
+        Ok(offset)
+    }
+
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    #[allow(unsafe_code)]
+    pub(crate) fn copy_cuda<T: crate::Element>(&self, offset: isize, dst: &mut [T]) -> Result<()> {
+        let offset = Self::cuda_read_offset::<T>(offset)?;
+        // SAFETY: published buffers are initialized and immutable. The checked
+        // element types accept every bit pattern. The copy is synchronous.
+        unsafe { self.cuda()?.read_into(offset, dst) }.map_err(crate::cuda::error)
+    }
+
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    #[allow(unsafe_code)]
+    pub(crate) fn read_cuda<T: crate::Element>(
+        &self,
+        offset: isize,
+        count: usize,
+    ) -> Result<Vec<T>> {
+        let offset = Self::cuda_read_offset::<T>(offset)?;
         // SAFETY: only completed immutable storage is published. The sealed
         // f32, bf16 and u32 elements accept every bit pattern. The driver wrapper checks bounds.
         unsafe { self.cuda()?.read_to_vec(offset, count) }.map_err(crate::cuda::error)

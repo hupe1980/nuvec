@@ -165,7 +165,7 @@ pub(crate) fn combine(op: AllReduce, dtype: DType, acc: &mut [u8], x: &[u8]) -> 
     Ok(())
 }
 
-#[cfg(feature = "jaccl")]
+#[cfg(all(feature = "jaccl", any(test, target_os = "macos")))]
 /// `out = op(a, b)` element-wise (the same bits as `combine` on a copy of `a`).
 pub(crate) fn combine_into(
     op: AllReduce,

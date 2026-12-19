@@ -16,14 +16,65 @@ pub extern "C" fn reserve_header(len: usize) -> usize {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn inspect_header(file_len: usize) -> usize {
+pub extern "C" fn inspect_header(packed: bool) -> usize {
     HEADER.with_borrow_mut(|bytes| {
-        if file_len > 1 << 26 || bytes.len() > file_len {
-            return 0;
-        }
-        let Ok(tensors) = nuvec::io::safetensors_header(bytes, file_len) else {
+        let Ok(layout) = nuvec::io::safetensors_prefix(bytes) else {
             return 0;
         };
+        if layout.file_len > 1 << 26 {
+            return 0;
+        }
+        let tensors = layout.tensors;
+        let metadata = layout.metadata;
+        // The stream reader checks EOF against the declared file size.
+        bytes.clear();
+        bytes.extend_from_slice(&(layout.file_len as u32).to_le_bytes());
+        if packed {
+            use nuvec::DType::{F32, U32};
+            if metadata.iter().any(|(key, value)| match key.as_str() {
+                "format" => value != "mlx",
+                "bits" => value != "4",
+                "group_size" => value != "64",
+                "mode" => value != "affine",
+                _ => true,
+            }) {
+                return 0;
+            }
+            let find = |name: &str| tensors.iter().find(|t| t.name == name);
+            let (Some(w), Some(s), Some(b)) = (find("weight"), find("scales"), find("biases"))
+            else {
+                return 0;
+            };
+            let bias = find("bias");
+            let [n, words] = w.shape[..] else {
+                return 0;
+            };
+            if tensors.len() != 3 + usize::from(bias.is_some())
+                || n == 0
+                || words == 0
+                || !words.is_multiple_of(8)
+                || w.dtype != U32
+                || s.dtype != F32
+                || b.dtype != F32
+                || s.shape != [n, words / 8]
+                || b.shape != s.shape
+                || bias.is_some_and(|t| t.dtype != F32 || t.shape != [n])
+            {
+                return 0;
+            }
+            // File limit bounds every absolute byte offset and derived width.
+            for v in [
+                n,
+                words * 8,
+                w.offset,
+                s.offset,
+                b.offset,
+                bias.map_or(0, |t| t.offset),
+            ] {
+                bytes.extend_from_slice(&(v as u32).to_le_bytes());
+            }
+            return bytes.as_ptr() as usize;
+        }
         if tensors.len() > 4096 {
             return 1;
         }
@@ -34,7 +85,6 @@ pub extern "C" fn inspect_header(file_len: usize) -> usize {
             return 2;
         }
         // Count, then absolute offset, rank, dimensions, name length and UTF-8.
-        bytes.clear();
         bytes.extend_from_slice(&(tensors.len() as u32).to_le_bytes());
         for t in tensors {
             bytes.extend_from_slice(&(t.offset as u32).to_le_bytes());
@@ -83,4 +133,39 @@ fn planner_rejects_oversized_and_incomplete_instructions() {
     assert_ne!(reserve_steps(1), 0);
     assert_eq!(lower_dense(), 0);
     assert_eq!(reserve_steps(0), 0);
+}
+
+#[test]
+fn accepts_rust_quantized_linear_export() {
+    use nuvec::{Array, Device, with_stream};
+    use nuvec_nn::{Linear, Module, QuantizedLinear};
+
+    with_stream(Device::cpu(), || {
+        let dir = std::env::temp_dir().join(format!("nuvec-affine-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("linear.safetensors");
+        let layer = Linear::from_weights(
+            Array::from_slice(&[1_f32; 192], [3, 64]),
+            Some(Array::from_slice(&[1_f32; 3], [3])),
+        )
+        .unwrap();
+        QuantizedLinear::from_linear(&layer)
+            .save_weights(&path)
+            .unwrap();
+        let file = std::fs::read(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+
+        let len = u64::from_le_bytes(file[..8].try_into().unwrap()) as usize;
+        HEADER.with_borrow_mut(|bytes| *bytes = file[..8 + len].to_vec());
+        assert_ne!(inspect_header(true), 0);
+        HEADER.with_borrow(|bytes| {
+            assert_eq!(&bytes[..4], &(file.len() as u32).to_le_bytes());
+            let bytes = &bytes[4..];
+            assert_eq!(bytes.len(), 24);
+            assert_eq!(&bytes[..4], &3_u32.to_le_bytes());
+            assert_eq!(&bytes[4..8], &64_u32.to_le_bytes());
+            assert_ne!(&bytes[20..], &[0; 4]);
+        });
+    });
 }

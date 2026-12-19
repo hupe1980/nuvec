@@ -676,6 +676,8 @@ pub fn plan_attention(
 /// composition `n·s` (the scores, masked and normalised in place) plus the larger of the
 /// scaled queries (`B·Hq·r·D·s`) and, with sinks below float32, the float32 softmax copy
 /// (`n·4`; three of them in blocks under 16 MiB), plus `r·L` bytes of causal mask.
+/// With blocked scores below 16 MiB, count both scaled queries and the sink copy
+/// because their lifetimes can overlap before command buffer commit.
 /// Explicit masks without sinks use one visibility byte per query row and an additional
 /// `n` bytes for additive-mask comparisons. Blocked attention adds the bytes of the
 /// output blocks awaiting concatenation to the scratch for one block.

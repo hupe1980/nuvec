@@ -18,7 +18,7 @@ Nuvec calls an n-dimensional tensor an `Array`. Its shape gives the length of ea
 | `w.requires_grad_()`, `loss(w).backward()`, `w.grad` | `grad(loss)(&w)?`, or `value_and_grad` for both |
 | `x.detach()` | `x.stop_gradient()` |
 | `with torch.no_grad():` | not needed: only the function given to `grad` is differentiated |
-| each operation runs at once | operations run at `eval`, `item` or `to_vec` |
+| each operation runs at once | operations run at evaluation or readback |
 | `x.to("mps")`, `x.cpu()` | choose the execution device with `with_stream(Device::cpu(), …)`. CPU and Metal share memory on Apple Silicon |
 | `x.view(shape)`, `x.contiguous()` | `x.reshape(shape)` (a view when the layout allows), `x.contiguous()` |
 | `x.item()`, `x.tolist()` | `x.item::<f32>()?`, `x.to_vec::<f32>()?` |
@@ -205,11 +205,11 @@ Two results differ from MLX's, in favour of accuracy:
 
 ## Errors
 
-Operations never return `Result`. An invalid call — mismatched shapes, a bad axis, an out-of-range index — gives a **failed array** that records the operation's name, your source location and the reason. A failure is sticky: anything computed from a failed array fails with the same, first error. Nothing panics, and the error surfaces at a **boundary**:
+An invalid shape, axis or index can produce a **failed array**. Later operations preserve the first error, including the operation and source location.
 
-- `x.check()?` reports a recorded failure without evaluating anything (O(1));
-- `x.eval()?`, `x.item::<T>()?` and `x.to_vec::<T>()?` evaluate and report failures, GPU errors included;
-- I/O, model loading and transforms return `Result` as well.
+- `x.check()?` reports a recorded failure without evaluating the graph.
+- `x.eval()?`, `x.item::<T>()?`, `x.to_vec::<T>()?` and `x.copy_to_slice(&mut output)?` also report execution errors.
+- I/O, model loading and transforms return `Result` directly.
 
 ```rust
 # use nuvec::prelude::*;
@@ -231,9 +231,31 @@ A function that builds arrays and returns `Result<Array>` ends with `Ok(expr)`, 
 
 ## Evaluation
 
-Reading an array (`to_vec`, `item`) or calling `eval` evaluates it and everything it depends on, each node at most once; errors are reported there (see [Errors](#errors)).
+Call `eval()?` to finish pending work without copying values to the host. Reading a result evaluates its dependencies and waits for completion.
 
-`async_eval` submits the work and returns at once, so the host can prepare the next step while the GPU runs this one; reading the array later waits for exactly the work it needs. `schedule` goes one step further and orders a graph ahead of time, so that starting it later costs almost nothing:
+### How do I reuse an output buffer?
+
+Use `copy_to_slice` to fill an existing Rust slice in row-major order. Use `to_vec` when you need an independent vector for each result.
+
+```rust
+use nuvec::{array, Result};
+# fn main() -> Result<()> {
+let x = array![[1, 2], [3, 4]];
+let mut output = [0; 4];
+x.copy_to_slice(&mut output)?;
+assert_eq!(output, [1, 2, 3, 4]);
+
+x.t().copy_to_slice(&mut output)?;
+assert_eq!(output, [1, 3, 2, 4]);
+# Ok(())
+# }
+```
+
+The slice must contain exactly `x.size()` elements of the same dtype. A mismatch returns an error before evaluation or writes. For a larger buffer, pass `&mut output[..x.size()]`. After a device transfer error, discard the destination contents.
+
+### How can I overlap evaluation with other work?
+
+`async_eval` submits pending work so the host can prepare the next batch. Use `schedule` to order the graph in advance.
 
 ```rust
 # use nuvec::prelude::*;

@@ -380,3 +380,47 @@ pre:hover .copy, .copy:focus { opacity: 1; }
   p, output { color: var(--muted); }
   output:not(:empty) { display: block; margin-top: .5rem; }
 }
+
+#adapter {
+  form, .digit-actions { display: flex; flex-wrap: wrap; gap: .75rem; }
+  .digit-actions { justify-content: space-between; }
+  select {
+    background: var(--surface);
+    color: var(--text);
+    font: inherit;
+    border: 1px solid var(--border);
+    border-radius: .55rem;
+    padding: .6rem;
+  }
+  small { display: block; margin-top: 1.25rem; color: var(--muted); }
+  #example {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: .4rem;
+    align-items: center;
+    margin: 1.5rem 0;
+    text-align: center;
+    font-size: .9rem;
+  }
+  figure { margin: 0; }
+  canvas { width: min(100%, 112px); image-rendering: pixelated; border-radius: .5rem; }
+  strong { display: block; font-size: 3rem; line-height: 1.25; }
+  .drawing {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 1rem;
+    margin-bottom: 1rem;
+    div { flex: 1 1 13rem; }
+    button { margin: 0 .4rem .6rem 0; }
+    p { font-size: .9rem; }
+  }
+  #pad {
+    width: min(100%, 192px);
+    background: #101320;
+    cursor: crosshair;
+    touch-action: none;
+    &:focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
+  }
+}

@@ -35,7 +35,9 @@ For interoperability use nonempty float32 tensors with zero to eight axes. JavaS
 
 Rust `nuvec::io::safetensors_header(&prefix, file_len)` accepts the eight-byte size prefix and complete JSON header. It checks the tensor ranges against the full file length and returns names, shapes, dtypes, absolute offsets and byte counts.
 
-JavaScript [loads Safetensors weights](@/docs/javascript.md#load-safetensors-weights) from a `Uint8Array`. Both interfaces validate the layout. Your application verifies authenticity.
+For a stream of unknown length, `nuvec::io::safetensors_prefix(&prefix)?` returns the tensors, metadata and expected `file_len`. Check that size against your budget before allocating and compare it with the actual byte count at EOF.
+
+JavaScript [loads Safetensors weights](@/docs/javascript.md#load-safetensors-weights) from a `Uint8Array` or an unread fetch `Response`. The response reader writes directly into tensor storage. The file limit applies per request. Budget separately for network buffers and concurrent downloads. Your application verifies authenticity.
 
 ## How do I batch training arrays?
 

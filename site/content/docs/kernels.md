@@ -38,7 +38,9 @@ The Gated DeltaNet kernels pick mlx-lm's packed kernel where it applies: key hea
 
 With finite inputs and no attention sinks, fully masked rows return zeros on CPU and Metal for both Boolean and additive masks. Tiled attention backward reconstructs FP16 and BF16 scores in FP32. It also retains FP16 score derivatives in FP32 through the query and key reductions. [Attention timings and memory](@/docs/benchmarks.md#attention-gradients)
 
-Attention picks MLX's kernel for the shape: vector kernels for short queries (decode), a two-pass split-K kernel for long contexts, and the tiled flash-style kernel or the composition for prefill (head sizes 192 and 256 compose, as in MLX, except long causal self-attention, and wherever the scores would exceed 8 GiB); at head size 512, long causal prefill in half precision runs MLX's blocked path (256 queries at a time over only the keys they see). A sliding window skips the keys outside it in every kernel. `plan_attention` reports the choice, and the scratch memory it holds, from the shapes alone; `max_score_bytes` bounds every score-sized intermediate (the tiled kernel, or the composition in blocks of queries). With 2 to 8 causal queries (speculative verification), each row gives the bits of the same row decoded alone. `softmax` and `logsumexp` over the last axis use fused kernels too.
+Use `plan_attention` to estimate scratch memory from the input shapes. `max_score_bytes` limits each score-sized intermediate. Total scratch can be larger because query blocks, masks and softmax buffers can coexist. Blocked attention also retains outputs until concatenation.
+
+Metal uses vector kernels for short queries, split-K for long decode contexts and tiled or composed attention for prefill. Sliding windows skip keys outside the window. With 2 to 8 causal queries, each row matches the bits of decoding that row alone.
 
 ```rust
 use nuvec::fast::{AttentionOptions, plan_attention};

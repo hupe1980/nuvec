@@ -623,6 +623,38 @@ fn plans_name_the_kernels_that_run() {
 }
 
 #[test]
+fn blocked_sink_plan_counts_overlapping_queries() {
+    if common::require_gpu().is_none() {
+        return;
+    }
+    set_default_stream(Stream::default_for(Device::gpu(0)));
+    let rows = 342;
+    let scores = 2 * 8 * rows * 1024;
+    let plan = plan_of(&Case {
+        b: 2,
+        hq: 8,
+        hkv: 8,
+        lq: 1024,
+        lk: 1024,
+        d: 256,
+        dv: 256,
+        dtype: DType::F16,
+        mask: Mask::Causal,
+        sinks: true,
+        cap: Some(scores * 4),
+        window: None,
+    })
+    .unwrap();
+    assert_eq!(
+        plan.kernel,
+        fast::AttentionKernel::ComposedBlocks { rows: rows as i32 }
+    );
+    let scaled_queries = 2 * 8 * rows * 256 * 2;
+    let outputs = 2 * 8 * 1024 * 256 * 2;
+    assert!(plan.scratch_bytes >= outputs + scaled_queries + scores * (2 + 4));
+}
+
+#[test]
 fn scratch_is_within_the_plan() {
     if common::require_gpu().is_none() {
         return;

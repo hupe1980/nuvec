@@ -17,9 +17,6 @@ use super::frame::{self, CLASSES, Frame};
 use super::on_wires;
 use crate::reduce::{combine, combine_into};
 
-/// MLX's limit of cables per direction.
-pub(crate) const MAX_CABLES: usize = 4;
-
 const PIPELINE: usize = 2;
 const WC: usize = PIPELINE * 2 * 2;
 

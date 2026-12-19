@@ -202,7 +202,10 @@ pub trait Element: sealed::Sealed + Copy + Send + Sync + 'static {
 
 pub(crate) mod sealed {
     /// Conversions between host values and array bytes.
-    pub trait Sealed: bytemuck::NoUninit {
+    pub trait Sealed: bytemuck::NoUninit + Default {
+        type Repr: bytemuck::Pod;
+        fn decode(value: Self::Repr) -> Self;
+        fn copy_values(src: &[Self::Repr], dst: &mut [Self]);
         /// Reads values from `src`, whose length is a multiple of the element size.
         fn read_bytes(src: &[u8]) -> Vec<Self>;
     }
@@ -211,6 +214,11 @@ pub(crate) mod sealed {
 macro_rules! pod_element {
     ($($t:ty => $d:ident),* $(,)?) => {$(
         impl sealed::Sealed for $t {
+            type Repr = Self;
+            fn decode(value: Self) -> Self { value }
+            fn copy_values(src: &[Self], dst: &mut [Self]) {
+                dst.copy_from_slice(src);
+            }
             fn read_bytes(src: &[u8]) -> Vec<Self> {
                 bytemuck::pod_collect_to_vec(src)
             }
@@ -229,6 +237,15 @@ pod_element! {
 }
 
 impl sealed::Sealed for bool {
+    type Repr = u8;
+    fn decode(value: u8) -> Self {
+        value != 0
+    }
+    fn copy_values(src: &[u8], dst: &mut [Self]) {
+        for (out, &value) in dst.iter_mut().zip(src) {
+            *out = Self::decode(value);
+        }
+    }
     fn read_bytes(src: &[u8]) -> Vec<Self> {
         src.iter().map(|&b| b != 0).collect()
     }

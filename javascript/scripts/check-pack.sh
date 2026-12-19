@@ -25,7 +25,7 @@ if check 2>/dev/null >/dev/null; then
 fi
 
 mkdir -p "$work/javascript/rust/wasm"
-cp LICENSE-* "$work/"
+cp LICENSE-* THIRD_PARTY_NOTICES "$work/"
 cp javascript/{README.md,package.json} "$work/javascript/"
 cp -R javascript/{scripts,src,tests} "$work/javascript/"
 cp javascript/rust/dense.rs "$work/javascript/rust/"

@@ -5,7 +5,7 @@ members = ["crates/*", "python"]
 [workspace.package]
 version = "0.22.0"
 edition = "2024"
-rust-version = "1.99"
+rust-version = "1.97"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/hupe1980/nuvec"
 homepage = "https://hupe1980.github.io/nuvec"
@@ -42,7 +42,7 @@ unicode-normalization = { version = "0.1", default-features = false, features = 
 # Dense decompositions (QR, SVD, eigensolvers, LU, Cholesky) for `linalg`, pure Rust.
 faer = { version = "0.24.4", default-features = false, features = ["std", "linalg", "rayon"] }
 rayon = "1.12"
-gemm = { version = "0.19", default-features = false, features = ["std", "f16"] }
+gemm = { version = "0.19", default-features = false, features = ["std"] }
 objc2 = "0.6"
 block2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSError", "NSProcessInfo", "NSURL"] }

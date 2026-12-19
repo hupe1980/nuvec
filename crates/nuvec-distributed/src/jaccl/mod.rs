@@ -11,11 +11,17 @@
 mod config;
 #[cfg(test)]
 mod emulated;
+#[cfg(any(test, target_os = "macos"))]
 mod endpoint;
+#[cfg(any(test, target_os = "macos"))]
 mod frame;
+#[cfg(any(test, target_os = "macos"))]
 mod group;
+#[cfg(any(test, target_os = "macos"))]
 mod mesh;
+#[cfg(any(test, target_os = "macos"))]
 mod ring;
+#[cfg(any(test, target_os = "macos"))]
 mod side_channel;
 #[cfg(test)]
 mod tests;
@@ -23,7 +29,9 @@ mod tests;
 mod verbs;
 
 use std::net::Ipv4Addr;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+#[cfg(any(test, target_os = "macos"))]
+use std::sync::Mutex;
 use std::time::Duration;
 
 use nuvec_core::distributed::Group;
@@ -34,7 +42,10 @@ pub use config::{Config, Topology, parse_devices};
 #[doc(hidden)]
 pub use verbs::layout as verbs_layout;
 
-use side_channel::{AllGather, SideChannel, Star};
+#[cfg(any(test, target_os = "macos"))]
+use side_channel::{SideChannel, Star};
+
+type AllGather = Arc<dyn Fn(&[u8]) -> Result<Vec<u8>> + Send + Sync>;
 
 /// Options of [`init_with`].
 #[derive(Clone)]
@@ -113,6 +124,7 @@ pub fn init_with(config: &Config, options: &Options) -> Result<Group> {
 }
 
 /// Connects over any fabric (the RDMA library, or the emulated one in tests).
+#[cfg(any(test, target_os = "macos"))]
 fn connect(
     config: &Config,
     fabric: &dyn endpoint::Fabric,
@@ -201,6 +213,7 @@ pub fn devices() -> Result<Vec<RdmaDevice>> {
 
 /// Runs `f` for every item, the first on this thread and the others on one thread each
 /// (one per cable), and returns the first error.
+#[cfg(any(test, target_os = "macos"))]
 pub(crate) fn on_wires<T: Send>(
     items: Vec<T>,
     f: impl Fn(usize, T) -> Result<()> + Sync,

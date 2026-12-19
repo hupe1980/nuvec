@@ -7,6 +7,8 @@ Rust, Python and JavaScript share the workspace version. Run `python3 scripts/ch
 3. Run `just release X.Y.Z`. It updates workspace versions and the changelog, runs CI, verifies all packages with a publish dry run, checks the public API, and creates the release commit and local tag.
 4. Push `main` and `vX.Y.Z` to `origin`. The release workflow checks the tagged commit’s CI, publishes the workspace to crates.io, and creates the GitHub release. Verify the workflow and package versions before announcing the release.
 
+Rust 1.97.0 is the release compiler. Run `just msrv` to test an independent consumer. If a release fails because of 1.97, restore 1.99 across the workspace, toolchain, workflows, remote builder and docs before retrying. Rebuild and verify all artifacts together.
+
 Keep a separate Cargo target directory for each checkout. If a candidate used another tree’s target directory, rebuild in a fresh directory before recording results.
 
 ## npm release
@@ -98,10 +100,10 @@ export CUDA_CACHE_PATH=$(mktemp -d)
 The optional paid runner exports committed sources. From a committed checkout with RunPod credentials configured, run a single test session with
 
 ```sh
-python3 scripts/cuda_remote.py session --secure --gpu "NVIDIA A40" --ready-timeout 480 --work-timeout 1200 --max-hourly 0.80 -- env CUDA_PROFILE_GPU=A40 TESTS_ONLY=1 bash scripts/cuda_spike.sh
+python3 scripts/cuda_remote.py session --secure --gpu "NVIDIA A40" --require-driver 595.112.07 --ready-timeout 480 --work-timeout 1200 --max-hourly 0.80 -- env CUDA_PROFILE_GPU=A40 TESTS_ONLY=1 bash scripts/cuda_spike.sh
 ```
 
-The runner waits up to 480 seconds after allocation for a ready host and never purchases a replacement automatically. The example allows 1,200 seconds for sync and execution together. A work timeout exits with 124 after successful cleanup. RunPod reports the hourly price after allocation. A rate above $0.80/hour triggers immediate termination before SSH. Allow for startup, storage and cleanup when estimating the total cost. Failed starts and completed sessions request termination. A successful manual `up` keeps the pod running until `python3 scripts/cuda_remote.py down`. If deletion is unconfirmed or an allocation response was lost, check the dashboard before retrying.
+After allocation, the runner waits up to 480 seconds for SSH and checks the requested driver before uploading sources. A mismatch or failed query triggers termination without a replacement. Startup is billable. The example allows 1,200 seconds for sync and execution together. A work timeout exits with 124 after successful cleanup. RunPod reports the hourly price after allocation. A rate above $0.80/hour triggers immediate termination before SSH. Allow for startup, storage and cleanup when estimating the total cost. Failed starts and completed sessions request termination. A successful manual `up` keeps the pod running until `python3 scripts/cuda_remote.py down`. If deletion is unconfirmed or an allocation response was lost, check the dashboard before retrying.
 
 For the local Python CUDA build, use standard GIL-enabled CPython 3.11+ and run `bash python/check-cuda.sh --output target/cuda-wheels` with a new directory on a CUDA 13.2+ x86_64 Linux GPU host with libclang. The script stages only the Python crate version as `+cu13`, keeps Cargo locked and uses Zig to target glibc 2.28. A direct maturin build with `--features cuda` omits this step. Require matching versions in the filename, installed metadata and `python -m nuvec`. Keep private artifacts outside the PyPI release directory. Check the audit for `manylinux_2_28_x86_64` compatibility and record the GPU and printed SHA-256.
 
@@ -121,7 +123,9 @@ python scripts/cuda_projection.py > projection.jsonl
 
 Each process reports the first call, five warmups, 30 synchronized samples, peak RSS and allocator high water where available. Expect 18 records across three engines, two sizes and three modes. Resident calls reuse all inputs and leave results on device. Streaming uploads a fresh input and reuses weights and bias. Inclusive uploads all three. Streaming and inclusive alternate input signs and check every returned row against an f64 reference within 0.001 absolute error outside the timer. Record physical GPU memory separately. Keep CPU, GPU and MLX timings on the same host.
 
-To compare a CUDA change, save the previous release-mode `cuda_projection` executable outside `target`. Rebuild and run `python3 scripts/cuda_projection.py --baseline /path/to/saved/binary`. This alternates the order of the two executables for each shape in resident and inclusive modes and records their SHA-256 hashes. The paired run requires only Python’s standard library. Pass `--mode streaming` to isolate fixed-weight requests when both executables support them. Use the same input schedule in both executables for performance decisions.
+For A40 and L4 qualification, [compare two `cuda_qualify` builds against MLX](site/content/docs/gpu.md#how-do-i-compare-two-cuda-builds-with-mlx) on each quiet host. Save each JSON report with the source revisions and compiler versions. Run `python3 scripts/cuda_projection.py --review comparison.json` offline and check the recorded hashes against the builds. Investigate any inclusive or resident median above 1.03 relative to the release on that host. If the compiler changed, [interleave both candidate builds with the release](site/content/docs/gpu.md#did-changing-the-rust-compiler-affect-cuda-latency) to separate source and compiler effects. Keep readback separate when diagnosing a slowdown. This profile covers one float32 projection.
+
+For the broader two-size comparison, save the previous release-mode `cuda_projection` executable outside `target`. Rebuild and run `python3 scripts/cuda_projection.py --baseline /path/to/saved/binary`. This alternates the order of the two executables for each shape in resident and inclusive modes and records their SHA-256 hashes. The paired run requires only Python’s standard library. Pass `--mode streaming` to isolate fixed-weight requests when both executables support them. Use the same input schedule in both executables for performance decisions.
 
 If host latency varies between processes, run `python3 scripts/cuda_projection.py --diagnose cuda > phases.jsonl`. Keep all eight lines and the terminal summary. Verify one executable hash, pairs 0 through 3 in alternating order and 36 samples per process. Report spreads of 2× or more. A spread is a diagnostic hint. Use the ordinary benchmark for release comparisons.
 

@@ -823,7 +823,9 @@ dependencies = [
 name = "nuvec-wasm"
 version = "0.22.0"
 dependencies = [
+ "bytemuck",
  "nuvec",
+ "nuvec-cpu",
  "nuvec-nn",
 ]
 

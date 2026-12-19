@@ -16,7 +16,9 @@ class RemoteTests(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(patch.object(remote, "STATE", self.root))
         self.api = self.enterContext(
-            patch.object(remote, "graphql", side_effect=AssertionError("unexpected network"))
+            patch.object(
+                remote, "graphql", side_effect=AssertionError("unexpected network")
+            )
         )
 
         key = self.root / "key"
@@ -76,6 +78,7 @@ class RemoteTests(unittest.TestCase):
 
     def test_invalid_session_limits(self):
         for option, values in (
+            ("--require-driver", ["", "595", "595.112.07;exit", "５９５.１１２.０７"]),
             ("--max-hourly", ["0", "-1", "nan", "inf"]),
             ("--work-timeout", ["0", "-1", "1.5", "2147483648"]),
         ):
@@ -89,6 +92,47 @@ class RemoteTests(unittest.TestCase):
                     remote.main()
                 self.assertEqual(error.exception.code, 2)
         self.api.assert_not_called()
+
+    def test_driver_preflight_precedes_sync_and_always_cleans_up(self):
+        argv = ["remote", "session", "--require-driver", "595.112.07", "--", "true"]
+        for response, expected in (
+            (subprocess.CompletedProcess([], 0, b"595.112.07\n"), 0),
+            (subprocess.CompletedProcess([], 0, b"595.112.13\n"), "595.112.13"),
+            (subprocess.CompletedProcess([], 0, b"595.112.07\n595.112.07\n"), "driver"),
+            (subprocess.CompletedProcess([], 0, b"secret\xff"), "driver"),
+            (subprocess.CompletedProcess([], 0, b""), "driver"),
+            (subprocess.CompletedProcess([], 1, b"595.112.07", b"secret"), "driver"),
+            (subprocess.TimeoutExpired("secret", 30), "driver"),
+        ):
+            with (
+                self.subTest(response=response),
+                patch("sys.argv", argv),
+                patch.object(
+                    remote, "up", return_value={"ip": "host", "port": 2222}
+                ) as up,
+                patch("subprocess.run", side_effect=[response]) as query,
+                patch.object(remote, "sync") as sync,
+                patch.object(remote, "run", return_value=0) as run,
+                patch.object(remote, "down") as down,
+                self.assertRaises(SystemExit) as result,
+            ):
+                remote.main()
+            up.assert_called_once()
+            down.assert_called_once_with()
+            query.assert_called_once()
+            self.assertEqual(
+                query.call_args.args[0][-1],
+                "nvidia-smi --query-gpu=driver_version --format=csv,noheader",
+            )
+            self.assertTrue(query.call_args.kwargs["capture_output"])
+            self.assertLessEqual(query.call_args.kwargs["timeout"], 30)
+            self.assertEqual(sync.call_count, int(expected == 0))
+            self.assertEqual(run.call_count, int(expected == 0))
+            if expected == 0:
+                self.assertEqual(result.exception.code, 0)
+            else:
+                self.assertIn(expected, str(result.exception))
+                self.assertNotIn("secret", str(result.exception))
 
     def test_reject_rate_before_ssh(self):
         for rate in (0.26, None, "invalid", True, float("nan"), -1):
@@ -119,7 +163,7 @@ class RemoteTests(unittest.TestCase):
 
     def test_work_deadline(self):
         previous = signal.getsignal(signal.SIGALRM)
-        for stall in ("sync", "run", None):
+        for stall in ("driver", "sync", "run", None):
             self.api.side_effect = self.ready_endpoint()
 
             def stage(name, stall=stall):
@@ -141,6 +185,8 @@ class RemoteTests(unittest.TestCase):
                         "session",
                         "--max-hourly",
                         "0.25",
+                        "--require-driver",
+                        "595.112.07",
                         "--work-timeout",
                         "60",
                         "--",
@@ -150,7 +196,10 @@ class RemoteTests(unittest.TestCase):
                 patch(
                     "subprocess.run", return_value=subprocess.CompletedProcess([], 0)
                 ),
-                patch.object(remote, "sync", side_effect=lambda: stage("sync")),
+                patch.object(
+                    remote, "check_driver", side_effect=lambda *_: stage("driver")
+                ),
+                patch.object(remote, "sync", side_effect=lambda: stage("sync")) as sync,
                 patch.object(
                     remote, "run", side_effect=lambda cmd: stage("run")
                 ) as run,
@@ -160,7 +209,8 @@ class RemoteTests(unittest.TestCase):
                 remote.main()
             self.assertEqual(result.exception.code, 124 if stall else 19)
             down.assert_called_once()
-            self.assertEqual(run.call_count, int(stall != "sync"))
+            self.assertEqual(sync.call_count, int(stall != "driver"))
+            self.assertEqual(run.call_count, int(stall not in ("driver", "sync")))
 
     def test_bad_ready_timeout(self):
         for value in ("0", "-1", "nan"):
@@ -356,6 +406,8 @@ class RemoteTests(unittest.TestCase):
         remote.export_sources(self.root)
         self.assertIn(b"  ./Cargo.lock\n", remote.source_checksums(self.root))
         self.assertTrue((self.root / "Cargo.lock").is_file())
+        for name in ("cuda_projection.py", "cuda_peer.py"):
+            self.assertTrue((self.root / "scripts" / name).is_file())
         forecast = self.root / "scripts/forecasting"
         if not forecast.is_dir():
             forecast = self.root / "scripts"

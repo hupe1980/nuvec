@@ -55,7 +55,7 @@ For ReLU, use `x.maximum(0.0)` in Rust or [`nv.relu(x)`](@/docs/python.md#how-do
 
 CUDA can join f32 views with `nv.concatenate` and apply [RMS normalization](@/docs/python.md#how-do-i-normalize-token-embeddings) before a projection. Joining copies each nonempty input directly into its part of the output. Normalization may need a contiguous temporary for strided inputs.
 
-For [bidirectional attention](@/docs/python.md#how-do-i-run-bidirectional-attention), use `fast::scaled_dot_product_attention` with default options or `nv.scaled_dot_product_attention`. The CUDA kernel assigns one warp to each query and updates the softmax as keys arrive. It uses no global score matrix. Strided inputs may require contiguous copies. CUDA supports float32 forward attention without attention sinks.
+For [bidirectional attention](@/docs/python.md#how-do-i-run-bidirectional-attention), use `fast::scaled_dot_product_attention` with default options or `nv.scaled_dot_product_attention`. CUDA updates softmax as keys arrive without storing a global score matrix. For unmasked float32 self-attention on an A40 with shape `[1, 20, 1500, 64]`, each warp handles four queries. Other shapes use one query per warp. Strided inputs may require contiguous copies. CUDA supports float32 forward attention without attention sinks.
 
 ### Which NVIDIA GPU is device zero?
 
@@ -141,7 +141,7 @@ Counters are shared across threads and can change between reads. Use a fresh pro
 
 Create weights and bias once in the CUDA scope. Use `.check()?` to catch upload failures before accepting requests. Each `Array::from_slice` finishes its upload before returning, so you can reuse the host slice immediately. Keep intermediate results on the GPU and call `to_vec` when you need the values on the host.
 
-For contiguous CUDA f32 results, `to_vec::<f32>()` and Python’s `.numpy()` wait for the copy into an independent host buffer. Contiguous slices copy only the selected range. Strided views gather values in logical order. Export once and reuse the snapshot when several CPU operations need the same data.
+For contiguous CUDA f32 results, [`copy_to_slice`](@/docs/arrays.md#how-do-i-reuse-an-output-buffer) writes directly into your Rust slice. It waits for the transfer to finish. Rust’s `to_vec::<f32>()` and Python’s `.numpy()` return independent host buffers. Contiguous slices copy only the selected range. Strided views gather values in logical order. Export once and reuse the snapshot when several CPU operations need the same data.
 
 To measure your transfer costs, build the projection example from the repository root.
 
@@ -206,6 +206,52 @@ To verify the checkout on hardware, run
 ```sh
 NUVEC_REQUIRE_GPU=1 cargo test --release --locked -p nuvec-core --features cuda --test cuda_arrays -- --test-threads=1
 ```
+
+### How do I compare two CUDA builds with MLX?
+
+Use a quiet Linux x86-64 A40 or L4 with driver 595.112.07 and CUDA 13.2. Check the installed driver with `nvidia-smi --query-gpu=name,driver_version --format=csv`. The CUDA version in the banner alone cannot identify the driver patch. In each trusted checkout, build the same example and save the executable. Use Python 3.11+ with NumPy and `mlx[cuda13]==0.33.0`.
+
+```sh
+cargo build --release --locked -p nuvec --features cuda --example cuda_qualify
+# Save target/release/examples/cuda_qualify as ./before or ./after.
+# Once both builds are ready, choose A40 or L4.
+unset NUVEC_CUDA_TF32 NUVEC_CUDA_GEMM_TILES NVIDIA_TF32_OVERRIDE
+python3 scripts/cuda_projection.py --compare A40 ./before ./after > comparison.json
+```
+
+All three engines run in each of six orders. Each computes a 257 × 129 by 129 × 65 projection with bias and a row sum. The JSON reports microseconds for the first call and the median and p95 of 30 calls after the first call and five more warmups. **Inclusive** covers placement through readback. **Resident** times completion with inputs on the device. Readback is part of inclusive time. Every result is checked outside the timer.
+
+Review the saved samples on any machine with Python 3.11+. This step needs neither a GPU nor MLX.
+
+```sh
+python3 scripts/cuda_projection.py --review comparison.json
+```
+
+The table shows the candidate’s median and p95 latency in microseconds, each summarized across the six orders. The last two columns divide candidate time by the previous build and MLX, respectively. A ratio of `0.80` means 20% less time. Ratios are calculated within each order before taking the median.
+
+Read the rows together. If inclusive time rises while resident time stays flat, check **readback** to see how long it took to return the result to the host. Inclusive time already includes this cost. The three rows come from different timing boundaries, so subtracting their medians cannot isolate upload time.
+
+A median latency ratio above `1.03` against the previous build triggers a warning for inclusive or resident time. Readback is diagnostic. Inspect p95 separately for slow calls. Review recomputes the statistics from raw nanoseconds. It cannot authenticate the capture or verify the hardware. Peak allocation counters are engine-specific.
+
+### Did changing the Rust compiler affect CUDA latency?
+
+Compare three `cuda_qualify` executables on one quiet A40 or L4. Use the same toolkit, features and release settings for each build. Save the binaries outside the build directories.
+
+| Executable | Source | Compiler |
+|---|---|---|
+| `before` | Previous release | Previous |
+| `after` | Candidate | Proposed |
+| `control` | Candidate | Previous |
+
+```sh
+unset NUVEC_CUDA_TF32 NUVEC_CUDA_GEMM_TILES NVIDIA_TF32_OVERRIDE
+python3 scripts/cuda_projection.py --compare-builds A40 ./before ./after ./control > builds.json
+python3 scripts/cuda_projection.py --review builds.json
+```
+
+**After / Before** measures the combined effect of changing the source and compiler. **After / Control** holds the source fixed. A ratio above one means the proposed build took longer. Only the comparison with the previous release triggers the 3% warning.
+
+The command runs all six orders in each of six shuffled blocks, for 108 processes. This balances which build runs first and reduces sensitivity to host changes over time. It requires three distinct trusted binaries and runs without MLX. Record the source revision and compiler alongside each binary hash.
 
 ### How do I benchmark CUDA attention?
 

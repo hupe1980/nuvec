@@ -25,7 +25,7 @@ use crate::{DType, Device, Element, Error, Result, Stream, default_stream};
 /// An operation that rejects its arguments returns a *failed* array instead of panicking:
 /// it remembers the operation, the caller's source location and the reason, every array
 /// computed from it fails with the same error, and the error surfaces as `Err` from
-/// [`Array::check`], [`Array::eval`], [`Array::item`] or [`Array::to_vec`].
+/// [`Array::check`], [`Array::eval`], [`Array::item`], [`Array::to_vec`] or [`Array::copy_to_slice`].
 #[must_use = "arrays are lazy: an unused result computes nothing (and may hold an error)"]
 pub struct Array {
     pub(crate) node: Arc<Node>,
@@ -792,6 +792,16 @@ impl Array {
         crate::eval(std::slice::from_ref(self))
     }
 
+    fn readback_data(&self) -> Result<Data> {
+        // Only completed results are published here, including sticky failures.
+        let slot = &self.out().slot;
+        if let Some(result) = slot.get() {
+            return result;
+        }
+        self.eval()?;
+        slot.wait()
+    }
+
     /// The elements in row-major order, evaluating first if needed.
     pub fn to_vec<T: Element>(&self) -> Result<Vec<T>> {
         if let Some(e) = self.error() {
@@ -800,8 +810,7 @@ impl Array {
         if T::DTYPE != self.dtype() {
             return Err(Error::dtype_mismatch("to_vec", self.dtype(), T::DTYPE));
         }
-        self.eval()?;
-        let data = self.data().expect("eval succeeded, so data is set");
+        let data = self.readback_data()?;
         let out = self.out();
         if out.size == 0 {
             Ok(Vec::new())
@@ -820,6 +829,64 @@ impl Array {
         }
     }
 
+    /// Copies all elements in row-major order into caller-owned storage.
+    ///
+    /// The destination must match the dtype and contain exactly [`size()`](Self::size)
+    /// elements. Both checks precede evaluation. The copy completes before return.
+    /// Discard the destination contents if a device transfer fails.
+    ///
+    /// ```
+    /// use nuvec_core::array;
+    /// let x = array![[1, 2], [3, 4]];
+    /// let mut values = [0; 4];
+    /// x.t().copy_to_slice(&mut values)?;
+    /// assert_eq!(values, [1, 3, 2, 4]);
+    /// # Ok::<(), nuvec_core::Error>(())
+    /// ```
+    pub fn copy_to_slice<T: Element>(&self, dst: &mut [T]) -> Result<()> {
+        if let Some(e) = self.error() {
+            return Err(e.clone());
+        }
+        if T::DTYPE != self.dtype() {
+            return Err(Error::dtype_mismatch(
+                "copy_to_slice",
+                self.dtype(),
+                T::DTYPE,
+            ));
+        }
+        if dst.len() != self.size() {
+            return Err(Error::InvalidArgument(format!(
+                "copy_to_slice expected {} elements, got {}",
+                self.size(),
+                dst.len()
+            )));
+        }
+        let data = self.readback_data()?;
+        if dst.is_empty() {
+            return Ok(());
+        }
+        let out = self.out();
+        if out.flags.row_contiguous || out.size == 1 {
+            #[cfg(all(feature = "cuda", target_os = "linux"))]
+            if self.device().kind == crate::DeviceKind::Cuda {
+                return data.buffer.copy_cuda(data.offset, dst);
+            }
+            let start = data.offset.max(0) as usize;
+            T::copy_values(
+                &data.buffer.typed::<T::Repr>()[start..start + out.size],
+                dst,
+            );
+        } else {
+            nuvec_cpu::map1(
+                &out.shape,
+                crate::kernels::view((out, &data)),
+                dst,
+                T::decode,
+            );
+        }
+        Ok(())
+    }
+
     /// The single element of a one-element array, evaluating first if needed.
     pub fn item<T: Element>(&self) -> Result<T> {
         if let Some(e) = self.error() {
@@ -834,7 +901,9 @@ impl Array {
         if T::DTYPE != self.dtype() {
             return Err(Error::dtype_mismatch("item", self.dtype(), T::DTYPE));
         }
-        Ok(self.to_vec::<T>()?[0])
+        let mut value = T::default();
+        self.copy_to_slice(std::slice::from_mut(&mut value))?;
+        Ok(value)
     }
 
     /// The identity of the memory the evaluated array reads, or `None` before evaluation

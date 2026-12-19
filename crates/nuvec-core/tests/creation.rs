@@ -279,3 +279,90 @@ fn creation_errors_are_located_at_the_call() {
     let _ = line;
     assert!(b.eval().is_err());
 }
+
+#[test]
+fn copy_to_slice_reuses_storage_for_logical_views() {
+    let a = array![[1, 2, 3], [4, 5, 6]];
+    let mut dst = [0; 6];
+    for view in [
+        a.clone(),
+        a.t(),
+        a.i(((..).step(-1), ..)),
+        a.i(0).broadcast_to([2, 3]),
+    ] {
+        view.copy_to_slice(&mut dst).unwrap();
+        assert_eq!(dst.as_slice(), view.to_vec::<i32>().unwrap());
+        dst.fill(-1);
+    }
+    let mut row = [0; 3];
+    a.i(1).copy_to_slice(&mut row).unwrap();
+    assert_eq!(row, [4, 5, 6]);
+    a.i(0..0).copy_to_slice::<i32>(&mut []).unwrap();
+    let mut mask = [false; 4];
+    array![[true, true], [false, true]]
+        .t()
+        .copy_to_slice(&mut mask)
+        .unwrap();
+    assert_eq!(mask, [true, false, true, true]);
+    Array::from(true).copy_to_slice(&mut mask[..1]).unwrap();
+    assert!(mask[0]);
+}
+
+#[test]
+fn copy_to_slice_checks_before_evaluation() {
+    let pending = array![1, 2].add(1);
+    let mut dst = [7; 3];
+    assert!(pending.copy_to_slice(&mut dst).is_err());
+    assert!(pending.copy_to_slice(&mut dst[..1]).is_err());
+    assert!(pending.copy_to_slice(&mut [0f32; 2]).is_err());
+    assert!(!pending.is_evaluated());
+    assert_eq!(dst, [7; 3]);
+    pending.copy_to_slice(&mut dst[1..]).unwrap();
+    assert_eq!(dst, [7, 2, 3]);
+    let invalid = Array::from_slice(&[1, 2], [3]);
+    assert_eq!(
+        invalid.copy_to_slice(&mut dst).unwrap_err().to_string(),
+        invalid.eval().unwrap_err().to_string()
+    );
+    assert_eq!(dst, [7, 2, 3]);
+}
+
+#[test]
+fn copy_to_slice_preserves_every_element_type() {
+    fn check<T: Element + PartialEq + std::fmt::Debug>(a: T, b: T) {
+        let values = Array::from_slice(&[a, b], [2]);
+        let mut dst = [b, a];
+        values.copy_to_slice(&mut dst).unwrap();
+        assert_eq!(dst, [a, b]);
+        values.i((..).step(-1)).copy_to_slice(&mut dst).unwrap();
+        assert_eq!(dst, [b, a]);
+        assert_eq!(values.i(1).item::<T>().unwrap(), b);
+    }
+    check(true, false);
+    check(u8::MIN, u8::MAX);
+    check(u16::MIN, u16::MAX);
+    check(u32::MIN, u32::MAX);
+    check(u64::MIN, u64::MAX);
+    check(i8::MIN, i8::MAX);
+    check(i16::MIN, i16::MAX);
+    check(i32::MIN, i32::MAX);
+    check(i64::MIN, i64::MAX);
+    check(f16::MIN, f16::MAX);
+    check(bf16::MIN, bf16::MAX);
+    check(f32::MIN, f32::MAX);
+    check(f64::MIN, f64::MAX);
+    check(Complex64::new(1., -2.), Complex64::new(-3., 4.));
+}
+
+#[test]
+fn repeated_readback_preserves_evaluation_failure() {
+    let pending = graph::placeholder(DType::F32, &[2]).unwrap().add(1.);
+    let error = pending.eval().unwrap_err().to_string();
+    let mut dst = [3f32; 2];
+    assert_eq!(
+        pending.copy_to_slice(&mut dst).unwrap_err().to_string(),
+        error
+    );
+    assert_eq!(pending.to_vec::<f32>().unwrap_err().to_string(), error);
+    assert_eq!(dst, [3.; 2]);
+}

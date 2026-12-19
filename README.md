@@ -7,7 +7,7 @@
 [![CI](https://github.com/hupe1980/nuvec/actions/workflows/ci.yml/badge.svg)](https://github.com/hupe1980/nuvec/actions/workflows/ci.yml)
 [![Docs](https://img.shields.io/badge/docs-hupe1980.github.io%2Fnuvec-blue)](https://hupe1980.github.io/nuvec)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-green)](#-license)
-![Rust 1.99+](https://img.shields.io/badge/rust-1.99%2B-orange)
+![MSRV 1.97](https://img.shields.io/badge/MSRV-1.97-orange)
 ![Apple Silicon](https://img.shields.io/badge/platform-Apple%20Silicon%20%C2%B7%20Metal-black)
 
 [Documentation](https://hupe1980.github.io/nuvec/docs/) · [Rust quick start](https://hupe1980.github.io/nuvec/docs/getting-started/) · [Python guide](https://hupe1980.github.io/nuvec/docs/python/) · [JavaScript guide](javascript/README.md) · [Benchmarks](https://hupe1980.github.io/nuvec/docs/benchmarks/)
@@ -16,12 +16,14 @@
 
 Nuvec records array operations in a graph. Reading a result runs the operations it depends on. Start with [Rust](#rust-quick-start), [Python](#python-quick-start) or [JavaScript](#javascript-and-typescript-quick-start).
 
+[Draw a digit and compare predictions before and after LoRA](https://hupe1980.github.io/nuvec/#adapter). Train a handwriting classifier in Rust on Apple Metal, then load the same Safetensors weights in Python and the browser.
+
 ## How Nuvec runs your code
 
 ![Rust, Python and JavaScript share Nuvec’s Rust core. Native targets use CPU, Metal or CUDA. Browsers use Wasm on CPU and WebGPU on GPU.](site/static/architecture.svg)
 
 - **Rust and Python** default to CPU on Linux. Metal requires Apple Silicon and macOS 15+. [CUDA](https://hupe1980.github.io/nuvec/docs/gpu/#does-nuvec-support-cuda) supports selected operations on Linux.
-- **JavaScript** runs [float32 arrays and gradients](javascript/README.md) on CPU through Wasm in browsers and Node.js. Dense networks can use [WebGPU in browsers](javascript/README.md#how-do-i-run-the-network-on-webgpu) or [Metal and CUDA in native Node.js builds](javascript/README.md#run-on-metal-or-cuda-in-nodejs).
+- **JavaScript** runs [float32 arrays and gradients](javascript/README.md) on CPU through Wasm in browsers and Node.js. [Four-bit linear layers](javascript/README.md#run-a-four-bit-linear-layer) read Rust weights directly on Wasm and browser WebGPU. Dense networks can [reuse weights on WebGPU in browsers](javascript/README.md#reuse-weights-on-webgpu) or [Metal and CUDA in native Node.js builds](javascript/README.md#run-on-metal-or-cuda-in-nodejs).
 
 For Rust on Wasm, the [standalone CPU kernels](crates/nuvec-cpu) support `wasm32-unknown-unknown` with SIMD128. Use contiguous row-major weights for single-row float32 projections.
 
@@ -62,11 +64,11 @@ const [value, gradient] = nv.valueAndGrad(a => a.multiply(a).sum())(x);
 console.log(value.item(), gradient.toList()); // 14 [2, 4, 6]
 ```
 
-Gradients run on CPU. For browser inference, [load the CPU runtime on demand](javascript/README.md#how-do-i-avoid-downloading-the-cpu-runtime-for-webgpu), [run causal attention](javascript/README.md#how-do-i-split-and-merge-attention-heads) or [share Safetensors weights with Rust and Python](https://hupe1980.github.io/nuvec/docs/io/#how-do-i-share-weights-across-languages).
+Gradients run on CPU. For browser inference, [load the CPU runtime on demand](javascript/README.md#how-do-i-avoid-downloading-the-cpu-runtime-for-webgpu), [stream weights directly into tensors](javascript/README.md#load-safetensors-weights), [run causal attention](javascript/README.md#how-do-i-split-and-merge-attention-heads) or [share Safetensors weights with Rust and Python](https://hupe1980.github.io/nuvec/docs/io/#how-do-i-share-weights-across-languages).
 
 ## Rust quick start
 
-Use Rust 1.99 or newer.
+Use Rust 1.97 or newer.
 
 ```sh
 cargo add nuvec
@@ -84,7 +86,7 @@ fn main() -> Result<()> {
 }
 ```
 
-Array operations build a graph. Reading a result with `item()` or `to_vec()` evaluates it and reports shape or dtype errors with the original call site. [Arrays and indexing](https://hupe1980.github.io/nuvec/docs/arrays/) · [Dtype conversion and promotion](https://hupe1980.github.io/nuvec/docs/arrays/#data-types)
+Array operations build a graph. Read a scalar with `item()`, get an owned vector with `to_vec()`, or [reuse a Rust slice](https://hupe1980.github.io/nuvec/docs/arrays/#how-do-i-reuse-an-output-buffer) with `copy_to_slice(&mut output)`. [Arrays and indexing](https://hupe1980.github.io/nuvec/docs/arrays/) · [Dtype conversion and promotion](https://hupe1980.github.io/nuvec/docs/arrays/#data-types)
 
 For image models, see [convolution layouts and weight conversion](https://hupe1980.github.io/nuvec/docs/arrays/#convolutions).
 
@@ -129,7 +131,7 @@ Use `Prompt::Raw` for preformatted input or `model.generate_text` to collect the
 
 Run `python -m nuvec` or call `nuvec::device_report()` in Rust. [Choose a ready device](https://hupe1980.github.io/nuvec/docs/gpu/#which-backend-is-selected) with `nv.device("cpu")` in Python or `with_stream` in Rust.
 
-For CUDA, [inspect the graph offline](https://hupe1980.github.io/nuvec/docs/gpu/#can-i-inspect-cuda-operations-on-a-cpu-machine) and [verify a projection on the GPU](https://hupe1980.github.io/nuvec/docs/gpu/#does-nuvec-support-cuda). A `candidate` graph fits the operation profile. [Qualified-only execution](https://hupe1980.github.io/nuvec/docs/gpu/#how-do-i-require-qualified-cuda-execution) checks device zero, stream zero and default float32 math on NVIDIA A40 and L4 with driver 595.112.07. Build with CUDA 13.2 on Linux x86-64.
+For CUDA, [compare builds with MLX and review saved timings offline](https://hupe1980.github.io/nuvec/docs/gpu/#how-do-i-compare-two-cuda-builds-with-mlx), [inspect the graph offline](https://hupe1980.github.io/nuvec/docs/gpu/#can-i-inspect-cuda-operations-on-a-cpu-machine) and [verify a projection on the GPU](https://hupe1980.github.io/nuvec/docs/gpu/#does-nuvec-support-cuda). A `candidate` graph fits the operation profile. [Qualified-only execution](https://hupe1980.github.io/nuvec/docs/gpu/#how-do-i-require-qualified-cuda-execution) checks device zero, stream zero and default float32 math on NVIDIA A40 and L4 with driver 595.112.07. Build with CUDA 13.2 on Linux x86-64.
 
 Use `nuvec::schedule(&outputs).validate()?` or `nv.validate(result)` to check a graph before running it. In Python, `nv.eval(result)` waits for every output in a gradient tuple. [Time a lazy array](https://hupe1980.github.io/nuvec/docs/benchmarks/#how-do-i-time-a-lazy-array) with a fresh result on each iteration.
 
@@ -138,6 +140,8 @@ For a pinned Rust checkpoint, [verify the exact bytes you load](https://hupe1980
 ### Reuse packed weights
 
 Check four-bit packing with `python -m nuvec --check cpu --workload packed`. Inspect packed storage with `packed.nbytes` in Python or `packed.nbytes()?` in Rust.
+
+In JavaScript, chain [four-bit layers](https://hupe1980.github.io/nuvec/docs/javascript/) with `nn.Sequential` and optional ReLU or GELU. WebGPU reads back only the final output.
 
 Use [`nv.Quantized.concat_rows([q, k, v])`](https://hupe1980.github.io/nuvec/docs/python/#how-do-i-combine-packed-projections) for compatible projections that share an input. [Measure the tradeoff](https://hupe1980.github.io/nuvec/docs/benchmarks/#how-does-batch-size-affect-packed-projections) on your device.
 
@@ -151,9 +155,11 @@ just ci
 
 Install `just`, `cargo-deny`, `jq` and nightly Miri. Rustup selects the pinned compiler.
 
+To test the minimum compiler, [run the consumer check](https://hupe1980.github.io/nuvec/docs/getting-started/#how-do-i-check-compiler-compatibility) with `just msrv`. It builds a separate consumer and leaves your checkout unchanged.
+
 On macOS, run `xcodebuild -downloadComponent MetalToolchain` to compile shaders at build time. Set `NUVEC_REQUIRE_METALLIB=1` to require precompilation and [avoid a slow first GPU request](https://hupe1980.github.io/nuvec/docs/llm/#first-gpu-request).
 
-Use `just test-scripts` for script checks. With Nuvec and NumPy installed, run `python scripts/benchmarks/packed.py cpu --rows 1 2 4 8` to compare packed and dense projections. See the [script guide](scripts/README.md) for other benchmarks and focused tests.
+Use `just test-scripts` for script checks. With Nuvec and NumPy installed, run `python scripts/benchmarks/packed.py cpu --rows 1 2 4 8` to compare packed and dense projections. For NVIDIA, [compare CUDA execution and readback with MLX](https://hupe1980.github.io/nuvec/docs/gpu/#how-do-i-compare-two-cuda-builds-with-mlx) or [measure a compiler change](https://hupe1980.github.io/nuvec/docs/gpu/#did-changing-the-rust-compiler-affect-cuda-latency). See the [script guide](scripts/README.md) for other benchmarks and focused tests.
 
 [Testing guide](https://hupe1980.github.io/nuvec/docs/testing/) · [Benchmark four-bit projections](https://hupe1980.github.io/nuvec/docs/benchmarks/#how-do-i-isolate-four-bit-projections) · [Compare decode speed](https://hupe1980.github.io/nuvec/docs/benchmarks/#run-a-comparison) · [Profile the first token](https://hupe1980.github.io/nuvec/docs/benchmarks/#where-does-first-token-time-go)
 

@@ -8,14 +8,14 @@ group = "Start"
 
 ## How do I install nuvec for Python?
 
-Use CPython 3.11+ and NumPy 1.26+. The standard Python package runs on the CPU on Linux and supports Metal on Apple Silicon with macOS 15+.
+Use CPython 3.11+ and NumPy 1.26+. The standard Python package runs on the CPU on Linux and supports Metal on Apple Silicon with macOS 15+. The macOS wheels bundle precompiled Metal shaders. The driver can still prepare pipelines on first use.
 
 ```sh
 python -m pip install nuvec
 python -m nuvec
 ```
 
-To build from source, install Rust 1.99+ and run `python -m pip install ./python` from the repository root. Without the Metal toolchain, shaders compile on first GPU use.
+To build from source, install Rust 1.97+ and run `python -m pip install ./python` from the repository root. Without the Metal toolchain, shaders compile on first GPU use.
 
 Apple Silicon builds target macOS 15.0 by default.
 
@@ -159,7 +159,7 @@ Use `with nv.device("metal"):` for Apple Metal or `with nv.device("cpu"):` for C
 
 ## How do I run Python on CUDA?
 
-For float32 projections, build a private x86_64 Linux wheel on an NVIDIA host. From the repository root, use standard CPython 3.11+ with venv (the private wheel uses the GIL-enabled abi3 build), Rust 1.99+, libclang and CUDA Toolkit 13.2+ (13.3+ for Hopper). The check creates a fresh environment and saves the wheel after the GPU tests pass. It tests the base install first, then installs the BF16 extra to check conversion and a packed product. Choose a new output directory.
+For float32 projections, build a private x86_64 Linux wheel on an NVIDIA host. From the repository root, use standard CPython 3.11+ with venv (the private wheel uses the GIL-enabled abi3 build), Rust 1.97+, libclang and CUDA Toolkit 13.2+ (13.3+ for Hopper). The check creates a fresh environment and saves the wheel after the GPU tests pass. It tests the base install first, then installs the BF16 extra to check conversion and a packed product. Choose a new output directory.
 
 ```sh
 bash python/check-cuda.sh --output target/cuda-wheels
@@ -169,7 +169,7 @@ The private wheel targets x86_64 Linux with glibc 2.28+ (`getconf GNU_LIBC_VERSI
 
 ### How do I switch between CPU and CUDA wheels?
 
-Both wheels install `nuvec`. The private CUDA 13 build adds `+cu13` to the version, for example `0.22.0+cu13`. Install one trusted local wheel and verify the backend in the same environment.
+Both wheels install `nuvec`. Choose one per environment. The CUDA 13 wheel has a `+cu13` version suffix.
 
 ```sh
 python -m pip install target/cuda-wheels/nuvec-*+cu13-*.whl
@@ -183,12 +183,12 @@ python -m pip install --only-binary=:all: "${wheel}[bf16]"
 python -m nuvec --check cuda --workload bf16 --json
 ```
 
-This command checks six conversion results. The build rehearsal also tests widening and a packed projection. Validate your own graph separately.
+This checks six BF16 conversions. Validate your own graph separately.
 
-To switch back, install the standard Linux wheel by path. A version requirement such as `nuvec==0.22.0` also matches `0.22.0+cu13`. If you only need a CPU calculation, use `with nv.device("cpu"):` without reinstalling.
+For a CPU calculation, use `with nv.device("cpu"):`. To replace the CUDA build, install the standard Linux wheel by its exact path. A version pin without the local suffix can match both variants.
 
 ```sh
-python -m pip install /path/to/standard/nuvec-0.22.0-*.whl
+python -m pip install "$standard_wheel"
 python -m nuvec --check cpu
 ```
 

@@ -13,7 +13,6 @@ license = "MIT OR Apache-2.0"
 license-files = ["licenses/*"]
 authors = [{ name = "hupe1980" }]
 classifiers = [
-    "Development Status :: 3 - Alpha",
     "Programming Language :: Python :: 3 :: Only",
     "Programming Language :: Rust",
     "Topic :: Scientific/Engineering",

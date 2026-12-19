@@ -19,8 +19,8 @@
 //! Operations are methods (`x.exp().sum(-1)`), with free mirrors of MLX's names in [`ops`].
 //! They never return `Result`: an invalid call gives a *failed array* carrying the op, the
 //! caller's source location and the reason ([`Error::Op`]); arrays computed from it fail
-//! with the same error, which surfaces at [`Array::check`], [`Array::eval`], [`Array::item`]
-//! or [`Array::to_vec`]:
+//! with the same error, which surfaces at [`Array::check`], [`Array::eval`], [`Array::item`],
+//! [`Array::to_vec`] or [`Array::copy_to_slice`]:
 //!
 //! ```
 //! use nuvec_core::{OpErrorKind, array};

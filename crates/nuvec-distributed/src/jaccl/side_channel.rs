@@ -4,14 +4,12 @@
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use nuvec_core::{Error, Result};
 
-/// A caller's all-gather: one rank's bytes in, every rank's bytes (equal lengths)
-/// concatenated in rank order out, as MLX's `all_gather_factory`'s functions.
-pub(crate) type AllGather = Arc<dyn Fn(&[u8]) -> Result<Vec<u8>> + Send + Sync>;
+use super::AllGather;
 
 pub(crate) enum SideChannel {
     Tcp(Mutex<Star>),

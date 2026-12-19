@@ -318,6 +318,74 @@ pub fn collapse_dims<const N: usize>(
     (out_shape, out_strides)
 }
 
+/// The CPU's error function: Norbert Juffa's faithfully rounded approximation (MLX's Metal
+/// `erf.h` with the two-step `expm1f`; the GPU runs MLX's).
+pub fn erf(a: f32) -> f32 {
+    let t = a.abs();
+    let s = a * a;
+    if t > 0.927_734_4 {
+        let mut r = (-1.728_534_7e-5f32).mul_add(t, 3.831_971_3e-4);
+        let u = (-3.883_964_4e-3f32).mul_add(t, 2.425_462_2e-2);
+        r = r.mul_add(s, u);
+        r = r.mul_add(t, -1.067_778_8e-1);
+        r = r.mul_add(t, -6.348_467e-1);
+        r = r.mul_add(t, -1.287_175_1e-1);
+        r = r.mul_add(t, -t);
+        (-expm1f(r)).copysign(a)
+    } else {
+        let mut r = -5.967_617e-4f32;
+        r = r.mul_add(s, 4.991_194_2e-3);
+        r = r.mul_add(s, -2.676_813_5e-2);
+        r = r.mul_add(s, 1.128_199_3e-1);
+        r = r.mul_add(s, -3.761_253_4e-1);
+        r = r.mul_add(s, 1.283_791_7e-1);
+        r.mul_add(a, a)
+    }
+}
+
+/// The CPU's `e^a − 1`: Norbert Juffa's `expm1f`, used by [`erf`]: MLX's Metal `expm1f.h`
+/// with the original's two-step reduction by ln 2 (MLX's, on the GPU, has one step).
+fn expm1f(a: f32) -> f32 {
+    // exp(a) = 2^i · exp(f), i = rint(a / ln 2)
+    // Juffa's 1.442695f is log2(e) in float32.
+    let mut j = std::f32::consts::LOG2_E.mul_add(a, 12_582_912.0);
+    j -= 12_582_912.0;
+    let i = j as i32;
+    let f = j.mul_add(-6.931_457_5e-1, a);
+    let f = j.mul_add(-1.428_606_8e-6, f);
+    // r = exp(f) − 1 on [−ln 2 / 2, ln 2 / 2]
+    let mut s = f * f;
+    if a == 0.0 {
+        s = a; // −0 passes through
+    }
+    let mut r = 1.973_509_8e-4f32;
+    r = r.mul_add(f, 1.393_090_7e-3);
+    r = r.mul_add(f, 8.333_44e-3);
+    r = r.mul_add(f, 4.166_680_2e-2);
+    r = r.mul_add(f, 1.666_667_2e-1);
+    r = r.mul_add(f, 4.999_999_7e-1);
+    let u = if j == 1.0 { f + 0.5 } else { f };
+    let v = r.mul_add(s, u);
+    let s = 0.5f32;
+    // `ldexp(0.5, i)`, in two steps so that neither factor overflows early.
+    let t = s * 2f32.powi(i / 2) * 2f32.powi(i - i / 2);
+    let y = t - s;
+    let x = (t - y) - s;
+    let mut r = v.mul_add(t, x) + y;
+    r += r;
+    if j == 0.0 {
+        r = v;
+    }
+    if j == 1.0 {
+        r = v + v;
+    }
+    if (a - 1.0).abs() > 88.0 {
+        let p = 2f32.powf(a);
+        r = p.mul_add(p, -1.0);
+    }
+    r
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

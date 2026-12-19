@@ -1,0 +1,14 @@
+[workspace]
+
+[package]
+name = "nuvec-adapter-demo"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+nuvec = "=0.22.0"
+nuvec-nn = "=0.22.0"
+
+[profile.dev]
+debug = 0

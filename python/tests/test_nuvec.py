@@ -1295,3 +1295,23 @@ def test_strict_cuda_does_not_submit_cpu_arrays() -> None:
         nv.eval_qualified_cuda(y)
     assert not y.is_evaluated and nv.current_device() == "cpu"
     np.testing.assert_array_equal(y.numpy(), [[7, 10], [15, 22]])
+
+
+@pytest.mark.parametrize(
+    ("status", "code"),
+    [
+        ("outside_profile", "untested_host"),
+        ("unknown", "missing_identity"),
+        ("outside_profile", "math_override"),
+    ],
+)
+def test_cuda_host_report_preserves_native_refusal(monkeypatch, status, code):
+    from nuvec import _native
+
+    report = (status, code, "host", "Check CUDA settings.")
+    monkeypatch.setattr(_native, "cuda_support", lambda handles: report)
+    x = nv.array([[2.0]])
+    y = x @ x
+    result = nv.cuda_support(y)
+    assert (result.status, result.code, result.operation, result.remedy) == report
+    assert not y.is_evaluated

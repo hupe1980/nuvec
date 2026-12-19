@@ -59,7 +59,7 @@ jobs:
           command: build
           manylinux: auto
           maturin-version: "v1.16.0"
-          rust-toolchain: "1.99.0"
+          rust-toolchain: "1.97.0"
           args: --release --locked -m python/Cargo.toml --out dist -i python${{ matrix.python }}
       - name: Test installed wheel
         run: |

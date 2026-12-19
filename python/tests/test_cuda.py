@@ -125,7 +125,11 @@ def test_strict_cuda_matches_admission() -> None:
             with pytest.raises(RuntimeError, match=decision.code):
                 nv.eval_qualified_cuda(y)
             assert nv.cuda_stats() == before and not y.is_evaluated
-        for result in (y, x @ x):
+        second = x @ x
+        if decision.status == "qualified":
+            nv.eval_qualified_cuda(second)
+            assert second.is_evaluated
+        for result in (y, second):
             np.testing.assert_array_equal(result.numpy(), [[7, 10], [15, 22]])
 
 

@@ -1,0 +1,56 @@
+<section id="adapter" class="section alt" aria-labelledby="adapter-title">
+  <div class="wrap two-col">
+    <div>
+      <p class="eyebrow">Live demo · Handwriting recognition</p>
+      <h2 class="section-title" id="adapter-title">Can it read your handwriting?</h2>
+      <p>Draw a digit and compare the guesses before and after fine-tuning on a Mac. Your drawing stays in this tab.</p>
+      <form id="digits"
+        data-base="sha256-{{ get_hash(path='static/adapter/base.safetensors', sha_type=256, base64=true) }}"
+        data-adapted="sha256-{{ get_hash(path='static/adapter/adapted.safetensors', sha_type=256, base64=true) }}"
+        data-test="sha256-{{ get_hash(path='static/adapter/test.bin', sha_type=256, base64=true) }}">
+        <select id="device" aria-label="Compute device">
+          <option value="cpu">Wasm CPU</option>
+          <option value="gpu">WebGPU</option>
+        </select>
+        <button id="run" class="button ghost" type="submit" disabled>Test 1,797 digits</button>
+      </form>
+      <p id="status" role="status">Or test both models on handwriting from 13 unseen writers.</p>
+      <noscript>Enable JavaScript to run the models.</noscript>
+      <a href="{{ get_url(path='@/docs/javascript.md') }}#how-do-i-run-a-metal-trained-layer-in-the-browser">Train on Metal and reuse the weights →</a>
+    </div>
+    <div class="card">
+      <div class="drawing">
+        <canvas id="pad" width="192" height="192" tabindex="0" aria-label="Digit pad, pen up" aria-describedby="pad-help"></canvas>
+        <div>
+          <button type="button" class="button primary" id="guess" disabled>Read my digit</button>
+          <button type="button" class="button ghost" id="clear">Clear</button>
+          <p id="pad-help">Draw one large digit. On a keyboard, use arrows to move and Space to raise or lower the pen.</p>
+        </div>
+      </div>
+      <div id="reference">
+        <p class="eyebrow">Python results · Same weights</p>
+        <h3>93 more digits recognized</h3>
+        <p>Accuracy rose from 89.4% to 94.5%. Run the test to inspect individual predictions, including the 40 new mistakes.</p>
+      </div>
+      <div id="comparison" hidden>
+        <div id="gallery" hidden>
+          <div class="digit-actions">
+            <select id="group" aria-label="Show test examples"></select>
+            <button type="button" class="button ghost" id="next">Next digit →</button>
+          </div>
+        </div>
+        <div id="example" aria-live="polite">
+          <figure>
+            <canvas id="sample" width="8" height="8" aria-hidden="true"></canvas>
+            <figcaption id="label"></figcaption>
+          </figure>
+          <div>Before<strong id="before"></strong></div>
+          <div>After LoRA<strong id="after"></strong></div>
+        </div>
+        <p id="position"></p>
+      </div>
+      <small>Digits by E. Alpaydin and C. Kaynak · <a href="https://doi.org/10.24432/C50P49">UCI</a> · <a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a> · Repacked for the browser</small>
+    </div>
+  </div>
+</section>
+<script type="module" src="{{ get_url(path='adapter/demo.js') }}"></script>

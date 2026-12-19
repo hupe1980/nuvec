@@ -134,15 +134,9 @@ impl Frame {
 
 /// Whether this system takes frames above 4 KB (macOS 26.3+, as MLX's
 /// `__builtin_available(macOS 26.3)`).
+#[cfg(target_os = "macos")]
 pub(crate) fn large_frames() -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        os_version().is_some_and(|v| v >= (26, 3))
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        false
-    }
+    os_version().is_some_and(|v| v >= (26, 3))
 }
 
 /// The macOS version (major, minor) from `kern.osproductversion`.

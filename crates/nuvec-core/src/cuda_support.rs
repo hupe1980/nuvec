@@ -188,6 +188,11 @@ mod tests {
         assert_eq!(qualify(&[a], Some(a), true).code, "math_override");
         for different in [
             Identity {
+                driver_api: 13030,
+                driver_release: "595.112.08",
+                ..a
+            },
+            Identity {
                 driver_release: "595.112.08",
                 ..a
             },

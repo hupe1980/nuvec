@@ -20,7 +20,7 @@ export interface Tensor {
   sum(): Tensor;
   mean(): Tensor;
   relu(): Tensor;
-  /** Error-function GELU. On GPU, apply to a matmul or Linear result. */
+  /** Error-function GELU. GPU support covers matmul, Linear and WebGPU QuantizedLinear results. */
   gelu(): Tensor;
   softmax(): Tensor;
   /** Keep CPU values without the lazy graph. Blocks the calling thread. */
@@ -38,6 +38,8 @@ export interface Tensor {
 export function array(input: ArrayLikeInput, shape?: readonly number[]): Tensor;
 /** Load a local F32 checkpoint. Tensor storage is independent of the source. */
 export function loadSafetensors(bytes: Uint8Array): Map<string, Tensor>;
+/** Read a complete fetch response with a 64 MiB decoded file limit. */
+export function loadSafetensors(response: Response): Promise<Map<string, Tensor>>;
 /** Attention over [batch, heads, length, width]. Causal sequences align at the end. GPU self-attention can pack three equal-width projections of one input. */
 export function scaledDotProductAttention(
   query: Tensor,
@@ -94,7 +96,17 @@ export namespace nn {
   interface Layer {
     forward(x: Tensor): Tensor;
   }
+  type AffineFormat = { bits: 4; groupSize: 64; mode?: "affine" };
+  /** Packed affine inference on CPU or browser WebGPU. */
+  class QuantizedLinear implements Layer {
+    constructor(bytes: Uint8Array, format: AffineFormat);
+    /** Stream packed weights. Invalid format options leave the response unread. */
+    static fromResponse(response: Response, format: AffineFormat): Promise<QuantizedLinear>;
+    forward(x: Tensor): Tensor;
+  }
   class Linear implements Layer {
+    /** Read weight and optional bias, optionally under a dotted layer prefix. */
+    static fromWeights(state: ReadonlyMap<string, Tensor>, prefix?: string): Linear;
     constructor(
       weight: Tensor | ArrayLikeInput,
       bias?: Tensor | ArrayLikeInput,

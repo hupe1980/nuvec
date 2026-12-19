@@ -11,8 +11,8 @@ Start with the `nuvec` crate for arrays and gradients. Add layers and language m
 ## Requirements
 
 - A Mac with Apple Silicon (M1 or later) and **macOS 15** or newer for the GPU.
-- Rust **1.99** or newer ([rustup](https://rustup.rs)).
-- Optional: Apple's Metal toolchain (`xcodebuild -downloadComponent MetalToolchain`). With it, kernels are compiled ahead of time into a Metal library; without it, their sources are embedded and compiled the first time they run.
+- Rust **1.97** or newer ([rustup](https://rustup.rs)).
+- Optional: Apple's Metal toolchain (`xcodebuild -downloadComponent MetalToolchain`). It precompiles shaders during the build. Without it, the first GPU operation compiles the embedded shaders.
 
 Linux uses the CPU by default. Enable the [CUDA feature](@/docs/gpu.md#does-nuvec-support-cuda) for supported NVIDIA operations.
 
@@ -96,3 +96,7 @@ cargo run --release -p nuvec-lm --example generate -- \
 - [Transforms](@/docs/transforms.md): `grad`, `vjp`, `jvp`, `vmap` and custom rules.
 - [Neural networks](@/docs/neural-networks.md): modules, layers and optimizers.
 - [LLM runtime](@/docs/llm.md): models, sampling and speculative decoding.
+
+## How do I check compiler compatibility?
+
+Use Rust 1.97 or newer. From a Git checkout, run `just msrv` with [just](https://just.systems/) and rustup installed. The check builds a separate application against the local crate with a fresh dependency lockfile and verifies a float32 readback.

@@ -10,6 +10,8 @@ crate-type = ["cdylib"]
 planner = []
 
 [dependencies]
+bytemuck = "1"
+nuvec-cpu = {path = "../../../crates/nuvec-cpu"}
 nuvec = {path = "../../../crates/nuvec"}
 nuvec-nn = {path = "../../../crates/nuvec-nn"}
 [profile.release]

@@ -3,7 +3,7 @@
 //! and round to nearest even on store, so an f16/bf16 add or multiply is the IEEE result.
 //! Elementwise transcendentals use polynomial approximations. Online attention uses PTX ex2.
 
-pub use super::attention::{ATTENTION64, ATTENTION128, ATTENTION256};
+pub use super::attention::{ATTENTION64, ATTENTION64_GROUPED, ATTENTION128, ATTENTION256};
 use std::fmt::Write;
 
 /// An element type of the generated kernels.

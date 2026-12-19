@@ -10,6 +10,37 @@ Use ES modules in Node.js 24+ or a browser with WebAssembly SIMD. The [npm packa
 
 For browser GPU inference, [load the CPU runtime on demand](#how-do-i-avoid-downloading-the-cpu-runtime-for-webgpu) with `nuvec/lazy`.
 
+## How do I run a Metal-trained layer in the browser?
+
+[Draw a digit](../../#adapter) with a mouse, touch or the keyboard and select **Read my digit**. The preview shows the 8×8 input both models receive. The sketch stays in your tab.
+
+Select **Test 1,797 digits** to compare predictions on handwriting from 13 writers excluded from training. The test data loads only for this comparison. The accuracy figures exclude your drawings.
+
+The baseline picks the closest average digit by squared distance. Rust fits a rank-six update on Metal using 3,823 training images. The two models use the same 64 inputs and ten output scores. `fuse()` folds the update into one float32 linear layer. Python and JavaScript read the resulting `adapted.safetensors` unchanged.
+
+From the repository root, run `just site-serve` with npm, just and Zola installed. The site includes both weight files. To retrain on an Apple Silicon Mac with Metal available, run the [Rust example](https://github.com/hupe1980/nuvec/tree/main/site/demo) and check every input in Python with uv.
+
+```sh
+(cd site/demo && cargo run --locked)
+uv run --python 3.13 site/demo/verify.py
+```
+
+In a browser app, serve `adapted.safetensors` and `test.bin` next to your module. Each record contains 64 pixel counts followed by the true digit. Only the pixels go into the model. Set `device` to `"gpu"` for WebGPU or `"cpu"` for Wasm.
+
+```js
+import * as nv from "nuvec/lazy";
+
+const file = await fetch(new URL("./adapted.safetensors", import.meta.url));
+const state = await nv.loadSafetensors(file);
+const layer = nv.nn.Linear.fromWeights(state);
+const test = await fetch(new URL("./test.bin", import.meta.url));
+if (!test.ok) throw Error("Could not load the digits");
+const row = new Uint8Array(await test.arrayBuffer(), 0, 65);
+const input = nv.array([Array.from(row.subarray(0, 64), v => v / 16)]);
+const scores = await layer.forward(input).eval({ device: "gpu" });
+console.log(scores.indexOf(Math.max(...scores)), row[64]); // prediction and label
+```
+
 ## How do I use arrays and gradients in JavaScript?
 
 ```sh
@@ -70,7 +101,7 @@ const x = nv.array([[0, 0], [0, 1], [1, 0], [1, 1]]);
 const predictions = await model.forward(x).eval(); // Float32Array [0, 1, 1, 0]
 ```
 
-`Linear(weight, bias?)` expects weights shaped `[outputs, inputs]` and an optional bias vector of length `outputs`. Use `nv.nn.GELU` or `nv.nn.Softmax` for other activations. Softmax operates along the last axis. On GPU, apply GELU to a `matmul` or `Linear` result. Standalone GELU requires CPU.
+`Linear(weight, bias?)` expects weights shaped `[outputs, inputs]` and an optional bias vector of length `outputs`. Use `nv.nn.GELU` or `nv.nn.Softmax` for other activations. Softmax operates along the last axis. On GPU, apply GELU to a `matmul` or `Linear` result. WebGPU also supports GELU after `QuantizedLinear`. Standalone GELU requires CPU.
 
 ### How do I run the network on WebGPU?
 
@@ -268,7 +299,7 @@ After fitting the layer, save its parameters as a `Uint8Array`. The shape of `we
 ```js
 const bytes = nv.saveSafetensors(new Map([["weight", w], ["bias", b]]));
 const saved = nv.loadSafetensors(bytes);
-const restored = new nv.nn.Linear(saved.get("weight"), saved.get("bias"));
+const restored = nv.nn.Linear.fromWeights(saved);
 console.log(restored.forward(x).toList());
 ```
 
@@ -276,31 +307,74 @@ Saving evaluates lazy tensors synchronously on CPU. Both operations use the limi
 
 ## Load Safetensors weights
 
-Pass trusted checkpoint bytes as a `Uint8Array`. For a file containing `weight` shaped `[1, 2]` and `bias` shaped `[1]`, apply the saved layer like this.
+This example loads a file containing `weight` shaped `[1, 2]` and `bias` shaped `[1]`.
 
 ```js
 import * as nv from "nuvec";
 
-const weights = nv.loadSafetensors(bytes);
-const layer = new nv.nn.Linear(weights.get("weight"), weights.get("bias"));
+const response = await fetch("/layer.safetensors");
+const weights = await nv.loadSafetensors(response);
+const layer = nv.nn.Linear.fromWeights(weights);
 const output = await layer.forward(nv.array([[1, 2], [3, 4]])).eval();
 ```
 
-The loader returns a `Map` of independent tensors. It accepts nonempty F32 tensors with zero to eight axes, up to 4,096 tensors, a 1 MiB header and a 64 MiB file. Loading is synchronous. Verify the source before loading and use a worker for large files.
+For a model with multiple layers, `nv.nn.Linear.fromWeights(weights, "encoder.fc")` reads `encoder.fc.weight` and optional `encoder.fc.bias`. It reuses the tensors and reports the missing key if the weight is absent.
+
+The loader returns a `Map` of independent tensors. It accepts nonempty F32 tensors with zero to eight axes, up to 4,096 tensors, a 1 MiB header and a 64 MiB file.
+
+With an unread `Response`, Nuvec validates the header and streams weights into their final buffers. It skips alignment padding and checks the decoded size, even with compression. Partial responses and extra or missing bytes fail. To cancel a download, pass an `AbortSignal` to `fetch`.
+
+For bytes already in memory, `nv.loadSafetensors(bytes)` takes a `Uint8Array` and returns the map synchronously. Only load weights from a trusted source.
+
+## Run a four-bit linear layer
+
+Export a float32 Rust layer with `QuantizedLinear::from_linear(&linear).save_weights(path)?`. JavaScript loads the packed words directly. An invalid format leaves the response unread so you can retry. The input width must match the layer and be divisible by 64.
+
+```js
+import * as nv from "nuvec";
+
+const response = await fetch("/linear.safetensors");
+const format = Object.freeze({ bits: 4, groupSize: 64 });
+const layer = await nv.nn.QuantizedLinear.fromResponse(response, format);
+// With a Uint8Array, use new nv.nn.QuantizedLinear(bytes, format).
+const x = nv.array(new Float32Array(1024).fill(1), [1, 1024]);
+const values = await layer.forward(x).eval({ device: "gpu" });
+```
+
+Chain up to 32 packed layers. Each projection can apply ReLU or error-function GELU after its optional bias. WebGPU copies only the final result back to JavaScript.
+
+```js
+// The first layer's output width must match the next layer's input width.
+const head = await nv.nn.QuantizedLinear.fromResponse(
+  await fetch("/head.safetensors"), format
+);
+const model = new nv.nn.Sequential(layer, new nv.nn.GELU(), head);
+const scores = await model.forward(x).eval({ device: "gpu" });
+```
+
+Use browser WebGPU or set `device: "cpu"` for Wasm in browsers and Node.js. Start with a materialized float32 array. Packed networks are inference-only. Evaluate the result before using other operations. Native Node GPUs do not accept packed layers.
+
+For a layer with `k` inputs and `n` outputs, the file contains U32 `weight` of shape `[n, k/8]` (low nibble first), F32 `scales` and `biases` of shape `[n, k/64]`, and optional F32 `bias` of shape `[n]`. Each group uses `code * scale + offset`, where `biases` stores the offsets. The loader accepts the Rust exporter’s `format="mlx"` marker. Other optional metadata keys are `bits="4"`, `group_size="64"` and `mode="affine"`. The same 64 MiB file limit applies.
 
 ## Reuse weights on WebGPU
 
+Create the layer once. Keep the same batch shape and await each evaluation inside one device scope.
+
 ```js
+import * as nv from "nuvec/lazy";
+
+const layer = new nv.nn.Linear([[2, 1]], [1]);
 await nv.withDevice("gpu", async device => {
-  console.log(device.backend);
-  for (const batch of [x, x]) {
-    const values = await batch.matmul(w).add(b).eval({ device });
-    console.log(values);
+  for (const batch of [[[1, 2]], [[3, 4]]]) {
+    const y = layer.forward(nv.array(batch));
+    console.log(await y.eval({ device })); // [5], then [11]
   }
 });
 ```
 
-WebGPU allows one active scope at a time. For repeated calls, keep it open and await each operation. WebGPU and native Node builds reuse weights when the layer sequence, parameter arrays and batch shape stay the same. Choose `"cpu"` to reuse a CPU worker. A scope expires when its callback returns or throws. Pass `{ device, signal }` to cancel. Native work already submitted finishes before the promise rejects. After active cancellation open a fresh scope.
+For wide float32 layers with one to four input rows, WebGPU can split each dot product across several threads. Selection is automatic. Different summation orders can change the last few digits. Compare with a tolerance.
+
+WebGPU permits one active scope. It expires when the callback finishes. Use `"cpu"` to reuse a CPU worker. To cancel, pass `{ device, signal }` to `eval` and open a fresh scope before retrying. Native work already submitted finishes before the promise rejects.
 
 Deploy the workers and `.wasm` file from the same build and origin. Use HTTPS or loopback and serve `.wasm` as `application/wasm` without redirects. Enable Brotli or gzip for both JavaScript and Wasm. Vite resolves the assets automatically.
 

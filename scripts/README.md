@@ -7,6 +7,7 @@ Run these commands from the repository root. Use `just --list` to find available
 | Test scripts offline after setup | `just test-scripts` |
 | Filter by subject | `just test-scripts gpu` · also `forecasting`, `inference`, `performance`, `release`, `training` |
 | Filter by filename | `just test-scripts 'test_chronos*.py'` |
+| Build an independent Rust consumer on the minimum compiler | `just msrv` |
 | Verify Rust, Python and JavaScript versions | `python3 scripts/checks/version.py` |
 | Check [wheel staging](../RELEASING.md) | `just test-scripts test_python_release.py` |
 | Preview the site | `zola --root site serve` |
@@ -41,7 +42,15 @@ For comparisons across checkouts, give each tree a separate `CARGO_TARGET_DIR`. 
 
 The tests use temporary directories and mock remote provisioning. The first run may download tools and dependencies through uv. Fixture recipes can replace checked-in data. Benchmark runs can fetch models and use substantial memory.
 
-Add standalone comparisons under `benchmarks/`, fixture generators under `fixtures/` and offline checks under `tests/test_*.py`. Run the latter through the recipe so Python can import the collectors. Shared collectors, evidence replay tools and release entry points live here at the top level. Some records verify the collector's exact bytes. Keep those files stable when reorganizing unrelated tools.
+Add standalone comparisons under `benchmarks/`, fixture generators under `fixtures/` and offline checks under `tests/<subject>/test_*.py`. Run the latter through the recipe so Python can import the collectors. Shared collectors, evidence replay tools and release entry points live here at the top level. Some records verify the collector's exact bytes. Keep those files stable when reorganizing unrelated tools.
+
+## Compare CUDA projections
+
+Build the `cuda_qualify` example in two trusted checkouts and save each executable under a different name. Use the same toolkit, build options and GPU for both. [Run the comparison](../site/content/docs/gpu.md#how-do-i-compare-two-cuda-builds-with-mlx) after other work stops. The command executes the supplied binaries.
+
+Review the capture with `python3 scripts/cuda_projection.py --review comparison.json`. This offline command checks all six orders and recomputes median and p95 ratios for inclusive time, resident execution and readback. Only inclusive and resident medians trigger regression warnings. Use the same script revision for collection and review. Older summary-only files need a new run.
+
+For a compiler change, [compare three builds](../site/content/docs/gpu.md#did-changing-the-rust-compiler-affect-cuda-latency) with `--compare-builds GPU BEFORE AFTER CONTROL`. Compile the candidate twice, once with each compiler. Use the previous compiler for CONTROL and the release for BEFORE. The same offline review command handles both formats.
 
 ## Physical CUDA checks
 
@@ -49,6 +58,8 @@ Run `cargo test --locked -p nuvec --example cuda_qualify` for offline identity a
 
 The CUDA test runner rejects missing or ignored required cases. It runs memcheck on the suite and initcheck, synccheck and racecheck on selected projection and attention kernels.
 
-`python scripts/cuda_remote.py session --gpu "NVIDIA L4" --max-hourly 0.80 --work-timeout 1200 -- env TESTS_ONLY=1 bash scripts/cuda_spike.sh` allocates a paid host. The helper uses `RUNPOD_API_KEY` locally and sends a filtered snapshot of Git HEAD. Check the commit before allocation. Sync rejects symlinks and verifies every exported file against local SHA-256 checksums before the session command runs. The example rejects an allocated rate above $0.80/hour before SSH and limits upload plus execution to 20 minutes after startup. Both options are optional. Startup and termination take extra time. Verify the termination message. If interrupted, inspect the dashboard and retry `python scripts/cuda_remote.py down` for the recorded pod.
+`python scripts/cuda_remote.py session --gpu "NVIDIA L4" --require-driver 595.112.07 --max-hourly 0.80 --work-timeout 1200 -- env TESTS_ONLY=1 bash scripts/cuda_spike.sh` allocates a paid host. The optional `--require-driver` checks the exact driver **after allocation and before upload**. A mismatch or failed query stops the session without allocating a replacement. Startup can incur charges.
+
+The helper uses `RUNPOD_API_KEY` locally and sends a filtered snapshot of Git HEAD. Check the commit before allocation. Sync rejects symlinks and verifies every exported file against local SHA-256 checksums before the session command runs. The example rejects an allocated rate above $0.80/hour before SSH and limits upload plus execution to 20 minutes after startup. Both options are optional. Startup and termination take extra time. Verify the termination message. If interrupted, inspect the dashboard and retry `python scripts/cuda_remote.py down` for the recorded pod.
 
 A running pod can still lack an SSH endpoint or a completed setup. The helper reports the last startup stage without forwarding SSH diagnostics. A failed startup gives no GPU evidence.

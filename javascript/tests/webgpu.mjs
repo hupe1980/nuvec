@@ -1,7 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { checkPlan, checkShape } from "../src/webgpu/limits.js";
+import { checkPlan, checkShape, smallBatch } from "../src/webgpu/limits.js";
 import { createSession } from "../src/webgpu/index.js";
+
+test("worker module initializes before a GPU is requested", async (t) => {
+  globalThis.self = {};
+  t.after(() => { delete globalThis.self; });
+  await import("../src/webgpu/worker.js");
+  assert.equal(typeof self.onmessage, "function");
+});
 
 const limits = new Proxy({}, { get: () => 2 ** 30 });
 test("reject excess work and binding sizes before dispatch", () => {
@@ -47,7 +54,12 @@ test("loss, cancellation and retired replies cannot cross generations", async (t
   for (let i = 0; i < 100; i++) {
     const s = await createSession({ backend: "webgpu" });
     const old = worker;
-    const request = { x: input.weights, layers: [input] };
+    const request = i % 4 < 2
+      ? { x: input.weights, layers: [input] }
+      : { x: new Float32Array(64), layers: [
+          { shape: [1, 64, 64], flags: 2, packed: true, weights: new Float32Array(640) },
+          { shape: [1, 64, 1], flags: 0, packed: true, weights: new Float32Array(10) },
+        ] };
     const c = new AbortController();
     const p = s.run(request, c.signal);
     await assert.rejects(s.run(request), { code: "busy" });
@@ -368,4 +380,52 @@ test("GELU cannot alias a skip or a second activation", () => {
     assert.throws(() => checkPlan([{ ...stage, ...extra }], limits), {
       code: "shape",
     });
+});
+
+test("narrow transposed products require aligned vectors and a legal grid", () => {
+  const shape = [1, 1024, 3072];
+  const layer = { shape, flags: 1 };
+  const grid = { maxComputeWorkgroupsPerDimension: 768 };
+  assert.ok(smallBatch(layer, grid));
+  assert.ok(smallBatch({ shape: [4, 512, 256], flags: 3 }, grid));
+  assert.ok(!smallBatch(layer, { maxComputeWorkgroupsPerDimension: 767 }));
+  for (const change of [
+    { shape: [5, 1024, 3072] },
+    { shape: [1, 1020, 3072] },
+    { shape: [1, 1024, 3071] },
+    { shape: [1, 256, 3072] },
+    { shape: [1, 1024, 128] },
+    { flags: 0 },
+    { flags: 9 },
+    { flags: 1025 },
+    { eps: 1e-5 },
+    { attention: [1, 1, 1, 1, 0, 0] },
+  ]) assert.ok(!smallBatch({ ...layer, ...change }, grid));
+});
+
+test("packed planning counts metadata, output guard and both readback copies", () => {
+  const packed = { shape: [3, 1024, 3072], flags: 0, packed: true };
+  const plan = checkPlan([packed], limits);
+  assert.deepEqual(checkPlan([{ ...packed, flags: 1024 }], limits), plan);
+  for (const flags of [1026, 1025, 2048])
+    assert.throws(() => checkPlan([{ ...packed, flags }], limits));
+  assert.deepEqual(plan.counts, [[3072, 491520, 3072, 9248]]);
+  assert.equal(plan.bytes, 16 + 4 * (3072 + 491520 + 3072 + 9248 * 2));
+  for (const change of [{ flags: 1 }, { eps: 1 }, { shape: [1, 63, 3] },
+      { shape: [1, 1024, 104858] }, { packed: "true" }])
+    assert.throws(() => checkPlan([{ ...packed, ...change }], limits));
+  // Each layer fits individually. Three exceed the aggregate tile limit.
+  const large = { ...packed, shape: [1, 4096, 4096] };
+  assert.ok(checkPlan([large, large], limits));
+  assert.throws(() => checkPlan([large, large, large], limits), { code: "limits" });
+  const last = { ...packed, shape: [3, 3072, 1] };
+  const chain = checkPlan([{ ...packed, flags: 2 }, last], limits);
+  assert.equal(chain.output, 3);
+  assert.equal(chain.bytes, plan.bytes - 4 * 9248 + 16 + 4 * (480 + 1 + 35 * 2));
+  assert.throws(() => checkPlan([packed, { ...last, packed: undefined }], limits));
+  assert.throws(() => checkPlan([packed, { ...last, shape: [1, 9216, 1] }], limits));
+  assert.throws(() => checkPlan([packed, packed], limits));
+  assert.throws(() => checkPlan([packed], new Proxy({}, {
+    get: (_, key) => key === "maxComputeWorkgroupsPerDimension" ? 767 : 2 ** 30,
+  })), {code:"limits"});
 });

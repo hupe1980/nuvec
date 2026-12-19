@@ -1,4 +1,4 @@
-# nuvec — development task runner (https://just.systems). `just ci` mirrors CI.
+# nuvec — development task runner (https://just.systems).
 
 default:
     @just --list --unsorted
@@ -30,6 +30,20 @@ doc:
     RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features
 
 # ── Tests ─────────────────────────────────────────────────────────────────────
+
+# Resolve a fresh application against the local crate on the pinned minimum.
+msrv:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export RUSTUP_TOOLCHAIN=1.97.0
+    rustc --version | grep -F "rustc $RUSTUP_TOOLCHAIN "
+    work=$(mktemp -d)
+    trap 'rm -rf -- "$work"' EXIT
+    mkdir "$work/src"
+    printf '%s\n' '[workspace]' '[package]' 'name = "consumer"' 'version = "0.1.0"' 'edition = "2024"' > "$work/Cargo.toml"
+    echo 'fn main() { assert_eq!(nuvec::Array::from_slice(&[42_f32], [1]).to_vec::<f32>().unwrap(), [42.]); }' > "$work/src/main.rs"
+    cargo add --manifest-path "$work/Cargo.toml" --path "$PWD/crates/nuvec"
+    cargo run --locked --manifest-path "$work/Cargo.toml"
 
 # On the pinned toolchain (rust-toolchain.toml), which is the MSRV. `--all-targets` skips
 # doctests, so they run separately.
@@ -80,12 +94,20 @@ metal-check:
     # A long decode loop leaves no Objective-C object outside an autorelease pool.
     scripts/checks/leak_check.sh
 
+# Stage only the browser runtime from the locked npm release.
+site-assets:
+    npm ci --prefix site/demo --ignore-scripts --no-audit --no-fund
+    rm -rf site/static/adapter/runtime
+    mkdir -p site/static/adapter/runtime
+    cp THIRD_PARTY_NOTICES site/static/adapter/runtime/
+    cd site/demo/node_modules/nuvec && cp -R LICENSE-* core.js lazy.js wasm webgpu ../../../static/adapter/runtime/
+
 # Build the website (Zola) into site/public.
-site:
+site: site-assets
     zola --root site build
 
 # Serve the website locally with live reload.
-site-serve:
+site-serve: site-assets
     zola --root site serve
 
 # ── MLX reference (needs uv; never part of `ci`) ──────────────────────────────
@@ -410,7 +432,7 @@ no-hand-visits:
 notices:
     #!/usr/bin/env bash
     set -euo pipefail
-    for c in nuvec-core nuvec-gpu nuvec-kernels nuvec-nn nuvec-lm nuvec-compile nuvec-distributed; do
+    for c in nuvec-core nuvec-cpu nuvec-gpu nuvec-kernels nuvec-nn nuvec-lm nuvec-compile nuvec-distributed; do
         cmp -s THIRD_PARTY_NOTICES "crates/$c/THIRD_PARTY_NOTICES" || { echo "✗ crates/$c/THIRD_PARTY_NOTICES differs from the root" >&2; exit 1; }
         cargo package -p "$c" --list --allow-dirty 2>/dev/null | grep -qx THIRD_PARTY_NOTICES || { echo "✗ $c does not package THIRD_PARTY_NOTICES" >&2; exit 1; }
     done
@@ -461,6 +483,7 @@ release version:
     if ! grep -q "^## \[$v\]" CHANGELOG.md; then
         perl -0pi -e "s/^## \[Unreleased\]\n/## [Unreleased]\n\n## [$v] - $(date +%F)\n/m; s|^\[Unreleased\]: (.*)v\Q$prev\E\.\.\.HEAD|[Unreleased]: \${1}v$v...HEAD\n[$v]: \${1}v$prev...v$v|m" CHANGELOG.md
     fi
+    just msrv
     just ci
     cargo publish --workspace --dry-run --locked --allow-dirty
     just api-check

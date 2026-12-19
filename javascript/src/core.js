@@ -7,6 +7,10 @@ const kind = Object.getOwnPropertyDescriptor(
 ).get;
 const lengthOf = Object.getOwnPropertyDescriptor(typedArray, "length").get;
 
+const bufferOf = Object.getOwnPropertyDescriptor(typedArray, "buffer").get;
+const offsetOf = Object.getOwnPropertyDescriptor(typedArray, "byteOffset").get;
+const bufferLength = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength").get;
+
 let planner;
 function wasmBytes(encoded) {
   if (Uint8Array.fromHex) return Uint8Array.fromHex(encoded);
@@ -140,12 +144,12 @@ export function createAPI(openGPU, host, lower = lowerWasm) {
     return result;
   }
 
-  function inspectHeader(prefix, length) {
+  function inspectHeader(prefix, length, packed) {
     const wasm = planning();
     const ptr = wasm.reserve_header(prefix.length);
     if (!ptr) throw new RangeError("Cannot allocate Safetensors header");
     new Uint8Array(wasm.memory.buffer, ptr, prefix.length).set(prefix);
-    const cursor = wasm.inspect_header(length);
+    const cursor = wasm.inspect_header(packed);
     if (!cursor)
       throw new RangeError("Invalid Safetensors header or tensor ranges");
     if (cursor === 1) throw new RangeError("Expected at most 4096 tensors");
@@ -153,7 +157,12 @@ export function createAPI(openGPU, host, lower = lowerWasm) {
       throw new RangeError(
         "Expected nonempty F32 tensors with at most eight dimensions",
       );
-    return [new DataView(wasm.memory.buffer), cursor];
+    const index = new DataView(wasm.memory.buffer);
+    const declared = index.getUint32(cursor, true);
+    if (length !== undefined && declared !== length)
+      throw new RangeError("Invalid Safetensors file length");
+    // Consume this view synchronously before another load can reuse the planner.
+    return [index, cursor + 4, declared];
   }
 
   function saveSafetensors(tensors) {
@@ -210,33 +219,111 @@ export function createAPI(openGPU, host, lower = lowerWasm) {
     return bytes;
   }
 
-  function loadSafetensors(bytes) {
+  function prefixSize(view) {
+    const n = Number(view.getBigUint64(0, true));
+    if (!n || n > 2 ** 20)
+      throw new RangeError("Invalid Safetensors header (maximum 1 MiB)");
+    return n + 8;
+  }
+
+  async function readCheckpoint(response, packed) {
+    if (!response.body || response.bodyUsed)
+      throw new TypeError("Expected an unread Safetensors response body");
+    const reader = response.body.getReader();
+    try {
+      if (!response.ok || response.status === 206)
+        throw new Error(`Expected a complete Safetensors response (HTTP ${response.status})`);
+      let prefix = new Uint8Array(8);
+      let position = 0, length, result, next = 0;
+      const ranges = [];
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) {
+          if (position !== length)
+            throw new RangeError("Truncated Safetensors response");
+          return result;
+        }
+        const chunk = byteView(value);
+        let i = 0;
+        while (prefix && i < chunk.length) {
+          const n = Math.min(prefix.length - position, chunk.length - i);
+          prefix.set(chunk.subarray(i, i + n), position);
+          i += n;
+          position += n;
+          if (position !== prefix.length) break;
+          if (position === 8) {
+            const full = new Uint8Array(prefixSize(new DataView(prefix.buffer)));
+            full.set(prefix);
+            prefix = full;
+            continue;
+          }
+          const [index, cursor, declared] = inspectHeader(prefix, undefined, packed);
+          length = declared;
+          prefix = null;
+          const fill = (offset, target) => ranges.push({ offset, target });
+          result = packed
+            ? new PackedWeights({ index, cursor, fill })
+            : decodeTensors({ index, cursor, fill });
+          // Packed fields may appear in any order. Rust has checked all ranges.
+          if (packed) ranges.sort((a, b) => a.offset - b.offset);
+        }
+        if (i === chunk.length) continue;
+        const end = position + chunk.length - i;
+        if (end > length) throw new RangeError("Trailing Safetensors bytes");
+        // Intersect this chunk with each destination, skipping alignment padding.
+        while (next < ranges.length && ranges[next].offset < end) {
+          const { offset, target } = ranges[next];
+          const from = Math.max(position, offset);
+          const to = Math.min(end, offset + target.length);
+          target.set(chunk.subarray(i + from - position, i + to - position), from - offset);
+          if (to < offset + target.length) break;
+          next++;
+        }
+        position = end;
+      }
+    } catch (error) {
+      // A cloned response may defer cancellation until its other branch closes.
+      void reader.cancel().catch(() => {});
+      throw error;
+    } finally {
+      reader.releaseLock();
+    }
+  }
+
+  function byteView(bytes) {
     if (kind.call(bytes) !== "Uint8Array")
       throw new TypeError("Expected Safetensors bytes as Uint8Array");
     const length = lengthOf.call(bytes);
+    const buffer = bufferOf.call(bytes);
+    // Reject shared storage and ignore overridden view accessors.
+    bufferLength.call(buffer);
+    const start = offsetOf.call(bytes);
+    return new Uint8Array(buffer, start, length);
+  }
+
+  function checkpoint(bytes, packed) {
+    const { buffer, byteOffset: start, length } = byteView(bytes);
     if (length < 9 || length > 2 ** 26)
       throw new RangeError("Expected a Safetensors file of at most 64 MiB");
-    const buffer = Object.getOwnPropertyDescriptor(
-      typedArray,
-      "buffer",
-    ).get.call(bytes);
-    // Reject shared storage and ignore overridden view accessors.
-    Object.getOwnPropertyDescriptor(
-      ArrayBuffer.prototype,
-      "byteLength",
-    ).get.call(buffer);
-    const start = Object.getOwnPropertyDescriptor(
-      typedArray,
-      "byteOffset",
-    ).get.call(bytes);
-    const source = new DataView(buffer, start, length);
-    const headerLength = Number(source.getBigUint64(0, true));
-    if (!headerLength || headerLength > 2 ** 20 || headerLength + 8 > length)
-      throw new RangeError("Invalid Safetensors header (maximum 1 MiB)");
-    let [index, cursor] = inspectHeader(
-      new Uint8Array(buffer, start, headerLength + 8),
+    const end = prefixSize(new DataView(buffer, start, length));
+    if (end > length) throw new RangeError("Truncated Safetensors header");
+    const [index, cursor] = inspectHeader(
+      new Uint8Array(buffer, start, end),
       length,
+      packed,
     );
+    const fill = (offset, target) =>
+      target.set(new Uint8Array(buffer, start + offset, target.length));
+    return { index, cursor, fill };
+  }
+
+  function loadSafetensors(bytes) {
+    if (kind.call(bytes) === undefined && typeof bytes?.ok === "boolean")
+      return readCheckpoint(bytes, false);
+    return decodeTensors(checkpoint(bytes, false));
+  }
+
+  function decodeTensors({ index, cursor, fill }) {
     const read = () => {
       const n = index.getUint32(cursor, true);
       cursor += 4;
@@ -252,9 +339,7 @@ export function createAPI(openGPU, host, lower = lowerWasm) {
       const name = decoder.decode(new Uint8Array(index.buffer, cursor, n));
       cursor += n;
       const data = new Float32Array(size(shape));
-      new Uint8Array(data.buffer).set(
-        new Uint8Array(buffer, start + offset, data.byteLength),
-      );
+      fill(offset, new Uint8Array(data.buffer));
       result.set(name, node(shape, "input", [], data));
     }
     return result;
@@ -476,7 +561,55 @@ export function createAPI(openGPU, host, lower = lowerWasm) {
     }
   }
 
+  function packedActivation(op) {
+    return op === "relu" ? 2 : op === "gelu" ? 1024 : 0;
+  }
+
+  function packedInput(t) {
+    const node = nodes.get(t);
+    return node?.packed || (packedActivation(node?.op) && nodes.get(node.args[0]).packed);
+  }
+
+  function affinePlan(output, limit, gpu) {
+    if (gpu && host) throw new TypeError("Use CPU or browser WebGPU for packed inference");
+    const layers = [];
+    let cursor = output, total = 0, intermediates = 0, work = 0;
+    while (!nodes.get(cursor).data) {
+      let step = nodes.get(cursor);
+      const flags = packedActivation(step.op);
+      if (flags) step = nodes.get(step.args[0]);
+      const { k, n, weights, bias } = step.packed;
+      cursor = step.args[0];
+      const m = size(cursor.shape) / k;
+      total += weights.length + (bias?.length ?? 0);
+      intermediates += m * n;
+      work += m * k * n;
+      if (layers.length >= 32 || work > limit || total + intermediates > 2 ** 24)
+        throw new RangeError("Packed network exceeds the device limit");
+      layers.push({ shape: [m, k, n], flags, packed: true, weights, bias });
+    }
+    const x = nodes.get(cursor).data;
+    if (total + intermediates + x.length > 2 ** 24)
+      throw new RangeError("Packed network exceeds the device limit");
+    layers.reverse();
+    if (gpu) return { x, layers };
+    const inputs = [[0, x]];
+    let offset = x.length;
+    const steps = layers.map(({ shape, flags, weights, bias }) => {
+      inputs.push([offset, weights]);
+      offset += weights.length;
+      if (bias) {
+        inputs.push([offset, bias]);
+        offset += bias.length;
+      }
+      // Wasm uses compact opcodes. WebGPU shares the dense activation bits.
+      return [(flags === 1024 ? 4 : flags) | Number(!!bias), ...shape];
+    });
+    return { affine: true, steps, inputs, total: offset, length: size(output.shape) };
+  }
+
   function dense(output) {
+    if (packedInput(output)) return affinePlan(output, 2 ** 30, true);
     const { steps, inputs } = planGraph(output, 2 ** 30, undefined, true);
     if (steps.some(([op]) => op === 16 || op === 17))
       throw new TypeError("General axis permutations require CPU");
@@ -543,6 +676,8 @@ export function createAPI(openGPU, host, lower = lowerWasm) {
     layerNorm: 15,
   };
   function planGraph(output, limit, parameters, gpu = false) {
+    if (!parameters && packedInput(output))
+      return affinePlan(output, limit, false);
     const ids = new Map(),
       stack = [output],
       steps = [],
@@ -565,6 +700,8 @@ export function createAPI(openGPU, host, lower = lowerWasm) {
         continue;
       }
       const { op, args, data, norm, attention, axes } = nodes.get(t);
+      if (op === "affine")
+        throw new TypeError("Evaluate the packed layer separately before other operations");
       const pending = args.find((x) => !ids.has(x));
       if (pending) {
         stack.push(pending);
@@ -714,7 +851,77 @@ export function createAPI(openGPU, host, lower = lowerWasm) {
     return (...args) => both(...args)[1];
   }
 
+  function checkAffineFormat({ bits, groupSize, mode = "affine" } = {}) {
+    if (bits !== 4 || groupSize !== 64 || mode !== "affine")
+      throw new RangeError("Expected affine weights with bits: 4 and groupSize: 64");
+  }
+
+  class PackedWeights {
+    constructor({ index, cursor, fill }) {
+      const [n, k, words, scales, offsets, outputBias] =
+        Array.from({ length: 6 }, (_, i) => index.getUint32(cursor + 4 * i, true));
+      const groups = n * (k / 64);
+      // One bit-preserving upload, even for words that encode NaNs as floats.
+      const weights = new Float32Array(groups * 10);
+      const raw = new Uint8Array(weights.buffer);
+      fill(words, raw.subarray(0, groups * 32));
+      fill(scales, raw.subarray(groups * 32, groups * 36));
+      fill(offsets, raw.subarray(groups * 36));
+      const bias = outputBias ? new Float32Array(n) : undefined;
+      if (bias) fill(outputBias, new Uint8Array(bias.buffer));
+      Object.assign(this, { k, n, weights, bias });
+    }
+
+    validate() {
+      // Packed words may encode NaNs. Only the two parameter arrays and bias are floats.
+      const { weights, bias, n, k } = this;
+      if (!weights.subarray(n * (k / 64) * 8).every(Number.isFinite))
+        throw new RangeError("Expected finite scales and offsets");
+      if (bias && !bias.every(Number.isFinite))
+        throw new RangeError("Expected finite bias");
+    }
+  }
+
+  class QuantizedLinear {
+    #layer;
+    static async fromResponse(response, format) {
+      checkAffineFormat(format);
+      return new QuantizedLinear(await readCheckpoint(response, true));
+    }
+    constructor(bytes, format) {
+      if (!(bytes instanceof PackedWeights)) {
+        checkAffineFormat(format);
+        bytes = new PackedWeights(checkpoint(bytes, true));
+      }
+      bytes.validate();
+      this.#layer = bytes;
+      Object.freeze(this);
+    }
+
+    forward(x) {
+      const { k, n } = this.#layer;
+      if ((!nodes.get(x)?.data && !packedInput(x)) || x.shape.at(-1) !== k)
+        throw new TypeError(`Expected a materialized input or packed layer with ${k} features`);
+      const result = node([...x.shape.slice(0, -1), n], "affine", [x]);
+      nodes.get(result).packed = this.#layer;
+      return result;
+    }
+  }
+
   class Linear {
+    static fromWeights(state, prefix = "") {
+      if (typeof prefix !== "string" || (prefix && prefix.split(".").includes("")))
+        throw new TypeError("Expected a dot-separated layer prefix");
+      const base = prefix ? prefix + "." : "";
+      const weight = state.get(base + "weight");
+      if (!nodes.has(weight))
+        throw new TypeError(`Expected a tensor at ${base}weight`);
+      const bias = state.get(base + "bias");
+      if ((bias !== undefined || state.has(base + "bias")) && !nodes.has(bias))
+        throw new TypeError(`Expected a tensor at ${base}bias`);
+      return new Linear(weight, bias);
+    }
+
     constructor(weight, bias) {
       this.weight = nodes.has(weight) ? weight : array(weight);
       if (this.weight.shape.length !== 2)
@@ -868,6 +1075,7 @@ export function createAPI(openGPU, host, lower = lowerWasm) {
   }
   const nn = Object.freeze({
     Linear,
+    QuantizedLinear,
     Sequential,
     RMSNorm,
     LayerNorm,
@@ -914,10 +1122,11 @@ export function packProjection(layer) {
 export function sameLayers(current, layers) {
   return (
     current?.length === layers.length &&
-    layers.every(({ shape, weights, bias, flags, eps, attention, qkv }, i) => {
+    layers.every(({ shape, weights, bias, flags, eps, attention, qkv, packed }, i) => {
       const old = current[i];
       return (
         (qkv ? qkv.every((v, j) => v === old.qkv?.[j]) : !old.qkv) &&
+        packed === old.packed &&
         weights === old.weights &&
         bias === old.bias &&
         flags === old.flags &&

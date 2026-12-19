@@ -464,3 +464,110 @@ fn gradient_budget_includes_primal_attention_scores() {
     assert!(push(3, 3, 0, 0));
     assert_eq!(run(2, 3001, 4), 0);
 }
+
+// The input is followed by each layer's words, scales, offsets and optional bias.
+// Each instruction is [bias | activation << 1, rows, input width, output width].
+#[unsafe(no_mangle)]
+pub extern "C" fn affine() -> usize {
+    GRAPH.with_borrow_mut(|g| {
+        if !(1..=32).contains(&g.instructions.len()) {
+            return 0;
+        }
+        let [_, rows, first, _] = g.instructions[0];
+        let mut width = first;
+        let mut work = 1 << 30;
+        let mut space = MAX_VALUES - g.data.len();
+        let mut end = 0;
+        for &[flags, m, k, n] in &g.instructions {
+            if flags > 5
+                || m != rows
+                || k != width
+                || m == 0
+                || n == 0
+                || k == 0
+                || !k.is_multiple_of(64)
+                || m > work / k / n
+                || m > space / n
+            {
+                return 0;
+            }
+            work -= m * k * n;
+            space -= m * n;
+            if end == 0 {
+                end = m * k;
+            }
+            let groups = (k / 64) * n;
+            let metadata = end + groups * 8;
+            end = metadata + groups * 2 + (flags & 1) * n;
+            if end > g.data.len() || !g.data[metadata..end].iter().all(|v| v.is_finite()) {
+                return 0;
+            }
+            width = n;
+        }
+        if end != g.data.len() {
+            return 0;
+        }
+
+        let (input, mut rest) = g.data.split_at(rows * first);
+        let mut previous = None;
+        for &[flags, m, k, n] in &g.instructions {
+            let groups = (k / 64) * n;
+            let (words, tail) = rest.split_at(groups * 8);
+            let (scales, tail) = tail.split_at(groups);
+            let (offsets, tail) = tail.split_at(groups);
+            let (bias, tail) = tail.split_at((flags & 1) * n);
+            rest = tail;
+            let x = previous.as_deref().unwrap_or(input);
+            let mut y = vec![0.; m * n];
+            for (row, out) in x.chunks_exact(k).zip(y.chunks_exact_mut(n)) {
+                if nuvec_cpu::affine_row(row, bytemuck::cast_slice(words), scales, offsets, out)
+                    .is_err()
+                {
+                    return 0;
+                }
+                for (v, b) in out.iter_mut().zip(bias) {
+                    *v += b;
+                }
+                match flags >> 1 {
+                    1 => out.iter_mut().for_each(|v| *v = v.max(0.)),
+                    2 => {
+                        for v in out {
+                            let a = *v / std::f32::consts::SQRT_2;
+                            *v *= 0.5 * (1. + nuvec_cpu::erf(a));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            previous = Some(y);
+        }
+        g.data = previous.unwrap();
+        g.data.as_ptr() as usize
+    })
+}
+
+#[test]
+fn affine_checks_buffer_geometry_and_metadata_before_execution() {
+    for args in [
+        [1, 1, 64, 1],
+        [0, 1, 63, 1],
+        [0, usize::MAX, 64, 1],
+        [6, 1, 64, 1],
+        [8, 1, 64, 1],
+    ] {
+        assert_ne!(reserve(74), 0);
+        assert!(push(args[0], args[1], args[2], args[3]));
+        assert_eq!(affine(), 0);
+    }
+    assert_ne!(reserve(74), 0);
+    assert!(push(0, 1, 64, 1));
+    GRAPH.with_borrow_mut(|g| g.data[72] = f32::INFINITY);
+    assert_eq!(affine(), 0);
+    GRAPH.with_borrow_mut(|g| {
+        g.data[..64].fill(1.);
+        g.data[64..72].fill(f32::from_bits(u32::MAX));
+        g.data[72..].copy_from_slice(&[-0.5, 1.]);
+    });
+    assert_ne!(affine(), 0);
+    GRAPH.with_borrow(|g| assert_eq!(g.data, [-416.]));
+}

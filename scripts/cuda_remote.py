@@ -23,6 +23,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import shlex
 import signal
 import subprocess
@@ -52,7 +53,7 @@ START = (
     "pkg-config python3 python3-venv >/dev/null; mkdir -p /root/.ssh /run/sshd; "
     'echo "$PUBLIC_KEY" >> /root/.ssh/authorized_keys; chmod 700 /root/.ssh; '
     "chmod 600 /root/.ssh/authorized_keys; /usr/sbin/sshd; "
-    "curl --retry 3 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.99.0 "
+    "curl --retry 3 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.97.0 "
     ">/dev/null; "
     # A driver older than CUDA 13 (R580) runs the image's toolkit through the forward-
     # compatibility libraries (data-center GPUs).
@@ -280,12 +281,17 @@ def export_sources(dest: Path) -> None:
     # Export optional benchmarks and their local imports from the same commit.
     optional = [
         "scripts/cuda_projection.py",
+        "scripts/cuda_peer.py",
         "scripts/benchmarks/packed.py",
     ]
     # HEAD may predate the forecasting directory. Keep both lists explicit.
     forecasting = (
-        "chronos_patch.py", "chronos_forecast.py", "chronos2.py",
-        "chronos_evidence.py", "chronos_profile.py", "measure_process.py",
+        "chronos_patch.py",
+        "chronos_forecast.py",
+        "chronos2.py",
+        "chronos_evidence.py",
+        "chronos_profile.py",
+        "measure_process.py",
     )
     for directory in ("scripts/forecasting", "scripts"):
         optional.extend(f"{directory}/{name}" for name in forecasting)
@@ -325,6 +331,27 @@ def source_checksums(root: Path) -> bytes:
     if not lines:
         raise ValueError("Empty CUDA source export")
     return "".join(lines).encode()
+
+
+DRIVER = re.compile(r"[0-9]{3}\.[0-9]{1,3}\.[0-9]{1,3}")
+
+
+def check_driver(host: dict, expected: str) -> None:
+    """Reject an unsuitable session before exporting any source files."""
+    query = "nvidia-smi --query-gpu=driver_version --format=csv,noheader"
+    try:
+        result = subprocess.run(
+            ssh_args(host) + [query], capture_output=True, timeout=30, check=False
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        sys.exit("CUDA driver query failed before upload.")
+    observed = result.stdout.decode("ascii", errors="replace").removesuffix("\n")
+    if result.returncode or not DRIVER.fullmatch(observed):
+        sys.exit("Expected one NVIDIA driver version before upload.")
+    if observed != expected:
+        sys.exit(
+            f"Expected NVIDIA driver {expected}, found {observed}. Skipping upload."
+        )
 
 
 def sync() -> None:
@@ -444,6 +471,11 @@ def main() -> None:
                 metavar="SECONDS",
                 help="limit sync and execution together after startup",
             )
+            p.add_argument(
+                "--require-driver",
+                metavar="VERSION",
+                help="check the exact NVIDIA driver after allocation and before upload",
+            )
             p.add_argument("command", nargs=argparse.REMAINDER)
     sub.add_parser("sync")
     r = sub.add_parser("run")
@@ -461,6 +493,8 @@ def main() -> None:
     if a.cmd in ("up", "session") and a.ready_timeout <= 0:
         ap.error("--ready-timeout must be a positive number of seconds")
     if a.cmd == "session":
+        if a.require_driver is not None and not DRIVER.fullmatch(a.require_driver):
+            ap.error("--require-driver expects a release such as 595.112.07")
         if a.max_hourly is not None and not 0 < a.max_hourly < math.inf:
             ap.error("--max-hourly must be a positive finite USD amount")
         if a.work_timeout is not None and not 0 < a.work_timeout <= 2**31 - 1:
@@ -479,7 +513,7 @@ def main() -> None:
         previous = signal.signal(signal.SIGTERM, terminate)
         keep = False
         try:
-            up(a.gpu, a.secure, a.ready_timeout, getattr(a, "max_hourly", None))
+            host = up(a.gpu, a.secure, a.ready_timeout, getattr(a, "max_hourly", None))
             if a.cmd == "up":
                 keep = True
                 return
@@ -488,6 +522,8 @@ def main() -> None:
             try:
                 if a.work_timeout:
                     signal.alarm(a.work_timeout)
+                if a.require_driver:
+                    check_driver(host, a.require_driver)
                 sync()
                 code = run(a.command)
             finally:

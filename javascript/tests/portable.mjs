@@ -28,6 +28,68 @@ assert.deepEqual(browser.loadSafetensors(lazyFile).get("x").toList(), [
   [1, 2],
   [3, 4],
 ]);
+function fragmented(bytes) {
+  let i = 0;
+  return new Response(new ReadableStream({
+    pull(controller) {
+      if (i === bytes.length) controller.close();
+      else controller.enqueue(bytes.subarray(i, ++i));
+    },
+  }), { headers: { "Content-Length": "1" } });
+}
+const scalarFile = browser.saveSafetensors(new Map([["y", browser.array(7)]]));
+const [dense, scalar] = await Promise.all(
+  [lazyFile, scalarFile].map((bytes) => browser.loadSafetensors(fragmented(bytes))),
+);
+assert.deepEqual(dense.get("x").toList(), [[1, 2], [3, 4]]);
+assert.equal(scalar.get("y").item(), 7);
+// Reuse the planner after the header has been parsed and before the payload arrives.
+const boundary = lazyFile.length - 16;
+const paused = new Response(new ReadableStream({
+  start(c) { c.enqueue(lazyFile.subarray(0, boundary)); },
+  pull(c) {
+    browser.loadSafetensors(scalarFile);
+    c.enqueue(lazyFile.subarray(boundary));
+    c.close();
+  },
+}, { highWaterMark: 0 }));
+assert.deepEqual((await browser.loadSafetensors(paused)).get("x").toList(), [[1, 2], [3, 4]]);
+for (const status of [206, 404]) {
+  const response = new Response(lazyFile, { status });
+  await assert.rejects(browser.loadSafetensors(response), new RegExp(String(status)));
+  assert.equal(response.body.locked, false);
+}
+for (const bytes of [lazyFile.slice(0, 7), lazyFile.slice(0, -1), new Uint8Array([...lazyFile, 0])])
+  await assert.rejects(browser.loadSafetensors(new Response(bytes)), RangeError);
+const huge = new TextEncoder().encode('{"x":{"dtype":"F32","shape":[16777216],"data_offsets":[0,67108864]}}');
+const prefix = new Uint8Array(8 + huge.length);
+new DataView(prefix.buffer).setBigUint64(0, BigInt(huge.length), true);
+prefix.set(huge, 8);
+const malformed = lazyFile.slice(0, boundary);
+malformed[8] = 0;
+for (const invalid of [prefix, malformed, new Uint8Array(8).fill(255), "wrong chunk"]) {
+  let cancelled = false;
+  const response = new Response(new ReadableStream({
+    start(c) { c.enqueue(invalid); },
+    pull() { throw Error("unexpected payload read"); },
+    cancel() { cancelled = true; },
+  }, { highWaterMark: 0 }));
+  await assert.rejects(browser.loadSafetensors(response), /Safetensors/);
+  assert.equal(cancelled, true);
+  assert.equal(response.body.locked, false);
+}
+const owned = new Response(lazyFile);
+const owner = owned.body.getReader();
+await assert.rejects(browser.loadSafetensors(owned), TypeError);
+assert.equal(owned.body.locked, true);
+owner.releaseLock();
+await browser.loadSafetensors(owned);
+await assert.rejects(browser.loadSafetensors(owned), TypeError);
+const interrupted = new Response(new ReadableStream({
+  pull(c) { c.error(Error("transfer interrupted")); },
+}));
+await assert.rejects(browser.loadSafetensors(interrupted), /transfer interrupted/);
+assert.equal(interrupted.body.locked, false);
 assert.throws(() => prediction.evalSync(), /nv.ready/);
 await assert.rejects(prediction.eval({ device: "gpu" }), {
   code: "unavailable",
@@ -364,10 +426,43 @@ const weightHeader =
   '"weight":{"dtype":"F32","shape":[1,2],"data_offsets":[0,8]}';
 const biasHeader = '"bias":{"dtype":"F32","shape":[1],"data_offsets":[8,12]}';
 const header = "{" + biasHeader + "," + weightHeader + "}";
+// Skip leading, internal and trailing Rust alignment ranges, even across chunks.
+const padded = checkpoint(JSON.stringify({
+  b: { dtype: "F32", shape: [], data_offsets: [12, 16] },
+  __nuvec_pad_0: { dtype: "U8", shape: [4], data_offsets: [0, 4] },
+  a: { dtype: "F32", shape: [], data_offsets: [4, 8] },
+  __nuvec_pad_1: { dtype: "U8", shape: [4], data_offsets: [8, 12] },
+  __nuvec_pad_2: { dtype: "U8", shape: [4], data_offsets: [16, 20] },
+}), [0, 17, 0, -23, 0]);
+for (const response of [fragmented(padded), new Response(padded)]) {
+  const values = await nv.loadSafetensors(response);
+  assert.deepEqual([...values].map(([key, t]) => [key, t.item()]), [["a", 17], ["b", -23]]);
+}
+await assert.rejects(nv.loadSafetensors(fragmented(padded.slice(0, -1))), /Truncated/);
+assert.equal((await nv.loadSafetensors(fragmented(checkpoint("{}", [])))).size, 0);
 const sourceBytes = checkpoint(header);
 const tensors = nv.loadSafetensors(sourceBytes);
 sourceBytes.fill(0);
-const restored = new nv.nn.Linear(tensors.get("weight"), tensors.get("bias"));
+const restored = nv.nn.Linear.fromWeights(tensors);
+assert.equal(restored.weight, tensors.get("weight"));
+assert.equal(restored.bias, tensors.get("bias"));
+const layers = new Map([
+  ...tensors,
+  ["encoder.fc.weight", nv.array([[2, 3]])],
+]);
+const named = nv.nn.Linear.fromWeights(layers, "encoder.fc");
+assert.equal(named.weight, layers.get("encoder.fc.weight"));
+assert.equal(named.bias, undefined);
+layers.clear();
+assert.deepEqual(named.forward(nv.array([[1, 2]])).toList(), [[8]]);
+assert.throws(() => nv.nn.Linear.fromWeights(tensors, "head"), /head\.weight/);
+assert.throws(() => nv.nn.Linear.fromWeights(tensors, "head."), /prefix/);
+assert.throws(() => nv.nn.Linear.fromWeights(new Map([["weight", [[1]]]])), TypeError);
+for (const bias of [undefined, null, [1]]) {
+  const invalid = new Map(tensors).set("bias", bias);
+  assert.throws(() => nv.nn.Linear.fromWeights(invalid), /bias/);
+}
+assert.throws(() => nv.nn.Linear.fromWeights(new Map(tensors).set("bias", nv.array([1, 2]))), /one bias/);
 if (
   String(
     await restored
@@ -1062,4 +1157,91 @@ for (const options of [{}, { causal: true, scale: 0.5 }]) {
     new nv.nn.LayerNorm().forward(x).gelu(),
   ])
     await assert.rejects(graph.eval({ device: "gpu" }), /CPU/);
+}
+
+// A raw all-ones word has a NaN float representation. Preserve its bits.
+{
+  const format = { bits: 4, groupSize: 64 };
+  const fields = {
+    weight: { dtype: "U32", shape: [1, 8], data_offsets: [0, 32] },
+    scales: { dtype: "F32", shape: [1, 1], data_offsets: [32, 36] },
+    biases: { dtype: "F32", shape: [1, 1], data_offsets: [36, 40] },
+    bias: { dtype: "F32", shape: [1], data_offsets: [40, 44] },
+  };
+  function fixture(overrides = {}, scale = -0.5) {
+    const data = [...Array(8).fill(0), scale, 1, 3];
+    const bytes = checkpoint(JSON.stringify({ ...fields, ...overrides }), data);
+    const start = bytes.length - 44;
+    bytes.fill(255, start, start + 32);
+    return bytes;
+  }
+  const input = nv.array(new Float32Array(128).fill(1), [2, 64]);
+  const source = fixture({ __metadata__: { format: "mlx" } });
+  const layer = new nv.nn.QuantizedLinear(source, format);
+  const retry = fragmented(source);
+  await assert.rejects(nv.nn.QuantizedLinear.fromResponse(retry, { ...format, bits: 8 }), RangeError);
+  assert.equal(retry.bodyUsed, false);
+  const streamed = await nv.nn.QuantizedLinear.fromResponse(retry, format);
+  await assert.rejects(nv.nn.QuantizedLinear.fromResponse(fragmented(fixture({}, NaN)), format), /finite/);
+  const invalidBias = fixture();
+  new DataView(invalidBias.buffer, invalidBias.byteOffset).setFloat32(invalidBias.length - 4, Infinity, true);
+  await assert.rejects(nv.nn.QuantizedLinear.fromResponse(fragmented(invalidBias), format), /finite bias/);
+  const reordered = checkpoint(JSON.stringify({
+    weight: { ...fields.weight, data_offsets: [12, 44] },
+    scales: { ...fields.scales, data_offsets: [8, 12] },
+    biases: { ...fields.biases, data_offsets: [4, 8] },
+    bias: { ...fields.bias, data_offsets: [0, 4] },
+  }), [3, 1, -0.5, ...Array(8).fill(0)]);
+  reordered.fill(255, reordered.length - 32);
+  const reversed = await nv.nn.QuantizedLinear.fromResponse(fragmented(reordered), format);
+  assert.deepEqual(reversed.forward(input).toList(), [[-413], [-413]]);
+  assert.deepEqual(streamed.forward(input).toList(), [[-413], [-413]]);
+  await assert.rejects(nv.nn.QuantizedLinear.fromResponse(new Response(lazyFile), format), RangeError);
+  assert.throws(() => nv.loadSafetensors(source), RangeError);
+  source.fill(0);
+  const output = layer.forward(input);
+  assert.deepEqual(output.toList(), [[-413], [-413]]);
+  assert.deepEqual(Array.from(await output.eval()), [-413, -413]);
+  assert.deepEqual(output.relu().toList(), [[0], [0]]);
+  assert.ok(output.gelu().evalSync().every((v) => v === 0));
+  assert.throws(() => output.relu().gelu().evalSync(), /separately/);
+  // Packed weights sum to -416. Bias 3 changes the two logits to +1 and -1.
+  const signed = new Float32Array(128).fill(2 / 416);
+  signed.fill(4 / 416, 64);
+  const activated = layer.forward(nv.array(signed, [2, 64])).gelu();
+  for (const values of [activated.evalSync(), await activated.eval()]) {
+    assert.ok(Math.abs(values[0] - 0.841344746) < 1e-4);
+    assert.ok(Math.abs(values[1] + 0.158655254) < 1e-4);
+  }
+  const hidden = new nv.nn.QuantizedLinear(checkpoint(JSON.stringify({
+    weight: { dtype: "U32", shape: [64, 8], data_offsets: [0, 2048] },
+    scales: { dtype: "F32", shape: [64, 1], data_offsets: [2048, 2304] },
+    biases: { dtype: "F32", shape: [64, 1], data_offsets: [2304, 2560] },
+  }), [...Array(576).fill(0), ...Array(32).fill(-1/64), ...Array(32).fill(1/64)]), format);
+  const model = new nv.nn.Sequential(hidden, new nv.nn.ReLU(), layer);
+  await assert.rejects(model.forward(input).eval({ signal: AbortSignal.abort() }), {
+    name: "AbortError",
+  });
+  assert.deepEqual(model.forward(input).toList(), [[-205], [-205]]);
+  assert.deepEqual(Array.from(await model.forward(input).eval()), [-205, -205]);
+  assert.deepEqual(layer.forward(hidden.forward(input)).toList(), [[3], [3]]);
+  const mlp = new nv.nn.Sequential(hidden, new nv.nn.GELU(), layer);
+  // The hidden layer emits 32 copies of -1 and 32 of +1 per row.
+  const expected = 3 - 208 * (0.841344746 - 0.158655254);
+  for (const v of await mlp.forward(input).eval())
+    assert.ok(Math.abs(v - expected) < 1e-3);
+  const deep = new nv.nn.Sequential(...Array(33).fill(hidden));
+  assert.throws(() => deep.forward(input).evalSync(), /limit/);
+  assert.throws(() => layer.forward(input.relu()), /materialized/);
+  assert.throws(() => layer.forward(nv.array([1])), /64 features/);
+  for (const config of [{}, { ...format, bits: 8 }, { ...format, groupSize: 32 }])
+    assert.throws(() => new nv.nn.QuantizedLinear(fixture(), config), RangeError);
+  for (const invalid of [
+    fixture({ weight: { ...fields.weight, dtype: "F32" } }),
+    fixture({ scales: { ...fields.scales, data_offsets: [36, 40] } }),
+    fixture({ biases: { ...fields.biases, shape: [1] } }),
+    fixture({ __metadata__: { format: "other" } }),
+    fixture({ __metadata__: { format: "mlx", bits: "8" } }),
+    fixture({}, Infinity), fixture({}, NaN), fixture().subarray(0, -4)
+  ]) assert.throws(() => new nv.nn.QuantizedLinear(invalid, format), RangeError);
 }

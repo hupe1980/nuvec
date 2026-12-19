@@ -6,7 +6,7 @@ version=${1:?expected release version}
 for dir in javascript{,/src,/src/webgpu,/src/wasm,/rust,/rust/wasm,/rust/wasm/src,/scripts,/tests}; do
   [[ ! -L "$dir" ]] || exit 1
 done
-for file in LICENSE-APACHE LICENSE-MIT javascript/{README.md,package.json} \
+for file in LICENSE-APACHE LICENSE-MIT THIRD_PARTY_NOTICES javascript/{README.md,package.json} \
   javascript/src/{core.js,node.js,index.js,lazy.js,host.js,index.d.ts} \
   javascript/src/webgpu/{index.js,worker.js,limits.js} \
   javascript/src/wasm/{index.js,execute.js,worker.js} \
@@ -30,25 +30,28 @@ const pkg = require("./javascript/package.json");
 assert.equal(pkg.name, "nuvec");
 assert.equal(pkg.repository.directory, "javascript");
 assert.deepEqual(pkg.publishConfig, { tag: "latest", access: "public" });
-const fields = new Set(["name", "version", "description", "license", "repository", "homepage",
+const fields = new Set(["name", "version", "description", "keywords", "license", "repository", "homepage",
   "type", "exports", "files", "publishConfig"]);
 for (const key of Object.keys(pkg)) {
   assert.ok(fields.has(key), `Unexpected package field: ${key}`);
 }
+assert.ok(Array.isArray(pkg.keywords) && pkg.keywords.length &&
+  pkg.keywords.every(k => typeof k === "string" && k.trim()) &&
+  new Set(pkg.keywords).size === pkg.keywords.length, "Expected unique npm keywords");
 assert.equal(pkg.type, "module");
 assert.deepEqual(pkg.exports, {
   "./lazy": { types: "./index.d.ts", node:"./node.js", default:"./lazy.js" },
   ".": { types: "./index.d.ts", node:"./node.js", default: "./index.js" },
 });
 for (const entry of Object.values(pkg.exports)) assert.deepEqual(Object.keys(entry), ["types","node","default"], "Node must precede default");
-assert.deepEqual(pkg.files, ["core.js","node.js","index.js","lazy.js","host.js","wasm/cpu.wasm", "index.d.ts", "wasm/execute.js", "wasm/index.js", "wasm/worker.js", "webgpu/index.js", "webgpu/limits.js", "webgpu/worker.js", "LICENSE-MIT", "LICENSE-APACHE"]);
+assert.deepEqual(pkg.files, ["core.js","node.js","index.js","lazy.js","host.js","wasm/cpu.wasm", "index.d.ts", "wasm/execute.js", "wasm/index.js", "wasm/worker.js", "webgpu/index.js", "webgpu/limits.js", "webgpu/worker.js", "LICENSE-MIT", "LICENSE-APACHE", "THIRD_PARTY_NOTICES"]);
 assert.equal(pkg.repository.url, "git+https://github.com/hupe1980/nuvec.git");
 JS
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 mkdir "$work/package" "$work/consumer"
-cp LICENSE-APACHE LICENSE-MIT javascript/{README.md,package.json} javascript/src/{core.js,node.js,index.js,lazy.js,host.js,index.d.ts} "$work/package/"
+cp LICENSE-APACHE LICENSE-MIT THIRD_PARTY_NOTICES javascript/{README.md,package.json} javascript/src/{core.js,node.js,index.js,lazy.js,host.js,index.d.ts} "$work/package/"
 bash javascript/scripts/build-wasm.sh
 mkdir "$work/package/wasm" "$work/package/webgpu"
 cp javascript/src/webgpu/{index.js,worker.js,limits.js} "$work/package/webgpu/"
@@ -81,7 +84,7 @@ function binary(name,exports,limit){
 }
 const planner=binary("planner",["memory","reserve_steps","lower_dense","reserve_header","inspect_header"],45000);
 replace("core.js","NUVEC_PLANNER_BYTES",planner.toString("hex"));
-const cpu=binary("nuvec_wasm",["memory","push","push_attention","push_layout","reserve","run"],350000);
+const cpu=binary("nuvec_wasm",["memory","push","push_attention","push_layout","reserve","run","affine"],350000);
 write("wasm/cpu.wasm",cpu);
 replace("wasm/index.js","CPU_ID",JSON.stringify([cpu.length,createHash("sha256").update(cpu).digest("hex")]));
 write("wasm/worker.js",read("wasm/execute.js")+"\n"+read("wasm/worker.js"));
@@ -113,6 +116,7 @@ diff -u - "$work/files" <<'FILES'
 package/LICENSE-APACHE
 package/LICENSE-MIT
 package/README.md
+package/THIRD_PARTY_NOTICES
 package/core.js
 package/host.js
 package/index.d.ts

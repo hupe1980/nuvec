@@ -6,6 +6,24 @@ All notable changes to nuvec are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Rust `Array::copy_to_slice` fills an existing slice in row-major order. `safetensors_prefix` reports the declared file size before loading weights.
+- JavaScript can stream Safetensors from a fetch response and restore named layers with `nn.Linear.fromWeights`.
+- JavaScript `nn.QuantizedLinear` runs four-bit Rust weights on Wasm and WebGPU. Chain layers with ReLU or GELU and read the result once. Use affine groups of 64 with an optional bias.
+- CUDA benchmarks support MLX comparisons, compiler comparisons and offline review of median and p95 latency.
+
+### Changed
+
+- Lowered the minimum Rust version to 1.97.
+- Reading a completed Rust array skips scheduling. Scalar `item` reads avoid a temporary vector.
+- Browser WebGPU reduces eligible small-batch float32 projections in parallel. The A40 kernel processes four queries per warp for unmasked self-attention at shape `[1, 20, 1500, 64]`.
+
+### Fixed
+
+- Metal attention plans account for overlapping query and softmax buffers in small blocks with attention sinks.
+- Generic ARM64 Linux builds avoid an unused half-precision assembly dependency.
+
 ## [0.22.0] - 2026-12-19
 
 ### Added

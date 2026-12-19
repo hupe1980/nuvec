@@ -371,11 +371,7 @@ fn block_intermediate(key: &RouteKey, rows: usize) -> usize {
         .saturating_mul(score_size(key))
 }
 
-/// The composition's scratch for one block of `rows` queries (the data model's formula,
-/// fitted to measurements on the M4 Pro): the scores (masked and normalised in place) with,
-/// before them, the scaled queries or, after them, the float32 sink softmax's intermediate
-/// (whichever is larger; the scaled queries are released, or never materialised, before
-/// the softmax), and the mask built in the graph.
+/// Peak scratch for one block of queries, including the graph-built mask.
 fn composed_scratch(key: &RouteKey, rows: usize) -> usize {
     let s = key.dtype.size();
     let l = block_keys(key, rows);
@@ -410,10 +406,15 @@ fn composed_scratch(key: &RouteKey, rows: usize) -> usize {
         }
         _ => 0,
     };
-    scaled_q
-        .max(sinks)
-        .saturating_add(n.saturating_mul(s))
-        .saturating_add(mask)
+    let scores = n.saturating_mul(s);
+    // Small score blocks can retain the scaled queries until command buffer
+    // commit, even if the subsequent float32 sink copy triggers early release.
+    let workspace = if blocked && scores < 16 << 20 {
+        scaled_q.saturating_add(sinks)
+    } else {
+        scaled_q.max(sinks)
+    };
+    workspace.saturating_add(scores).saturating_add(mask)
 }
 
 /// The blocked composition's scratch: one block's, plus the output's bytes (the blocks'

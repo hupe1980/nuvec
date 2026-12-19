@@ -148,7 +148,7 @@ export async function createSession({ backend, signal } = {}) {
               if (packed.bias) transfer.push(packed.bias.buffer);
               return packed;
             }
-            const { shape, weights, bias, flags, eps, attention } = layer;
+            const { shape, weights, bias, flags, eps, attention, packed } = layer;
             const [, w, b] = plan.counts[i];
             const wc =
                 (eps !== undefined || attention) && weights === undefined
@@ -157,7 +157,7 @@ export async function createSession({ backend, signal } = {}) {
               bc = bias === undefined ? undefined : snapshot(bias, b);
             if (wc) transfer.push(wc.buffer);
             if (bc) transfer.push(bc.buffer);
-            return { shape, flags, eps, attention, weights: wc, bias: bc };
+            return { shape, flags, eps, attention, packed, weights: wc, bias: bc };
           });
       const { values } = await send(
         { op: "run", layers: upload, x: input },

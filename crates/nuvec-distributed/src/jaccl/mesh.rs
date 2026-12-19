@@ -11,12 +11,10 @@ use std::time::Duration;
 use nuvec_core::distributed::AllReduce;
 use nuvec_core::{DType, Result};
 
+use super::config::MAX_PEERS;
 use super::endpoint::{Completion, Endpoint, RECV, SEND, Waiter, wr_id};
 use super::frame::{self, CLASSES, Frame};
 use crate::reduce::combine;
-
-/// MLX's mesh limit.
-pub(crate) const MAX_PEERS: usize = 8;
 
 /// Frames in flight per peer.
 const PIPELINE: usize = 2;

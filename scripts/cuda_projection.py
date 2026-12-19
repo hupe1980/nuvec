@@ -2,6 +2,7 @@
 
 import argparse
 import hashlib
+import itertools
 import json
 import math
 import os
@@ -10,6 +11,7 @@ import statistics
 import subprocess
 import sys
 import time
+from fractions import Fraction
 from pathlib import Path
 
 
@@ -70,6 +72,26 @@ BINARY = Path("target/release/examples/cuda_projection")
 PHASES = ("placement", "execution", "readback")
 
 
+def warm_stats(values):
+    samples = sorted(values[6:])
+    return {"median": statistics.median(samples), "p95": samples[28]}
+
+
+def timing_summary(values, unit):
+    if (
+        not isinstance(values, list)
+        or len(values) != 36
+        or not all(type(x) in (float, int) and 0 < x < math.inf for x in values)
+    ):
+        raise ValueError(
+            "expected first call, five warmups and 30 positive finite timings"
+        )
+    return {
+        f"first_{unit}": values[0],
+        **{f"{name}_{unit}": v for name, v in warm_stats(values).items()},
+    }
+
+
 def summarize(record, *, phases=False):
     keys = {"ms", "peak_bytes"}
     if phases:
@@ -80,20 +102,7 @@ def summarize(record, *, phases=False):
     if peak is not None and (type(peak) is not int or peak < 0):
         raise ValueError("invalid allocation peak")
     ms = record["ms"]
-    if (
-        not isinstance(ms, list)
-        or len(ms) != 36
-        or not all(type(x) in (float, int) and 0 < x < math.inf for x in ms)
-    ):
-        raise ValueError(
-            "expected first call, five warmups and 30 positive finite timings"
-        )
-    samples = sorted(ms[6:])
-    summary = {
-        "first_ms": ms[0],
-        "median_ms": statistics.median(samples),
-        "p95_ms": samples[28],
-    }
+    summary = timing_summary(ms, "ms")
     if phases:
         rows = record["phases_ms"]
         if not isinstance(rows, list) or len(rows) != len(ms):
@@ -212,6 +221,223 @@ def compare(baseline, candidate=BINARY, *, modes=("inclusive", "resident")):
                         variant=("before", "after")[i],
                         sha256=hashes[i],
                     )
+
+
+def unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate projection field")
+    return fields
+
+
+def qualified_sample(output):
+    """Both workers emit one GPU fingerprint and one exact-oracle timing record."""
+    lines = [line.strip() for line in output.splitlines()]
+    ids = [line[10:] for line in lines if line.startswith("nuvec gpu ")]
+    rows = [line for line in lines if line.startswith("{")]
+    if len(ids) != 1 or not re.fullmatch("[a-f0-9]{64}", ids[0]) or len(rows) != 1:
+        raise ValueError("expected one GPU identity and one timing record")
+
+    return ids[0], qualified_stats(json.loads(rows[0], object_pairs_hook=unique_fields))
+
+
+def qualified_stats(record):
+    phases = ("inclusive", "resident", "readback")
+    if not isinstance(record, dict) or set(record) != {*phases, "peak_bytes"}:
+        raise ValueError("unexpected projection fields")
+    peak = record["peak_bytes"]
+    if type(peak) is not int or peak <= 0:
+        raise ValueError("invalid peak allocation")
+    result = {"peak_bytes": peak, "samples_ns": {key: record[key] for key in phases}}
+    for phase in phases:
+        ns = record[phase]
+        if (
+            not isinstance(ns, list)
+            or len(ns) != 36
+            or not all(type(v) is int and 0 < v <= 120_000_000_000 for v in ns)
+        ):
+            raise ValueError("expected integer nanoseconds")
+        result[phase] = {
+            "first_us": ns[0] / 1000,
+            **{f"{name}_us": v / 1000 for name, v in warm_stats(ns).items()},
+        }
+    if any(r > t for r, t in zip(record["readback"], record["inclusive"])):
+        raise ValueError("readback exceeds completed time")
+    return result
+
+
+PROFILES = {name: f"13.2/{name}/595.112.07/full" for name in ("A40", "L4")}
+
+
+def comparison_orders(peer):
+    orders = list(itertools.permutations(("before", "after", peer)))
+    if peer == "mlx":
+        return orders
+    # Freeze the six shuffles (seed 316) so a Python upgrade cannot invalidate captures.
+    blocks = (
+        (1, 3, 4, 2, 5, 0),
+        (4, 5, 0, 1, 2, 3),
+        (3, 0, 4, 5, 2, 1),
+        (3, 5, 2, 1, 4, 0),
+        (3, 2, 5, 1, 4, 0),
+        (1, 2, 4, 5, 3, 0),
+    )
+    return [orders[index] for block in blocks for index in block]
+
+
+def compare_qualified(model, before, after, control=None):
+    """Compare two trusted binaries with MLX or a third build on one GPU."""
+    if model not in PROFILES:
+        raise ValueError("choose A40 or L4")
+    if any(
+        key in os.environ
+        for key in ("NUVEC_CUDA_TF32", "NUVEC_CUDA_GEMM_TILES", "NVIDIA_TF32_OVERRIDE")
+    ):
+        raise ValueError("unset CUDA math and tile overrides before measuring")
+    cell = PROFILES[model]
+    paths = {"before": before.resolve(), "after": after.resolve()}
+    if control is not None:
+        paths["control"] = control.resolve()
+    hashes = {k: fingerprint(p) for k, p in paths.items()}
+    if len(set(hashes.values())) != len(paths):
+        raise ValueError("comparison requires distinct binaries")
+    env = dict(
+        os.environ, MLX_ENABLE_TF32="0", OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="1"
+    )
+
+    def run(cmd):
+        return subprocess.check_output(
+            cmd, env=env, text=True, stderr=subprocess.STDOUT, timeout=120
+        )
+
+    commands = {k: [str(p), "--bench", cell] for k, p in paths.items()}
+    if control is None:
+        peer = [sys.executable, "-I", str(Path(__file__).with_name("cuda_peer.py"))]
+        hashes["mlx"] = run([*peer, "--identity"]).strip()
+        if not re.fullmatch("[a-f0-9]{64}", hashes["mlx"]):
+            raise ValueError("invalid MLX identity")
+        commands["mlx"] = [*peer, cell, hashes["mlx"]]
+    gpu = None
+    orders = []
+    for order in comparison_orders("mlx" if control is None else "control"):
+        measurements = {}
+        for engine in order:
+            observed, measurements[engine] = qualified_sample(run(commands[engine]))
+            if gpu is not None and observed != gpu:
+                raise ValueError("GPU changed during comparison")
+            gpu = observed
+        orders.append(measurements)
+    if any(fingerprint(p) != hashes[k] for k, p in paths.items()):
+        raise ValueError("executable changed during comparison")
+    return comparison_report(cell, hashes, orders)
+
+
+def paired_ratios(orders, phases=("inclusive", "resident")):
+    """Match runs within each permutation before taking the median."""
+
+    other = "control" if "control" in orders[0] else "mlx"
+    ratios = {}
+    for phase in phases:
+        # Integer nanoseconds give exact half-ns medians. Convert only after pairing.
+        samples = [
+            {
+                engine: warm_stats(row[engine]["samples_ns"][phase])
+                for engine in ("before", "after", other)
+            }
+            for row in orders
+        ]
+        ratios[phase] = {}
+        for stat in ("median", "p95"):
+            ratios[phase][stat] = {
+                peer: float(
+                    statistics.median(
+                        Fraction(s["after"][stat]) / Fraction(s[peer][stat])
+                        for s in samples
+                    )
+                )
+                for peer in ("before", other)
+            }
+    return ratios
+
+
+def comparison_report(cell, hashes, orders):
+    ratios = paired_ratios(orders)
+    return {
+        "cell": cell,
+        "sha256": hashes,
+        "orders": [{"order": list(row), **row} for row in orders],
+        "paired_ratios": ratios,
+        "regressions": [k for k, v in ratios.items() if v["median"]["before"] > 1.03],
+    }
+
+
+def review_comparison(path):
+    """Check internal consistency only. A capture cannot establish provenance."""
+    with path.open("rb") as stream:
+        raw = stream.read(2**20 + 1)
+    if len(raw) > 2**20:
+        raise ValueError("comparison exceeds 1 MiB")
+    report = json.loads(raw, object_pairs_hook=unique_fields)
+    if not isinstance(report, dict) or report.get("cell") not in PROFILES.values():
+        raise ValueError("expected a supported CUDA comparison profile")
+    hashes = report.get("sha256")
+    peer = "control" if isinstance(hashes, dict) and "control" in hashes else "mlx"
+    if (
+        not isinstance(hashes, dict)
+        or set(hashes) != {"before", "after", peer}
+        or not all(
+            isinstance(h, str) and re.fullmatch("[a-f0-9]{64}", h)
+            for h in hashes.values()
+        )
+        or len(set(hashes.values())) != 3
+    ):
+        raise ValueError("invalid comparison fingerprints")
+    orders = report.get("orders")
+    schedule = comparison_orders(peer)
+    if not isinstance(orders, list) or len(orders) != len(schedule):
+        raise ValueError(f"expected {len(schedule)} process orders")
+    rebuilt = []
+    for order, row in zip(schedule, orders, strict=True):
+        if not isinstance(row, dict) or row.get("order") != list(order):
+            raise ValueError("missing or unexpected process order")
+        timings = {}
+        for engine in order:
+            sample = row.get(engine)
+            if not isinstance(sample, dict) or "samples_ns" not in sample:
+                raise ValueError(
+                    "missing raw timings. Repeat collection with the current script"
+                )
+            if not isinstance(sample["samples_ns"], dict):
+                raise TypeError("expected a timing record")
+            timings[engine] = qualified_stats(
+                {**sample["samples_ns"], "peak_bytes": sample.get("peak_bytes")}
+            )
+        rebuilt.append(timings)
+    expected = comparison_report(report["cell"], hashes, rebuilt)
+    # Strict JSON comparison distinguishes booleans from numbers and rejects extra fields.
+    if json.dumps(report, sort_keys=True, allow_nan=False) != json.dumps(
+        expected, sort_keys=True
+    ):
+        raise ValueError("comparison fields disagree with recorded timings")
+    lines = [
+        f"{report['cell']}   candidate / control   lower is faster",
+        "Boundary   Stat    Candidate (us)   / Before    / "
+        + ("Control" if peer == "control" else "MLX"),
+    ]
+    # Readback is part of inclusive time. Keep it out of the regression gate.
+    ratios_by_phase = expected["paired_ratios"] | paired_ratios(rebuilt, ("readback",))
+    for phase, stats in ratios_by_phase.items():
+        for stat, ratios in stats.items():
+            us = statistics.median(r["after"][phase][stat + "_us"] for r in rebuilt)
+            lines.append(
+                f"{phase:10} {stat:6} {us:14.3f} {ratios['before']:10.3f} {ratios[peer]:8.3f}"
+            )
+    if expected["regressions"]:
+        lines.append(
+            "Over 3% slower than before on median latency for "
+            + ", ".join(expected["regressions"])
+        )
+    return "\n".join(lines)
 
 
 GATED = {"edge": [31, 255, 513], "aligned": [256, 512, 1024]}
@@ -430,6 +656,24 @@ if __name__ == "__main__":
     )
     group = parser.add_mutually_exclusive_group()
     group.add_argument(
+        "--compare",
+        nargs=3,
+        metavar=("GPU", "BEFORE", "AFTER"),
+        help="compare trusted cuda_qualify executables with MLX on A40 or L4",
+    )
+    group.add_argument(
+        "--compare-builds",
+        nargs=4,
+        metavar=("GPU", "BEFORE", "AFTER", "CONTROL"),
+        help="interleave three trusted cuda_qualify builds without MLX",
+    )
+    group.add_argument(
+        "--review",
+        type=Path,
+        metavar="FILE",
+        help="check and summarize a saved comparison offline",
+    )
+    group.add_argument(
         "--baseline",
         type=Path,
         help="alternate this saved CUDA executable with the current build",
@@ -451,6 +695,14 @@ if __name__ == "__main__":
     parser.add_argument("--revision", help="source identity for --gated")
     parser.add_argument("--sha256", help="trusted wheel digest for --verify-gated")
     args = parser.parse_args()
+    if args.review:
+        if any(v is not None for v in (args.mode, args.revision, args.sha256)):
+            parser.error("--review takes only a comparison file")
+        try:
+            print(review_comparison(args.review))
+        except (ValueError, TypeError, OSError, RecursionError) as err:
+            parser.error(str(err))
+        sys.exit(0)
     if args.gated or args.verify_gated:
         if (
             args.mode
@@ -486,6 +738,17 @@ if __name__ == "__main__":
         sys.platform == "darwin" and args.diagnose == "cpu"
     ):
         parser.error("requires Linux with CUDA or --diagnose cpu on macOS")
+    if args.compare or args.compare_builds:
+        if any(v is not None for v in (args.mode, args.revision, args.sha256)):
+            parser.error("comparison takes only GPU and executable paths")
+        model, *paths = args.compare or args.compare_builds
+        try:
+            print(
+                json.dumps(compare_qualified(model, *map(Path, paths)), allow_nan=False)
+            )
+        except (ValueError, OSError, subprocess.SubprocessError) as err:
+            parser.error(str(err))
+        sys.exit(0)
     if not args.mlx_worker and not BINARY.is_file():
         feature = "" if args.diagnose == "cpu" else " --features cuda"
         parser.error(

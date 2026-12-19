@@ -2,7 +2,7 @@
 
 Use NumPy inputs to build lazy arrays, compute gradients and run local inference. Reading a value evaluates the operations it depends on.
 
-Use CPython 3.11+ and NumPy 1.26+. Apple Silicon wheels support Metal on macOS 15+. Standard Linux wheels use the CPU. [Verify a downloaded wheel](https://hupe1980.github.io/nuvec/docs/python/#how-do-i-verify-a-downloaded-wheel) before installing it manually.
+Requires CPython 3.11+ and NumPy 1.26+. Apple Silicon wheels include precompiled Metal shaders for macOS 15+. Standard Linux wheels use the CPU. [Verify a downloaded wheel](https://hupe1980.github.io/nuvec/docs/python/#how-do-i-verify-a-downloaded-wheel) before installing it manually.
 
 ```sh
 python -m pip install nuvec
@@ -13,6 +13,8 @@ Run `python -m nuvec --check cpu` to verify a float32 matrix product. [Choose a 
 For [bfloat16 arrays](https://hupe1980.github.io/nuvec/docs/python/#how-do-i-use-bfloat16-in-python), run `python -m pip install "nuvec[bf16]"`. The extra provides NumPy interoperability through `ml-dtypes`.
 
 For NVIDIA support, [build a private `+cu13` wheel](https://hupe1980.github.io/nuvec/docs/python/#how-do-i-run-python-on-cuda). Default projections require x86_64 Linux, glibc 2.28+ and the NVIDIA driver. [Switch variants by wheel path](https://hupe1980.github.io/nuvec/docs/python/#how-do-i-switch-between-cpu-and-cuda-wheels) and keep using `import nuvec`.
+
+[Draw a digit and compare predictions before and after LoRA](https://hupe1980.github.io/nuvec/#adapter). Rust trains it on Metal. Python and the browser load the same fused weights.
 
 ## Compute a gradient
 

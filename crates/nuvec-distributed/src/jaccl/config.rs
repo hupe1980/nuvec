@@ -3,9 +3,10 @@
 
 use nuvec_core::{Error, Result};
 
-use super::mesh::MAX_PEERS;
-use super::ring::MAX_CABLES;
 use crate::json::{self, Value};
+
+pub(super) const MAX_PEERS: usize = 8;
+const MAX_CABLES: usize = 4;
 
 /// A JACCL group's configuration, as MLX's `jaccl::Config`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -234,6 +235,7 @@ impl Config {
     }
 
     /// The mesh's devices of this rank: per cable, per peer (empty for itself).
+    #[cfg(any(test, target_os = "macos"))]
     pub(crate) fn mesh_devices(&self, wires: usize) -> Vec<Vec<String>> {
         (0..wires)
             .map(|w| {
@@ -251,6 +253,7 @@ impl Config {
     }
 
     /// The ring's devices of this rank: to the left and to the right neighbour.
+    #[cfg(any(test, target_os = "macos"))]
     pub(crate) fn ring_devices(&self) -> (Vec<String>, Vec<String>) {
         let size = self.size();
         let (left, right) = ((self.rank + size - 1) % size, (self.rank + 1) % size);

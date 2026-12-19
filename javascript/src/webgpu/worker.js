@@ -1,4 +1,4 @@
-import { checkPlan, checkShape, minimum, guard } from "./limits.js";
+import { checkPlan, checkShape, minimum, guard, smallBatch } from "./limits.js";
 const fail = (code) => Object.assign(Error(code), { code });
 const bindings = `@group(0) @binding(0) var<storage,read> x: array<f32>;
 @group(0) @binding(1) var<storage,read> w: array<f32>;
@@ -8,7 +8,7 @@ const bindings = `@group(0) @binding(0) var<storage,read> x: array<f32>;
 @group(0) @binding(5) var<storage,read> residual: array<f32>;
 
 `;
-// Match the two erf regions in nuvec-core/src/kernels.rs. In the outer
+// Match the two erf regions in nuvec-cpu/src/lib.rs. In the outer
 // region exp(r) is small enough to subtract from one directly.
 const geluCode = `
 fn gelu(x:f32)->f32{
@@ -36,6 +36,77 @@ fn gelu(x:f32)->f32{
   return (0.5*x)*(1.0+e);
 }
 `;
+// Four output columns per group. Each set of 16 lanes reduces one row of W.
+const smallCode = `
+@group(0) @binding(0) var<storage,read> x: array<vec4f>;
+@group(0) @binding(1) var<storage,read> w: array<vec4f>;
+@group(0) @binding(2) var<storage,read> bias: array<f32>;
+@group(0) @binding(3) var<storage,read_write> y: array<f32>;
+@group(0) @binding(4) var<uniform> shape: vec4u;
+var<workgroup> partial: array<f32,64>;
+
+@compute @workgroup_size(8,8)
+fn main(@builtin(workgroup_id) g:vec3u, @builtin(local_invocation_index) lane:u32) {
+  let col=g.x*4u+lane/16u;
+  let part=lane%16u;
+  let width=shape.y/4u;
+  var sum=0.0;
+  for(var i=part;i<width;i+=16u){
+    sum+=dot(x[g.y*width+i],w[col*width+i]);
+  }
+  partial[lane]=sum;
+  for(var step=8u;step>0u;step/=2u){
+    workgroupBarrier();
+    if(part<step){partial[lane]+=partial[lane+step];}
+  }
+  if(part==0u){
+    let v=partial[lane]+bias[col];
+    y[g.y*shape.z+col]=select(v,max(v,0.0),(shape.w & 2u)!=0u);
+  }
+}
+`;
+
+// Adjacent lanes read consecutive words from the same pair of groups. Codes are low nibble first.
+const affineCode = (gelu) => (gelu ? geluCode : "") + `
+@group(0) @binding(0) var<storage,read> x: array<vec4f>;
+@group(0) @binding(1) var<storage,read> w: array<u32>;
+@group(0) @binding(2) var<storage,read> bias: array<f32>;
+@group(0) @binding(3) var<storage,read_write> y: array<f32>;
+@group(0) @binding(4) var<uniform> shape: vec4u;
+var<workgroup> partial: array<f32,64>;
+
+@compute @workgroup_size(8,8)
+fn main(@builtin(workgroup_id) g:vec3u, @builtin(local_invocation_index) lane:u32) {
+  let col=g.x*4u+lane/16u;
+  let part=lane%16u;
+  let groups=shape.y/64u;
+  let total=groups*shape.z;
+  var sum=0.0;
+  if(col<shape.z){
+    for(var i=part;i<groups*8u;i+=16u){
+      let index=col*groups+i/8u;
+      let scale=bitcast<f32>(w[total*8u+index]);
+      let offset=vec4f(bitcast<f32>(w[total*9u+index]));
+      let word=w[col*groups*8u+i];
+      let shifts=vec4u(0,4,8,12);
+      let lo=vec4f((vec4u(word)>>shifts)&vec4u(15))*scale+offset;
+      let hi=vec4f((vec4u(word>>16u)>>shifts)&vec4u(15))*scale+offset;
+      let j=g.y*groups*16u+2u*i;
+      sum+=dot(lo,x[j])+dot(hi,x[j+1u]);
+    }
+  }
+  partial[lane]=sum;
+  for(var step=8u;step>0u;step/=2u){
+    workgroupBarrier();
+    if(part<step){partial[lane]+=partial[lane+step];}
+  }
+  if(part==0u && col<shape.z){
+    let v=partial[lane]+bias[col];
+    y[g.y*shape.z+col]=${gelu ? "gelu(v)" : "select(v,max(v,0.0),(shape.w & 2u)!=0u)"};
+  }
+}
+`;
+
 const denseCode = (gelu) =>
   bindings +
   (gelu ? geluCode : "") +
@@ -292,16 +363,27 @@ async function openGPU(backend, gpu = navigator.gpu) {
       throw fail("pipeline");
     }
   }
-  let normPipeline, attentionPipeline, geluPipeline;
+  let normPipeline, attentionPipeline, geluPipeline, smallPipeline, affinePipeline, affineGeluPipeline;
   async function upload(layers) {
     ready();
     const { counts, bytes, output } = checkPlan(layers, limits);
-    for (const [i, { weights, bias, eps, attention }] of layers.entries()) {
+    for (const [i, { weights, bias, eps, attention, packed }] of layers.entries()) {
       if ((!attention && eps === undefined) || weights !== undefined)
         input(weights, counts[i][1]);
       if (bias !== undefined) input(bias, counts[i][2]);
+      if (packed && (!weights.subarray((weights.length / 10) * 8).every(Number.isFinite) ||
+          (bias && !bias.every(Number.isFinite)))) throw fail("input");
     }
-    if (!geluPipeline && layers.some((layer) => layer.flags & 3072))
+    if (layers[0].packed) {
+      if (!affinePipeline && layers.some(({ flags }) => flags !== 1024))
+        affinePipeline = await compile(affineCode(false));
+      if (!affineGeluPipeline && layers.some(({ flags }) => flags === 1024))
+        affineGeluPipeline = await compile(affineCode(true));
+    }
+    const narrow = layers.map((layer) => smallBatch(layer, limits));
+    if (!smallPipeline && narrow.some(Boolean))
+      smallPipeline = await compile(smallCode);
+    if (!layers[0].packed && !geluPipeline && layers.some((layer) => layer.flags & 3072))
       geluPipeline = await compile(denseCode(true));
     if (!attentionPipeline && layers.some((layer) => layer.attention)) {
       attentionPipeline = await compile(attentionCode);
@@ -322,13 +404,11 @@ async function openGPU(backend, gpu = navigator.gpu) {
       const stages = layers.map(
         ({ shape, weights, bias, flags, eps, attention }, i) => {
           const norm = eps !== undefined;
-          const kernel = attention
-            ? attentionPipeline
-            : norm
-              ? normPipeline
-              : flags & 3072
-                ? geluPipeline
-                : pipeline;
+          const reduction = layers[i].packed
+            ? (flags === 1024 ? affineGeluPipeline : affinePipeline)
+            : narrow[i] ? smallPipeline : null;
+          const kernel = reduction ?? (attention ? attentionPipeline :
+            norm ? normPipeline : flags & 3072 ? geluPipeline : pipeline);
           const [, w, b, y] = counts[i];
           const last = i === layers.length - 1;
           const matrix = w ? allocate(w * 4, U.STORAGE | U.COPY_DST) : previous;
@@ -361,13 +441,18 @@ async function openGPU(backend, gpu = navigator.gpu) {
           // A stage without a skip still needs a valid read-only binding.
           const skip = (flags & 504) >>> 3;
           const residual = skip ? inputs[skip - 1] : previous;
+          const resources = [previous, matrix, offset, result, params];
+          if (!reduction) resources.push(residual);
           const group = device.createBindGroup({
             layout: kernel.getBindGroupLayout(0),
-            entries: [previous, matrix, offset, result, params, residual].map(
-              (buffer, binding) => ({ binding, resource: { buffer } }),
-            ),
+            entries: resources.map((buffer, binding) => ({
+              binding,
+              resource: { buffer },
+            })),
           });
           previous = result;
+          if (reduction)
+            return { group, kernel, cols: Math.ceil(shape[2] / 4), rows: shape[0] };
           return {
             group,
             kernel,
