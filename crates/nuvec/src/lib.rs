@@ -288,6 +288,16 @@ pub struct RootHygiene;
 #[cfg(doctest)]
 pub struct SkippedFieldBound;
 
+/// A generic tree gradient needs an explicit closure argument type.
+///
+/// ```compile_fail,E0282
+/// use nuvec::{Array, grad};
+/// let x = Array::from(1.0f32);
+/// let _ = grad(|x| x.sum(..))(&x);
+/// ```
+#[cfg(doctest)]
+pub struct GradientInference;
+
 /// The version of this crate.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
