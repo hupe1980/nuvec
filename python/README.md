@@ -104,11 +104,14 @@ For multi-head projections, split features with `x.reshape(batch, tokens, heads,
 
 ## Save and restore weights
 
-Use the fitted parameters above to create a Safetensors file. The functions exchange Python `bytes` and a dictionary of named arrays. They omit file metadata.
+Save a named weight and bias as Safetensors bytes. The file stores tensors without custom metadata.
 
 ```python
 from pathlib import Path
+import nuvec as nv
 
+x = nv.array([[0.0], [2.0]])
+weight, bias = nv.array([[0.75]]), nv.array([0.5])
 path = Path("layer.safetensors")
 path.write_bytes(nv.save_safetensors({"weight": weight, "bias": bias}))
 restored = nv.nn.Linear(**nv.load_safetensors(path.read_bytes()))

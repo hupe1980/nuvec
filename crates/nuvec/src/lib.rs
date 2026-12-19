@@ -272,6 +272,22 @@ pub mod prelude {
 #[cfg(doctest)]
 pub struct RootHygiene;
 
+/// Skipped fields must implement `Static` so their values can identify a trace.
+///
+/// ```compile_fail,E0277
+/// use nuvec::{Array, Tree};
+/// #[derive(Clone)]
+/// struct Host;
+/// #[derive(Clone, Tree)]
+/// struct Bad {
+///     a: Array,
+///     #[tree(skip)]
+///     host: Host,
+/// }
+/// ```
+#[cfg(doctest)]
+pub struct SkippedFieldBound;
+
 /// The version of this crate.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
