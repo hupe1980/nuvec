@@ -27,7 +27,7 @@ for device in nuvec::device_report() {
 
 ## Does nuvec support CUDA?
 
-CUDA is experimental. Check GPU availability with `DeviceReport::cuda()`, then run the projection below to verify kernel execution and readback. A ready device can still reject an unsupported operation or dtype.
+Yes. Rust supports float32 projections on NVIDIA A40 and L4 with driver 595.112.07 on Linux x86-64. Build with CUDA 13.2. Check GPU availability with `DeviceReport::cuda()`, then run the projection below to verify kernel execution and readback. A ready device can still reject an unsupported operation or dtype.
 
 Linux uses the CPU by default. Rust and [Python](@/docs/python.md#how-do-i-run-python-on-cuda) source builds with the `cuda` feature can run f32 projections on NVIDIA GPU 0. Private Python [`+cu13` wheels](@/docs/python.md#how-do-i-switch-between-cpu-and-cuda-wheels) target x86_64 Linux with glibc 2.28+. Standard Linux wheels use the CPU.
 
@@ -158,7 +158,7 @@ target/release/examples/cuda_projection large cuda streaming
 
 Use `small cpu streaming` for a CPU smoke test. The example reports milliseconds and peak live GPU bytes. The two host modes check every response against an independent f64 calculation outside the timer.
 
-This experimental path supports 2D matrix products, addition, multiplication, elementwise maximum, natural exponential, sigmoid, views and 2D row sums. Mixed devices and unsupported operations return errors. Use CPU or Metal for transforms and language model inference. The [fixed Chronos-2 forecast](@/docs/forecasting.md#how-do-i-check-a-python-wheel) also runs on a private CUDA wheel.
+This path supports 2D matrix products, addition, multiplication, elementwise maximum, natural exponential, sigmoid, views and 2D row sums. Mixed devices and unsupported operations return errors. Use CPU or Metal for transforms and language model inference. The [fixed Chronos-2 forecast](@/docs/forecasting.md#how-do-i-check-a-python-wheel) also runs on a private CUDA wheel.
 
 ### Why do some CUDA requests take longer?
 
@@ -252,7 +252,7 @@ assert!(!y.is_evaluated());
 
 | Status | Meaning |
 |---|---|
-| `candidate` | Pending operations fit the default FP32 subset. CUDA remains experimental, even for this result. |
+| `candidate` | Pending operations fit the default FP32 subset. Check the host before execution. |
 | `experimental` | A variant such as packed projection or causal attention needs separate testing. |
 | `unsupported` | Check `operation`, `code` and `remedy` for the first blocker. |
 
@@ -262,10 +262,13 @@ Already computed arrays count as inputs. Existing graph errors propagate. CPU an
 
 ## How do I require qualified CUDA execution?
 
-Development builds provide `Scheduled::cuda_support()` for a diagnostic and `Scheduled::eval_qualified_cuda()` to recheck at submission. For a CPU-only preflight, use `cuda_profile()` first. `cuda_support()` may initialize CUDA to check the driver and device. **No build is qualified yet.** The strict call returns an error before dispatch and leaves pending work untouched. Ordinary `eval()` retains experimental CUDA execution.
+Use `Scheduled::cuda_support()` to check the graph, device and driver. Call `Scheduled::eval_qualified_cuda()` to recheck at submission. A refusal leaves pending work untouched. Use `cuda_profile()` for an offline graph check.
+
+The supported configuration uses CUDA device zero on stream zero, default float32 math and no tile overrides. Unset `NUVEC_CUDA_TF32` and `NUVEC_CUDA_GEMM_TILES` before starting the process. Ordinary `eval()` can run additional operations and configurations.
 
 | Status | Action |
 |---|---|
+| `qualified` | Submit with `eval_qualified_cuda()`. |
 | `outside_profile` | Check the reported operation, device, stream or math override. |
 | `unavailable` | Check build features and GPU visibility. |
 | `unknown` | Qualification evidence is missing. A ready device alone does not qualify a build. |

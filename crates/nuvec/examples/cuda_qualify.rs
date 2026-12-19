@@ -1,4 +1,4 @@
-//! Linux CUDA deployment and safety checks for the signed evidence collector.
+//! Linux CUDA deployment and safety checks for float32 projections.
 use std::{env, error::Error, fs, path::Path, process::Command};
 
 use nuvec::{Array, BackendStatus, Device, DeviceReport, memory, with_stream};

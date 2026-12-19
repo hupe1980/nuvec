@@ -12,7 +12,7 @@ Run `python -m nuvec --check cpu` to verify a float32 matrix product. [Choose a 
 
 For [bfloat16 arrays](https://hupe1980.github.io/nuvec/docs/python/#how-do-i-use-bfloat16-in-python), run `python -m pip install "nuvec[bf16]"`. The extra provides NumPy interoperability through `ml-dtypes`.
 
-For experimental NVIDIA support, [build a private `+cu13` wheel](https://hupe1980.github.io/nuvec/docs/python/#how-do-i-run-python-on-cuda). Default projections require x86_64 Linux, glibc 2.28+ and the NVIDIA driver. [Switch variants by wheel path](https://hupe1980.github.io/nuvec/docs/python/#how-do-i-switch-between-cpu-and-cuda-wheels) and keep using `import nuvec`.
+For NVIDIA support, [build a private `+cu13` wheel](https://hupe1980.github.io/nuvec/docs/python/#how-do-i-run-python-on-cuda). Default projections require x86_64 Linux, glibc 2.28+ and the NVIDIA driver. [Switch variants by wheel path](https://hupe1980.github.io/nuvec/docs/python/#how-do-i-switch-between-cpu-and-cuda-wheels) and keep using `import nuvec`.
 
 ## Compute a gradient
 
@@ -119,7 +119,7 @@ For browser use, keep weights in float32 and use the same names and shapes.
 
 Run `python -m nuvec` to see available devices. Use `python -m nuvec --check cpu --json` in CI to test a matrix product. Select a backend with [`nv.device("metal")`](https://hupe1980.github.io/nuvec/docs/python/#how-do-i-select-a-device) or `nv.device("cpu")`.
 
-Run `python -m nuvec --check cpu --workload packed --json` to check four-bit packing order and group parameters offline. Use `metal` on Apple Silicon or `cuda` with the experimental CUDA wheel.
+Run `python -m nuvec --check cpu --workload packed --json` to check four-bit packing order and group parameters offline. Use `metal` on Apple Silicon or `cuda` with the local CUDA wheel.
 
 Development builds can inspect pending operations on CPU with `report = nv.cuda_profile(result)`. Use `nv.cuda_support(result)` for the host decision. Strict `nv.eval_qualified_cuda(result)` raises before dispatch on all current builds.
 

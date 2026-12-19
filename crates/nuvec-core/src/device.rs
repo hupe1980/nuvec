@@ -82,7 +82,7 @@ impl Device {
         }
     }
 
-    /// Select the experimental Linux CUDA backend. Only ordinal zero is supported.
+    /// Select the Linux CUDA backend. Only ordinal zero is supported.
     /// Requires the `cuda` feature, a compatible driver and an Ampere or newer GPU.
     /// Selection never changes the default stream or falls back to CPU.
     pub fn cuda(index: u32) -> crate::Result<Self> {

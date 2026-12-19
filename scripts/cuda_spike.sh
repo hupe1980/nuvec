@@ -72,6 +72,21 @@ print(path)')
   fi
   timeout 900 compute-sanitizer --tool memcheck --error-exitcode 42 "$T" "${filter[@]}" --test-threads=1
 done
+# Strict submission checks the actual driver, device and math mode again.
+if [[ -n ${CUDA_PROFILE_GPU:-} ]]; then
+  case "$CUDA_PROFILE_GPU" in
+    A40|L4) ;;
+    *) echo "CUDA_PROFILE_GPU must be A40 or L4" >&2; exit 1 ;;
+  esac
+  timeout 900 cargo build --locked --release -p nuvec --features cuda --example cuda_qualify
+  probe=target/release/examples/cuda_qualify
+  cell="13.2/$CUDA_PROFILE_GPU/595.112.07/full"
+  env -u NUVEC_CUDA_TF32 timeout 120 "$probe" --stress "$cell"
+  CUDA_VISIBLE_DEVICES="" timeout 60 "$probe" hidden "$cell"
+  for tool in memcheck initcheck synccheck racecheck; do
+    env -u NUVEC_CUDA_TF32 timeout 120 compute-sanitizer --tool "$tool" --error-exitcode 42 "$probe" --kernels "$cell"
+  done
+fi
 if [[ ${TESTS_ONLY:-0} == 1 ]]; then exit 0; fi
 timeout 900 cargo build --locked --release -p nuvec-gpu --features cuda --example cuda_bench
 echo "== nuvec benchmark (full f32)"

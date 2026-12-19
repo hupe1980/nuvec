@@ -1,6 +1,6 @@
 [package]
 name = "nuvec"
-description = "Lazy arrays and automatic differentiation for Rust on CPU, Apple Metal and experimental CUDA"
+description = "Lazy arrays and automatic differentiation for Rust on CPU, Apple Metal and CUDA"
 exclude.workspace = true
 version.workspace = true
 edition.workspace = true
@@ -24,7 +24,7 @@ nuvec-macros.workspace = true
 nuvec-distributed.workspace = true
 
 [features]
-# Explicit experimental NVIDIA array execution (Linux only).
+# Explicit NVIDIA array execution (Linux only).
 cuda = ["nuvec-core/cuda"]
 # Apple's LAPACK and dense f32 linear projections. Pure Rust on other targets.
 accelerate = ["nuvec-core/accelerate"]

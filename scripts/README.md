@@ -43,17 +43,9 @@ The tests use temporary directories and mock remote provisioning. The first run 
 
 Add standalone comparisons under `benchmarks/`, fixture generators under `fixtures/` and offline checks under `tests/test_*.py`. Run the latter through the recipe so Python can import the collectors. Shared collectors, evidence replay tools and release entry points live here at the top level. Some records verify the collector's exact bytes. Keep those files stable when reorganizing unrelated tools.
 
-## CUDA release checks
-
-`python3 scripts/cuda_evidence.py --tier` reads the support policy without probing a GPU. Use `python3 scripts/cuda_evidence.py --inventory draft.json` to list missing lab assignments before freezing a candidate. Run `just test-scripts test_cuda_evidence.py` to replay a signed fixture through staging, `--collect` and final review offline. Collection executes the signed runner. Use `--stage` for inspection only. Follow the [candidate procedure](../RELEASING.md#cuda-release-evidence) before running a qualification binary.
-
 ## Physical CUDA checks
 
-Full collection runs the signed rollback and candidate probes with the [MLX worker](cuda_peer.py). Each full cell must report one matching device fingerprint across all visible workers. The offline verifier recomputes median, p95, cold execution, resident execution, readback and peak allocation from both run orders. See [the build and host requirements](../RELEASING.md#cuda-release-evidence).
-
-For signed full-host diagnostics see [CUDA release evidence](../RELEASING.md#cuda-release-evidence). The `--safety` command checks two concurrent callers, allocation recovery, device visibility, eight injected completion failures and four Compute Sanitizer tools. The signed test harness must run exactly one GPU test and report recovery. It emits a diagnostic capture only.
-
-Run `cargo test --locked -p nuvec --example cuda_qualify` for offline identity and CPU recovery checks. The [Linux deployment probe](../crates/nuvec/examples/cuda_qualify.rs) runs through the signed collector. Each invocation gets a private JIT cache. Cold, warm and hidden-device checks use separate processes.
+Run `cargo test --locked -p nuvec --example cuda_qualify` for offline identity and CPU recovery checks. Follow the [Linux CUDA procedure](../RELEASING.md#linux-cuda) for the A40 and L4 tests.
 
 The CUDA test runner rejects missing or ignored required cases. It runs memcheck on the suite and initcheck, synccheck and racecheck on selected projection and attention kernels.
 

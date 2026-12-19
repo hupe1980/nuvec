@@ -1,4 +1,4 @@
-//! Metal and experimental Linux CUDA runtimes for nuvec.
+//! Metal and Linux CUDA runtimes for nuvec.
 //!
 //! The Linux `cuda` feature provides managed storage, generated PTX and cuTile
 //! kernels. Use `nuvec::Device::cuda(0)` for array execution.

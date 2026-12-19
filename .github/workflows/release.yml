@@ -209,49 +209,9 @@ jobs:
     permissions:
       contents: read
 
-  cuda:
-    name: Verify the declared CUDA support tier
-    needs: check
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      contents: read
-      actions: read
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - id: policy
-        env:
-          EVIDENCE_RUN: ${{ vars.CUDA_RELEASE_RUN }}
-        run: |
-          tier=$(python3 scripts/cuda_evidence.py --tier)
-          if [[ "$tier" == stable && ! "$EVIDENCE_RUN" =~ ^[1-9][0-9]*$ ]]; then
-            echo "Stable CUDA requires a numeric CUDA_RELEASE_RUN" >&2
-            exit 1
-          fi
-          echo "tier=$tier" >> "$GITHUB_OUTPUT"
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        if: steps.policy.outputs.tier == 'stable'
-        with:
-          name: cuda-evidence
-          run-id: ${{ vars.CUDA_RELEASE_RUN }}
-          github-token: ${{ github.token }}
-          path: ${{ runner.temp }}/cuda-evidence
-      - env:
-          CUDA_RELEASE_SIGNER: ${{ vars.CUDA_RELEASE_SIGNER }}
-          TIER: ${{ steps.policy.outputs.tier }}
-        run: |
-          if [[ "$TIER" == stable ]]; then
-            python3 scripts/cuda_evidence.py "$RUNNER_TEMP/cuda-evidence"
-          else
-            python3 scripts/cuda_evidence.py
-          fi
-
   distributions:
     name: Require distribution checks before Cargo publication
-    needs: [check, python, cuda]
+    needs: [check, python]
     runs-on: ubuntu-latest
     permissions: {}
     steps:

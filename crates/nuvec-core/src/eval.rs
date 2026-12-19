@@ -37,7 +37,7 @@ pub fn eval<T: Leaves + ?Sized>(tree: &T) -> Result<()> {
 /// (or evaluating them) later waits for exactly the work they need. As in MLX, use it to
 /// overlap building the next computation with the GPU running this one.
 ///
-/// CPU and experimental CUDA work complete before this returns. Errors are sticky: an error
+/// CPU and CUDA work complete before this returns. Errors are sticky: an error
 /// already known is returned; a GPU error is reported by the first read or evaluation of
 /// an affected array. Submission blocks while too many command buffers are in flight.
 ///

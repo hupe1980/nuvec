@@ -21,7 +21,7 @@ half.workspace = true
 smallvec.workspace = true
 
 [features]
-# Explicit experimental NVIDIA array execution (Linux only).
+# Explicit NVIDIA array execution (Linux only).
 cuda = ["nuvec-gpu/cuda"]
 # Apple's LAPACK and dense f32 linear projections. Pure Rust on other targets.
 accelerate = ["nuvec-cpu/accelerate"]

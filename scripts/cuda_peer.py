@@ -1,4 +1,4 @@
-"""MLX worker for the signed CUDA projection comparison."""
+"""MLX worker for the CUDA projection comparison."""
 
 import hashlib
 import importlib.metadata

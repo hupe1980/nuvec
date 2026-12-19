@@ -32,7 +32,7 @@ Apple Silicon (M1 or later) with macOS 15 or newer.
 
 ## Does nuvec run on Linux?
 
-Yes. Rust and Python use the CPU by default. [Experimental CUDA builds](@/docs/gpu.md#does-nuvec-support-cuda) support selected float32 operations on NVIDIA GPUs. Check available devices with `python -m nuvec` or `nuvec::device_report()`.
+Yes. Rust and Python use the CPU by default. [CUDA builds](@/docs/gpu.md#does-nuvec-support-cuda) support selected float32 operations on NVIDIA GPUs. Check available devices with `python -m nuvec` or `nuvec::device_report()`.
 
 ## Can I use it from Python?
 

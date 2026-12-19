@@ -159,7 +159,7 @@ Use `with nv.device("metal"):` for Apple Metal or `with nv.device("cpu"):` for C
 
 ## How do I run Python on CUDA?
 
-For experimental float32 projections, build a private x86_64 Linux wheel on an NVIDIA host. From the repository root, use standard CPython 3.11+ with venv (the private wheel uses the GIL-enabled abi3 build), Rust 1.99+, libclang and CUDA Toolkit 13.2+ (13.3+ for Hopper). The check creates a fresh environment and saves the wheel after the GPU tests pass. It tests the base install first, then installs the BF16 extra to check conversion and a packed product. Choose a new output directory.
+For float32 projections, build a private x86_64 Linux wheel on an NVIDIA host. From the repository root, use standard CPython 3.11+ with venv (the private wheel uses the GIL-enabled abi3 build), Rust 1.99+, libclang and CUDA Toolkit 13.2+ (13.3+ for Hopper). The check creates a fresh environment and saves the wheel after the GPU tests pass. It tests the base install first, then installs the BF16 extra to check conversion and a packed product. Choose a new output directory.
 
 ```sh
 bash python/check-cuda.sh --output target/cuda-wheels
@@ -209,7 +209,7 @@ with nv.device("cuda"):
     assert y.numpy().tolist() == [[11.0]]
 ```
 
-This experimental path supports float32 matrix products, broadcast addition, multiplication, elementwise maximum, exponentials, sigmoid, row sums, concatenation, RMS normalization and [attention](#how-do-i-run-bidirectional-attention). NumPy inputs often need `.astype("float32")`. Unsupported graphs raise an error. See [CUDA precision and requirements](@/docs/gpu.md#which-precision-does-cuda-use).
+This path supports float32 matrix products, broadcast addition, multiplication, elementwise maximum, exponentials, sigmoid, row sums, concatenation, RMS normalization and [attention](#how-do-i-run-bidirectional-attention). NumPy inputs often need `.astype("float32")`. Unsupported graphs raise an error. See [CUDA precision and requirements](@/docs/gpu.md#which-precision-does-cuda-use).
 
 To inspect live allocations and kernel counts inside the CUDA scope, call [`nv.cuda_stats()`](@/docs/gpu.md#how-much-cuda-memory-is-my-graph-using) before and after evaluation.
 
@@ -305,7 +305,7 @@ To compare both routes on your machine, run `python scripts/benchmarks/packed.py
 
 If a checkpoint already contains compatible arrays, use `nv.Quantized(codes, scales, biases, group_size=64, bits=4)`. Supply unsigned 32-bit codes and matching floating parameters. Read both format settings from the checkpoint. Shapes alone can be ambiguous. Use `transpose=False` for an untransposed product on CPU or Metal.
 
-For the experimental [CUDA path](@/docs/gpu.md#can-i-run-a-quantized-decoder-on-cuda), create all components inside the same CUDA scope. The Python product accepts float32 activations and parameters. Packing, restoration and gradients require a supported backend such as CPU or Metal.
+For the [CUDA path](@/docs/gpu.md#can-i-run-a-quantized-decoder-on-cuda), create all components inside the same CUDA scope. The Python product accepts float32 activations and parameters. Packing, restoration and gradients require a supported backend such as CPU or Metal.
 
 ## How do I run causal attention?
 
@@ -423,7 +423,7 @@ with nv.device("cpu"):
 
 The [three profile statuses](@/docs/gpu.md#can-i-inspect-cuda-operations-on-a-cpu-machine) describe the recorded operations under default settings. A CPU expression can expand differently on CUDA. Check the actual GPU with `python -m nuvec --check cuda`.
 
-Use `nv.cuda_support(y)` to check the [host and release](@/docs/gpu.md#how-do-i-require-qualified-cuda-execution). To require qualification, call `nv.eval_qualified_cuda(y)`. It rechecks before dispatch and raises `RuntimeError` on refusal. All current builds are experimental. A refusal leaves `y` pending.
+Use `nv.cuda_support(y)` to check the [host and release](@/docs/gpu.md#how-do-i-require-qualified-cuda-execution). To require qualification, call `nv.eval_qualified_cuda(y)`. It rechecks before dispatch and raises `RuntimeError` on refusal. A refusal leaves `y` pending.
 
 ## Differentiate a function
 

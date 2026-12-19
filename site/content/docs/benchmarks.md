@@ -138,7 +138,7 @@ Choose `cpu`, `metal` or `cuda` and at most one option. Each mode starts with pr
 python scripts/forecasting/chronos_patch.py cuda /path/to/model.safetensors --block
 ```
 
-At each timestamp, one target and its weather series form a pair. The block processes 106 independent pairs. After timing, the script sets the first group’s future temperature to zero and checks the result against a separate masked calculation. In the JSON `isolation` object, `paired_target_max_delta` must be positive and `other_group_max_delta` must be zero. Use the [wheel comparison](@/docs/forecasting.md#how-do-i-check-a-python-wheel) to check raw quantiles after all 12 blocks on CPU, Metal or experimental CUDA.
+At each timestamp, one target and its weather series form a pair. The block processes 106 independent pairs. After timing, the script sets the first group’s future temperature to zero and checks the result against a separate masked calculation. In the JSON `isolation` object, `paired_target_max_delta` must be positive and `other_group_max_delta` must be zero. Use the [wheel comparison](@/docs/forecasting.md#how-do-i-check-a-python-wheel) to check raw quantiles after all 12 blocks on CPU, Metal or CUDA.
 
 ### How do I compare execution costs?
 

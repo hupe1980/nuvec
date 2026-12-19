@@ -86,54 +86,24 @@ just bench-validate --paired "$record" "$attempt/paired.json"
 
 The first command verifies the local files offline. Records without `probe_binary_sha256` cannot establish the executable identity. Collect a fresh record and retain the original verdict. The replay runs 24 fresh processes in two sessions, each with six ordered MLX and nuvec pairs. Each process warms up before timing 128 tokens. Compare the median nuvec/MLX speed ratio in each session with 0.98. Two misses give `repeated_miss`, two passes give `stable`, and split or incomplete evidence gives `inconclusive`. New v2 records sample Rust and Clang compiler presence immediately before and after each worker. Detected activity or an unavailable probe gives `inconclusive` with affected sessions and preserves the medians. A clear sample cannot rule out interference between checks. Legacy v1 results show `compilers: unobserved` and retain their original arithmetic. The validator exits successfully only for `stable`. Keep the original release verdict and all partial attempts.
 
-## CUDA release evidence
+## Linux CUDA
 
-`workspace.metadata.cuda.tier` in Cargo.toml is `experimental`. This setting makes no stability claim and needs no GPU credentials. The tag workflow checks the tier before publishing. The check never rents hardware.
+Test the committed Rust float32 path on NVIDIA A40 and L4 with driver 595.112.07, toolkit 13.2 and Linux x86-64. Run each host separately with the GPU name below. Keep the driver, revision, test and sanitizer output. Reject failed or missing cases. For driver-only deployment, copy the same release executable to a clean host and run it with an empty JIT cache.
 
-Before freezing a candidate, run `python3 scripts/cuda_evidence.py --inventory draft.json` offline. Start with synthetic versions and replace them with the proposed pairs.
-
-```json
-{"toolkits":["13.2","13.3"],"drivers":["590.1.1","595.112.07"],"assignments":{}}
+```sh
+export CUDA_CACHE_PATH=$(mktemp -d)
+./cuda_qualify --cell 13.2/A40/595.112.07/driver-only
 ```
-
-Map each missing cell ID to a short lab alias in `assignments` (ASCII letters, digits, hyphens or underscores, 1–32 characters). Use a regular file up to 64 KiB. Exit 2 with a missing list means gaps, 1 means invalid input and 0 means every cell has an assignment. The inventory never verifies a host or changes CUDA support.
-
-For a stable Linux x86-64 FP32 candidate, commit `tier = "stable"`, two ascending exact `drivers` (minimum and current), two `toolkits` (13.2 and current), positive integer limits `max_seconds` and `max_cents` per rehearsal, and `rollback` (full known-good ancestor SHA). Use a clean checkout and full Git history.
-
-Use Python 3.11+ and OpenSSH. Set `CUDA_RELEASE_SIGNER` on each verifier from an independent source. Use one line, `owner ssh-ed25519 BASE64`, without a comment. Keep the signing key off test hosts and outside the bundle.
-
-Build the [deployment probe](crates/nuvec/examples/cuda_qualify.rs) on Linux x86-64 with `cargo build --locked --release -p nuvec --features cuda --example cuda_qualify`. It handles `no-driver` and `driver-only`. For a `full` host the collector coordinates separate benchmark and safety processes. Use a clean runtime image with NVML for driver-only checks. The probe checks PATH and /usr/local/cuda/bin for toolkit tools. Review the image contents separately.
-
-From the same clean checkout and toolkit, run `cargo test --locked --release --no-run -p nuvec-core --lib --features cuda`. Hash the test executable printed by Cargo. The completion fault is compiled only into this test harness. Store its bytes alongside the probe under their respective SHA-256 names. Use separate `builds` and `completion_tests` maps keyed by toolkit in the signed candidate. Build the same benchmark source against the pinned rollback in a separate checkout with its locked dependencies and the same compiler, toolkit and release flags. Record the resulting SHA-256 per toolkit in `baselines`. Store the baseline binaries by digest too. The signer reviews build provenance. Keep all artifacts unchanged across rehearsals.
-
-On hosts with multiple GPUs, set `CUDA_VISIBLE_DEVICES` to one complete GPU UUID from `nvidia-smi -L` before collection. Each visible worker reports the SHA-256 of its observed UUID bytes. Review `gpu_digest` as a persistent identifier. Discard a cell if any worker selected a different device.
-
-On a full host use a clean Python environment with NumPy and `mlx[cuda13]==0.33.0`. The x86-64 MLX wheels require glibc 2.39+. Set `tools[toolkit].mlx_digest` from `python3 -I scripts/cuda_peer.py --identity` in the trusted reference environment. Use the same interpreter and package builds for collection. The digest covers the shared libraries shipped by those MLX packages. Review the system CUDA libraries and NumPy environment separately.
-
-1. Run `python3 scripts/cuda_evidence.py --plan`. Freeze the matrix and create `candidate.json` using the [schema 5 fixture](scripts/tests/gpu/test_cuda_evidence.py). Include owner, commit, Cargo.lock digest, Rust version, platform, rollback, matrix digest, toolkit builds and tool versions. Store binaries by lowercase SHA-256. Inside the bundle sign with `ssh-keygen -Y sign -f "$KEY" -n cuda-candidate@nuvec candidate.json`.
-2. On a trusted host with clean candidate history, use a private bundle and executable temporary directory. Inspect a binary without running it with `python3 scripts/cuda_evidence.py "$BUNDLE" --stage "$TOOLKIT" "$PRIVATE_DIR/runner"`. Use a fresh destination.
-3. For each cell in each rehearsal, run `python3 scripts/cuda_evidence.py "$BUNDLE" --collect "$CELL" "$RUN" "$SECONDS_LEFT"`. Set an integer deadline within the remaining budget. This stages verified copies. Deployment roles use `--cell CELL`. Full roles run both probe binaries and the MLX worker in forward and reverse order, then run safety checks. Save stdout as one manifest row. On failure inspect the capture digest on stderr and stop. Enforce total spend and teardown on the host.
-
-   The deployment runner must emit raw diagnostics followed by a final single-line JSON summary on the combined output stream (15 MiB total, 8 KiB summary). Report the observed cell and all fixture row fields except `binary`, `seconds` and `log`, which the collector supplies. For full cells the collector computes timing and memory triples from the retained samples in baseline, candidate, MLX order. The peer provides context. Only the baseline determines the regression threshold. A regression above 3% blocks promotion. The development smoke script cannot produce these rows.
-
-   For a full host, run `python3 scripts/cuda_evidence.py "$BUNDLE" --safety "$CELL" "$RUN" "$SECONDS_LEFT"` to diagnose the signed probe independently. Pin the numeric version from `compute-sanitizer --version` in candidate tools. Use a trusted PATH. A diagnostic capture cannot enter the release manifest. Full collection repeats stress, completion and sanitizer checks after measurements within the same deadline. Keep each safety phase under 1 MiB. Reserve lines starting with `== ` for collector phase boundaries.
-
-4. Review the raw output, teardown and summaries. Write `manifest.json` with `schema` 5, `owner`, `candidate` (SHA-256 of candidate.json) and `runs`. Sign with `ssh-keygen -Y sign -f "$KEY" -n cuda-release@nuvec manifest.json`. Run `python3 scripts/cuda_evidence.py "$BUNDLE"` from the checkout.
-5. Upload both JSON files, both detached signatures and the hashed files as the same repository's `cuda-evidence` artifact. Set the repository variables `CUDA_RELEASE_RUN` to its workflow run ID and `CUDA_RELEASE_SIGNER` to the pinned identity. The reviewer confirms actual execution on the declared hardware.
-
-On failure, stop promotion. For a deployed regression, suspend the affected support claim, restore the pinned predecessor and repeat qualification after the fix.
-
-## Experimental Linux CUDA
 
 The optional paid runner exports committed sources. From a committed checkout with RunPod credentials configured, run a single test session with
 
 ```sh
-python3 scripts/cuda_remote.py session --secure --ready-timeout 480 --work-timeout 1200 --max-hourly 0.80 -- env TESTS_ONLY=1 bash scripts/cuda_spike.sh
+python3 scripts/cuda_remote.py session --secure --gpu "NVIDIA A40" --ready-timeout 480 --work-timeout 1200 --max-hourly 0.80 -- env CUDA_PROFILE_GPU=A40 TESTS_ONLY=1 bash scripts/cuda_spike.sh
 ```
 
 The runner waits up to 480 seconds after allocation for a ready host and never purchases a replacement automatically. The example allows 1,200 seconds for sync and execution together. A work timeout exits with 124 after successful cleanup. RunPod reports the hourly price after allocation. A rate above $0.80/hour triggers immediate termination before SSH. Allow for startup, storage and cleanup when estimating the total cost. Failed starts and completed sessions request termination. A successful manual `up` keeps the pod running until `python3 scripts/cuda_remote.py down`. If deletion is unconfirmed or an allocation response was lost, check the dashboard before retrying.
 
-For the experimental Python CUDA build, use standard GIL-enabled CPython 3.11+ and run `bash python/check-cuda.sh --output target/cuda-wheels` with a new directory on a CUDA 13.2+ x86_64 Linux GPU host with libclang. The script stages only the Python crate version as `+cu13`, keeps Cargo locked and uses Zig to target glibc 2.28. A direct maturin build with `--features cuda` omits this step. Require matching versions in the filename, installed metadata and `python -m nuvec`. Keep private artifacts outside the PyPI release directory. Check the audit for `manylinux_2_28_x86_64` compatibility and record the GPU and printed SHA-256.
+For the local Python CUDA build, use standard GIL-enabled CPython 3.11+ and run `bash python/check-cuda.sh --output target/cuda-wheels` with a new directory on a CUDA 13.2+ x86_64 Linux GPU host with libclang. The script stages only the Python crate version as `+cu13`, keeps Cargo locked and uses Zig to target glibc 2.28. A direct maturin build with `--features cuda` omits this step. Require matching versions in the filename, installed metadata and `python -m nuvec`. Keep private artifacts outside the PyPI release directory. Check the audit for `manylinux_2_28_x86_64` compatibility and record the GPU and printed SHA-256.
 
 The rehearsal first checks CPU behavior without the optional BF16 provider. It installs the same local wheel with its `bf16` extra using binary packages only, then repeats the hidden-device check. A visible GPU must pass exact BF16 casts, widening and a two-group packed product. Keep the CPU and GPU results separate from the model tests.
 

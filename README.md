@@ -20,7 +20,7 @@ Nuvec records array operations in a graph. Reading a result runs the operations 
 
 ![Rust, Python and JavaScript share Nuvec’s Rust core. Native targets use CPU, Metal or CUDA. Browsers use Wasm on CPU and WebGPU on GPU.](site/static/architecture.svg)
 
-- **Rust and Python** default to CPU on Linux. Metal requires Apple Silicon and macOS 15+. [Experimental CUDA](https://hupe1980.github.io/nuvec/docs/gpu/#does-nuvec-support-cuda) supports selected operations on Linux.
+- **Rust and Python** default to CPU on Linux. Metal requires Apple Silicon and macOS 15+. [CUDA](https://hupe1980.github.io/nuvec/docs/gpu/#does-nuvec-support-cuda) supports selected operations on Linux.
 - **JavaScript** runs [float32 arrays and gradients](javascript/README.md) on CPU through Wasm in browsers and Node.js. Dense networks can use [WebGPU in browsers](javascript/README.md#how-do-i-run-the-network-on-webgpu) or [Metal and CUDA in native Node.js builds](javascript/README.md#run-on-metal-or-cuda-in-nodejs).
 
 For Rust on Wasm, the [standalone CPU kernels](crates/nuvec-cpu) support `wasm32-unknown-unknown` with SIMD128. Use contiguous row-major weights for single-row float32 projections.
@@ -129,7 +129,7 @@ Use `Prompt::Raw` for preformatted input or `model.generate_text` to collect the
 
 Run `python -m nuvec` or call `nuvec::device_report()` in Rust. [Choose a ready device](https://hupe1980.github.io/nuvec/docs/gpu/#which-backend-is-selected) with `nv.device("cpu")` in Python or `with_stream` in Rust.
 
-For experimental CUDA, [inspect the graph offline](https://hupe1980.github.io/nuvec/docs/gpu/#can-i-inspect-cuda-operations-on-a-cpu-machine) and [verify a projection on the GPU](https://hupe1980.github.io/nuvec/docs/gpu/#does-nuvec-support-cuda). A `candidate` graph fits the operation profile. [Qualified-only execution](https://hupe1980.github.io/nuvec/docs/gpu/#how-do-i-require-qualified-cuda-execution) currently refuses all CUDA builds.
+For CUDA, [inspect the graph offline](https://hupe1980.github.io/nuvec/docs/gpu/#can-i-inspect-cuda-operations-on-a-cpu-machine) and [verify a projection on the GPU](https://hupe1980.github.io/nuvec/docs/gpu/#does-nuvec-support-cuda). A `candidate` graph fits the operation profile. [Qualified-only execution](https://hupe1980.github.io/nuvec/docs/gpu/#how-do-i-require-qualified-cuda-execution) checks device zero, stream zero and default float32 math on NVIDIA A40 and L4 with driver 595.112.07. Build with CUDA 13.2 on Linux x86-64.
 
 Use `nuvec::schedule(&outputs).validate()?` or `nv.validate(result)` to check a graph before running it. In Python, `nv.eval(result)` waits for every output in a gradient tuple. [Time a lazy array](https://hupe1980.github.io/nuvec/docs/benchmarks/#how-do-i-time-a-lazy-array) with a fresh result on each iteration.
 

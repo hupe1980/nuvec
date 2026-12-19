@@ -1,6 +1,6 @@
 [package]
 name = "nuvec-gpu"
-description = "Metal runtime and experimental Linux CUDA kernels for nuvec"
+description = "Metal runtime and Linux CUDA kernels for nuvec"
 exclude.workspace = true
 version.workspace = true
 edition.workspace = true
@@ -17,7 +17,7 @@ categories.workspace = true
 nuvec-kernels.workspace = true
 
 [features]
-# The experimental CUDA runtime (Linux): NVIDIA's cuda-rust, which needs CUDA ≥ 13.0 headers
+# The CUDA runtime (Linux): NVIDIA's cuda-rust, which needs CUDA ≥ 13.0 headers
 # and libclang to build. Without it, or off Linux, `nuvec_gpu::cuda` does not exist.
 cuda = ["nuvec-kernels/cuda", "dep:cuda-core", "dep:cuda-async", "dep:cutile", "dep:half", "dep:nvml-wrapper"]
 

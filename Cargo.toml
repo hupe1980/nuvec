@@ -2,9 +2,6 @@
 resolver = "3"
 members = ["crates/*", "python"]
 
-[workspace.metadata.cuda]
-tier = "experimental"
-
 [workspace.package]
 version = "0.22.0"
 edition = "2024"

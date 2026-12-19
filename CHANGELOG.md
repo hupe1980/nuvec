@@ -15,7 +15,7 @@ All notable changes to nuvec are documented here. The format follows
 - Run dense networks and attention on WebGPU with reusable weights and one final readback. Import `nuvec/lazy` to defer the CPU evaluator. Serve the CPU binary as `application/wasm`.
 - Native Node.js builds support Metal and CUDA. Both support RMSNorm. LayerNorm requires Metal or WebGPU for GPU execution.
 - Python adds callable layers, LayerNorm and RMSNorm.
-- Rust and Python can inspect pending CUDA operations with `cuda_profile` and require a qualified device with `eval_qualified_cuda`. CUDA remains experimental.
+- Rust and Python can inspect pending CUDA operations with `cuda_profile` and require a qualified device with `eval_qualified_cuda`. Rust supports float32 projections on NVIDIA A40 and L4 with driver 595.112.07 on Linux x86-64.
 - Rust adds checked Safetensors loading, CUDA float32 `erf` and standalone SIMD128 CPU matrix kernels for Wasm.
 
 ### Changed

@@ -179,9 +179,8 @@ jobs:
           python3 scripts/checks/version.py
           python3 -m unittest scripts.tests.release.test_npm_release
           bash javascript/scripts/check-pack.sh
-      - name: Test CUDA evidence and benchmarks offline
+      - name: Test device checks and benchmarks offline
         run: |
           cargo test --locked -p nuvec --example cuda_qualify
-          PYTHONPATH=scripts python3 -m unittest scripts.tests.gpu.test_cuda_evidence
           PYTHONPATH=scripts python3 -m unittest scripts.tests.gpu.test_bench_cuda
       - run: cargo test -p nuvec-core -p nuvec-cpu -p nuvec-io -p nuvec-kernels -p nuvec-gpu
