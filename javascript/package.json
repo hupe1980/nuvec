@@ -1,6 +1,6 @@
 {
   "name": "nuvec",
-  "version": "0.22.0",
+  "version": "0.23.0",
   "description": "Lazy arrays, autodiff and neural networks for JavaScript and TypeScript. Run dense and 4-bit layers with WebAssembly SIMD or browser WebGPU.",
   "keywords": [
     "machine-learning",
