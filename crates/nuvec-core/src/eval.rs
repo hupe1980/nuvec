@@ -118,7 +118,7 @@ impl Scheduled {
     }
 
     /// Evaluate only if CUDA support is qualified at submission time.
-    /// No current build is qualified. A refusal leaves pending work untouched.
+    /// A refusal leaves pending work untouched.
     pub fn eval_qualified_cuda(self) -> Result<()> {
         let decision = self.cuda_support()?;
         if decision.status != "qualified" {

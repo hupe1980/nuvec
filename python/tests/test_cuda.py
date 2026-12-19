@@ -106,16 +106,20 @@ def test_cuda_validation() -> None:
             assert not y.is_evaluated and nv.current_device() == "cuda"
 
 
-def test_strict_cuda_refusal_preserves_experimental_execution() -> None:
+def test_strict_cuda_matches_admission() -> None:
     with nv.device("cuda"):
         x = nv.array([[1.0, 2.0], [3.0, 4.0]])
         y = x @ x
         before = nv.cuda_stats()
         decision = nv.cuda_support(y)
-        assert decision.code in ("unqualified_build", "math_override", "platform")
-        with pytest.raises(RuntimeError, match=decision.code):
+        if decision.status == "qualified":
             nv.eval_qualified_cuda(y)
-        assert nv.cuda_stats() == before and not y.is_evaluated
+            assert y.is_evaluated
+        else:
+            assert decision.code in ("untested_host", "math_override", "platform", "missing_identity")
+            with pytest.raises(RuntimeError, match=decision.code):
+                nv.eval_qualified_cuda(y)
+            assert nv.cuda_stats() == before and not y.is_evaluated
         for result in (y, x @ x):
             np.testing.assert_array_equal(result.numpy(), [[7, 10], [15, 22]])
 

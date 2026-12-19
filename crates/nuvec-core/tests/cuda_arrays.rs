@@ -83,20 +83,24 @@ mod hardware {
             assert_eq!(valid.cuda_profile().unwrap().status, "candidate");
             let allocations = device.memory().system_allocations;
             let decision = valid.cuda_support().unwrap();
-            assert!(matches!(
-                decision.code,
-                "unqualified_build" | "math_override" | "platform"
-            ));
-            assert!(
-                nuvec_core::schedule(std::slice::from_ref(&result))
-                    .eval_qualified_cuda()
-                    .is_err()
-            );
-            assert_eq!(device.memory().system_allocations, allocations);
             valid.validate().unwrap();
             assert!(!result.is_evaluated());
             assert_eq!(device.kernel_launches(), launches);
-            valid.eval().unwrap();
+            assert_eq!(device.memory().system_allocations, allocations);
+            let strict = nuvec_core::schedule(std::slice::from_ref(&result)).eval_qualified_cuda();
+            if decision.status == "qualified" {
+                strict.unwrap();
+                assert!(result.is_evaluated());
+            } else {
+                assert!(matches!(
+                    decision.code,
+                    "untested_host" | "math_override" | "platform" | "missing_identity"
+                ));
+                assert!(strict.is_err());
+                assert_eq!(device.memory().system_allocations, allocations);
+                assert_eq!(device.kernel_launches(), launches);
+                valid.eval().unwrap();
+            }
             assert_eq!(result.to_vec::<f32>().unwrap(), [7., 10., 15., 22.]);
             assert!(Array::from([1_i32]).eval().is_err());
             assert!(x.i(9).eval().is_err());

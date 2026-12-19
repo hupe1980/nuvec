@@ -24,7 +24,7 @@ fn host(status: &'static str, code: &'static str, remedy: &'static str) -> CudaS
     }
 }
 
-// Only include exact rows from the reviewed build. No release is qualified yet.
+// Keep the runtime allowlist aligned with the release hardware checks.
 // Driver API levels are independent of installed NVIDIA release strings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Identity<'a> {
@@ -33,7 +33,20 @@ struct Identity<'a> {
     driver_api: u32,
     driver_release: &'a str,
 }
-const APPROVED: &[Identity<'static>] = &[];
+const APPROVED: &[Identity<'static>] = &[
+    Identity {
+        model: "NVIDIA A40",
+        capability: (8, 6),
+        driver_api: 13020,
+        driver_release: "595.112.07",
+    },
+    Identity {
+        model: "NVIDIA L4",
+        capability: (8, 9),
+        driver_api: 13020,
+        driver_release: "595.112.07",
+    },
+];
 
 fn qualify(rows: &[Identity<'_>], identity: Option<Identity<'_>>, overrides: bool) -> CudaSupport {
     if overrides {
@@ -147,7 +160,21 @@ mod tests {
             driver_api: 13020,
             driver_release: "595.112.07",
         };
-        assert_eq!(qualify(APPROVED, Some(a), false).code, "unqualified_build");
+        assert_eq!(qualify(&[], Some(a), false).code, "unqualified_build");
+        assert_eq!(qualify(APPROVED, Some(a), false).status, "qualified");
+        assert_eq!(
+            qualify(
+                APPROVED,
+                Some(Identity {
+                    model: "NVIDIA L4",
+                    capability: (8, 9),
+                    ..a
+                }),
+                false
+            )
+            .status,
+            "qualified"
+        );
         let decide = |h| qualify(&[a], h, false);
         assert_eq!(decide(None).code, "missing_identity");
         assert_eq!(

@@ -12,6 +12,9 @@ fn projection(device: Device) -> Check {
         for v in [1_f32, 4.] {
             let x = Array::from_slice(&[v, 2., 3., v], [2, 2]);
             let rows = (x.matmul(&w) + &bias).sum(1);
+            if device != Device::cpu() {
+                nuvec::schedule(std::slice::from_ref(&rows)).eval_qualified_cuda()?;
+            }
             if rows.device() != device || rows.to_vec::<f32>()? != [2. * v + 3., v + 7.] {
                 return Err("wrong projection device or readback".into());
             }

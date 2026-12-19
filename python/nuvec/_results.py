@@ -106,7 +106,7 @@ def cuda_support(*arrays: _Result) -> CudaSupport:
 def eval_qualified_cuda(*arrays: _Result) -> None:
     """Recheck CUDA support and raise RuntimeError before submission on refusal.
 
-    No current build is qualified. Never changes the device or retries on CPU.
+    Never changes the device or retries on CPU.
     """
     _native.eval_qualified_cuda(_handles(arrays, "eval_qualified_cuda"))
 
