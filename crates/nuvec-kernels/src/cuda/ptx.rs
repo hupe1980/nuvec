@@ -740,6 +740,9 @@ fn reduce_rows(dtype: DType, rms: bool) -> Kernel {
     }
 }
 
+/// Bounded token lookup, affine unpacking, rotary embedding and greedy selection.
+pub const DECODE: &str = include_str!("decode.ptx");
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -781,6 +784,3 @@ mod tests {
         assert!(row_sum(DType::BF16).ptx.contains("shfl.sync.bfly.b32"));
     }
 }
-
-/// Bounded token lookup, affine unpacking, rotary embedding and greedy selection.
-pub const DECODE: &str = include_str!("decode.ptx");

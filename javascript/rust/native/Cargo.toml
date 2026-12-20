@@ -2,7 +2,7 @@
 
 [package]
 name = "nuvec-node"
-version = "0.23.0"
+version = "0.24.0"
 edition = "2024"
 publish = false
 license = "MIT OR Apache-2.0"

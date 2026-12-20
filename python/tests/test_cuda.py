@@ -337,9 +337,7 @@ def test_packed_weights() -> None:
         nv.validate(dense)
         assert dense.device == "cuda" and not dense.is_evaluated
         np.testing.assert_array_equal(dense.numpy(), np.tile(np.arange(8) * 0.5 - 1, (1, 8)))
-        other = nv.Quantized(
-            weights.weight, weights.scales, weights.biases, group_size=32, bits=8
-        )
+        other = nv.Quantized(weights.weight, weights.scales, weights.biases, group_size=32, bits=8)
         with pytest.raises(RuntimeError):
             nv.validate(nv.dequantize(other))
 

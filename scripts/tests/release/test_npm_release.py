@@ -58,7 +58,11 @@ class NpmRelease(unittest.TestCase):
                 ),
                 ("javascript/package.json", version, "99.1.3"),
                 ("examples/yolo/Cargo.toml", version, "99.1.3"),
-                ("examples/yolo/Cargo.lock", version, "99.1.3"),
+                (
+                    "examples/yolo/Cargo.lock",
+                    f'name = "nuvec-yolo"\nversion = "{version}"',
+                    'name = "nuvec-yolo"\nversion = "99.1.3"',
+                ),
                 ("javascript/rust/native/Cargo.toml", version, "99.1.3"),
                 ("javascript/rust/wasm/Cargo.toml", version, "99.1.3"),
                 (
@@ -77,6 +81,7 @@ class NpmRelease(unittest.TestCase):
                 with self.subTest(name=name):
                     path = Path(work, name)
                     original = path.read_text()
+                    self.assertIn(old, original)
                     path.write_text(original.replace(old, new, 1))
                     self.assertNotEqual(run().returncode, 0)
                     path.write_text(original)
