@@ -2,7 +2,18 @@ import { sameLayers, packProjection } from "../core.js";
 import { checkPlan, projectionLayout } from "./limits.js";
 
 const remedies = {
-  backend: "Select webgpu explicitly.",
+  backend: "Request gpu in a browser with WebGPU enabled.",
+  device: "Close other GPU workloads or choose cpu.",
+  lost: "Open a new GPU scope or choose cpu.",
+  gpu_error: "Retry in a new GPU scope or choose cpu.",
+  probe: "Check browser GPU support or choose cpu.",
+  pipeline: "Update the browser or GPU driver, or choose cpu.",
+  allocation: "Reduce the batch size or choose cpu.",
+  mapping: "Retry the read in a new GPU scope or choose cpu.",
+  validation: "Check the model layout and tensor dimensions.",
+  timeout: "Reduce the workload or choose cpu.",
+  disposed: "Open a new GPU scope.",
+  stale: "Reload the model in a new GPU scope.",
   unavailable: "Use a secure browser context or choose cpu.",
   adapter: "Enable a hardware WebGPU adapter or choose cpu.",
   invalid_reply:
@@ -79,7 +90,14 @@ export async function createSession({ backend, signal } = {}) {
   worker.onerror = worker.onmessageerror = () => close("worker_failed");
   worker.onmessage = ({ data }) => {
     if (reason) return;
-    if (typeof data?.error === "string") return close(data.error);
+    if (typeof data?.error === "string") {
+      // Only a device-wide failure can arrive without a matching request.
+      const current = pending && data.id === pending.id;
+      const loss = data.id === undefined &&
+        (data.error === "lost" || data.error === "gpu_error");
+      return close((current || loss) && Object.hasOwn(remedies, data.error)
+        ? data.error : "invalid_reply");
+    }
     if (!pending || pending.id !== data?.id || !pending.valid(data))
       return close("invalid_reply");
     pending.resolve(data);

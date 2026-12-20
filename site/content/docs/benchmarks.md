@@ -8,6 +8,16 @@ group = "Project"
 
 For tall regression and raw quantile forecasts see [Regression and forecasting](@/docs/forecasting.md).
 
+## How do I measure a completed prediction?
+
+Start with a prepared input. Stop when every score is readable on the host. For the [four-bit digit classifier](@/docs/javascript.md#run-a-four-bit-digit-classifier), that means ten scores per image. Keep the model and device scope open, create a fresh computation each time and check every row against the reference.
+
+Report model preparation and first use separately. For warm calls, compare median and p95 latency at the same batch size. Alternate which build runs first. If the result changes with execution order, repeat with identical builds before drawing a conclusion.
+
+The [classifier comparison](https://github.com/hupe1980/nuvec/tree/main/site/demo#compare-completed-predictions) reports `order_gap`, the absolute difference between the two order medians. To test whether consecutive requests to the same worker affect the result, use `--schedule blocked` for both runs. This switches the leading worker only once. Keep the two schedules separate.
+
+On WebGPU, trace a separate run. Expect a small startup read and one final score read. An extra read fails the transfer check even if the timing repeat cannot run.
+
 ## How do I compare browser projections?
 
 Check identical float32 inputs against an independent float64 reference. For the [browser worker](@/docs/javascript.md#how-do-i-run-a-projection-off-the-main-thread), time the first call through the first correct result. Then use `nv.withDevice` and await each projection, including copies and messaging. For dense networks, compare one evaluation of the full graph with separate evaluations of each layer. Count readbacks, parameter uploads and changes in batch size.

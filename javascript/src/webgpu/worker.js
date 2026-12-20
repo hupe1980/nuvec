@@ -363,7 +363,10 @@ async function openGPU(backend, gpu = navigator.gpu, notifyLoss = true) {
   }
   device.lost.then(() => {
     retire("lost");
-    if (notifyLoss && reason !== "disposed") postMessage({ error: reason });
+    // Retiring after a request error also resolves device.lost. Its
+    // request-specific reply already carries the original failure.
+    if (notifyLoss && (reason === "lost" || reason === "gpu_error"))
+      postMessage({ error: reason });
   });
   device.onuncapturederror = () => retire("gpu_error");
   function ready() {

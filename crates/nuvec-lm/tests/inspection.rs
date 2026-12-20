@@ -214,6 +214,7 @@ fn normal_load_skips_inspection_index() {
 fn duplicate_header_fields() {
     let d = Fixture::new("duplicate");
     for header in [
+        r#"{"norm.weight":{"dtype":"BF16","shape":[0],"data_offsets":[0,0]},"norm.weight":{"dtype":"BF16","shape":[0],"data_offsets":[0,0]}}"#,
         r#"{"__metadata__":null,"__metadata__":null}"#,
         r#"{"__metadata__":{"x":"x","x":"y"}}"#,
         r#"{"x":{"dtype":"F32","dtype":"F32","shape":[0],"data_offsets":[0,0]}}"#,

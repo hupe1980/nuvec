@@ -1,6 +1,6 @@
 +++
 title = "Neural networks"
-description = "Train neural networks in Rust with nuvec-nn. Define layers and losses, stream MNIST batches and update weights with SGD, AdamW or Muon."
+description = "Train neural networks in Rust with nuvec-nn. Define layers and losses, stream MNIST batches, resume Adam training and export inference weights."
 weight = 80
 [extra]
 group = "Libraries"
@@ -221,6 +221,26 @@ cargo run --release -p nuvec-nn --example mnist -- target/mnist --cpu --epochs 3
 ```
 
 The example normalizes the images once, then [batches images and labels together](@/docs/io.md#how-do-i-batch-training-arrays). A batch size of 256 gives 234 full steps and one final step with 96 images.
+
+## How do I resume MNIST training?
+
+Use the same IDX files, build, device and execution mode. This example stops one batch before the end of the first epoch. The next process trains on the last 96 images, completes epoch two and exports the model.
+
+```sh
+cargo build --release -p nuvec-nn --example mnist
+mnist=target/release/examples/mnist
+"$mnist" --cpu --compile --epochs 2 --stop-after 234 --checkpoint run.safetensors
+"$mnist" --cpu --compile --epochs 2 --resume run.safetensors --export weights.safetensors
+"$mnist" --cpu --evaluate weights.safetensors
+```
+
+Compare the final two `predictions` hashes. Each covers all 10,000 test decisions. For Metal on Apple Silicon, omit `--cpu` from all three calls.
+
+The default optimizer is SGD. Use `--adam` for an uninterrupted Adam run. Checkpoint, resume and export also select Adam with synchronous shuffled inputs. Both `--stop-after` and `--epochs` count from the start of training.
+
+- `--checkpoint` saves once at the requested stop or end of training. Include it again on resume to update the save.
+- `--resume` restores the weights, Adam moments, step and next batch. It checks the dataset digest and run settings before applying the state.
+- `--export` writes only model weights. Choose a separate file for inference.
 
 ## How do I stream MNIST from NumPy?
 

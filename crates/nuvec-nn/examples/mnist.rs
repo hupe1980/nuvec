@@ -14,7 +14,15 @@
 //! The npy modes read uint8 train-images.npy [N,28,28] and train-labels.npy [N] in file order.
 //! `npy-prefetch` prepares one extra batch while the current step runs.
 //!
+//! For synchronous shuffled Adam training use `--adam`. Save with `--checkpoint FILE`
+//! and optionally `--stop-after UPDATE`. Continue with `--resume FILE` up to the
+//! absolute `--epochs` target. Use `--export FILE` for weights and `--evaluate FILE`
+//! for a separate inference run. Checkpoint and export options select Adam.
+//!
 //! `just mnist` downloads MNIST and compares with MLX.
+
+#[path = "mnist/checkpoint.rs"]
+mod checkpoint;
 
 use std::time::{Duration, Instant};
 
@@ -215,6 +223,7 @@ impl Training {
 }
 
 struct Options {
+    run: checkpoint::Run,
     input: Input,
     dir: String,
     epochs: u32,
@@ -225,6 +234,7 @@ struct Options {
 
 impl Options {
     fn parse(mut args: impl Iterator<Item = String>) -> Result<Self> {
+        let mut run = checkpoint::Run::default();
         let mut dir = None;
         let mut input = None;
         let mut epochs = 10;
@@ -253,6 +263,35 @@ impl Options {
                             Error::InvalidArgument("--epochs needs a positive integer".into())
                         })?
                 }
+                "--adam" => run.adam = true,
+                "--trace" => run.trace = true,
+                "--checkpoint" | "--resume" | "--export" | "--evaluate" => {
+                    let path = args
+                        .next()
+                        .filter(|s| !s.is_empty() && !s.starts_with('-'))
+                        .ok_or_else(|| Error::InvalidArgument(format!("{arg} needs a path")))?;
+                    let slot = match arg.as_str() {
+                        "--checkpoint" => &mut run.checkpoint,
+                        "--resume" => &mut run.resume,
+                        "--export" => &mut run.export,
+                        _ => &mut run.evaluate,
+                    };
+                    if slot.replace(path.into()).is_some() {
+                        return Err(Error::InvalidArgument(format!("duplicate {arg}")));
+                    }
+                }
+                "--stop-after" if run.stop.is_none() => {
+                    run.stop = Some(
+                        args.next()
+                            .and_then(|v| v.parse().ok())
+                            .filter(|&n| n > 0)
+                            .ok_or_else(|| {
+                                Error::InvalidArgument(
+                                    "--stop-after needs a positive update".into(),
+                                )
+                            })?,
+                    );
+                }
                 "--async" => asynchronous = true,
                 "--compile" => compiled = true,
                 "--cpu" => cpu = true,
@@ -261,6 +300,7 @@ impl Options {
             }
         }
         Ok(Self {
+            run,
             input: input.unwrap_or(Input::Shuffled),
             dir: dir.unwrap_or_else(|| "target/mnist".into()),
             epochs,
@@ -278,18 +318,29 @@ fn median(times: &mut [f64]) -> f64 {
     (warm[(warm.len() - 1) / 2] + warm[warm.len() / 2]) / 2.
 }
 
+fn update<O: Optimizer>((model, opt): &mut (Mlp, O), (x, y): &(Array, Array)) -> Result<Array> {
+    let loss_fn = |m: &Mlp| cross_entropy(&m.forward(x), y, Reduction::Mean);
+    let (loss, grads) = value_and_grad(loss_fn)(model)?;
+    opt.update(model, &grads)?;
+    Ok(loss)
+}
+
 fn main() -> Result<()> {
+    let options = Options::parse(std::env::args().skip(1))?;
+    if options.cpu {
+        set_default_stream(Stream::default_for(Device::cpu()));
+    }
+    if options.run != checkpoint::Run::default() {
+        return checkpoint::run(&options);
+    }
     let Options {
         input,
         dir,
         epochs,
         asynchronous,
         compiled,
-        cpu,
-    } = Options::parse(std::env::args().skip(1))?;
-    if cpu {
-        set_default_stream(Stream::default_for(Device::cpu()));
-    }
+        ..
+    } = options;
     let train = Training::open(&dir, input)?;
     let (test_x, test_y) = load(&dir, "t10k")?;
 
@@ -299,12 +350,7 @@ fn main() -> Result<()> {
     state.1.init(&state.0); // the optimizer's state exists before the first step
     nuvec::eval(&state)?;
     // The training step, compiled with the model and the optimizer as its state.
-    let step = nuvec::compile_mut(|(model, opt): &mut (Mlp, Sgd), (x, y): &(Array, Array)| {
-        let loss_fn = |m: &Mlp| cross_entropy(&m.forward(x), y, Reduction::Mean);
-        let (loss, grads) = value_and_grad(loss_fn)(model)?;
-        opt.update(model, &grads)?;
-        Ok(loss)
-    });
+    let step = nuvec::compile_mut(update::<Sgd>);
     let device = nuvec::default_stream().device;
     let mut times = Vec::new();
     let mut accuracy = 0.0;
@@ -314,11 +360,7 @@ fn main() -> Result<()> {
             if compiled {
                 let _loss = step(&mut state, &batch)?;
             } else {
-                let (model, opt) = &mut state;
-                let loss_fn =
-                    |m: &Mlp| cross_entropy(&m.forward(&batch.0), &batch.1, Reduction::Mean);
-                let (_, grads) = value_and_grad(loss_fn)(&*model)?;
-                opt.update(model, &grads)?;
+                let _loss = update(&mut state, &batch)?;
             }
             if asynchronous {
                 nuvec::async_eval(&state.0)?;
@@ -362,6 +404,10 @@ mod tests {
             vec!["--epochs", "0"],
             vec!["--epochs", "bad"],
             vec!["--typo"],
+            vec!["--checkpoint"],
+            vec!["--resume", "--compile"],
+            vec!["--export", "a", "--export", "b"],
+            vec!["--stop-after", "0"],
             vec!["--input"],
             vec!["--input", "unknown"],
             vec!["--input", "ordered", "--input", "npy"],

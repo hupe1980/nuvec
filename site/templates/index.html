@@ -37,6 +37,11 @@
         },
         {
           "@type": "Question",
+          "name": "Can I run a Rust-trained model in the browser?",
+          "acceptedAnswer": { "@type": "Answer", "text": "Yes. Export the weights as Safetensors and load them with nuvec in JavaScript. The handwriting demo runs the same classifier weights on WebAssembly or WebGPU." }
+        },
+        {
+          "@type": "Question",
           "name": "Is nuvec a binding to MLX?",
           "acceptedAnswer": { "@type": "Answer", "text": "No. Nuvec implements lazy arrays and transforms in Rust. It compiles its own Metal kernels, including ports from MLX." }
         },
@@ -69,7 +74,7 @@
     <div>
       <p class="eyebrow">Machine learning · Rust core</p>
       <h1>Lazy arrays and <span class="gradient">autodiff</span></h1>
-      <p class="lead">Train a neural network in Rust or Python. Run the same weights in a browser with JavaScript and WebGPU.</p>
+      <p class="lead">Train in Rust or Python. Load the same Safetensors weights in JavaScript and run inference in the browser with WebGPU.</p>
       <div class="cta">
         <a class="button primary" href="{{ get_url(path='@/docs/_index.md') }}">Get started</a>
         <a class="button ghost" href="{{ get_url(path='@/docs/architecture.md') }}">How it works</a>
@@ -110,7 +115,7 @@
       </article>
       <article class="card">
         <h3>Verified against MLX</h3>
-        <p>Replay MLX reference results for strides, dtypes, gradients and batching. Compare model outputs with mlx-lm fixtures.</p>
+        <p>Check array operations and gradients against MLX and compare model outputs with mlx-lm.</p>
       </article>
     </div>
   </div>
@@ -197,9 +202,9 @@ println!(<span class="s">"{}"</span>, y.to_vec::&lt;f32&gt;()?[0]);</code></pre>
   <div class="wrap">
     <h2 class="section-title">Pick the layer you need</h2>
     <div class="crates">
-      <a class="crate" href="{{ get_url(path='@/docs/arrays.md') }}"><strong>nuvec</strong><span>Arrays, transforms, kernels, I/O — one import</span></a>
+      <a class="crate" href="{{ get_url(path='@/docs/arrays.md') }}"><strong>nuvec</strong><span>Arrays, gradients, kernels and file I/O</span></a>
       <a class="crate" href="{{ get_url(path='@/docs/neural-networks.md') }}"><strong>nuvec-nn</strong><span>Modules, layers, LoRA and DoRA, optimizers</span></a>
-      <a class="crate" href="{{ get_url(path='@/docs/llm.md') }}"><strong>nuvec-lm</strong><span>Models, tokenizer, sampling, speculative decoding, batching, fine-tuning, multi-Mac</span></a>
+      <a class="crate" href="{{ get_url(path='@/docs/llm.md') }}"><strong>nuvec-lm</strong><span>Text generation, embeddings and fine-tuning</span></a>
       <a class="crate" href="{{ get_url(path='@/docs/compile.md') }}"><strong>nuvec-compile</strong><span>Tracing, simplification, kernel fusion</span></a>
       <a class="crate" href="{{ get_url(path='@/docs/gpu.md') }}"><strong>nuvec::memory, metal</strong><span>Memory limits, wired memory, profiler, GPU captures</span></a>
       <a class="crate" href="{{ get_url(path='@/docs/io.md') }}"><strong>nuvec-io</strong><span>safetensors, npy and IDX, memory-mapped</span></a>
@@ -211,6 +216,7 @@ println!(<span class="s">"{}"</span>, y.to_vec::&lt;f32&gt;()?[0]);</code></pre>
   <div class="wrap faq-short">
     <h2 class="section-title">Common questions about nuvec</h2>
     <details><summary>How do I install nuvec?</summary><p>Run <code>cargo add nuvec</code> for Rust or <code>python -m pip install nuvec</code> for Python. For JavaScript, run <code>npm install nuvec</code>.</p></details>
+    <details><summary>Can I run a Rust-trained model in the browser?</summary><p>Yes. Export the weights as Safetensors and load them with nuvec in JavaScript. The handwriting demo runs the same classifier weights on WebAssembly or WebGPU. <a href="#adapter">Try the classifier</a>.</p></details>
     <details><summary>Is nuvec a binding to MLX?</summary><p>No. Nuvec implements lazy arrays and transforms in Rust. It compiles its own Metal kernels, including ports from MLX.</p></details>
     <details><summary>How fast is nuvec compared to MLX?</summary><p>Throughput depends on the model, prompt length and batch size. The benchmark archive includes matched runs on Apple Silicon. See <a href="{{ get_url(path='@/docs/benchmarks.md') }}">benchmarks</a>.</p></details>
     <details><summary>Can I check a graph before running it?</summary><p>Yes. Scheduled::validate() in Rust and nv.validate() in Python check recorded errors and pending CUDA constraints without starting execution. <a href="{{ get_url(path='@/docs/python.md') }}#how-can-i-check-a-graph-without-running-it">See an example</a>.</p></details>

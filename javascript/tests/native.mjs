@@ -97,9 +97,36 @@ assert.deepEqual(await expr.eval({ device }), Float32Array.of(4, 2, 8, 4));
 
 // Exercise the installed native boundary independently of JS graph checks.
 const { createRequire } = await import("node:module");
-const { Dense } = createRequire(import.meta.url)(
+const addon = createRequire(import.meta.url)(
   "./node_modules/nuvec/nuvec.node",
 );
+const { Dense, BACKEND: backend } = addon;
+assert.equal(backend, process.argv[2]);
+let attempts = 0;
+try {
+  addon.Dense = class {
+    run() {
+      attempts++;
+      throw new Error("Device unavailable");
+    }
+    dispose() {}
+  };
+  await assert.rejects(y.eval({ device }), /Device unavailable/);
+  assert.deepEqual(await y.eval({ device: "cpu" }), Float32Array.of(5, 11));
+  assert.equal(attempts, 1);
+} finally {
+  addon.Dense = Dense;
+}
+// A host label cannot establish which route the addon was built to use.
+const platform = Object.getOwnPropertyDescriptor(process, "platform");
+try {
+  Object.defineProperty(process, "platform", {
+    value: backend === "metal" ? "linux" : "darwin",
+  });
+  await nv.withDevice("gpu", (scope) => assert.equal(scope.backend, backend));
+} finally {
+  Object.defineProperty(process, "platform", platform);
+}
 const stage = {
   shape: [1, 1, 1],
   flags: 0,

@@ -255,7 +255,7 @@ The slice must contain exactly `x.size()` elements of the same dtype. A mismatch
 
 ### How can I overlap evaluation with other work?
 
-`async_eval` submits pending work so the host can prepare the next batch. Use `schedule` to order the graph in advance.
+`async_eval` submits work. A successful submission can still fail during execution. Call `eval()?` to wait without copying the output, or read the value when you need it.
 
 ```rust
 # use nuvec::prelude::*;
@@ -266,12 +266,28 @@ use nuvec::async_eval;
 # let state = array![1.0, 2.0];
 
 let step = expensive_step(&state);
-async_eval(&step)?;  // the GPU starts now
-prepare_next_batch()?;                     // overlaps with GPU work
-let value = step.item::<f32>()?;           // waits only for `step`
+async_eval(&step)?;
+prepare_next_batch()?;
+let value = step.item::<f32>()?;
 # let _ = value;
 # Ok(())
 # }
 ```
 
-Evaluation order follows MLX's breadth-first scheme, so independent work (a layer's query, key and value projections) runs side by side on the GPU.
+### When does computation finish?
+
+On Metal you can use a pending result in another evaluation. The final read checks both steps, even if the second operation reused the first buffer.
+
+```rust
+use nuvec::{Array, async_eval};
+# fn main() -> nuvec::Result<()> {
+let x = Array::from_slice(&[1.0f32, 2.0], [2]);
+let pending = -&x;
+async_eval(&pending)?;
+let result = -pending;
+assert_eq!(result.to_vec::<f32>()?, [1.0, 2.0]);
+# Ok(())
+# }
+```
+
+[Handling Metal errors](@/docs/gpu.md#how-work-reaches-the-gpu)

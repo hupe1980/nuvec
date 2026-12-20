@@ -61,13 +61,14 @@ fn an_allocation_over_the_limit_is_out_of_memory() {
     if !metal::is_available() {
         return;
     }
-    let previous = memory::set_memory_limit(memory::active_memory() + (1 << 20));
-    let e = with_stream(Stream::default_for(Device::gpu(0)), || {
-        ops::zeros([256 << 20], DType::U8).eval()
-    })
-    .unwrap_err();
-    memory::set_memory_limit(previous);
-    assert!(e.is_oom(), "{e}");
+    with_stream(Stream::default_for(Device::gpu(0)), reject_allocation);
+    let initial = memory::stats().memory_limit;
+    let unwind = std::panic::catch_unwind(|| {
+        let _restore = RestoreLimit(memory::set_memory_limit(1));
+        panic!("interrupted request");
+    });
+    assert!(unwind.is_err());
+    assert_eq!(memory::stats().memory_limit, initial);
 }
 
 #[test]
@@ -140,4 +141,111 @@ fn a_large_creation_allocates_when_it_is_evaluated() {
             assert!(memory::peak_memory() <= peak + 256);
         }
     });
+}
+
+struct RestoreLimit(usize);
+
+impl Drop for RestoreLimit {
+    fn drop(&mut self) {
+        memory::set_memory_limit(self.0);
+    }
+}
+
+fn reject_allocation() {
+    // Construct the graph first so the limit applies to execution.
+    let output = ops::zeros([1 << 20], DType::F32);
+    let restore = RestoreLimit(memory::set_memory_limit(memory::active_memory()));
+    assert!(output.eval().unwrap_err().is_oom());
+    drop(restore);
+    assert!(output.eval().unwrap_err().is_oom());
+}
+
+fn repeated_requests(device: Device) -> nuvec::Result<()> {
+    use nuvec::Array;
+    use nuvec::compile::{FlatProgram, Options};
+
+    let _serial = serial();
+    with_stream(Stream::default_for(device), || {
+        let cube = |xs: &[Array]| {
+            let x = &xs[0];
+            Ok((vec![x.multiply(x).multiply(x).sum(..)], ()))
+        };
+        let program = FlatProgram::new(Options::default().cache_capacity(2), cube);
+        let mut baseline = None;
+        for step in 1..=10_100 {
+            let cycle = step - 100;
+            let rows = [1, 8, 32, 3][(step - 1) as usize % 4];
+            let value = (step % 17) as f32 * 0.125 - 1.;
+            let expected = value * value * value * (rows * 64) as f32;
+            {
+                let input = [Array::from_slice(&vec![value; rows * 64], [rows, 64])];
+                let compiled = program.call(&input)?.0.remove(0);
+                let eager = cube(&input)?.0.remove(0);
+                if step % 100 == 0 {
+                    // Two callers consume the same lazy result, then release both handles.
+                    std::thread::scope(|scope| {
+                        let other = scope.spawn(|| compiled.item::<f32>());
+                        assert_eq!(compiled.item::<f32>()?, expected, "cycle {cycle}");
+                        assert_eq!(other.join().unwrap()?, expected, "cycle {cycle}");
+                        Ok::<_, nuvec::Error>(())
+                    })?;
+                } else if step % 4 == 0 {
+                    // Release an output while the same submission still has a reader.
+                    let unused = -&compiled;
+                    nuvec::async_eval(&(&unused, &compiled))?;
+                    drop(unused);
+                }
+                nuvec::eval(&(&compiled, &eager))?;
+                assert_eq!(compiled.item::<f32>()?, expected, "cycle {cycle}");
+                assert_eq!(eager.item::<f32>()?, expected, "cycle {cycle}");
+            }
+            let cache = program.cache_info();
+            assert!(cache.currsize <= 2);
+            if step % 100 != 0 {
+                continue;
+            }
+            assert_eq!(cache.currsize, 2);
+            assert_eq!(cache.misses, step as u64);
+            assert_eq!(cache.evictions, cache.misses - 2);
+
+            if device == Device::gpu(0) && cycle > 0 && cycle % 1000 == 0 {
+                let values = std::array::from_fn::<_, 64, _>(|i| i as f32 + value);
+                let view = Array::from_slice(&values, [8, 8]).t();
+                view.eval()?;
+                assert!(memory::active_memory() > baseline.unwrap());
+                let limit = memory::stats().memory_limit;
+                reject_allocation();
+                assert_eq!(memory::stats().memory_limit, limit);
+                let transposed = std::array::from_fn::<_, 64, _>(|i| values[i % 8 * 8 + i / 8]);
+                assert_eq!((-&view).to_vec::<f32>()?, transposed.map(|x| -x));
+                assert_eq!(view.to_vec::<f32>()?, transposed);
+            }
+            let stats = memory::stats();
+            let warm = *baseline.get_or_insert(stats.active_with_mapped);
+            assert_eq!(stats.active_with_mapped, warm, "{device:?}, cycle {cycle}");
+            eprintln!(
+                "{device:?} cycle={cycle} active={} mapped={} cache={} peak={} traces={} misses={}",
+                stats.active,
+                stats.mapped,
+                stats.cache,
+                stats.peak_with_mapped,
+                cache.currsize,
+                cache.misses
+            );
+        }
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "10,000 requests, run in isolation with --exact"]
+fn repeated_cpu_requests() -> nuvec::Result<()> {
+    repeated_requests(Device::cpu())
+}
+
+#[test]
+#[ignore = "10,000 requests and process-wide Metal limits, run in isolation with --exact"]
+fn repeated_metal_requests() -> nuvec::Result<()> {
+    assert!(metal::is_available());
+    repeated_requests(Device::gpu(0))
 }

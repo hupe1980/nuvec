@@ -104,6 +104,8 @@ impl Scheduled {
     /// Inspect pending operations for default CUDA eligibility without dispatch,
     /// device discovery or transfers. CPU graphs can be inspected offline.
     /// Already evaluated inputs are treated as leaves. Check before evaluation.
+    /// CPU attention can expand into different primitives. For CUDA attention shapes,
+    /// use [`crate::fast::plan_cuda_attention`] before constructing a graph.
     pub fn cuda_profile(&self) -> Result<crate::CudaProfile> {
         crate::cuda_check::profile(&self.arrays, &self.order)
     }
@@ -587,6 +589,8 @@ fn owned(input: &mut Array, gpu: &mut GpuEval) -> Option<Data> {
     if !usable(data, out, 1) {
         return None;
     }
+    // In-place encoding skips the ordinary input read. Keep its failure dependency.
+    gpu.read_in_flight(input);
     match std::mem::replace(&mut *state, crate::array::InFlightState::Donated) {
         crate::array::InFlightState::Set(data) => Some(data),
         _ => None,
@@ -1063,6 +1067,33 @@ mod tests {
                 drop(running);
             }
             assert_eq!(Arc::strong_count(&done), 1, "finish = {finish}");
+        }
+    }
+
+    #[test]
+    #[cfg(not(miri))]
+    fn dropped_shared_requests_release_nodes() {
+        let metal = crate::Device::from_backend("metal").ok();
+        for device in [Some(crate::Device::cpu()), metal].into_iter().flatten() {
+            crate::set_default_stream(crate::Stream::default_for(device));
+            let mut observed = Vec::new();
+            for cycle in 1..=10_100 {
+                {
+                    let x = Array::from(cycle as f32);
+                    let shared = -&x;
+                    let a = -&shared;
+                    let b = &shared + 1.0f32;
+                    observed.extend([&x, &shared, &a, &b].map(|v| Arc::downgrade(&v.node)));
+                    eval(&[a, b]).unwrap();
+                }
+                if cycle % 100 == 0 {
+                    assert!(
+                        observed.iter().all(|node| node.upgrade().is_none()),
+                        "{device:?}, cycle {cycle}"
+                    );
+                    observed.clear();
+                }
+            }
         }
     }
 

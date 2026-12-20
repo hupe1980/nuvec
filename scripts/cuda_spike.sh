@@ -4,7 +4,7 @@
 # `scripts/cuda_remote.py session -- bash scripts/cuda_spike.sh` (TESTS_ONLY=1: the tests and
 # sanitizer checks only). Every step has a timeout.
 set -euo pipefail
-export NUVEC_REQUIRE_GPU=1 NUVEC_CUDA_TF32=0
+export NUVEC_REQUIRE_GPU=1 NUVEC_REQUIRE_CUDA=1 NUVEC_CUDA_TF32=0
 unset NUVEC_CUDA_GEMM_TILES
 if [[ -n ${NVIDIA_TF32_OVERRIDE+x} && ${TESTS_ONLY:-0} != 1 ]]; then
   echo "unset NVIDIA_TF32_OVERRIDE before comparing TF32 modes" >&2
@@ -60,11 +60,11 @@ for tool in initcheck synccheck racecheck; do
   done
 done
 echo "== CUDA arrays and completion failures"
-for target in cuda_arrays lib worker_device; do
+for target in cuda_arrays lib worker_device device_report; do
   package=nuvec-core
-  if [[ $target == worker_device ]]; then package=nuvec; fi
+  if [[ $target == worker_device || $target == device_report ]]; then package=nuvec; fi
   args=(--test "$target")
-  filter=()
+  filter=(--nocapture)
   if [[ $target == lib ]]; then args=(--lib); filter=(cuda::tests); fi
   T=$(timeout 900 cargo test --locked --release -p "$package" --features cuda "${args[@]}" --no-run --message-format=json-render-diagnostics |
     python3 -c 'import json,sys
@@ -73,17 +73,18 @@ print(path)')
   tests=$(timeout 60 "$T" --list)
   ignored=$(timeout 60 "$T" --list --ignored)
   if [[ $target == cuda_arrays ]]; then
-    for name in hidden_device profile_attention readback_snapshots packed_projection half_products cache_writes scalar_zero_reuse rejects_before_launch upload_checks_extent_and_owns_bytes \
+    for name in hidden_device profile_attention token_rows_and_decode readback_snapshots packed_projection half_products cache_writes scalar_zero_reuse rejects_before_launch upload_checks_extent_and_owns_bytes \
                 upload_from_mapped_offset refused_upload_is_a_failed_array \
                 allocation_failure_does_not_poison_next_graph views_and_empty_rows reuses_weights_across_requests projection_oracle; do
       require_case "hardware::$name"
     done
     CUDA_VISIBLE_DEVICES="" timeout 60 "$T" hardware::hidden_device --exact
+  elif [[ $target == device_report ]]; then
+    require_case diagnostics_do_not_allocate_tensors
   elif [[ $target == worker_device ]]; then
     require_case resolve_worker
     require_case cuda_probe
     CUDA_VISIBLE_DEVICES="" NUVEC_REQUIRE_GPU=0 timeout 60 "$T" --test-threads=1
-    filter=(--nocapture)
   else
     require_case cuda::tests::projection_and_failed_completion
   fi

@@ -60,6 +60,30 @@ With nuvec-nn, the step over `(model, optimizer)` is the whole training step (se
 
 A tree's structure includes its static fields: `#[tree(skip)]` fields of a `Static` type (a layer's `eps`, an optimizer's betas), the train/eval mode, frozen flags and the active enum variants. Changing any of them retraces once, instead of replaying a stale constant. A step that changes its state's structure on every call (a host counter in a `#[tree(skip)]` field) is an error; make such values arrays, or mark the field `#[tree(skip, static_unchecked)]`, whose value is then baked into the trace.
 
+## Why does my function trace again?
+
+A compiled function keeps 64 signatures by default. If you cycle through four shapes with room for two, every call can evict the trace you need next. Use `FlatProgram` to see which calls reuse a trace.
+
+```rust
+use nuvec::{Array, DType, compile::{FlatProgram, Options}, ops};
+
+# fn main() -> nuvec::Result<()> {
+let square = FlatProgram::new(Options::default().cache_capacity(2), |xs: &[Array]| {
+    Ok((vec![&xs[0] * &xs[0]], ()))
+});
+for n in [1, 2, 1, 3] {
+    let (outputs, _) = square.call(&[ops::ones([n], DType::F32)])?;
+    outputs[0].eval()?;
+}
+let info = square.cache_info();
+assert_eq!((info.hits, info.misses, info.evictions), (1, 3, 1));
+assert_eq!(info.currsize, 2);
+# Ok(())
+# }
+```
+
+If misses and evictions rise together, try a capacity that fits the shapes you reuse. Measure completed calls and [check live memory](@/docs/testing.md#how-do-i-check-memory-after-repeated-requests). A capacity of zero disables retention. [Python example](@/docs/python.md#why-does-my-function-trace-again)
+
 ## Shapeless compile
 
 `compile::Options::default().shapeless(true)` (MLX's `shapeless=True`) traces once per input structure, dtypes and ranks, and replays for any shapes of those ranks: an activation compiled this way traces once for every prefill chunk length. Each replay infers the shapes again, and element-wise operations broadcast their operands as the uncompiled ones do, so results equal the shaped compile's bit for bit. `compile::compile_flat_with` takes the same options; `compile_mut` keys its state exactly and its inputs shapelessly.
@@ -89,6 +113,6 @@ Element-wise chains are bandwidth-bound: unfused, each step reads and writes the
 ## Limits
 
 - The function must not evaluate arrays while it is traced.
-- A new input signature means a new trace (and new kernels); keep shapes stable in hot loops, or compile shapelessly. Each compiled function keeps its 64 most recently used traces (`compile::Options::default().cache_capacity(n)` changes that).
+- Keep shapes stable in hot loops or use shapeless compilation when the graph supports it.
 - Arrays a pure `compile`d function captures, and random numbers drawn inside it, are constants frozen at the trace; `compile_mut` threads the random key instead.
 - Products, reductions and attention are not fused; they run as their own kernels.

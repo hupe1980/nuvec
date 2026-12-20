@@ -146,7 +146,10 @@ export function createAPI(openGPU, host, lower = lowerWasm) {
       const field = new TextDecoder("utf-8", { ignoreBOM: true }).decode(
         new Uint8Array(index.buffer, cursor + 8, index.getUint32(cursor + 4, true)),
       );
-      throw new RangeError(`Invalid Safetensors field ${JSON.stringify(field)}`);
+      throw Object.assign(
+        new RangeError(`Invalid Safetensors field ${JSON.stringify(field)}. Check the tensor shape and dtype.`),
+        { code: "invalid_tensor" },
+      );
     }
     if (length !== undefined && declared !== length)
       throw new RangeError("Invalid Safetensors file length");
@@ -349,8 +352,9 @@ export function createAPI(openGPU, host, lower = lowerWasm) {
       (small.length > 1 && small.length !== big.length) ||
       !small.every((d, i) => d === big[big.length - small.length + i])
     )
-      throw new RangeError(
-        "Expected equal shapes, a scalar or a matching row vector",
+      throw Object.assign(
+        new RangeError("Expected equal shapes, a scalar or a matching row vector"),
+        { code: "shape" },
       );
     return node(big, op, [left, right]);
   }
@@ -610,8 +614,9 @@ export function createAPI(openGPU, host, lower = lowerWasm) {
       throw new TypeError("General axis permutations require CPU");
     const plan = lower(steps);
     if (!plan)
-      throw new TypeError(
-        "GPU evaluation requires a matmul, Linear, normalization or attention chain. For projected attention, use one input and matching head layouts. Use CPU for other expressions.",
+      throw Object.assign(
+        new TypeError("GPU evaluation requires a matmul, Linear, normalization or attention chain. For projected attention, use one input and matching head layouts. Use CPU for other expressions."),
+        { code: "unsupported_graph" },
       );
     const data = new Map(inputs);
     const [count, start] = plan;
@@ -830,7 +835,10 @@ export function createAPI(openGPU, host, lower = lowerWasm) {
       });
       const output = fn(...args);
       if (!nodes.has(output) || output.shape.length)
-        throw new TypeError("Return a scalar loss using sum() or mean()");
+        throw Object.assign(
+          new TypeError("Return a scalar loss using sum() or mean()"),
+          { code: "non_scalar_loss" },
+        );
       const [value, ...buffers] = evaluate(output, parameters);
       const gradients = parameters.map((t, i) =>
         node(t.shape, "input", [], buffers[i]),

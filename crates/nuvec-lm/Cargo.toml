@@ -42,6 +42,8 @@ name = "route_overlap"
 required-features = ["diagnostics"]
 
 [dev-dependencies]
+# Verify the pinned embedding example assets before use.
+sha2.workspace = true
 # The soak example samples the process footprint (`proc_pid_rusage`).
 libc.workspace = true
 

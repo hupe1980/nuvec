@@ -946,6 +946,21 @@ fn checkpoint_and_resume_are_bit_identical() {
     nuvec::save(&path, &state).unwrap();
     let mut resumed = (Mlp::new(&[4, 8, 3]), Adam::new(1e-2).bias_correction());
     resumed.1.init(&resumed.0);
+    let before = resumed.flatten();
+    let mut damaged = state.flatten();
+    let (_, slot) = damaged
+        .iter_mut()
+        .rev()
+        .find(|(k, _)| k.starts_with("1.slots."))
+        .unwrap();
+    *slot = Array::from(1f32);
+    assert!(resumed.load_flat(damaged, nuvec::LoadMode::Strict).is_err());
+    for ((name, a), (key, b)) in before.iter().zip(resumed.flatten()) {
+        assert_eq!(name, &key);
+        assert_eq!(a.dtype(), b.dtype());
+        assert_eq!(a.shape(), b.shape());
+        assert_eq!(values(a), values(&b), "{name} changed after failed restore");
+    }
     nuvec::load_into(&path, &mut resumed).unwrap();
     for _ in 0..2 {
         step(&mut state);

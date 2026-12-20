@@ -535,7 +535,7 @@ pub(crate) struct GpuJob {
     pub(crate) ready: Ready,
     pub(crate) input: Input,
     pub(crate) out: Data,
-    pub(crate) status: crate::array::ChunkStatus,
+    pub(crate) status: crate::array::CollectiveStatus,
 }
 
 /// Queues `job` for its group's worker. The worker waits until the input is ready, runs the

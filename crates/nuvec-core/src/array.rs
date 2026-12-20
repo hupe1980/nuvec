@@ -75,13 +75,14 @@ pub(crate) struct Output {
 #[derive(Default)]
 pub(crate) struct InFlight {
     state: Mutex<InFlightState>,
-    /// The failure cell of the command buffer producing the data: consumers in other
-    /// evaluations that read the data while it is in flight fail with it.
-    chunk: OnceLock<ChunkStatus>,
+    /// Readers keep this dependency even when taking over the storage.
+    #[cfg(all(target_os = "macos", not(miri)))]
+    chunk: OnceLock<crate::gpu::ChunkStatus>,
 }
 
-/// Set when a committed chunk of GPU work fails (see `gpu`).
-pub(crate) type ChunkStatus = Arc<OnceLock<Error>>;
+/// Set by a failed collective before signalling its GPU event.
+#[cfg(all(target_os = "macos", not(miri)))]
+pub(crate) type CollectiveStatus = Arc<OnceLock<Error>>;
 
 #[derive(Default)]
 pub(crate) enum InFlightState {
@@ -100,16 +101,16 @@ impl InFlight {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Exposes `data` produced by the chunk whose failure cell is `chunk`.
-    #[cfg_attr(not(all(target_os = "macos", not(miri))), allow(dead_code))]
-    pub(crate) fn set_from(&self, data: Data, chunk: &ChunkStatus) {
+    /// Exposes `data` produced by the chunk whose completion status is `chunk`.
+    #[cfg(all(target_os = "macos", not(miri)))]
+    pub(crate) fn set_from(&self, data: Data, chunk: &crate::gpu::ChunkStatus) {
         let _ = self.chunk.set(chunk.clone());
         self.set(data);
     }
 
-    /// The failure cell of the chunk producing the in-flight data, if known.
-    #[cfg_attr(not(all(target_os = "macos", not(miri))), allow(dead_code))]
-    pub(crate) fn chunk(&self) -> Option<ChunkStatus> {
+    /// The completion status of the chunk producing the in-flight data, if known.
+    #[cfg(all(target_os = "macos", not(miri)))]
+    pub(crate) fn chunk(&self) -> Option<crate::gpu::ChunkStatus> {
         self.chunk.get().cloned()
     }
 

@@ -14,7 +14,7 @@
 
 </div>
 
-Nuvec records array operations in a graph. Reading a result runs the operations it depends on. Start with [Rust](#rust-quick-start), [Python](#python-quick-start) or [JavaScript](#javascript-and-typescript-quick-start).
+Nuvec is a Rust machine learning library with Python and JavaScript APIs. It records array operations in a graph and runs them when you request a result. Start with [Rust](#rust-quick-start), [Python](#python-quick-start) or [JavaScript](#javascript-and-typescript-quick-start).
 
 [Draw a digit and compare predictions before and after LoRA](https://hupe1980.github.io/nuvec/#adapter). Train a handwriting classifier in Rust on Apple Metal, then load the same Safetensors weights in Python and the browser.
 
@@ -98,10 +98,12 @@ Fit the same dense layer in [Rust](https://hupe1980.github.io/nuvec/docs/neural-
 
 - [Batch aligned arrays](https://hupe1980.github.io/nuvec/docs/io/#how-do-i-batch-training-arrays) with `nuvec::data::Batches`. [Stream NumPy rows](https://hupe1980.github.io/nuvec/docs/io/#how-do-i-read-numpy-files-larger-than-memory) when the dataset exceeds memory.
 - [Detect objects and estimate human poses](examples/yolo/README.md) with YOLOv8n on CPU or Metal.
-- [Train a digit classifier](crates/nuvec-nn/examples/mnist.rs) with shuffled samples.
+- [Train a digit classifier](crates/nuvec-nn/examples/mnist.rs) with shuffled samples. [Resume Adam training](https://hupe1980.github.io/nuvec/docs/neural-networks/#how-do-i-resume-mnist-training) at the next batch.
 - [Fit a regression or forecast a time series](https://hupe1980.github.io/nuvec/docs/forecasting/). Use `linalg::lstsq` for least squares or `linalg::weighted_lstsq` for row weights.
 
 ## Models
+
+[Rank local passages with Qwen3 embeddings](https://hupe1980.github.io/nuvec/docs/llm/#how-do-i-rank-local-passages) on CPU or Metal. The Rust [example](crates/nuvec-lm/examples/embed.rs) reads the original checkpoint and returns passage indices and cosine scores.
 
 On CPU, [four-bit projections](https://hupe1980.github.io/nuvec/docs/quantization/) can decode a single float32 or bfloat16 row directly from packed weights. On NVIDIA, [run Qwen3-0.6B](https://hupe1980.github.io/nuvec/docs/llm/#run-qwen3-on-cuda) with the Rust example or the Python CUDA build.
 
@@ -140,7 +142,11 @@ On CUDA, send a single row as `[1, K]`. If several inputs are ready together, [b
 
 For CUDA, [compare builds with MLX and review saved timings offline](https://hupe1980.github.io/nuvec/docs/gpu/#how-do-i-compare-two-cuda-builds-with-mlx), [inspect the graph offline](https://hupe1980.github.io/nuvec/docs/gpu/#can-i-inspect-cuda-operations-on-a-cpu-machine) and [verify a projection on the GPU](https://hupe1980.github.io/nuvec/docs/gpu/#does-nuvec-support-cuda). A `candidate` graph fits the operation profile. [Qualified-only execution](https://hupe1980.github.io/nuvec/docs/gpu/#how-do-i-require-qualified-cuda-execution) checks device zero, stream zero and default float32 math on NVIDIA A40 and L4 with driver 595.112.07. Build with CUDA 13.2 on Linux x86-64.
 
-Use `nuvec::schedule(&outputs).validate()?` or `nv.validate(result)` to check a graph before running it. In Python, `nv.eval(result)` waits for every output in a gradient tuple. [Time a lazy array](https://hupe1980.github.io/nuvec/docs/benchmarks/#how-do-i-time-a-lazy-array) with a fresh result on each iteration.
+Use `nuvec::schedule(&outputs).validate()?` or `nv.validate(result)` to check a graph before running it.
+
+In Rust, [`async_eval` submits work](https://hupe1980.github.io/nuvec/docs/arrays/#when-does-computation-finish). Check the result with `eval()?` or a read. In Python, `nv.eval(result)` waits for every output in a gradient tuple. [Time a lazy array](https://hupe1980.github.io/nuvec/docs/benchmarks/#how-do-i-time-a-lazy-array) with a fresh result on each iteration.
+
+For changing batch sizes, [inspect trace reuse](https://hupe1980.github.io/nuvec/docs/compile/#why-does-my-function-trace-again) and [check live memory](https://hupe1980.github.io/nuvec/docs/testing/#how-do-i-check-memory-after-repeated-requests).
 
 For a pinned Rust checkpoint, [verify the exact bytes you load](https://hupe1980.github.io/nuvec/docs/io/#how-do-i-verify-a-checkpoint-before-loading-it) with `nuvec::io::load_safetensors_checked`.
 

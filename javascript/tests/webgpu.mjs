@@ -517,3 +517,35 @@ test("decoder rejects malformed layouts and parameters before opening an adapter
     await assert.rejects(decoder(empty, new Uint32Array(2), [16,8,128]), { code: "weights" });
   } finally { delete globalThis.self; }
 });
+
+test("worker refusals expose only known codes for the current request", async (t) => {
+  let reply;
+  t.after(() => {
+    delete globalThis.Worker;
+    delete globalThis.isSecureContext;
+  });
+  globalThis.isSecureContext = true;
+  globalThis.Worker = class {
+    postMessage() {
+      queueMicrotask(() => this.onmessage({ data: reply }));
+    }
+    terminate() {}
+  };
+  for (const [id, error, code] of [
+    [0, "/private/input [12345]", "invalid_reply"],
+    [0, "constructor", "invalid_reply"],
+    [99, "adapter", "invalid_reply"],
+    [undefined, "gpu_error", "gpu_error"],
+    [undefined, "allocation", "invalid_reply"],
+    [0, "adapter", "adapter"],
+    [0, "allocation", "allocation"],
+  ]) {
+    reply = { id, error };
+    await assert.rejects(createSession({ backend: "webgpu" }), (err) => {
+      assert.equal(err.code, code);
+      assert.doesNotMatch(err.message, /private|12345|constructor/);
+      if (code !== "invalid_reply") assert.match(err.message, /cpu/);
+      return true;
+    });
+  }
+});

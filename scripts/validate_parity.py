@@ -559,7 +559,202 @@ def paired_verdict(record: dict) -> dict:
             "medians": medians, "compilers": "unobserved" if legacy else "clear_at_boundaries"}
 
 
+CLASSIFIER = {
+    "model": "8b01e018af0589129b25956078fb4134c7dde67b6a0ef02116154a6812a1c410",
+    "fixture": "68aea062d35a127749050fa0e52dca09d6569ac08092c925610e0954e172dde2",
+    "model_bytes": 3864,
+    "layout": "f32[batch,64]/u4-group64/f32[batch,10]",
+    "warmups": 5,
+    "boundary": "input-ready-to-host-scores",
+}
+
+
+def read_classifier(path):
+    def unique(items):
+        if len(dict(items)) != len(items):
+            raise ValueError("duplicate key")
+        return dict(items)
+
+    if not path.is_file():
+        raise FileNotFoundError("missing local record")
+    with path.open("rb") as stream:
+        if stream.seek(0, 2) > 1048576:
+            raise ValueError("summary exceeds 1 MiB")
+        stream.seek(0)
+        raw = stream.read(1048576)
+    try:
+        return json.loads(raw, object_pairs_hook=unique)
+    except RecursionError as exc:
+        raise ValueError("nested summary") from exc
+
+
+def classifier_run(r, reverse):
+    def require(ok, message):
+        if not ok:
+            raise ValueError(message)
+
+    def positive(n):
+        return type(n) is int and 0 < n <= 10**15
+
+    require(isinstance(r, dict), "expected an object")
+    for key, value in CLASSIFIER.items():
+        require(type(r[key]) is type(value) and r[key] == value, key)
+    batch, route = r["batch"], r["route"]
+    require(positive(batch) and batch in (1, 1797), "batch")
+    require(route in ("cpu", "metal", "wasm", "webgpu"), "route")
+    require(r["reverse"] is reverse, "run order")
+    schedule = r.get("schedule", "alternating")
+    require(schedule in ("alternating", "blocked"), "schedule")
+    identity = [batch, route, field(r, "host"), field(r, "runtime")]
+    require(all(type(s) is str and s.strip() for s in identity[2:]), "host or runtime")
+    if "missing" in r:
+        require(
+            r["missing"] is True and not any(k in r for k in ("A", "B", "samples")),
+            "conflicting evidence",
+        )
+        return None
+    blocked = False
+    metrics = {}
+    for role in "AB":
+        p = r[role]
+        identity.extend(
+            (field(p, "version"), hash_field(p, "build"), field(p, "adapter"))
+        )
+        require(p["backend"] == route and p["adapter"] == r["A"]["adapter"], "device")
+        require(positive(p["first_ns"]) and positive(p["load_ns"]), "startup")
+        require(
+            isinstance(p["peaks"], list)
+            and len(p["peaks"]) == 2
+            and all(map(positive, p["peaks"])),
+            "peak bytes",
+        )
+        maps = p["maps"]
+        require(type(maps) is list and all(map(positive, maps)), "map sizes")
+        if route == "webgpu":
+            require(
+                len(maps) >= 2 and maps[0] == 132 and maps[-1] == 4 * (10 * batch + 32),
+                "score map",
+            )
+            blocked |= len(maps) > 2
+        else:
+            require(not maps, "unexpected GPU map")
+        require(positive(p["readbacks"]), "readback")
+        blocked |= p["readbacks"] > 1
+        metrics[role] = {
+            k: p[k] for k in ("load_ns", "first_ns", "peaks", "maps", "readbacks")
+        }
+    require(all(type(s) is str and s.strip() for s in identity[1:]), "identity")
+    require(type(r["samples"]) is list and len(r["samples"]) == 60, "incomplete pairs")
+    times = {"A": [], "B": []}
+    orders = ["AB", "BA"] * 15 if schedule == "alternating" else ["AB"] * 15 + ["BA"] * 15
+    if reverse:
+        orders.reverse()
+    for j, row in enumerate(r["samples"]):
+        require(type(row) is list and len(row) == 6, "sample fields")
+        i, role, ns, count, matches, error = row
+        order = orders[j // 2]
+        require(type(i) is int and i == j // 2 and role == order[j % 2], "pair order")
+        require(positive(ns), "duration")
+        require(
+            positive(count)
+            and count == 10 * batch
+            and positive(matches)
+            and matches == batch,
+            "checked output",
+        )
+        require(type(error) in (float, int) and 0 <= error <= 2e-5, "score error")
+        times[role].append(ns)
+    for role, values in times.items():
+        metrics[role].update(
+            p50_ns=statistics.median(values), p95_ns=sorted(values)[28]
+        )
+    ratios = [b / a for a, b in zip(times["A"], times["B"])]
+    ab, ba = (
+        statistics.median(ratio for order, ratio in zip(orders, ratios) if order == key)
+        for key in ("AB", "BA")
+    )
+    metrics.update(
+        AB=ab,
+        BA=ba,
+        order_gap=abs(ab - ba),
+        median=statistics.median(ratios),
+        spread=max(ratios) - min(ratios),
+    )
+    return identity, blocked, metrics
+
+
+def classifier_verdict(records):
+    """Compare one route and batch, including a reversed repeat when needed."""
+    try:
+        if not 1 <= len(records) <= 2:
+            raise ValueError("expected one run and optional repeat")
+        runs = [classifier_run(r, bool(i)) for i, r in enumerate(records)]
+    except (ValueError, TypeError, KeyError, OverflowError) as exc:
+        return {"status": "invalid", "reason": str(exc)}
+    schedule = records[0].get("schedule", "alternating")
+    if schedule != records[-1].get("schedule", "alternating"):
+        return {"status": "inconclusive", "reason": "repeat schedule changed"}
+    if runs[0] is None:
+        return {"status": "missing", "schedule": schedule}
+    if runs[-1] is None:
+        # A transfer violation is conclusive even if the timing repeat cannot run.
+        return {
+            "status": "regression" if runs[0][1] else "inconclusive",
+            "reason": "device unavailable during repeat",
+            "schedule": schedule,
+            "route": records[0]["route"],
+            "batch": records[0]["batch"],
+            "runs": [runs[0][2]],
+        }
+    if runs[0][0] != runs[-1][0]:
+        return {"status": "inconclusive", "reason": "repeat identity changed"}
+    metrics = [run[2] for run in runs]
+    if any(run[1] for run in runs):
+        status = "regression"
+    elif records[0]["A"]["build"] == records[0]["B"]["build"]:
+        # An unchanged binary cannot demonstrate an improvement or regression.
+        stable = all(
+            1 / 1.03 <= m[k] <= 1.03 for m in metrics for k in ("AB", "BA", "median")
+        )
+        status = "pass" if stable else "inconclusive"
+    elif any((m["AB"] > 1.03) != (m["BA"] > 1.03) for m in metrics):
+        status = "inconclusive"
+    elif all(m["median"] > 1.03 for m in metrics):
+        status = "regression" if len(runs) == 2 else "repeat"
+    elif any(max(m["median"], m["AB"], m["BA"]) > 1.03 for m in metrics):
+        status = "inconclusive"
+    else:
+        status = "pass"
+    return {
+        "status": status,
+        "route": records[0]["route"],
+        "batch": records[0]["batch"],
+        "model_bytes": CLASSIFIER["model_bytes"],
+        "schedule": schedule,
+        "calibration": records[0]["A"]["build"] == records[0]["B"]["build"],
+        "runs": metrics,
+    }
+
+
 def main() -> int:
+    if sys.argv[1:2] == ["--classifier"]:
+        parser = argparse.ArgumentParser(description=classifier_verdict.__doc__)
+        parser.add_argument("run", type=Path)
+        parser.add_argument("repeat", type=Path, nargs="?")
+        args = parser.parse_args(sys.argv[2:])
+        try:
+            result = classifier_verdict(
+                [read_classifier(p) for p in (args.run, args.repeat) if p]
+            )
+        except OSError:
+            result = {
+                "status": "inconclusive",
+                "reason": "missing or unreadable local evidence",
+            }
+        except ValueError as exc:
+            result = {"status": "invalid", "reason": str(exc)}
+        print(json.dumps(result))
+        return 0 if result["status"] == "pass" else 1
     if sys.argv[1:2] == ["--paired"]:
         parser = argparse.ArgumentParser(description=paired_verdict.__doc__)
         parser.add_argument("source", type=Path)

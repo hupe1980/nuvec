@@ -71,6 +71,16 @@ For [bidirectional attention](@/docs/python.md#how-do-i-run-bidirectional-attent
 
 Nuvec selects the first visible CUDA device. To use the same physical GPU across processes, copy its full `GPU-…` identifier from `nvidia-smi -L` and set `CUDA_VISIBLE_DEVICES` to that identifier before starting each process. The selected GPU becomes device zero. [NVIDIA documents how visibility changes device order](https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/environment-variables.html).
 
+### How do I verify CUDA execution?
+
+From a Linux checkout with CUDA installed, run the workload test. It needs no model download.
+
+```sh
+NUVEC_REQUIRE_CUDA=1 cargo test --locked -p nuvec --features cuda --test device_report -- --nocapture
+```
+
+Look for `cuda:0 verified`. The test checks a dense projection, an affine four-bit product, causal attention and the gradient of a sum of squares. It also checks invalid inputs. Setting `NUVEC_REQUIRE_CUDA=1` makes a missing device fail the test. For a specific model, check its actual shapes and operations separately.
+
 ### Why is CUDA unavailable?
 
 Inspect `nuvec::DeviceReport::cuda().status` before selecting a stream.
@@ -371,6 +381,19 @@ A rank-two FP32 matrix product with bias, sigmoid and a row sum is a candidate. 
 
 Already computed arrays count as inputs. Existing graph errors propagate. CPU and CUDA can record different operations for the same expression, especially attention. Check the actual CUDA schedule before submitting it. Use `DeviceReport::cuda()` for runtime availability and the [projection example](#does-nuvec-support-cuda) to test execution and readback.
 
+To check attention shapes on a CPU-only host, pass the query, key and value shapes directly to the CUDA planner. This avoids building a CPU graph. A successful plan leaves driver availability and free memory unchecked.
+
+```rust
+use nuvec::{DType, fast::{AttentionOptions, plan_cuda_attention}};
+
+let shape = [1, 1, 2, 64];
+let plan = plan_cuda_attention(&shape, &shape, &shape, DType::F32, &AttentionOptions::causal())?;
+assert_eq!(plan.max_intermediate_bytes, 0);
+# Ok::<(), nuvec::Error>(())
+```
+
+For causal attention, use a head width of 64, 128 or 256 and at least as many keys as queries.
+
 ## How do I require qualified CUDA execution?
 
 Use `Scheduled::cuda_support()` to check the graph, device and driver. Call `Scheduled::eval_qualified_cuda()` to recheck at submission. A refusal leaves pending work untouched. Use `cuda_profile()` for an offline graph check.
@@ -388,12 +411,12 @@ Use `code` for branching and `remedy` for display. Rebuild on another device onl
 
 ## How work reaches the GPU
 
-Evaluating a graph encodes one Metal compute dispatch per node into command buffers and commits them without waiting:
+Nuvec groups Metal operations into command buffers so the CPU can prepare new work while the GPU runs.
 
 - **Growing command buffers.** An evaluation that starts with the GPU idle commits after 8 dispatches, so the GPU starts quickly, then doubles the batch while the GPU is busy (up to 256). A command buffer that makes new buffers commits after 50 dispatches, as MLX's 50 ops, so later work reuses its intermediates.
 - **Minimal barriers.** Dispatches that don't depend on each other run concurrently within a command buffer; a memory barrier is inserted only when a dispatch reads what an earlier one wrote.
 - **Ordering by fences.** Command buffers are ordered through per-buffer fences, so independent work from different evaluations can overlap on the GPU.
-- **Errors.** A GPU failure is reported by the first read of an affected array, and every later GPU result on the device reports it too, as in MLX.
+- **Errors.** If a command buffer fails, its outputs, later chunks of that evaluation and dependent reads report the failure. Reading a failed array again returns the same error. On a healthy device, retry with a fresh graph built from unaffected inputs.
 
 Kernels are compiled ahead of time into `nuvec.metallib` when Apple's Metal toolchain is installed. Otherwise their sources are embedded and compiled, with the same options, when the GPU is first used: about 20 seconds once, then cached by macOS (`NUVEC_METALLIB=off` selects this mode; `NUVEC_REQUIRE_METALLIB=1` makes it a build error).
 

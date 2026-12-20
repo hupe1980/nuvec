@@ -297,7 +297,10 @@ assert.throws(() => nv.array([1], [1, 2]), RangeError);
 assert.throws(() => matrix.matmul(v), /matmul/);
 assert.throws(() => matrix.add(v), /matching/);
 assert.throws(() => v.item(), /one element/);
-assert.throws(() => nv.grad((x) => x)(v), /scalar/);
+assert.throws(() => nv.grad((x) => x)(v), {
+  code: "non_scalar_loss", message: /scalar/,
+});
+assert.throws(() => nv.array([[1, 2]]).add([3, 4, 5]), { code: "shape" });
 for (const device of ["wasm", "webgpu", "cuda", "metal", "unknown"]) {
   await assert.rejects(y.eval({ device }), /Choose/);
   await assert.rejects(
@@ -1189,6 +1192,9 @@ for (const options of [{}, { causal: true, scale: 0.5 }]) {
   const input = nv.array(new Float32Array(128).fill(1), [2, 64]);
   const source = fixture({ __metadata__: { format: "mlx" } });
   const layer = new nv.nn.QuantizedLinear(source, format);
+  assert.throws(() => new nv.nn.QuantizedLinear(
+    fixture({ scales: { ...fields.scales, shape: [1] } }), format,
+  ), { code: "invalid_tensor", message: /scales/ });
   function named(names, mutate = () => {}) {
     const header = {};
     for (const [i, name] of names.entries()) {

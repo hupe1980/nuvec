@@ -469,12 +469,18 @@ import * as nv from "nuvec/lazy";
 
 const layer = new nv.nn.Linear([[2, 1]], [1]);
 await nv.withDevice("gpu", async device => {
+  console.log(device.backend);
   for (const batch of [[[1, 2]], [[3, 4], [5, 6]]]) {
     const y = layer.forward(nv.array(batch));
     console.log(await y.eval({ device })); // [5], then [11, 17]
   }
 });
 ```
+
+`device.backend` identifies the selected implementation. Await `eval` to check that the work completed.
+If the adapter is unavailable or the graph raises `unsupported_graph`, retry with
+`await y.eval({ device: "cpu" })`. Fix mismatched shapes (`shape`), invalid weight
+fields (`invalid_tensor`) and vector losses (`non_scalar_loss`) before retrying.
 
 For wide float32 layers with one to four input rows, WebGPU can split each dot product across several threads. Selection is automatic. Different summation orders can change the last few digits. Compare with a tolerance.
 

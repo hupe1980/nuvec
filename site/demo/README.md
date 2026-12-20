@@ -35,6 +35,25 @@ uv run --python 3.13 --with playwright playwright install firefox
 uv run --python 3.13 test_browser.py
 ```
 
+## Compare completed predictions
+
+From the repository root, set `BASE` and `CANDIDATE` to Python executables in separate environments with NumPy and the wheels under comparison. Start with the same wheel in both environments to measure noise.
+
+```sh
+out=$(mktemp -d)
+uv run --python 3.13 site/demo/verify.py --compare cpu 1797 "$BASE" "$CANDIDATE" > "$out/run.json"
+uv run --python 3.13 site/demo/verify.py --compare cpu 1797 "$BASE" "$CANDIDATE" --reverse > "$out/repeat.json"
+uv run scripts/validate_parity.py --classifier "$out/run.json" "$out/repeat.json"
+```
+
+Use `cpu` or `metal` with 1 or 1797 images. For `wasm` or `webgpu`, add `--with playwright` before the script path, use local Chrome and pass two unpacked npm package directories. Use trusted installations only. Keep the same argument order for the repeat.
+
+The default schedule swaps the leading worker after every pair. To diagnose back-to-back calls, add `--schedule blocked` to **both** collection commands. This swaps the leader once, after 15 pairs. Keep `--reverse` on the second command. The validator rejects mixed schedules.
+
+`AB` and `BA` are median candidate-to-baseline latency ratios grouped by which worker ran first. `order_gap` is their absolute difference. A small gap can still hide a slow candidate, so check both ratios.
+
+Each worker checks every prediction, including five warmups. Compare 30 pairs in both starting orders. Times are nanoseconds. Peaks are process RSS high-water marks or sampled Chrome page heap in bytes, excluding separate GPU allocations. Only a pass exits zero. If the device disappears during the repeat, the report keeps the first run. Timing stays inconclusive. An extra GPU readback still fails the check.
+
 ## Data
 
 E. Alpaydin and C. Kaynak, [Optical Recognition of Handwritten Digits](https://doi.org/10.24432/C50P49), UCI Machine Learning Repository, 1998. [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).

@@ -766,3 +766,215 @@ class QualificationTests(unittest.TestCase):
             with redirect_stderr(io.StringIO()) as messages:
                 self.assertEqual(compare(p, q, 0.02), 1)
             self.assertIn("disjoint", messages.getvalue())
+
+
+class ClassifierTests(unittest.TestCase):
+    def record(self, ratio=1, reverse=False):
+        participant = {
+            "version": "0.24.0",
+            "build": "a" * 64,
+            "backend": "webgpu",
+            "adapter": "apple",
+            "load_ns": 12,
+            "first_ns": 15,
+            "peaks": [128, 128],
+            "maps": [132, 168],
+            "readbacks": 1,
+        }
+        return dict(
+            validator.CLASSIFIER,
+            host="mac",
+            runtime="Chrome",
+            route="webgpu",
+            batch=1,
+            A=participant,
+            B=dict(participant, build="c" * 64),
+            reverse=reverse,
+            samples=[
+                [i, role, 100 if role == "A" else round(100 * ratio), 10, 1, 0]
+                for i in range(30)
+                for role in ("BA" if (i % 2) ^ reverse else "AB")
+            ],
+        )
+
+    def test_threshold(self):
+        for ratio, status in [(1.02, "pass"), (1.03, "pass"), (1.04, "regression")]:
+            with self.subTest(ratio=ratio):
+                records = [self.record(ratio)]
+                if ratio > 1.03:
+                    self.assertEqual(
+                        validator.classifier_verdict(records)["status"], "repeat"
+                    )
+                    records.append(self.record(ratio, True))
+                self.assertEqual(
+                    validator.classifier_verdict(records)["status"], status
+                )
+        self.assertEqual(
+            validator.classifier_verdict([self.record(1.04), self.record(1, True)])[
+                "status"
+            ],
+            "inconclusive",
+        )
+
+    def test_incomplete(self):
+        for change in (
+            {"reverse": False},
+            {"host": "other"},
+            {"runtime": "Firefox"},
+            {"B": None},
+        ):
+            with self.subTest(change=change):
+                runs = [self.record(1.04), self.record(1.04, True) | change]
+                self.assertNotEqual(
+                    validator.classifier_verdict(runs)["status"], "regression"
+                )
+        record = self.record()
+        for row in record["samples"][1::4]:
+            row[2] = 110
+        self.assertEqual(
+            validator.classifier_verdict([record])["status"], "inconclusive"
+        )
+
+    def test_integrity(self):
+        for key, value in (
+            ("model", "b" * 64),
+            ("fixture", "x"),
+            ("warmups", 4),
+            ("batch", 2),
+            ("boundary", "enqueue"),
+            ("samples", []),
+            ("reverse", 0),
+        ):
+            with self.subTest(key=key):
+                self.assertNotEqual(
+                    validator.classifier_verdict([self.record() | {key: value}])[
+                        "status"
+                    ],
+                    "pass",
+                )
+        for key, value in (
+            ("adapter", "other"),
+            ("build", ""),
+            ("maps", [132, 4]),
+            ("peaks", [-1, 1]),
+            ("backend", "wasm"),
+            ("readbacks", 2),
+            ("first_ns", False),
+        ):
+            r = self.record()
+            r["B"][key] = value
+            self.assertNotEqual(validator.classifier_verdict([r])["status"], "pass")
+        for index, value in [
+            (0, 2),
+            (1, "A"),
+            (2, float("nan")),
+            (2, float("inf")),
+            (2, 0),
+            (2, True),
+            (3, 9),
+            (4, 0),
+            (5, 2.1e-5),
+            (5, -1),
+        ]:
+            r = self.record()
+            r["samples"][-2][index] = value
+            self.assertNotEqual(validator.classifier_verdict([r])["status"], "pass")
+
+    def test_bounded_input(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "scores.json"
+            for data in [
+                b" " * 1048576 + b"{}",
+                b'{"batch":1,"batch":1797}',
+                b"[" * 2000,
+            ]:
+                path.write_bytes(data)
+                with self.assertRaises(ValueError):
+                    validator.read_classifier(path)
+
+    def test_trace_and_missing(self):
+        r = self.record()
+        r["B"]["maps"].insert(1, 256)
+        self.assertEqual(validator.classifier_verdict([r])["status"], "regression")
+        for key in ("A", "B", "samples"):
+            del r[key]
+        r["missing"] = True
+        self.assertEqual(validator.classifier_verdict([r])["status"], "missing")
+        full = self.record()
+        full["batch"] = 1797
+        for role in "AB":
+            full[role]["maps"] = [132, 72008]
+        for row in full["samples"]:
+            row[3:5] = [17970, 1797]
+        self.assertEqual(validator.classifier_verdict([full])["status"], "pass")
+        full["samples"][-1][4] -= 1
+        self.assertEqual(validator.classifier_verdict([full])["status"], "invalid")
+
+    def test_blocked_schedule(self):
+        def blocked(reverse):
+            record = self.record(reverse=reverse)
+            record["schedule"] = "blocked"
+            for i in range(30):
+                order = "BA" if (i < 15) == reverse else "AB"
+                for j, role in enumerate(order):
+                    row = record["samples"][2 * i + j]
+                    row[1] = role
+                    row[2] = 100 if role == "A" else (104 if order == "AB" else 101)
+            return record
+
+        runs = [blocked(False), blocked(True)]
+        result = validator.classifier_verdict(runs)
+        self.assertEqual(result["status"], "inconclusive")
+        self.assertEqual(result["schedule"], "blocked")
+        for run in result["runs"]:
+            self.assertEqual((run["AB"], run["BA"]), (1.04, 1.01))
+            self.assertAlmostEqual(run["order_gap"], 0.03)
+        for record in runs:
+            for row in record["samples"]:
+                if row[1] == "B":
+                    row[2] = 104
+        self.assertEqual(validator.classifier_verdict(runs)["status"], "regression")
+        mixed = [runs[0], self.record(1.04, True)]
+        self.assertEqual(validator.classifier_verdict(mixed)["status"], "inconclusive")
+        for value in (None, True, [], "unknown", "alternating"):
+            changed = runs[0] | {"schedule": value}
+            self.assertEqual(validator.classifier_verdict([changed])["status"], "invalid")
+        runs[0]["samples"][30][1] = "A"
+        self.assertEqual(validator.classifier_verdict(runs)["status"], "invalid")
+
+    def test_missing_repeat_preserves_observations(self):
+        missing = self.record(reverse=True)
+        for key in ("A", "B", "samples"):
+            del missing[key]
+        missing["missing"] = True
+        missing["runtime"] = "unavailable"
+        first = self.record(1.04)
+        result = validator.classifier_verdict([first, missing])
+        self.assertEqual(result["status"], "inconclusive")
+        self.assertEqual(result["runs"][0]["median"], 1.04)
+        first["B"]["maps"].insert(1, 256)
+        self.assertEqual(
+            validator.classifier_verdict([first, missing])["status"], "regression"
+        )
+        for field in ("host", "runtime"):
+            with self.subTest(field=field):
+                self.assertEqual(
+                    validator.classifier_verdict([first, missing | {field: []}])["status"],
+                    "invalid",
+                )
+
+    def test_reversed_build_identity(self):
+        first = self.record(1.04)
+        repeat = self.record(1.04, True)
+        repeat["B"]["build"] = "b" * 64
+        self.assertEqual(
+            validator.classifier_verdict([first, repeat])["status"], "inconclusive"
+        )
+
+    def test_identical_binary_noise(self):
+        for ratio in (0.90, 1.04):
+            r = self.record(ratio)
+            r["B"]["build"] = r["A"]["build"]
+            self.assertEqual(
+                validator.classifier_verdict([r])["status"], "inconclusive"
+            )

@@ -179,6 +179,11 @@ jobs:
             nvidia-cuda-cccl==13.2.86 nvidia-curand==10.4.5.76
           CUDA_TOOLKIT_PATH="$sdk/nvidia/cu13" cargo check --locked --workspace --all-targets --all-features
           cargo test --locked -p nuvec --test api_surface -p nuvec-nn --test dense_parity
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+      - name: Resume MNIST on synthetic CPU inputs
+        run: |
+          cargo build --locked -p nuvec-nn --example mnist
+          MNIST_BIN=target/debug/examples/mnist just test-scripts test_mnist.py
       - name: Check Wasm kernels and graph planning
         run: |
           rustup target add wasm32-unknown-unknown
@@ -195,6 +200,6 @@ jobs:
           NUVEC_TSC="$RUNNER_TEMP/nuvec-types/node_modules/.bin/tsc" bash javascript/scripts/check-pack.sh
       - name: Test device checks and benchmarks offline
         run: |
-          cargo test --locked -p nuvec --example cuda_qualify
+          cargo test --locked -p nuvec --example cuda_qualify --test device_report
           PYTHONPATH=scripts python3 -m unittest scripts.tests.gpu.test_bench_cuda
       - run: cargo test --locked -p nuvec-core -p nuvec-cpu -p nuvec-io -p nuvec-kernels -p nuvec-gpu

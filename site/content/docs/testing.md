@@ -20,6 +20,19 @@ Run the command for your application from its project directory. For Python, act
 
 In a Nuvec checkout, `python3 scripts/checks/version.py` checks the source manifests and Cargo lockfiles offline. An installed package can differ from the checkout.
 
+## How do I check memory after repeated requests?
+
+Warm up the model, wait for the results and drop request arrays, including views. Compare the same shapes at the same point in each batch. On Metal, `nuvec::memory::stats().active_with_mapped` already includes mapped files. Read `cache` separately to see what the allocator can reuse. A larger process footprint alone cannot tell you which arrays are still live.
+
+Run each check separately from the repository root. The Metal check temporarily lowers the process-wide allocation limit and verifies recovery on Apple Silicon.
+
+```sh
+cargo test -p nuvec --test memory_metal -- --ignored --exact repeated_cpu_requests --nocapture
+cargo test -p nuvec --test memory_metal -- --ignored --exact repeated_metal_requests --nocapture
+```
+
+Each run alternates four shapes with a two-entry trace cache. Expect misses to rise while the entry count stays at two. [Inspect trace reuse](@/docs/compile.md#why-does-my-function-trace-again).
+
 ## How do I test the WebGPU decoder?
 
 The single-layer test creates its own four-bit weights and tokenizer. From the repository root, build and serve the JavaScript package in a temporary directory. Use Node.js 24+, npm, Rust and Python 3.

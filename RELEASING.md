@@ -88,6 +88,10 @@ Keep each run directory until its evidence is archived. Preflight checks both nu
 
 Add `--publish` to the validator to archive a verified pair locally. Use `--fixture-only` with `qualify-mlx` for numerical checks without model weights. For allocator or indexing changes, run `just soak 1` and `just test-large` on a Mac with enough memory. [Benchmark guide](https://hupe1980.github.io/nuvec/docs/benchmarks/)
 
+### Classifier diagnostics
+
+Use the [paired classifier check](site/demo/README.md#compare-completed-predictions) for changes to packed inference, scheduling or host reads. Record the exact builds, batch and device. Keep the generation checks above. Calibrate with identical builds first. Treat order-dependent timings as inconclusive. Investigate any extra score readback or incorrect prediction. For a median time ratio above 1.03, repeat with reversed starting order before attributing a slowdown to a build.
+
 ## Diagnose long decode on a release Mac
 
 For a completed Qwen3-30B-A3B-4bit 160-repeat comparison, set `record` to the printed `local replay` path. The private directory under `.qualification/paired-decode/` holds the exact record and two executables. Retain the whole directory through qualification. Only run binaries from your own trusted checkout. Use a quiet Mac on AC with normal power mode and the original software versions. The output directory must be new.

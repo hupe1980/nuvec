@@ -101,3 +101,32 @@ fn nodes_evaluated_inside_a_transform_are_released_on_exit() {
     );
     assert_eq!(y.item::<f32>().unwrap(), 4.0);
 }
+
+#[test]
+fn failed_and_unwound_traces_detach_evaluated_nodes() {
+    for unwind in [false, true] {
+        let kept = std::cell::RefCell::new(None);
+        let x = Array::from(2.0f32);
+        let run = || {
+            grad(|v: &Array| -> Result<Array> {
+                let square = v * v;
+                square.eval()?;
+                assert!(graph::is_tracer(&square));
+                *kept.borrow_mut() = Some(square);
+                assert!(!unwind, "abort trace");
+                Err(Error::InvalidArgument("abort trace".into()))
+            })(&x)
+        };
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
+        if unwind {
+            assert!(result.is_err());
+        } else {
+            assert!(matches!(result.unwrap(), Err(Error::InvalidArgument(_))));
+        }
+        let square = kept.into_inner().unwrap();
+        assert!(!graph::is_tracer(&square));
+        assert!(graph::inputs(&square).is_empty());
+        assert_eq!(square.item::<f32>().unwrap(), 4.);
+        assert_eq!(grad(loss)(&x).unwrap().item::<f32>().unwrap(), 4.);
+    }
+}

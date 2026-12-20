@@ -19,6 +19,15 @@ root = Path(os.environ.get("NUVEC_SITE_ROOT", Path(__file__).resolve().parents[1
 base = "https://hupe1980.github.io/nuvec/"
 
 
+MAP_TRACE = """
+              const map = GPUBuffer.prototype.mapAsync;
+              GPUBuffer.prototype.mapAsync = function(mode, ...args) {
+                if (mode === GPUMapMode.READ) console.log("packed-read", this.size);
+                return map.call(this, mode, ...args);
+              };
+            """
+
+
 def test_pad(page, requests):
     pad = page.locator("#pad")
     result = page.locator("#comparison")
@@ -156,13 +165,7 @@ def test_packed(page, requests, gpu):
     if gpu and not cpu_only:
         def trace_worker(route):
             worker = root / "adapter/runtime/webgpu/worker.js"
-            route.fulfill(content_type="text/javascript", body="""
-              const map = GPUBuffer.prototype.mapAsync;
-              GPUBuffer.prototype.mapAsync = function(mode, ...args) {
-                if (mode === GPUMapMode.READ) console.log("packed-read", this.size);
-                return map.call(this, mode, ...args);
-              };
-            """ + worker.read_text())
+            route.fulfill(content_type="text/javascript", body=MAP_TRACE + worker.read_text())
 
         page.route("**/webgpu/worker.js", trace_worker)
         page.on("console", lambda msg: maps.append(int(msg.text.split()[1]))
@@ -319,11 +322,159 @@ def check(browser, width, gpu):
     browser.close()
 
 
-cpu_only = "--cpu-only" in sys.argv
-reference = np.stack([scores_for("base"), scores_for("adapted")])
-expected = [[i, int(y), int(a), int(b)] for i, (y, a, b) in
-            enumerate(zip(labels, *reference.argmax(axis=2)), 1)]
-with sync_playwright() as pw:
-    check(pw.chromium.launch(channel="chrome"), 1120, True)
-    if not cpu_only:
-        check(pw.firefox.launch(), 375, False)
+def browser_worker(route, batch, package):
+    """Time in the page, excluding Playwright serialization. Trace a separate execution."""
+    import json
+    from urllib.parse import urlparse
+
+    from verify import assets, observation, serve
+
+    package = package.resolve()
+    reference = packed_scores()[:batch]
+    model = (assets / "classifier.safetensors").read_bytes()
+    fixture = (assets / "test.bin").read_bytes()
+    maps = []
+    digest = hashlib.sha256()
+    for path in sorted(package.rglob("*")):
+        if path.suffix in (".js", ".wasm", ".json") and path.is_file():
+            digest.update(path.relative_to(package).as_posix().encode())
+            digest.update(hashlib.sha256(path.read_bytes()).digest())
+
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(
+            channel="chrome", args=["--enable-precise-memory-info"]
+        )
+
+        def prepare(trace):
+            page = browser.new_page(service_workers="block")
+
+            def local(request):
+                url = urlparse(request.request.url)
+                if url.netloc != "localhost":
+                    return request.abort()
+                headers = {"Cross-Origin-Embedder-Policy": "require-corp"}
+                if url.path == "/":
+                    return request.fulfill(
+                        content_type="text/html",
+                        body="<title>Classifier</title>",
+                        headers={
+                            "Cross-Origin-Opener-Policy": "same-origin",
+                            **headers,
+                        },
+                    )
+                path = (package / url.path.lstrip("/")).resolve()
+                if not path.is_relative_to(package) or not path.is_file():
+                    return request.abort()
+                if trace and url.path == "/webgpu/worker.js":
+                    return request.fulfill(
+                        content_type="text/javascript",
+                        headers=headers,
+                        body=MAP_TRACE + path.read_text(),
+                    )
+                request.fulfill(path=path,headers=headers)
+
+            page.route("**/*", local)
+            page.on(
+                "console",
+                lambda msg: (
+                    maps.append(int(msg.text.split()[1]))
+                    if msg.text.startswith("packed-read ")
+                    else None
+                ),
+            )
+            page.goto("http://localhost/")
+            meta = page.evaluate(
+                """async ([route, batch, weights, rows]) => {
+              if (!crossOriginIsolated) throw Error("coarse browser clock");
+              const nv = await import("/lazy.js");
+              const bytes = Uint8Array.fromBase64(weights);
+              const x = nv.array(Float32Array.from(Uint8Array.fromBase64(rows).filter((_,i)=>i%65!==64),v=>v/16),[batch,64]);
+              const start = performance.now();
+              const layers = nv.nn.QuantizedLinear.loadMany(bytes,{bits:4,groupSize:64});
+              const model = new nv.nn.Sequential(layers.get("hidden"), new nv.nn.ReLU(), layers.get("digits"));
+              const ns = t => Math.round((performance.now()-t)*1e6);
+              const load_ns = ns(start);
+              const gpu = route === "webgpu";
+              const adapter = gpu && await navigator.gpu?.requestAdapter();
+              if (gpu && (!adapter || adapter.info.isFallbackAdapter)) return {missing:true};
+              let scope;
+              window.predict = async () => {
+                const start = performance.now();
+                if (!scope) {
+                  await new Promise((resolve,reject) => {
+                    window.session = nv.withDevice(gpu?"gpu":"cpu", device=>{
+                      scope = device;
+                      resolve();
+                      return new Promise(end=>window.finish=end);
+                    });
+                    session.catch(reject);
+                  });
+                }
+                if (scope.backend !== route) throw Error("wrong route");
+                const result = await model.forward(x).eval({device:scope});
+                return [ns(start), new Uint8Array(result.buffer,result.byteOffset,result.byteLength).toBase64()];
+              };
+              return {load_ns, adapter:gpu ? adapter.info.vendor+"/"+adapter.info.architecture : "wasm-simd"};
+            }""",
+                [
+                    route,
+                    batch,
+                    base64.b64encode(model).decode(),
+                    base64.b64encode(fixture[: batch * 65]).decode(),
+                ],
+            )
+            return page, meta
+
+        page, meta = prepare(False)
+        if meta.get("missing"):
+            print(json.dumps(meta), flush=True)
+            return
+        meta.update(
+            version=json.loads((package / "package.json").read_text())["version"],
+            build=digest.hexdigest(),
+            backend=route,
+            runtime=browser.version,
+            readbacks=1,
+            maps=maps,
+        )
+
+        def predict():
+            ns, values = page.evaluate("predict()")
+            return ns, np.frombuffer(base64.b64decode(values), dtype="<f4").reshape(
+                batch, 10
+            )
+
+        serve(
+            meta,
+            reference,
+            predict,
+            lambda: page.evaluate("performance.memory.usedJSHeapSize"),
+        )
+        page.evaluate("finish(); session")
+        page.close()
+        # A separate page keeps trace overhead out of the first and warm predictions.
+        if route == "webgpu":
+            trace, _ = prepare(True)
+            _, values = trace.evaluate("predict()")
+            observation(
+                np.frombuffer(base64.b64decode(values), dtype="<f4").reshape(batch, 10),
+                reference,
+            )
+            trace.evaluate("finish(); session")
+            trace.close()
+            meta["readbacks"] = len(maps) - 1
+        browser.close()
+        print(json.dumps(meta), flush=True)
+
+
+if __name__ == "__main__":
+    cpu_only = "--cpu-only" in sys.argv
+    reference = np.stack([scores_for("base"), scores_for("adapted")])
+    expected = [
+        [i, int(y), int(a), int(b)]
+        for i, (y, a, b) in enumerate(zip(labels, *reference.argmax(axis=2)), 1)
+    ]
+    with sync_playwright() as pw:
+        check(pw.chromium.launch(channel="chrome"), 1120, True)
+        if not cpu_only:
+            check(pw.firefox.launch(), 375, False)

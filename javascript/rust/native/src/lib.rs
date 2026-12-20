@@ -11,6 +11,14 @@ use std::sync::{Arc, OnceLock};
 mod dense;
 use dense::{DensePlan, GELU, SKIP, dense_plan};
 
+/// Compiled route only. Device discovery runs when the task executes.
+#[napi]
+pub const BACKEND: &str = if cfg!(feature = "cuda") {
+    "cuda"
+} else {
+    "metal"
+};
+
 // Compile the same planner directly into the add-on. GPU-only Node programs
 // need neither a Wasm instance nor an extra CPU copy of the input tensors.
 #[napi]
@@ -328,13 +336,8 @@ impl Task for Inference {
     type JsValue = Float32Array;
 
     fn compute(&mut self) -> Result<Self::Output> {
-        let backend = if cfg!(feature = "cuda") {
-            "cuda"
-        } else {
-            "metal"
-        };
         let device =
-            Device::from_backend(backend).map_err(|e| Error::from_reason(e.to_string()))?;
+            Device::from_backend(BACKEND).map_err(|e| Error::from_reason(e.to_string()))?;
         with_stream(device, || {
             if let Some(upload) = self.upload.take() {
                 self.model

@@ -14,8 +14,10 @@ Run these commands from the repository root. Use `just --list` to find available
 | Preview the site | `zola --root site serve` |
 | Check documentation claims | `bash scripts/checks/check_docs_claims.sh` |
 | Train on verified [MNIST inputs](../site/content/docs/neural-networks.md#how-do-i-stream-mnist-from-numpy) | `just mnist --epochs 3` on Apple Silicon |
+| Test [MNIST restarts](../site/content/docs/neural-networks.md#how-do-i-resume-mnist-training) | Build with `cargo build -p nuvec-nn --example mnist`, then run `MNIST_BIN=target/debug/examples/mnist just test-scripts test_mnist.py`. Add `MNIST_FULL=1` for the CPU and Metal matrix. |
 | Compare decode and first token on an idle Mac connected to AC | `just bench-parity --tier smoke --baseline TAG --out RECORD` |
 | Check all eight smoke comparisons offline | `just bench-validate --require-smoke TAG RECORD` |
+| [Compare classifier builds](../site/demo/README.md#compare-completed-predictions) | Measure checked host scores on CPU, Metal, Wasm or WebGPU. |
 | [Time a lazy array](../site/content/docs/benchmarks.md#how-do-i-time-a-lazy-array) | Build a new result per iteration and wait for completion before stopping the timer. |
 | Compare CUDA attention | [Run both attention benchmarks](../site/content/docs/gpu.md#how-do-i-benchmark-cuda-attention) with TF32 disabled. Use `--attention sdpa-first` on the second MLX run. No model downloads. |
 | Check MLX CUDA matrix products | Run `uv run scripts/bench_cuda.py --gemm float32` on an NVIDIA host with `NVIDIA_TF32_OVERRIDE` unset. Repeat with `MLX_ENABLE_TF32=1` in a fresh process. Use `--gemm all` for all three dtypes. |
@@ -44,6 +46,10 @@ For comparisons across checkouts, give each tree a separate `CARGO_TARGET_DIR`. 
 The tests use temporary directories and mock remote provisioning. The first run may download tools and dependencies through uv. Fixture recipes can replace checked-in data. Benchmark runs can fetch models and use substantial memory.
 
 Add standalone comparisons under `benchmarks/`, fixture generators under `fixtures/` and offline checks under `tests/<subject>/test_*.py`. Run the latter through the recipe so Python can import the collectors. Shared collectors, evidence replay tools and release entry points live here at the top level. Some records verify the collector's exact bytes. Keep those files stable when reorganizing unrelated tools.
+
+## Verify CUDA workloads
+
+Run the [device test](../site/content/docs/gpu.md#how-do-i-verify-cuda-execution) to check a Linux GPU with synthetic inputs. The full `cuda_spike.sh` suite also runs the test under Compute Sanitizer. A CPU-only build can check graph errors and offline plans.
 
 ## Compare CUDA projections
 

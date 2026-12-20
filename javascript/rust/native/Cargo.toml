@@ -24,3 +24,7 @@ napi-build = "2"
 
 [profile.release]
 strip = "symbols"
+
+# Stripping the final Mach-O can misalign its LINKEDIT string table on macOS.
+[profile.release.package.nuvec-node]
+strip = "none"

@@ -1,6 +1,6 @@
 +++
 title = "LLM runtime"
-description = "Load a local checkpoint with nuvec-lm, stream tokens, train adapters and run Qwen3 on NVIDIA CUDA or Apple Metal."
+description = "Rank local passages with Qwen3 embeddings, stream tokens, train adapters and run language models with Rust on CPU, Metal or CUDA."
 weight = 90
 [extra]
 group = "Libraries"
@@ -60,6 +60,31 @@ In Rust, `nuvec_lm::inspect(source)?` returns the same report. It reads local me
 | `files`, `issues`, `warnings` | Per-shard breakdown, suggested repairs and conversion caveats |
 
 Totals cover successfully inspected files. Runtime conversion, KV state and workspaces can change memory use. Inspection is optional. Opening a model does not repeat the inspection.
+
+## How do I rank local passages?
+
+Use the Rust `embed` example from a Nuvec checkout. Download the three original files once. The example verifies this exact [Qwen3-Embedding-0.6B revision](https://huggingface.co/Qwen/Qwen3-Embedding-0.6B/tree/97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3) and runs offline.
+
+```sh
+hf download Qwen/Qwen3-Embedding-0.6B config.json tokenizer.json model.safetensors \
+  --revision 97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3 --local-dir ./qwen-embed
+```
+
+Put the query on the first line and each passage on its own line. Use `metal` on Apple Silicon or `cpu` for native CPU inference.
+
+```sh
+cargo run --release -p nuvec-lm --example embed -- ./qwen-embed metal <<'TEXT'
+What is the capital of China?
+Gravity pulls objects toward the Earth.
+Beijing is the capital of China.
+TEXT
+```
+
+Each output line contains a zero-based passage index and a cosine similarity. Passage `1` ranks first. Larger values mean a closer match. Exact ties keep input order.
+
+The example adds a retrieval instruction to the query only. It embeds each text separately, normalizes the final token's 1,024 features and compares them with the query. Use 1–32 nonblank passages. Each line allows 16 KiB of UTF-8 and 512 tokens including instructions and special tokens. Shorten text that exceeds either limit.
+
+For this model, prefer Metal on Apple Silicon. Metal keeps the original bfloat16 weights. CPU converts them once to float32 for inference. Allow room for the original 1.19 GB snapshot, the 2.38 GB CPU weights during conversion and temporary arrays.
 
 ## Run Qwen3 on CUDA
 

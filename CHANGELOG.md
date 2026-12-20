@@ -6,6 +6,18 @@ All notable changes to nuvec are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- The Rust `mnist` example can resume Adam training at a batch boundary and export inference weights.
+- The Rust `embed` example ranks local passages with Qwen3-Embedding-0.6B on CPU or Metal.
+- Rust can check CUDA attention shapes without a GPU using `fast::plan_cuda_attention`.
+
+### Fixed
+
+- Metal propagates errors to dependent computations when evaluations overlap or reuse a buffer.
+- Node reports the backend compiled into its native add-on. Metal builds preserve the symbol table to avoid a macOS loader error.
+- JavaScript identifies invalid shapes, tensor fields, losses and unsupported GPU graphs by code. WebGPU rejects unexpected worker errors without echoing their contents.
+
 ## [0.24.0] - 2026-12-20
 
 ### Added

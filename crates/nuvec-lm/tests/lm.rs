@@ -3942,3 +3942,19 @@ fn rotated_kv_caches_keep_the_attention() {
         }
     }
 }
+
+#[test]
+fn uncached_final_row_matches_generation_fixture() {
+    let (dir, prompt, logits, shape, _) = fixture("qwen3_f32");
+    let model = load_model(dir).unwrap();
+    let tokens = Array::from_slice(&prompt, [1, prompt.len()]);
+    let hidden = model.forward_hidden_uncached(&tokens);
+    assert_eq!(hidden.shape(), &[1, prompt.len() as i32, 64]);
+    let row = hidden.i((.., -1, ..));
+    let scores = model.logits(&row).to_vec::<f32>().unwrap();
+    assert_eq!(scores.len(), *shape.last().unwrap() as usize);
+    let expected = &logits[logits.len() - scores.len()..];
+    for (got, want) in scores.iter().zip(expected) {
+        assert!((got - want).abs() < 1e-4);
+    }
+}

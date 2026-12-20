@@ -596,3 +596,53 @@ fn captured_outputs_with_released_siblings_compile() {
         want.to_vec::<f32>().unwrap()
     );
 }
+
+#[test]
+fn nested_and_batched_gradients_survive_trace_eviction() -> Result<()> {
+    for device in [Some(Device::cpu()), gpu().then_some(Device::gpu(0))]
+        .into_iter()
+        .flatten()
+    {
+        nuvec_core::with_stream(device, check_derivatives)?;
+    }
+    Ok(())
+}
+
+fn check_derivatives() -> Result<()> {
+    fn loss(x: &Array) -> Result<Array> {
+        Ok(x.multiply(x).multiply(x).sum(..))
+    }
+    fn derivatives(xs: &[Array]) -> Result<(Vec<Array>, ())> {
+        let x = &xs[0];
+        let first = grad(loss)(x)?;
+        let second = grad(|a: &Array| Ok(grad(loss)(a)?.sum(..)))(x)?;
+        let rows = vmap_flat(|row| Ok(vec![grad(loss)(&row[0])?]), &[Some(0)], &[])(xs)?;
+        Ok((vec![first, second, rows[0].clone()], ()))
+    }
+    let program = nuvec_compile::FlatProgram::new(
+        nuvec_compile::Options::default().cache_capacity(2),
+        derivatives,
+    );
+    for (i, rows) in [1, 8, 1, 32, 3, 32, 8, 1].into_iter().enumerate() {
+        let values: Vec<_> = (0..rows * 64)
+            .map(|j| ((j + i) % 17) as f32 * 0.125 - 1.)
+            .collect();
+        let inputs = [Array::from_slice(&values, [rows, 64])];
+        for outputs in [derivatives(&inputs)?.0, program.call(&inputs)?.0] {
+            for (index, output) in outputs.iter().enumerate() {
+                assert_eq!(output.shape(), inputs[0].shape());
+                for (got, x) in output.to_vec::<f32>()?.iter().zip(&values) {
+                    let expected = if index == 1 { 6. * x } else { 3. * x * x };
+                    assert!(
+                        (got - expected).abs() <= 1e-5,
+                        "step {i}, derivative {index}: {got} vs {expected}"
+                    );
+                }
+            }
+        }
+        assert!(program.cache_info().currsize <= 2);
+    }
+    let info = program.cache_info();
+    assert_eq!((info.hits, info.misses, info.evictions), (2, 6, 4));
+    Ok(())
+}

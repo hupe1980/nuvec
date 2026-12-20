@@ -1607,6 +1607,8 @@ mod engine_surface {
         fast::scaled_dot_product_attention;
     const _: fn(&[i32], &[i32], &[i32], DType, &AttentionOptions<'_>) -> Result<AttentionPlan> =
         fast::plan_attention;
+    const _: fn(&[i32], &[i32], &[i32], DType, &AttentionOptions<'_>) -> Result<AttentionPlan> =
+        fast::plan_cuda_attention;
     const NORMS: [fn(&Array, &Array) -> Array; 1] = [|x, w| fast::rms_norm(x, w, 1e-6)];
     const ADD_NORM: fn(&Array, &Array, &Array) -> (Array, Array) =
         |x, r, w| fast::add_rms_norm(x, r, w, 1e-6);

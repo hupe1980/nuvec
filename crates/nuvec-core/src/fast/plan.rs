@@ -13,7 +13,6 @@ use crate::{DType, Error, Result};
 pub(crate) enum Target {
     /// No fused kernel: the composition.
     Cpu,
-    #[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
     Cuda,
     /// A Metal GPU of this class letter (`'g'` when unknown).
     Gpu {
@@ -518,7 +517,6 @@ pub(crate) fn plan(key: &RouteKey) -> Result<Plan> {
     let class = match key.target {
         Target::Gpu { class } => Some(class),
         Target::Cpu => None,
-        #[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
         Target::Cuda => {
             if key.dtype != DType::F32
                 || !matches!(key.d, 64 | 128 | 256)

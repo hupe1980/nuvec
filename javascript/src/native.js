@@ -8,7 +8,7 @@ function binding() {
   return (addon ??= require("./nuvec.node"));
 }
 function openGPU() {
-  const { Dense } = binding();
+  const { Dense, BACKEND: backend } = binding();
   let model,
     current,
     busy = false,
@@ -22,7 +22,7 @@ function openGPU() {
     reset();
   }
   return {
-    backend: process.platform === "darwin" ? "metal" : "cuda",
+    backend,
     dispose,
     async run({ x, layers }, signal) {
       signal?.throwIfAborted();

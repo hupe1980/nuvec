@@ -610,7 +610,28 @@ pub fn plan_attention(
     dtype: crate::DType,
     options: &AttentionOptions<'_>,
 ) -> crate::Result<AttentionPlan> {
-    imp::plan_attention(q, k, v, dtype, options)
+    imp::plan_attention(q, k, v, dtype, options, None)
+}
+
+/// Inspect CUDA attention for shapes `[batch, heads, length, width]` on any host.
+/// Uses the CUDA execution planner without probing a driver or changing streams.
+/// Success describes the route only. Device availability and free memory are separate.
+///
+/// ```
+/// use nuvec_core::{DType, fast::{AttentionOptions, plan_cuda_attention}};
+/// let shape = [1, 1, 2, 64];
+/// let plan = plan_cuda_attention(&shape, &shape, &shape, DType::F32, &AttentionOptions::causal())?;
+/// assert_eq!(plan.max_intermediate_bytes, 0);
+/// # Ok::<(), nuvec_core::Error>(())
+/// ```
+pub fn plan_cuda_attention(
+    q: &[i32],
+    k: &[i32],
+    v: &[i32],
+    dtype: crate::DType,
+    options: &AttentionOptions<'_>,
+) -> crate::Result<AttentionPlan> {
+    imp::plan_attention(q, k, v, dtype, options, Some(plan::Target::Cuda))
 }
 
 /// Scaled dot-product attention, as MLX's `fast.scaled_dot_product_attention`:

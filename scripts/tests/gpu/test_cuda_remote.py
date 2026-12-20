@@ -477,11 +477,25 @@ class RemoteTests(unittest.TestCase):
         self.assertIn(b"ignored CUDA test: elementwise_matches_the_cpu", result.stderr)
         self.assertNotIn(b"== compute-sanitizer", result.stdout)
 
-    def test_missing_array_cases(self):
+    def run_without_cases(self, *, include_arrays):
         kernel = self.root / "kernel"
-        # Simulate the real kernel test list so this fixture only omits array tests.
         source = remote.ROOT / "crates/nuvec-gpu/tests/cuda_spike.rs"
         names = re.findall(r"^#\[test\]\s+fn (\w+)\(", source.read_text(), re.MULTILINE)
+        if include_arrays:
+            arrays = remote.ROOT / "crates/nuvec-core/tests/cuda_arrays.rs"
+            names.extend(
+                f"hardware::{name}"
+                for name in re.findall(
+                    r"    #\[test\]\s+fn (\w+)\(", arrays.read_text()
+                )
+            )
+            names.extend(
+                [
+                    "resolve_worker",
+                    "cuda_probe",
+                    "cuda::tests::projection_and_failed_completion",
+                ]
+            )
         kernel.write_text(
             '#!/bin/sh\nif [ "$2" = "--ignored" ]; then exit 0; fi\n'
             + "".join(f"echo '{name}: test'\n" for name in names)
@@ -490,9 +504,20 @@ class RemoteTests(unittest.TestCase):
         sanitizer = self.root / "compute-sanitizer"
         sanitizer.write_text("#!/bin/sh\nexit 0\n")
         sanitizer.chmod(0o700)
-        result = self.run_spike(
+        return self.run_spike(
             f"""echo '{{"executable":"{kernel}","target":{{"name":"cuda_spike"}}}}'"""
         )
+
+    def test_missing_workload_cases(self):
+        result = self.run_without_cases(include_arrays=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(
+            b"missing CUDA test: diagnostics_do_not_allocate_tensors", result.stderr
+        )
+        self.assertNotIn(b"== nuvec benchmark", result.stdout)
+
+    def test_missing_array_cases(self):
+        result = self.run_without_cases(include_arrays=False)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(b"missing CUDA test: hardware::hidden_device", result.stderr)
         self.assertNotIn(b"== nuvec benchmark", result.stdout)

@@ -94,7 +94,7 @@ pub(crate) fn vector_threads(
 #[cfg(all(test, target_os = "macos", not(miri)))]
 pub(crate) use metal::fault;
 #[cfg(all(target_os = "macos", not(miri)))]
-pub(crate) use metal::{BufferSignal, GpuEval};
+pub(crate) use metal::{BufferSignal, ChunkStatus, GpuEval};
 #[cfg(not(all(target_os = "macos", not(miri))))]
 pub(crate) use stub::GpuEval;
 
@@ -282,7 +282,7 @@ mod stub {
 
 #[cfg(all(target_os = "macos", not(miri)))]
 mod metal {
-    use crate::array::{ChunkStatus, NodeMap};
+    use crate::array::{CollectiveStatus, NodeMap};
 
     use std::sync::{Mutex, PoisonError, Weak};
 
@@ -375,6 +375,23 @@ mod metal {
     #[derive(Default)]
     struct Shared {
         state: Mutex<Publishing>,
+        published: std::sync::Condvar,
+    }
+
+    pub(crate) type ChunkStatus = Arc<Mutex<Outcome>>;
+
+    #[derive(Default)]
+    pub(crate) struct Outcome {
+        result: Option<Result<()>>,
+        readers: Vec<Reader>,
+    }
+
+    // A reader parks on one unresolved input at a time. Never wait on Metal's
+    // callback thread or retain an array just to propagate its result.
+    struct Reader {
+        owner: Arc<Shared>,
+        index: usize,
+        remaining: Vec<ChunkStatus>,
     }
 
     #[derive(Default)]
@@ -388,8 +405,10 @@ mod metal {
         exposed: Vec<bool>,
         /// Chunks published so far (in commit order).
         next: usize,
-        /// Per committed chunk: its failure cell, set when it (or an earlier chunk of the
-        /// evaluation) fails, for other evaluations that read its in-flight outputs.
+        /// Chunks with a final result, including predecessors, regardless of exposure.
+        resolved: usize,
+        /// Only the evaluation owner can flush.
+        flushing: bool,
         statuses: Vec<ChunkStatus>,
         /// The first failure; it fails every later chunk too.
         error: Option<Error>,
@@ -404,62 +423,83 @@ mod metal {
         }
     }
 
-    /// A chunk's result: its command buffer's, failed as well if a chunk of another
-    /// evaluation whose in-flight outputs it read has failed. A failure is scoped to the
-    /// evaluation that encoded the failed chunk and to readers of its results; independent
-    /// evaluations are unaffected.
-    ///
-    /// The readers' command buffers run after the chunks they read (one queue), whose
-    /// completion handlers Metal calls in order, so a producer's failure is recorded by the
-    /// time a reader's handler checks it.
-    /// A failed collective the chunk waits for fails it with the collective's own error.
-    fn chunk_result(
-        result: Result<()>,
-        reads: &[ChunkStatus],
-        collectives: &[ChunkStatus],
-    ) -> Result<()> {
+    fn chunk_result(result: Result<()>, collectives: &[CollectiveStatus]) -> Result<()> {
         if let Some(e) = collectives.iter().find_map(|s| s.get()) {
             return Err(e.clone());
         }
-        result?;
-        match reads.iter().find_map(|s| s.get()) {
-            Some(e) => Err(Error::Backend(format!(
-                "GPU work this result reads from failed: {e}"
-            ))),
-            None => Ok(()),
-        }
+        result
     }
 
     impl Shared {
-        /// Records chunk `k`'s result and publishes every chunk whose predecessors are all
-        /// complete, in order.
-        fn complete(&self, k: usize, result: Result<()>) {
+        // A waiter can finish a command before its producer's callback runs.
+        // Resume dependents iteratively, always outside the producer's locks.
+        fn complete(self: &Arc<Self>, k: usize, result: Result<()>, reads: Vec<ChunkStatus>) {
+            let mut ready = Vec::new();
+            self.resolve(k, result, reads, &mut ready);
+            while let Some((reader, result)) = ready.pop() {
+                reader
+                    .owner
+                    .resolve(reader.index, result, reader.remaining, &mut ready);
+            }
+        }
+
+        fn resolve(
+            self: &Arc<Self>,
+            k: usize,
+            mut result: Result<()>,
+            mut reads: Vec<ChunkStatus>,
+            ready: &mut Vec<(Reader, Result<()>)>,
+        ) {
+            while result.is_ok() {
+                let Some(status) = reads.pop() else { break };
+                let mut outcome = status.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some(done) = &outcome.result {
+                    result = done.clone();
+                } else {
+                    outcome.readers.push(Reader {
+                        owner: self.clone(),
+                        index: k,
+                        remaining: reads,
+                    });
+                    return;
+                }
+            }
             let mut p = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             p.results[k] = Some(result);
-            Self::publish_ready(&mut p);
+            while let Some(Some(raw)) = p.results.get(p.resolved) {
+                let index = p.resolved;
+                if let (Err(e), None) = (raw, &p.error) {
+                    p.error = Some(e.clone());
+                }
+                let result = p.error.clone().map_or(Ok(()), Err);
+                p.results[index] = Some(result.clone());
+                p.resolved += 1;
+                let mut outcome = p.statuses[index]
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                ready.extend(
+                    outcome
+                        .readers
+                        .drain(..)
+                        .map(|reader| (reader, result.clone())),
+                );
+                outcome.result = Some(result);
+            }
+            self.publish_ready(&mut p);
         }
 
         /// Records that chunk `k`'s outputs are exposed, and publishes what is ready.
         fn exposed(&self, k: usize) {
             let mut p = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             p.exposed[k] = true;
-            Self::publish_ready(&mut p);
+            self.publish_ready(&mut p);
         }
 
         /// Publishes, in order, every chunk that is complete and exposed.
-        fn publish_ready(p: &mut Publishing) {
-            while let (Some(Some(result)), Some(true)) = (
-                p.results.get(p.next).cloned(),
-                p.exposed.get(p.next).copied(),
-            ) {
-                if let (Err(e), None) = (&result, &p.error) {
-                    p.error = Some(e.clone());
-                }
-                let result = p.error.clone().map_or(Ok(()), Err);
+        fn publish_ready(&self, p: &mut Publishing) {
+            while p.next < p.resolved && p.exposed[p.next] {
                 let next = p.next;
-                if let (Err(e), Some(status)) = (&result, p.statuses.get(next)) {
-                    let _ = status.set(e.clone());
-                }
+                let result = p.results[next].take().expect("resolved chunk");
                 for (node, cells) in p.chunks[next].take().unwrap_or_default() {
                     // Locked first, released only after every handle of publishing's to the
                     // node (the upgraded one, then the weak one) is dropped: a consumer that
@@ -472,6 +512,9 @@ mod metal {
                     drop(states);
                 }
                 p.next += 1;
+            }
+            if p.flushing && p.next == p.chunks.len() {
+                self.published.notify_one();
             }
         }
     }
@@ -556,7 +599,7 @@ mod metal {
         /// chunk reads.
         reads: Vec<ChunkStatus>,
         /// Failure cells of the collectives the open chunk waits for.
-        collectives: Vec<ChunkStatus>,
+        collectives: Vec<CollectiveStatus>,
         /// The open command buffer's collective input signals.
         signal: Option<Arc<BufferSignal>>,
         /// The collectives whose results the open command buffer reads, as (worker, value):
@@ -8153,7 +8196,7 @@ mod metal {
                 expose(&committed, &status);
                 self.shared.exposed(k);
                 self.shared
-                    .complete(k, chunk_result(result, &reads, &collectives));
+                    .complete(k, chunk_result(result, &collectives), reads);
                 return;
             };
             // This command buffer runs after every foreign producer (device timeline).
@@ -8171,6 +8214,8 @@ mod metal {
             #[cfg(test)]
             let injected = fault::take();
             #[cfg(test)]
+            let hold = fault::HOLD.take();
+            #[cfg(test)]
             super::COMMITS.set(super::COMMITS.get() + 1);
             let gates = std::mem::take(&mut self.gates);
             let on_complete = move |result: nuvec_gpu::Result<()>| {
@@ -8186,10 +8231,21 @@ mod metal {
                         .done
                         .store(true, std::sync::atomic::Ordering::Release);
                 }
-                shared.complete(
-                    k,
-                    chunk_result(result.map_err(backend), &reads, &collectives),
-                );
+                let finish = move || {
+                    shared.complete(
+                        k,
+                        chunk_result(result.map_err(backend), &collectives),
+                        reads,
+                    )
+                };
+                #[cfg(test)]
+                if let Some(tx) = hold {
+                    if let Err(e) = tx.send(Box::new(finish)) {
+                        (e.0)();
+                    }
+                    return;
+                }
+                finish();
             };
             let pending = if gates.is_empty() {
                 cmd.commit_then(on_complete)
@@ -8208,7 +8264,7 @@ mod metal {
             self.shared.exposed(k);
         }
 
-        /// Registers `chunk` (the open chunk) as committed chunk `k`, with its failure cell.
+        /// Registers `chunk` (the open chunk) as committed chunk `k`, with its completion status.
         fn reserve(&mut self, chunk: &Chunk) -> (usize, ChunkStatus) {
             let mut p = self
                 .shared
@@ -8369,7 +8425,7 @@ mod metal {
             out: Data,
         ) -> Result<Vec<Data>> {
             use crate::distributed::GpuJob;
-            let status = ChunkStatus::default();
+            let status = CollectiveStatus::default();
             let job = GpuJob {
                 op: op.clone(),
                 dtype,
@@ -8490,11 +8546,21 @@ mod metal {
             for pending in self.submitted.drain(..) {
                 pending.wait();
             }
-            let p = self
+            let mut p = self
                 .shared
                 .state
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
+            // The command can be done while its input status is still pending.
+            if p.next < p.chunks.len() {
+                p.flushing = true;
+                p = self
+                    .shared
+                    .published
+                    .wait_while(p, |p| p.next < p.chunks.len())
+                    .unwrap_or_else(PoisonError::into_inner);
+                p.flushing = false;
+            }
             p.error.clone().map_or(Ok(()), Err)
         }
     }
@@ -8613,6 +8679,16 @@ mod metal {
 
         thread_local!(static FAIL_NEXT: Cell<bool> = const { Cell::new(false) });
 
+        type Finish = Box<dyn FnOnce() + Send>;
+        thread_local!(pub(super) static HOLD: Cell<Option<std::sync::mpsc::Sender<Finish>>> = const { Cell::new(None) });
+
+        // Return the completion to the test without blocking the Metal callback queue.
+        pub(super) fn hold_next() -> std::sync::mpsc::Receiver<Finish> {
+            let (tx, rx) = std::sync::mpsc::channel();
+            HOLD.set(Some(tx));
+            rx
+        }
+
         /// Fails the next command buffer committed on this thread.
         pub(crate) fn fail_next_commit() {
             FAIL_NEXT.set(true);
@@ -8700,6 +8776,165 @@ mod metal {
             assert!(producer.eval().is_err());
         }
 
+        #[test]
+        fn in_flight_readers_wait_for_the_producer_status() {
+            if MetalDevice::shared().is_none() {
+                assert!(std::env::var_os("NUVEC_REQUIRE_GPU").is_none());
+                return;
+            }
+            crate::set_default_stream(crate::Stream::default_for(crate::Device::gpu(0)));
+            let x = Array::from_slice(&[1.0f32; 1024], [1024]);
+            let timeout = std::time::Duration::from_secs(5);
+            for fail in [true, false] {
+                for alias in [false, true] {
+                    for reader_first in [false, true] {
+                        for _ in 0..100 {
+                            let commits = super::super::COMMITS.get();
+                            let hold = fault::hold_next();
+                            if fail {
+                                fault::fail_next_commit();
+                            }
+                            let producer = -&x;
+                            crate::async_eval(std::slice::from_ref(&producer)).unwrap();
+                            let finish = hold.recv_timeout(timeout).unwrap();
+                            let cell = producer.out().inflight.clone();
+                            let retained = alias.then(|| producer.clone());
+                            let hold = fault::hold_next();
+                            let y = -producer;
+                            crate::async_eval(std::slice::from_ref(&y)).unwrap();
+                            let read = hold.recv_timeout(timeout).unwrap();
+                            assert_eq!(super::super::COMMITS.get() - commits, 2);
+                            assert_eq!(
+                                matches!(*cell.lock(), crate::array::InFlightState::Donated),
+                                !alias
+                            );
+                            if reader_first {
+                                read();
+                                assert!(!y.out().slot.is_set());
+                                finish();
+                            } else {
+                                finish();
+                                read();
+                            }
+                            if let Some(a) = retained {
+                                assert_eq!(a.eval().is_err(), fail);
+                            }
+                            for _ in 0..2 {
+                                let result = y.to_vec::<f32>();
+                                if fail {
+                                    assert!(result.unwrap_err().to_string().contains("injected"));
+                                } else {
+                                    assert_eq!(result.unwrap(), [1.; 1024]);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for _ in 0..100 {
+                assert_eq!((-&x).to_vec::<f32>().unwrap(), [-1.; 1024]);
+            }
+        }
+
+        #[test]
+        fn both_waiters_observe_the_same_view_result() {
+            if MetalDevice::shared().is_none() {
+                assert!(std::env::var_os("NUVEC_REQUIRE_GPU").is_none());
+                return;
+            }
+            crate::set_default_stream(crate::Stream::default_for(crate::Device::gpu(0)));
+            let x = Array::from_slice(&[1.0f32; 1024], [1024]);
+            let timeout = std::time::Duration::from_secs(5);
+            for fail in [true, false] {
+                for _ in 0..100 {
+                    let hold = fault::hold_next();
+                    if fail {
+                        fault::fail_next_commit();
+                    }
+                    let producer = -&x;
+                    crate::async_eval(&producer).unwrap();
+                    let finish = hold.recv_timeout(timeout).unwrap();
+                    let y = -producer.reshape([32, 32]);
+                    let read = fault::hold_next();
+                    crate::async_eval(&y).unwrap();
+                    read.recv_timeout(timeout).unwrap()();
+                    assert!(!y.out().slot.is_set());
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    let start = std::sync::Barrier::new(3);
+                    std::thread::scope(|scope| {
+                        for _ in 0..2 {
+                            scope.spawn(|| {
+                                start.wait();
+                                tx.send(y.to_vec::<f32>()).unwrap();
+                            });
+                        }
+                        start.wait();
+                        finish();
+                        for _ in 0..2 {
+                            let result = rx.recv_timeout(timeout).unwrap();
+                            if fail {
+                                assert!(result.unwrap_err().to_string().contains("injected"));
+                            } else {
+                                assert_eq!(result.unwrap(), [1.; 1024]);
+                            }
+                        }
+                    });
+                }
+            }
+        }
+
+        #[test]
+        fn delayed_status_resumes_a_chain_without_recursion() {
+            let mut first = GpuEval::new();
+            let (_, mut status) = first.reserve(&vec![]);
+            first.shared.exposed(0);
+            for _ in 0..4096 {
+                let mut next = GpuEval::new();
+                let (_, output) = next.reserve(&vec![]);
+                next.shared.exposed(0);
+                next.shared.complete(0, Ok(()), vec![status]);
+                status = output;
+            }
+            assert!(status.lock().unwrap().result.is_none());
+            first
+                .shared
+                .complete(0, Err(Error::Backend("injected".into())), vec![]);
+            assert!(matches!(status.lock().unwrap().result, Some(Err(_))));
+        }
+
+        #[test]
+        fn status_is_independent_of_exposure() {
+            for fail in [false, true] {
+                for reader_first in [false, true] {
+                    for _ in 0..100 {
+                        let mut producer = GpuEval::new();
+                        let mut reader = GpuEval::new();
+                        let (_, status) = producer.reserve(&vec![]);
+                        let chunk = vec![pending()];
+                        let (_, dependent) = reader.reserve(&chunk);
+                        expose(&chunk, &dependent);
+                        reader.shared.exposed(0);
+                        let result = if fail {
+                            Err(Error::Backend("injected".into()))
+                        } else {
+                            Ok(())
+                        };
+                        let read = || reader.shared.complete(0, Ok(()), vec![status]);
+                        if reader_first {
+                            read();
+                            assert!(!chunk[0].0.outputs[0].slot.is_set());
+                            producer.shared.complete(0, result, vec![]);
+                        } else {
+                            producer.shared.complete(0, result, vec![]);
+                            read();
+                        }
+                        assert_eq!(chunk[0].0.outputs[0].slot.get().unwrap().is_err(), fail);
+                        producer.shared.exposed(0);
+                    }
+                }
+            }
+        }
+
         fn pending() -> (Arc<Node>, Vec<Data>) {
             let x = Array::from(1.0f32);
             let y = crate::ops::imp::negative(&x).unwrap();
@@ -8709,7 +8944,7 @@ mod metal {
 
         #[test]
         fn chunks_publish_in_order_and_failures_poison_later_chunks() {
-            let shared = Shared::default();
+            let shared = Arc::new(Shared::default());
             let nodes: Vec<_> = (0..3).map(|_| pending()).collect();
             for (node, data) in &nodes {
                 node.outputs[0].inflight.set(data[0].clone());
@@ -8720,19 +8955,20 @@ mod metal {
                     p.chunks.push(Some(weak(std::slice::from_ref(n))));
                     p.results.push(None);
                     p.exposed.push(true);
+                    p.statuses.push(ChunkStatus::default());
                 }
             }
             let slot = |i: usize| nodes[i].0.outputs[0].slot.get().map(|r| r.is_ok());
             // Completion handlers may run out of order: nothing is published before chunk 0.
-            shared.complete(1, Ok(()));
+            shared.complete(1, Ok(()), vec![]);
             assert_eq!((slot(0), slot(1)), (None, None));
-            shared.complete(0, Err(Error::Backend("injected".into())));
+            shared.complete(0, Err(Error::Backend("injected".into())), vec![]);
             assert_eq!(
                 (slot(0), slot(1), slot(2)),
                 (Some(false), Some(false), None)
             );
             // A later chunk that succeeded still derives from failed work.
-            shared.complete(2, Ok(()));
+            shared.complete(2, Ok(()), vec![]);
             assert_eq!(slot(2), Some(false));
             let Some(Err(err)) = nodes[2].0.outputs[0].slot.get() else {
                 panic!("chunk 2 must fail");

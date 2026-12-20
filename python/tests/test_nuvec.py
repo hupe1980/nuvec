@@ -1397,3 +1397,44 @@ def test_numpy_out_validation():
     with nv.guard_host_reads():
         assert x.numpy(out=dst) is dst
     assert (dst == 2).all()
+
+
+@pytest.mark.parametrize("backend", ["cpu", "metal"])
+def test_workload_refusals_and_explicit_retry(backend):
+    if not any(r.backend == backend and r.is_ready for r in nv.device_report()):
+        pytest.skip(f"{backend} unavailable")
+
+    with nv.device(backend):
+        x = nv.ones((2, 64))
+        product = x @ nv.ones((64, 8))
+        with pytest.raises(ValueError, match="shape") as bad_bias:
+            product + nv.zeros(7)
+        assert not product.is_evaluated
+        y = product + nv.zeros(8)
+        nv.validate(y)
+        assert y.device == backend and not y.is_evaluated
+        np.testing.assert_array_equal(y.numpy(), np.full((2, 8), 64.0))
+
+        codes = nv.array(np.full((8, 8), 0x11111111, dtype=np.uint32))
+        with pytest.raises(ValueError, match="scales") as bad_scale:
+            nv.quantized_matmul(x, nv.Quantized(codes, nv.ones((7, 1)), nv.zeros((8, 1))))
+        weights = nv.Quantized(codes, nv.ones((8, 1)), nv.zeros((8, 1)))
+        packed = nv.quantized_matmul(nv.ones((1, 64)), weights)
+        np.testing.assert_array_equal(packed.numpy(), np.full((1, 8), 64.0))
+
+        with pytest.raises(ValueError, match="4-D") as bad_rank:
+            nv.scaled_dot_product_attention(x, x, x)
+        for width in (63, 64):
+            shape = (1, 1, 2, width)
+            zeros = nv.zeros(shape)
+            output = nv.scaled_dot_product_attention(zeros, zeros, nv.ones(shape), causal=True)
+            np.testing.assert_array_equal(output.numpy(), np.ones(shape))
+
+        values = nv.array([1.0, 2.0, 3.0])
+        with pytest.raises(ValueError, match="scalar") as bad_loss:
+            nv.grad(lambda v: v * v)(values)
+        assert nv.grad(lambda v: (v * v).sum())(values).tolist() == [2.0, 4.0, 6.0]
+        for failure in (bad_bias, bad_scale, bad_rank, bad_loss):
+            assert "286331153" not in str(failure.value)
+            assert str(Path.cwd()) not in str(failure.value)
+        assert nv.current_device() == backend

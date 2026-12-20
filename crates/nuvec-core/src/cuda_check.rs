@@ -328,19 +328,21 @@ fn check(node: &Node, op: &Primitive, inputs: &[Array]) -> std::result::Result<(
             window,
             ..
         }) => {
-            if *mask
-                || *sinks
-                || *window != 0
-                || inputs.len() != 3
-                || (*causal && inputs[0].shape()[2] > inputs[1].shape()[2])
-                || !matches!(inputs[0].shape()[3], 64 | 128 | 256)
-                || inputs
-                    .iter()
-                    .any(|a| a.shape()[3] != inputs[0].shape()[3] || a.size() > i32::MAX as usize)
-            {
-                return Err(invalid(
-                    "unsupported_attention",
-                    "requires unmasked or causal grouped attention with width 64/128/256",
+            let unsupported = |remedy| invalid("unsupported_attention", remedy);
+            if *mask || *sinks || *window != 0 || inputs.len() != 3 {
+                return Err(unsupported(
+                    "use unmasked or causal attention without sinks or a sliding window",
+                ));
+            }
+            if *causal && inputs[0].shape()[2] > inputs[1].shape()[2] {
+                return Err(unsupported(
+                    "causal attention requires at least as many keys as queries",
+                ));
+            }
+            let width = inputs[0].shape()[3];
+            if !matches!(width, 64 | 128 | 256) || inputs.iter().any(|a| a.shape()[3] != width) {
+                return Err(unsupported(
+                    "use the same head width of 64, 128 or 256 for queries, keys and values",
                 ));
             }
         }

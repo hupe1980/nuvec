@@ -3120,6 +3120,7 @@ pub(crate) fn plan_attention(
     v: &[i32],
     dtype: DType,
     options: &crate::fast::AttentionOptions<'_>,
+    target: Option<Target>,
 ) -> Result<crate::fast::AttentionPlan> {
     let dims = |s: &[i32]| -> Result<Vec<usize>> {
         s.iter()
@@ -3137,7 +3138,14 @@ pub(crate) fn plan_attention(
         .iter()
         .try_fold(1usize, |n, &dim| n.checked_mul(dim))
         .ok_or_else(|| Error::InvalidArgument("plan_attention: query size overflow".into()))?;
-    let key = attention_key(&qs, &ks, &vs, dtype, options, attention_target(dtype, size))?;
+    let key = attention_key(
+        &qs,
+        &ks,
+        &vs,
+        dtype,
+        options,
+        target.unwrap_or_else(|| attention_target(dtype, size)),
+    )?;
     let plan = plan::plan(&key)?;
     let as_i32 = |n: usize| i32::try_from(n).unwrap_or(i32::MAX);
     let kernel = match &plan.route {
