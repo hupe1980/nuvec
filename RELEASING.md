@@ -1,6 +1,6 @@
 # Releasing
 
-Rust, Python and JavaScript share the workspace version. Run `python3 scripts/checks/version.py` with Python 3.11+ to check the manifests and local packages in all three Cargo lockfiles. This read-only check works offline. The site examples use their own published dependencies.
+Rust, Python and JavaScript share the workspace version. Run `python3 scripts/checks/version.py` with Python 3.11+ to check the manifests and local packages in the workspace, JavaScript and YOLO Cargo lockfiles. This read-only check works offline. The site examples use their own published dependencies.
 
 1. Commit the release changes and concise user-facing notes under `## [Unreleased]` in `CHANGELOG.md`.
 2. For kernel, scheduler or model changes, run `just bench-parity --tier smoke --baseline "$previous" --out target/smoke.json` on the reference Mac in normal power mode on AC with other builds paused. The runner checks power and compiler activity around fresh workers. After interruption restore these conditions and use `--resume` with the same inputs. Probes can miss short bursts between samples. Verify the saved record with `just bench-validate --require-smoke "$previous" target/smoke.json`. Smoke and quick require at least 0.97× before rounding. A miss triggers one matched repeat of the section. Incomplete evidence exits with status 1. A confirmed regression exits with status 4. Fix it or obtain a release-owner exception and describe the cost in the changelog.
@@ -11,7 +11,7 @@ Release candidate tags such as `vX.Y.Z-rc.1` use the stable workspace version an
 
 ## Rehearse a version change
 
-In a disposable copy of the source tree, run `python3 scripts/checks/version.py --set X.Y.Z` with a higher stable version. This is the preparation step of `just release`. It refreshes the three lockfiles with Cargo and moves the Unreleased notes under the new version. It creates no commit or tag. Review the diff and run `just test-scripts release`.
+In a disposable copy of the source tree, run `python3 scripts/checks/version.py --set X.Y.Z` with a higher stable version. This is the preparation step of `just release`. It refreshes all four lockfiles with Cargo and moves the Unreleased notes under the new version. It creates no commit or tag. Review the diff and run `just test-scripts release`.
 
 A preparation error or keyboard interrupt restores the original release files. A process kill or disk failure can interrupt recovery. Check the diff before retrying. Later CI or packaging failures leave the candidate intact for inspection. Run the full release from the original clean checkout after fixing the cause.
 

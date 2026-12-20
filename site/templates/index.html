@@ -25,7 +25,7 @@
       "runtimePlatform": ["macOS 15+ on Apple Silicon", "Linux CPU", "Linux x86-64 CUDA on A40 and L4", "Node.js 24+", "WebAssembly SIMD browsers"],
       "softwareRequirements": "Rust 1.97+, CPython 3.11+ with NumPy 1.26+, Node.js 24+ or a browser with WebAssembly SIMD",
       "license": ["https://opensource.org/licenses/MIT", "https://www.apache.org/licenses/LICENSE-2.0"],
-      "keywords": "Rust, Python, JavaScript, WebGPU, WebAssembly, NumPy, MLX, Metal, Apple Silicon, machine learning, autodiff, LLM inference, GPU arrays"
+      "keywords": "Rust, Python, JavaScript, WebGPU, WebAssembly, NumPy, MLX, Metal, Apple Silicon, machine learning, autodiff, LLM inference, CUDA, Qwen3, GPU arrays"
     },
     {
       "@type": "FAQPage",
@@ -53,7 +53,7 @@
         {
           "@type": "Question",
           "name": "Which hardware does nuvec support?",
-          "acceptedAnswer": { "@type": "Answer", "text": "Rust and Python run on CPU or on Apple Silicon with Metal and macOS 15+. Rust supports CUDA float32 projections on NVIDIA A40 and L4 with driver 595.112.07 on Linux x86-64. Browsers use WebAssembly on CPU and WebGPU for inference." }
+          "acceptedAnswer": { "@type": "Answer", "text": "Rust and Python run on CPU or on Apple Silicon with Metal and macOS 15+. On Linux x86-64, CUDA builds support selected operations and four-bit Qwen3 inference. Browsers use WebAssembly on CPU and WebGPU for inference." }
         }
       ]
     }
@@ -69,7 +69,7 @@
     <div>
       <p class="eyebrow">Machine learning · Rust core</p>
       <h1>Lazy arrays and <span class="gradient">autodiff</span></h1>
-      <p class="lead">Train a neural network on CPU or Apple Metal. Load the same weights in the browser with WebAssembly or WebGPU. Use Rust, Python or JavaScript.</p>
+      <p class="lead">Train a neural network in Rust or Python. Run the same weights in a browser with JavaScript and WebGPU.</p>
       <div class="cta">
         <a class="button primary" href="{{ get_url(path='@/docs/_index.md') }}">Get started</a>
         <a class="button ghost" href="{{ get_url(path='@/docs/architecture.md') }}">How it works</a>
@@ -102,7 +102,7 @@
       </article>
       <article class="card">
         <h3>Run and adapt language models</h3>
-        <p><a href="{{ get_url(path='@/docs/javascript.md') }}#run-qwen3-in-a-browser">Run Qwen3 locally in a browser</a> with WebGPU. Stream tokens and batch requests in Rust. <a href="{{ get_url(path='@/docs/neural-networks.md') }}#calibrate-a-routed-adapter-on-your-own-text">Look up the measured memory for a 30B MoE training run.</a></p>
+        <p>Stream four-bit Qwen3 on Metal, CUDA or <a href="{{ get_url(path='@/docs/javascript.md') }}#run-qwen3-in-a-browser">WebGPU in a browser</a>. <a href="{{ get_url(path='@/docs/llm.md') }}#fine-tuning">Fine-tune an adapter</a> on your own text.</p>
       </article>
       <article class="card">
         <h3>Memory-mapped weights</h3>
@@ -214,7 +214,7 @@ println!(<span class="s">"{}"</span>, y.to_vec::&lt;f32&gt;()?[0]);</code></pre>
     <details><summary>Is nuvec a binding to MLX?</summary><p>No. Nuvec implements lazy arrays and transforms in Rust. It compiles its own Metal kernels, including ports from MLX.</p></details>
     <details><summary>How fast is nuvec compared to MLX?</summary><p>Throughput depends on the model, prompt length and batch size. The benchmark archive includes matched runs on Apple Silicon. See <a href="{{ get_url(path='@/docs/benchmarks.md') }}">benchmarks</a>.</p></details>
     <details><summary>Can I check a graph before running it?</summary><p>Yes. Scheduled::validate() in Rust and nv.validate() in Python check recorded errors and pending CUDA constraints without starting execution. <a href="{{ get_url(path='@/docs/python.md') }}#how-can-i-check-a-graph-without-running-it">See an example</a>.</p></details>
-    <details><summary>Which hardware does nuvec support?</summary><p>Rust and Python run on CPU or on Apple Silicon with Metal and macOS 15+. Rust supports CUDA float32 projections on NVIDIA A40 and L4 with driver 595.112.07 on Linux x86-64. Browsers use WebAssembly on CPU and WebGPU for inference. <a href="{{ get_url(path='@/docs/python.md') }}#how-do-i-check-an-installed-wheel">Check your wheel</a>.</p></details>
+    <details><summary>Which hardware does nuvec support?</summary><p>Rust and Python run on CPU or on Apple Silicon with Metal and macOS 15+. On Linux x86-64, CUDA builds support selected operations and four-bit Qwen3 inference. Browsers use WebAssembly on CPU and WebGPU for inference. <a href="{{ get_url(path='@/docs/gpu.md') }}#does-nuvec-support-cuda">Check CUDA requirements</a>.</p></details>
     <a class="link-arrow" href="{{ get_url(path='@/docs/faq.md') }}">All questions</a>
   </div>
 </section>

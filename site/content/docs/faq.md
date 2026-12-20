@@ -32,7 +32,7 @@ Apple Silicon (M1 or later) with macOS 15 or newer.
 
 ## Does nuvec run on Linux?
 
-Yes. Rust and Python use the CPU by default. [CUDA builds](@/docs/gpu.md#does-nuvec-support-cuda) support selected float32 operations on NVIDIA GPUs. Check available devices with `python -m nuvec` or `nuvec::device_report()`.
+Yes. Rust and Python use the CPU by default. [CUDA builds](@/docs/gpu.md#does-nuvec-support-cuda) support selected NVIDIA operations, including [four-bit Qwen3 inference](@/docs/llm.md). Check available devices with `python -m nuvec` or `nuvec::device_report()`.
 
 ## Can I use it from Python?
 
@@ -40,7 +40,7 @@ Yes. Install with `python -m pip install nuvec` on CPython 3.11+. The [Python gu
 
 ## Can I run a neural network in the browser?
 
-Yes. The [JavaScript guide](@/docs/javascript.md#run-a-neural-network) shows a two-layer classifier. Use Wasm for CPU evaluation and gradients. WebGPU runs dense inference with optional bias and ReLU. A browser cannot select CUDA or Metal directly.
+Yes. The [JavaScript guide](@/docs/javascript.md#run-a-neural-network) shows a two-layer classifier. Use Wasm for CPU evaluation and gradients. WebGPU runs dense and four-bit networks. You can also [stream Qwen3 completions](@/docs/javascript.md#run-qwen3-in-a-browser) using local weights. Browser applications access the GPU through WebGPU.
 
 ## Can I train models?
 

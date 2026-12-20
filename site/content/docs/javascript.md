@@ -6,9 +6,7 @@ weight = 12
 group = "Start"
 +++
 
-Use ES modules in Node.js 24+ or a browser with WebAssembly SIMD. The [npm package](https://www.npmjs.com/package/nuvec) runs CPU operations through Rust compiled to Wasm. Browser GPU inference uses WebGPU.
-
-For browser GPU inference, [load the CPU runtime on demand](#how-do-i-avoid-downloading-the-cpu-runtime-for-webgpu) with `nuvec/lazy`.
+Use ES modules in Node.js 24+ or a browser with WebAssembly SIMD. The [npm package](https://www.npmjs.com/package/nuvec) runs CPU operations through Rust compiled to Wasm. For browser WebGPU inference, [load the CPU runtime on demand](#how-do-i-avoid-downloading-the-cpu-runtime-for-webgpu) with `nuvec/lazy`.
 
 ## Run Qwen3 in a browser
 

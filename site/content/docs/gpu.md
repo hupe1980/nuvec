@@ -1,6 +1,6 @@
 +++
 title = "GPU, memory and profiling"
-description = "Run f32 projections on Linux with CUDA and learn how nuvec runs arrays on Apple Metal, limits unified memory and profiles GPU work."
+description = "Check CUDA support on Linux, run mixed-precision matrix products, manage Apple Metal memory and profile GPU workloads in Nuvec."
 weight = 50
 [extra]
 group = "GPU"

@@ -24,6 +24,8 @@ class NpmRelease(unittest.TestCase):
             for name in (
                 "Cargo.toml",
                 "Cargo.lock",
+                "examples/yolo/Cargo.toml",
+                "examples/yolo/Cargo.lock",
                 "javascript/rust/native/Cargo.lock",
                 "javascript/rust/wasm/Cargo.lock",
                 "python/Cargo.toml",
@@ -55,6 +57,8 @@ class NpmRelease(unittest.TestCase):
                     'nuvec", version = "99.1.3"',
                 ),
                 ("javascript/package.json", version, "99.1.3"),
+                ("examples/yolo/Cargo.toml", version, "99.1.3"),
+                ("examples/yolo/Cargo.lock", version, "99.1.3"),
                 ("javascript/rust/native/Cargo.toml", version, "99.1.3"),
                 ("javascript/rust/wasm/Cargo.toml", version, "99.1.3"),
                 (
@@ -78,7 +82,7 @@ class NpmRelease(unittest.TestCase):
                     path.write_text(original)
 
     def test_prepare_release(self):
-        # Three real, dependency-free workspaces make Cargo failure reproducible offline.
+        # Four dependency-free workspaces make Cargo failure reproducible offline.
         with tempfile.TemporaryDirectory() as work:
             root = Path(work)
 
@@ -116,8 +120,11 @@ class NpmRelease(unittest.TestCase):
             write("python/pyproject.toml", '[project]\ndynamic = ["version"]\n')
             write("python/src/lib.rs", "")
             write("javascript/package.json", '{\n  "version": "1.9.0"\n}\n')
-            for name, package in (("native", "node"), ("wasm", "wasm")):
-                base = f"javascript/rust/{name}"
+            for base, package in (
+                ("javascript/rust/native", "node"),
+                ("javascript/rust/wasm", "wasm"),
+                ("examples/yolo", "yolo"),
+            ):
                 write(
                     f"{base}/Cargo.toml",
                     f'[workspace]\n[package]\nname = "nuvec-{package}"\nversion = "1.9.0"\n',
@@ -127,6 +134,7 @@ class NpmRelease(unittest.TestCase):
                 root,
                 root / "javascript/rust/native",
                 root / "javascript/rust/wasm",
+                root / "examples/yolo",
             ):
                 subprocess.run(
                     ["cargo", "generate-lockfile", "--offline"],

@@ -11,10 +11,12 @@ from pathlib import Path
 ROOT = Path("Cargo.toml")
 NPM = Path("javascript/package.json")
 NOTES = Path("CHANGELOG.md")
-BINDINGS = tuple(
-    Path(f"javascript/rust/{name}/Cargo.toml") for name in ("native", "wasm")
+MANIFESTS = (
+    ROOT,
+    Path("javascript/rust/native/Cargo.toml"),
+    Path("javascript/rust/wasm/Cargo.toml"),
+    Path("examples/yolo/Cargo.toml"),
 )
-MANIFESTS = (ROOT, *BINDINGS)
 LOCKS = tuple(path.with_suffix(".lock") for path in MANIFESTS)
 
 
@@ -36,7 +38,7 @@ def check():
         ):
             raise SystemExit(f"{name} must use workspace version {version}")
     versions = {NPM: json.loads(NPM.read_text())["version"]}
-    for path in BINDINGS:
+    for path in MANIFESTS[1:]:
         versions[path] = tomllib.loads(path.read_text())["package"]["version"]
     for path, actual in versions.items():
         if actual != version:
@@ -57,7 +59,7 @@ def check():
                 f"Python dependency {name} needs a version or workspace inheritance"
             )
     for path, root in zip(
-        LOCKS, ("nuvec-python", "nuvec-node", "nuvec-wasm"), strict=True
+        LOCKS, ("nuvec-python", "nuvec-node", "nuvec-wasm", "nuvec-yolo"), strict=True
     ):
         local = {
             p["name"]: p["version"]

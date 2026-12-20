@@ -14,7 +14,9 @@ For browser GPU inference, [load the CPU runtime on demand](#how-do-i-avoid-down
 
 ## Stream a local completion
 
-The optional browser entry `nuvec/lm` runs a tied-embedding four-bit decoder on WebGPU. Load the model once to reuse weights and GPU bindings. Pass the full prompt to `generate` each time. Each call gets a fresh key and value cache. After a context error, retry with a shorter prompt. Supply a trusted checkpoint descriptor, the original four-bit Safetensors file and its tokenizer. The worker reads separate gate and up weights directly. The [browser example](https://hupe1980.github.io/nuvec/docs/javascript/) shows how to identify two supported snapshots and switch between them.
+Use `nuvec/lm` to stream Qwen3-0.6B or Qwen3-0.6B-Base on WebGPU. The [browser example](https://hupe1980.github.io/nuvec/docs/javascript/#run-qwen3-in-a-browser) supplies the trusted file digests and stop token for each checkpoint.
+
+Load the weights and tokenizer once. Each `generate` call starts a fresh history. After a context error, retry with a shorter prompt.
 
 ```js
 import { loadDecoder } from "nuvec/lm";
