@@ -53,7 +53,7 @@ START = (
     "pkg-config python3 python3-venv >/dev/null; mkdir -p /root/.ssh /run/sshd; "
     'echo "$PUBLIC_KEY" >> /root/.ssh/authorized_keys; chmod 700 /root/.ssh; '
     "chmod 600 /root/.ssh/authorized_keys; /usr/sbin/sshd; "
-    "curl --retry 3 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.97.0 "
+    "curl --retry 3 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.97.0 --component rustfmt,clippy "
     ">/dev/null; "
     # A driver older than CUDA 13 (R580) runs the image's toolkit through the forward-
     # compatibility libraries (data-center GPUs).

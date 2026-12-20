@@ -458,7 +458,7 @@ fn generate_elementwise(op: Op, dtype: DType, dims: Option<usize>, pitched: bool
     }
 }
 
-/// Contiguous conversion between the two float storage types used by affine4.
+/// Convert contiguous floating-point storage with one final rounding.
 pub fn convert(from: DType, to: DType) -> Kernel {
     let name = format!("convert_{}_{}", from.name(), to.name());
     let mut b = Builder::default();
@@ -577,6 +577,16 @@ fn packed_projection_abi() {
         assert_eq!(code.matches("st.global").count(), 1);
         assert!(code.contains("ld.global.u32"));
     }
+}
+
+#[test]
+fn float_conversion_abi() {
+    assert!(
+        convert(DType::F32, DType::F16)
+            .ptx
+            .contains("cvt.rn.f16.f32")
+    );
+    assert!(convert(DType::F16, DType::F32).ptx.contains("cvt.f32.f16"));
     assert!(
         convert(DType::F32, DType::BF16)
             .ptx
@@ -771,3 +781,6 @@ mod tests {
         assert!(row_sum(DType::BF16).ptx.contains("shfl.sync.bfly.b32"));
     }
 }
+
+/// Bounded token lookup, affine unpacking, rotary embedding and greedy selection.
+pub const DECODE: &str = include_str!("decode.ptx");

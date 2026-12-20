@@ -114,6 +114,12 @@ NUVEC_REQUIRE_GPU=1 python -m pytest -p no:cacheprovider -q python/tests/test_cu
     python/tests/test_nuvec.py::test_device_report \
     python/tests/test_nuvec.py::test_causal_gqa \
     python/tests/test_nuvec.py::test_report_names_round_trip
+if [[ $mode != --driver-only ]]; then
+    NUVEC_REQUIRE_GPU=1 python -m pytest -p no:cacheprovider -q \
+        'python/tests/test_bfloat16.py::test_pending_device_scalar[cuda]' \
+        'python/tests/test_bfloat16.py::test_numpy_out_float[cuda]' \
+        python/tests/test_bfloat16.py::test_cuda_half_product
+fi
 if [[ -n $destination ]]; then
     mkdir -- "$destination"
     cp "$wheel" "$destination/"

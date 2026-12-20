@@ -15,7 +15,7 @@ struct Align64([u8; 64]);
 
 enum Storage {
     #[cfg(all(feature = "cuda", target_os = "linux"))]
-    Cuda(nuvec_gpu::cuda::Buffer),
+    Cuda(nuvec_gpu::cuda::ArrayBuffer),
     Host(Vec<Align64>),
     #[cfg(all(target_os = "macos", not(miri)))]
     Metal(nuvec_gpu::Buffer),
@@ -36,15 +36,16 @@ fn device() -> Option<&'static nuvec_gpu::Device> {
 impl Buffer {
     /// Only completed, fully initialised CUDA allocations can enter array storage.
     #[cfg(all(feature = "cuda", target_os = "linux"))]
-    pub(crate) fn from_cuda(buffer: nuvec_gpu::cuda::Buffer) -> Self {
-        let len = buffer.len();
+    pub(crate) fn from_cuda(buffer: impl Into<nuvec_gpu::cuda::ArrayBuffer>) -> Self {
+        let buffer = buffer.into();
+        let len = buffer.as_ref().len();
         Self::new(Storage::Cuda(buffer), len)
     }
 
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     pub(crate) fn cuda(&self) -> Result<&nuvec_gpu::cuda::Buffer> {
         match &self.storage {
-            Storage::Cuda(b) => Ok(b),
+            Storage::Cuda(b) => Ok(b.as_ref()),
             _ => Err(Error::Backend("expected CUDA array storage".into())),
         }
     }
@@ -52,7 +53,7 @@ impl Buffer {
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     pub(crate) fn cuda_mut(&mut self) -> Result<&mut nuvec_gpu::cuda::Buffer> {
         match &mut self.storage {
-            Storage::Cuda(b) => Ok(b),
+            Storage::Cuda(b) => Ok(b.as_mut()),
             _ => Err(Error::Backend("expected CUDA array storage".into())),
         }
     }
@@ -61,10 +62,7 @@ impl Buffer {
     fn cuda_read_offset<T: crate::Element>(offset: isize) -> Result<usize> {
         let offset = usize::try_from(offset)
             .map_err(|_| Error::Backend("negative CUDA read offset".into()))?;
-        if !matches!(
-            T::DTYPE,
-            crate::DType::F32 | crate::DType::BF16 | crate::DType::U32
-        ) {
+        if !crate::cuda_check::storage_supported(T::DTYPE) {
             return Err(Error::unsupported_dtype("CUDA readback", T::DTYPE));
         }
         Ok(offset)
@@ -88,7 +86,7 @@ impl Buffer {
     ) -> Result<Vec<T>> {
         let offset = Self::cuda_read_offset::<T>(offset)?;
         // SAFETY: only completed immutable storage is published. The sealed
-        // f32, bf16 and u32 elements accept every bit pattern. The driver wrapper checks bounds.
+        // f32, f16, bf16 and u32 elements accept every bit pattern. The driver wrapper checks bounds.
         unsafe { self.cuda()?.read_to_vec(offset, count) }.map_err(crate::cuda::error)
     }
 
@@ -219,7 +217,7 @@ impl Buffer {
                 #[cfg(test)]
                 crate::cuda::tests::READS.set(crate::cuda::tests::READS.get() + 1);
                 // SAFETY: the published allocation is initialized and immutable.
-                unsafe { buffer.as_slice() }
+                unsafe { buffer.as_ref().as_slice() }
             }
             Storage::Host(blocks) => &bytemuck::cast_slice(blocks)[..self.len],
             #[cfg(all(target_os = "macos", not(miri)))]

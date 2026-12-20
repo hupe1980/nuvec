@@ -3,7 +3,7 @@
 use crate::cuda_bounds::{elements, fits};
 use std::ffi::c_void;
 
-use super::device::Device;
+use super::device::{Device, Program};
 use super::error::{CudaError, Result};
 use super::memory::Buffer;
 use nuvec_kernels::cuda::ptx::{self, DType, MAX_DIMS, Op};
@@ -130,11 +130,10 @@ fn launch(
             "{op:?} view exceeds its buffer or signed PTX index range"
         )));
     }
-    let kernel = match (destination, shape) {
-        (Some(_), Some(dims)) => ptx::copy_rows(dims.len()),
-        _ => ptx::elementwise(op, dtype, shape.map(<[usize]>::len)),
-    };
-    let f = device.function(&kernel.ptx, &kernel.name)?;
+    let f = device.function(match (destination, shape) {
+        (Some(_), Some(dims)) => Program::CopyRows(dims.len()),
+        _ => Program::Elementwise(op, dtype, shape.map(<[usize]>::len)),
+    })?;
     let size = dtype.size() as u64;
     let mut out_ptr = out.device_ptr() + offset as u64 * size;
     let mut in_ptrs: Vec<u64> = inputs
@@ -168,7 +167,7 @@ fn launch(
         args.push((&raw mut cols).cast());
         args.push((&raw mut pitch).cast());
     }
-    device.launch(&f, n32.div_ceil(BLOCK), BLOCK, 0, &mut args)
+    device.launch(&f, (n32.div_ceil(BLOCK), 1), BLOCK, &mut args)
 }
 
 /// `out[r] = Σ input[r, :]` over `rows` contiguous rows of `len` elements.
@@ -193,8 +192,7 @@ pub fn row_sum(
             "row sum of {rows} × {len} exceeds its buffer or launch range"
         )));
     }
-    let kernel = ptx::row_sum(dtype);
-    let f = device.function(&kernel.ptx, &kernel.name)?;
+    let f = device.function(Program::RowSum(dtype))?;
     let (mut o, mut i, mut l, mut r) = (
         out.device_ptr(),
         input.device_ptr(),
@@ -207,7 +205,7 @@ pub fn row_sum(
         (&raw mut l).cast(),
         (&raw mut r).cast(),
     ];
-    device.launch(&f, r, ptx::ROW_THREADS, 0, &mut args)
+    device.launch(&f, (r, 1), ptx::ROW_THREADS, &mut args)
 }
 
 /// Normalize contiguous f32 rows. A scalar weight is broadcast across each row.
@@ -232,8 +230,7 @@ pub fn rms_norm(
             "rms_norm exceeds storage or indexing limits".into(),
         ));
     }
-    let kernel = ptx::rms_norm();
-    let f = device.function(&kernel.ptx, &kernel.name)?;
+    let f = device.function(Program::RmsNorm)?;
     let (mut o, mut i, mut l, mut r) = (
         out.device_ptr(),
         input.device_ptr(),
@@ -251,7 +248,7 @@ pub fn rms_norm(
         (&raw mut step).cast(),
         (&raw mut eps).cast(),
     ];
-    device.launch(&f, r, ptx::ROW_THREADS, 0, &mut args)
+    device.launch(&f, (r, 1), ptx::ROW_THREADS, &mut args)
 }
 
 /// Unmasked f32 attention from dense `[B,H,L,64]` inputs into physical `[B,L,H,64]`.
@@ -322,7 +319,7 @@ pub fn grouped_attention(
     } else {
         (code, total.div_ceil(4))
     };
-    let f = device.function(code, "attention")?;
+    let f = device.function(Program::Static(code, "attention"))?;
     let mut args = [
         (&raw mut dst).cast(),
         (&raw mut a).cast(),
@@ -336,7 +333,7 @@ pub fn grouped_attention(
         (&raw mut masked).cast(),
         (&raw mut scale).cast(),
     ];
-    device.launch(&f, blocks, 128, 0, &mut args)
+    device.launch(&f, (blocks, 1), 128, &mut args)
 }
 
 fn dense_ptr((buffer, offset): (&Buffer, usize), len: usize, bytes: usize) -> Result<u64> {
@@ -356,16 +353,20 @@ pub fn convert(
     [from, to]: [DType; 2],
     elements: usize,
 ) -> Result<()> {
-    use DType::{BF16, F32};
+    use DType::{BF16, F16, F32};
     use std::sync::LazyLock;
+    static TO_HALF: LazyLock<ptx::Kernel> = LazyLock::new(|| ptx::convert(F32, F16));
+    static FROM_HALF: LazyLock<ptx::Kernel> = LazyLock::new(|| ptx::convert(F16, F32));
     static NARROW: LazyLock<ptx::Kernel> = LazyLock::new(|| ptx::convert(F32, BF16));
     static WIDEN: LazyLock<ptx::Kernel> = LazyLock::new(|| ptx::convert(BF16, F32));
     let code = match (from, to) {
+        (F32, F16) => &*TO_HALF,
+        (F16, F32) => &*FROM_HALF,
         (F32, BF16) => &*NARROW,
         (BF16, F32) => &*WIDEN,
         _ => {
             return Err(CudaError::InvalidArgument(
-                "expected f32/bf16 conversion".into(),
+                "expected conversion between f32 and f16 or bf16".into(),
             ));
         }
     };
@@ -375,13 +376,13 @@ pub fn convert(
     let mut dst = dense_ptr((out, 0), elements, to.size())?;
     let mut src = dense_ptr(input, elements, from.size())?;
     let mut n = count(elements)?;
-    let f = device.function(&code.ptx, &code.name)?;
+    let f = device.function(Program::Static(&code.ptx, &code.name))?;
     let mut args = [
         (&raw mut dst).cast(),
         (&raw mut src).cast(),
         (&raw mut n).cast(),
     ];
-    device.launch(&f, n.div_ceil(BLOCK), BLOCK, 0, &mut args)
+    device.launch(&f, (n.div_ceil(BLOCK), 1), BLOCK, &mut args)
 }
 
 /// Transposed group-64 affine product. Inputs are contiguous activations,
@@ -412,7 +413,7 @@ pub fn affine4(
     let mut scales = dense_ptr(s, s_len, size)?;
     let mut biases = dense_ptr(b, b_len, size)?;
     let (mut outputs, mut cols, mut depth) = (count(y_len)?, count(dims[1])?, count(dims[2])?);
-    let f = device.function(&code.ptx, &code.name)?;
+    let f = device.function(Program::Static(&code.ptx, &code.name))?;
     let mut args = [
         (&raw mut dst).cast(),
         (&raw mut src).cast(),
@@ -423,5 +424,133 @@ pub fn affine4(
         (&raw mut cols).cast(),
         (&raw mut depth).cast(),
     ];
-    device.launch(&f, outputs.div_ceil(4), 128, 0, &mut args)
+    device.launch(&f, (outputs.div_ceil(4), 1), 128, &mut args)
+}
+
+fn bounded(rows: usize, width: usize) -> Result<usize> {
+    rows.checked_mul(width)
+        .filter(|&n| n > 0 && n <= i32::MAX as usize)
+        .ok_or_else(|| CudaError::InvalidArgument("invalid CUDA row dimensions".into()))
+}
+
+/// Gather contiguous four-byte rows with one signed or unsigned index per row.
+pub fn take_rows(
+    device: &'static Device,
+    out: &mut Buffer,
+    table: (&Buffer, usize),
+    ids: (&Buffer, usize),
+    [rows, width, tokens]: [usize; 3],
+    signed: bool,
+) -> Result<()> {
+    let n = bounded(tokens, width)?;
+    let mut dst = dense_ptr((out, 0), n, 4)?;
+    let mut src = dense_ptr(table, bounded(rows, width)?, 4)?;
+    let mut idx = dense_ptr(ids, tokens, 4)?;
+    let (mut n, mut w, mut r, mut sign) =
+        (count(n)?, count(width)?, count(rows)?, u32::from(signed));
+    let f = device.function(Program::Static(ptx::DECODE, "take_rows"))?;
+    device.launch(
+        &f,
+        (n.div_ceil(BLOCK), 1),
+        BLOCK,
+        &mut [
+            (&raw mut dst).cast(),
+            (&raw mut src).cast(),
+            (&raw mut idx).cast(),
+            (&raw mut n).cast(),
+            (&raw mut w).cast(),
+            (&raw mut r).cast(),
+            (&raw mut sign).cast(),
+        ],
+    )
+}
+
+/// Unpack contiguous affine groups of 64 values with f32 parameters.
+pub fn unpack4(
+    device: &'static Device,
+    out: &mut Buffer,
+    [codes, scales, biases]: [(&Buffer, usize); 3],
+    groups: usize,
+) -> Result<()> {
+    let n = bounded(groups, 64)?;
+    let mut dst = dense_ptr((out, 0), n, 4)?;
+    let mut src = dense_ptr(codes, n / 8, 4)?;
+    let mut s = dense_ptr(scales, groups, 4)?;
+    let mut b = dense_ptr(biases, groups, 4)?;
+    let mut n = count(n)?;
+    let f = device.function(Program::Static(ptx::DECODE, "unpack4"))?;
+    device.launch(
+        &f,
+        (n.div_ceil(BLOCK), 1),
+        BLOCK,
+        &mut [
+            (&raw mut dst).cast(),
+            (&raw mut src).cast(),
+            (&raw mut s).cast(),
+            (&raw mut b).cast(),
+            (&raw mut n).cast(),
+        ],
+    )
+}
+
+/// Rotate consecutive head rows with one device-resident initial position.
+pub fn rotate_halves(
+    device: &'static Device,
+    out: &mut Buffer,
+    x: &Buffer,
+    offset: (&Buffer, usize),
+    [rows, length, width]: [usize; 3],
+    base: f32,
+    mut scale: f32,
+) -> Result<()> {
+    let n = bounded(rows, width)?;
+    let half = width / 2;
+    if !width.is_multiple_of(2) || length == 0 || !rows.is_multiple_of(length) {
+        return Err(CudaError::InvalidArgument("invalid rotation shape".into()));
+    }
+    let mut dst = dense_ptr((out, 0), n, 4)?;
+    let mut src = dense_ptr((x, 0), n, 4)?;
+    let mut pos = dense_ptr(offset, 1, 4)?;
+    let mut exponent = -base.log2() / half as f32;
+    let (mut pairs, mut half, mut len) = (count(n / 2)?, count(half)?, count(length)?);
+    let f = device.function(Program::Static(ptx::DECODE, "rotate_halves"))?;
+    device.launch(
+        &f,
+        (pairs.div_ceil(BLOCK), 1),
+        BLOCK,
+        &mut [
+            (&raw mut dst).cast(),
+            (&raw mut src).cast(),
+            (&raw mut pos).cast(),
+            (&raw mut pairs).cast(),
+            (&raw mut half).cast(),
+            (&raw mut len).cast(),
+            (&raw mut exponent).cast(),
+            (&raw mut scale).cast(),
+        ],
+    )
+}
+
+/// First maximum in each contiguous f32 row, as u32.
+pub fn row_argmax(
+    device: &'static Device,
+    out: &mut Buffer,
+    x: (&Buffer, usize),
+    rows: usize,
+    width: usize,
+) -> Result<()> {
+    let mut src = dense_ptr(x, bounded(rows, width)?, 4)?;
+    let mut dst = dense_ptr((out, 0), rows, 4)?;
+    let mut w = count(width)?;
+    let f = device.function(Program::Static(ptx::DECODE, "row_argmax"))?;
+    device.launch(
+        &f,
+        (count(rows)?, 1),
+        256,
+        &mut [
+            (&raw mut dst).cast(),
+            (&raw mut src).cast(),
+            (&raw mut w).cast(),
+        ],
+    )
 }

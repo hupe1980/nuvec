@@ -1,18 +1,21 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["playwright>=1.50,<2", "nuvec==0.22.0", "numpy"]
+# dependencies = ["playwright>=1.50,<2", "nuvec==0.23.0", "numpy"]
 # ///
 """Exercise the built Pages tree with local Chrome and Playwright Firefox."""
+import base64
+import hashlib
 import math
+import os
 import re
 import sys
 from pathlib import Path
 
 import numpy as np
 from playwright.sync_api import sync_playwright
-from verify import labels, scores_for
+from verify import labels, packed_scores, scores_for
 
-root = Path(__file__).resolve().parents[1] / "public"
+root = Path(os.environ.get("NUVEC_SITE_ROOT", Path(__file__).resolve().parents[1] / "public")).resolve()
 base = "https://hupe1980.github.io/nuvec/"
 
 
@@ -104,8 +107,151 @@ def compare_scores(page, device):
     assert error <= 1e-4
 
 
+def test_packed(page, requests, gpu):
+    requests.clear()
+    page.goto(base + "docs/javascript/index.html")
+    panel = page.locator("#packed")
+    panel.scroll_into_view_if_needed()
+    assert not any("/runtime/" in u or u.endswith((".safetensors", "test.bin")) for u in requests)
+
+    def run(device):
+        button = panel.locator(f'button[value="{device}"]')
+        button.press("Enter", timeout=5000)
+        page.wait_for_function("!document.querySelector('#packed button').disabled", timeout=25000)
+        return panel.locator("[role=status]").inner_text()
+
+    named = page.evaluate("""async () =>
+      !!(await import("../../adapter/runtime/lazy.js")).nn.QuantizedLinear.loadMany""")
+    print("Classifier source", "one file" if named else "two files")
+    missing = "classifier" if named else "digits"
+    damaged = "classifier" if named else "hidden"
+    page.route(f"**/{missing}.safetensors", lambda route: route.fulfill(status=404), times=1)
+    assert "verify" in run("cpu")
+    corrupt = bytearray((root / f"adapter/{damaged}.safetensors").read_bytes())
+    corrupt[-1] ^= 1
+    page.route(f"**/{damaged}.safetensors", lambda route: route.fulfill(body=bytes(corrupt)), times=1)
+    assert "verify" in run("cpu")
+    if named:
+        wrong = (root / "adapter/classifier.safetensors").read_bytes().replace(b"hidden.", b"absent.")
+        integrity = "sha256-" + base64.b64encode(hashlib.sha256(wrong).digest()).decode()
+        original = panel.get_attribute("data-model")
+        panel.evaluate("(el, hash) => el.dataset.model = hash", integrity)
+        page.route("**/classifier.safetensors", lambda route: route.fulfill(body=wrong), times=1)
+        assert "Expected hidden and digits" in run("cpu")
+        panel.evaluate("(el, hash) => el.dataset.model = hash", original)
+    if not gpu:
+        # Simulate a stalled asset and let the actual fetch deadline expire.
+        page.evaluate("""() => {
+          const fetch = window.fetch;
+          window.fetch = (url, opts) => {
+            if (!String(url).endsWith("test.bin")) return fetch(url, opts);
+            window.fetch = fetch;
+            return new Promise((_, reject) => opts.signal.addEventListener("abort",
+              () => reject(opts.signal.reason), {once: true}));
+          };
+        }""")
+        panel.locator('button[value="cpu"]').tap()
+        assert panel.locator("#sample").is_disabled()
+        page.wait_for_function("!document.querySelector('#sample').disabled", timeout=15000)
+        assert "verify" in panel.locator("[role=status]").inner_text()
+    requests.clear()
+    assert panel.locator("#mistakes").is_hidden()
+    assert not any(u.endswith("cpu.wasm") for u in requests)
+    # Instrument the actual worker only in this test, after the landing page run.
+    maps = []
+    if gpu and not cpu_only:
+        def trace_worker(route):
+            worker = root / "adapter/runtime/webgpu/worker.js"
+            route.fulfill(content_type="text/javascript", body="""
+              const map = GPUBuffer.prototype.mapAsync;
+              GPUBuffer.prototype.mapAsync = function(mode, ...args) {
+                if (mode === GPUMapMode.READ) console.log("packed-read", this.size);
+                return map.call(this, mode, ...args);
+              };
+            """ + worker.read_text())
+
+        page.route("**/webgpu/worker.js", trace_worker)
+        page.on("console", lambda msg: maps.append(int(msg.text.split()[1]))
+                if msg.text.startswith("packed-read ") else None)
+    def check_reads(rows):
+        # Each unscoped evaluation opens a session. Its scalar startup probe
+        # and final ten-class scores both include 32 guard floats.
+        assert maps == [4 * (1 + 32), 4 * (rows * 10 + 32)], maps
+        maps.clear()
+
+    reference = packed_scores()
+    expected_classes = reference.argmax(axis=1)
+    missed = np.flatnonzero(expected_classes != labels)
+    for device in (["gpu", "cpu"] if gpu and not cpu_only else ["cpu"]):
+        status = run(device)
+        print("Packed", status)
+        assert f"{len(labels) - len(missed)} of 1797 correct" in status, status
+        assert ("WebGPU" if device == "gpu" else "Wasm CPU") in status
+        if device == "gpu":
+            assert not any(u.endswith("cpu.wasm") for u in requests)
+            check_reads(len(labels))
+        for i in missed[:2]:
+            assert panel.locator("#mistakes span").inner_text() == (
+                f"Image #{i+1} · Actual {labels[i]} · Predicted {expected_classes[i]}"
+            )
+            panel.locator("#mistakes button").click()
+        observed = page.evaluate("""async device => {
+          const model = await import("../../adapter/packed.js");
+          return Array.from(await model.scores(device));
+        }""", device)
+        if device == "gpu":
+            check_reads(len(labels))
+        actual = np.asarray(observed).reshape(reference.shape)
+        np.testing.assert_allclose(actual, reference, rtol=0, atol=2e-5)
+        np.testing.assert_array_equal(actual.argmax(axis=1), expected_classes)
+        print("Packed maximum score error", np.max(np.abs(actual - reference)))
+        panel.locator("#sample").select_option("1")
+        assert "Image #2" in panel.locator("#sample option:checked").inner_text()
+        verdict = "Correct" if expected_classes[1] == labels[1] else "Incorrect"
+        assert run(device).endswith(" · " + verdict)
+        if device == "gpu":
+            check_reads(1)
+        assert panel.locator("#mistakes span").inner_text() == (
+            f"Image #2 · Actual {labels[1]} · Predicted {expected_classes[1]}"
+        )
+        assert panel.locator("#mistakes button").is_hidden()
+        panel.locator("#sample").select_option("all")
+        assert sum(u.endswith(".safetensors") for u in requests) == (1 if named else 2)
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    if not gpu:
+        # Hold a real prediction past cancellation, then deliver it after a retry.
+        panel.locator("#sample").select_option("1")
+        page.evaluate("""() => {
+          const Native = window.Worker;
+          window.Worker = class extends Native {
+            constructor(...args) {
+              super(...args);
+              window.Worker = Native;
+              this.addEventListener("message", event => {
+                if (event.data?.id > 0) {
+                  event.stopImmediatePropagation();
+                  const deliver = this.onmessage;
+                  window.releasePrediction = () => deliver(event);
+                }
+              });
+            }
+          };
+        }""")
+        assert "Could not run" in run("cpu")
+        assert panel.locator("#mistakes").is_hidden()
+        panel.locator("#sample").select_option("all")
+        success = run("cpu")
+        assert "1797 correct" in success
+        page.evaluate("window.releasePrediction()")
+        assert panel.locator("[role=status]").inner_text() == success
+    page.route("**/webgpu/worker.js", lambda route: route.abort())
+    assert "Try Wasm CPU" in run("gpu")
+    assert panel.locator("#mistakes").is_hidden()
+    assert "correct" in run("cpu")
+
+
 def check(browser, width, gpu):
-    page = browser.new_page(viewport={"width": width, "height": 900})
+    page = browser.new_page(has_touch=width == 375, viewport={"width": width, "height": 900})
     requests = []
     page.on("request", lambda request: requests.append(request.url))
     unexpected = []
@@ -116,7 +262,7 @@ def check(browser, width, gpu):
             unexpected.append(url)
         if "?" in url and not (
             url == base + "adapter/runtime/wasm/worker.js?no-inline"
-            or re.fullmatch(r"(style.css|copy.js|workloads.js)\?h=[a-f0-9]+", url.removeprefix(base))
+            or re.fullmatch(r"(style.css|copy.js|workloads.js|search.js)\?h=[a-f0-9]+", url.removeprefix(base))
         ):
             unexpected.append(url)
         if not url.startswith(base):
@@ -173,6 +319,7 @@ def check(browser, width, gpu):
         }""")
         assert sorted(actual) == expected
         compare_scores(page, device)
+    test_packed(page, requests, gpu)
     assert not unexpected, unexpected
     assert all(url.startswith((base, "blob:https://hupe1980.github.io/")) for url in requests)
     browser.close()

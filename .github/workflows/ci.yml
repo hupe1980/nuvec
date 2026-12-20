@@ -184,13 +184,15 @@ jobs:
           rustup target add wasm32-unknown-unknown
           cargo check --locked -p nuvec-cpu --target wasm32-unknown-unknown
           cargo check --locked -p nuvec-nn --target wasm32-unknown-unknown
-          cargo test --locked --manifest-path javascript/rust/wasm/Cargo.toml
+          cargo test --locked --all-features --manifest-path javascript/rust/wasm/Cargo.toml
           cargo check --locked --manifest-path javascript/rust/native/Cargo.toml
+      - name: Install TypeScript for the consumer check
+        run: npm install --prefix "$RUNNER_TEMP/nuvec-types" --ignore-scripts --no-audit --no-fund typescript@7.0.2
       - name: Test npm archive offline
         run: |
           python3 scripts/checks/version.py
           python3 -m unittest scripts.tests.release.test_npm_release
-          bash javascript/scripts/check-pack.sh
+          NUVEC_TSC="$RUNNER_TEMP/nuvec-types/node_modules/.bin/tsc" bash javascript/scripts/check-pack.sh
       - name: Test device checks and benchmarks offline
         run: |
           cargo test --locked -p nuvec --example cuda_qualify

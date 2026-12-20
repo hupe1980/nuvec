@@ -26,6 +26,7 @@ const HELP: &str = "\
 Usage: generate [--model DIR_OR_CACHED_REPO] [--adapter-path DIR] [--prompt TEXT|-]
 
 Generate greedily by default. Omit --adapter-path to use the base model.
+  --device cpu|metal|cuda     Select the backend before loading weights
   --inspect                   Check local metadata, print JSON and exit (only with --model)
   --adapter-path DIR          Load adapter_config.json and adapters.safetensors
   --raw-output                Stream exact text on stdout, emit GENERATE JSON on stderr
@@ -58,6 +59,7 @@ fn number<T: FromStr>(flag: &str, value: &str) -> nuvec::Result<T> {
 
 struct Command {
     model: String,
+    device: Option<String>,
     inspect: bool,
     require_template: bool,
     adapter: Option<PathBuf>,
@@ -74,6 +76,7 @@ struct Command {
 impl Command {
     fn parse(mut args: impl Iterator<Item = String>) -> nuvec::Result<Option<Self>> {
         let mut cmd = Self {
+            device: None,
             inspect: false,
             require_template: false,
             model: "mlx-community/Qwen3-8B-4bit".into(),
@@ -121,6 +124,13 @@ impl Command {
                         )));
                     }
                     cmd.stops.push(stop);
+                }
+                "--device" => {
+                    let name = value()?;
+                    if !matches!(name.as_str(), "cpu" | "metal" | "cuda") {
+                        return Err(invalid("--device expects cpu, metal or cuda"));
+                    }
+                    cmd.device = Some(name);
                 }
                 "--model" => cmd.model = value()?,
                 "--adapter-path" => {
@@ -198,7 +208,12 @@ fn main() -> nuvec::Result<std::process::ExitCode> {
             ExitCode::from(2)
         });
     }
-    if !cmd.raw
+    let device = match cmd.device.as_deref() {
+        Some(name) => nuvec::Device::from_backend(name)?,
+        None => nuvec::default_stream().device,
+    };
+    if device.backend() == "metal"
+        && !cmd.raw
         && std::io::stderr().is_terminal()
         && nuvec::metal::METALLIB_MODE == nuvec::metal::MetallibMode::RuntimeSource
     {
@@ -206,12 +221,14 @@ fn main() -> nuvec::Result<std::process::ExitCode> {
             "This build compiles Metal shaders on first GPU use. For faster startup, install the Metal toolchain and rebuild with NUVEC_REQUIRE_METALLIB=1."
         );
     }
-    run(
-        cmd,
-        std::io::stdin().lock(),
-        std::io::stdout().lock(),
-        std::io::stderr().lock(),
-    )?;
+    nuvec::with_stream(device, || {
+        run(
+            cmd,
+            std::io::stdin().lock(),
+            std::io::stdout().lock(),
+            std::io::stderr().lock(),
+        )
+    })?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -274,7 +291,11 @@ fn run(
         .first_token_time()
         .map_or(generation_seconds, |d| d.as_secs_f64());
     let decode_seconds = (generation_seconds - prompt_seconds).max(f64::EPSILON);
-    let peak = nuvec::metal::is_available().then(|| nuvec::memory::stats().peak);
+    let peak = match nuvec::default_stream().device.backend() {
+        "cuda" => nuvec::memory::cuda_stats().map(|stats| stats.peak_bytes),
+        "metal" => Some(nuvec::memory::stats().peak),
+        _ => None,
+    };
     if cmd.raw {
         let peak_json = peak.map_or_else(|| "null".into(), |n| n.to_string());
         writeln!(
@@ -329,6 +350,9 @@ mod tests {
         flags.extend(["--stop", "y"]);
         assert!(parse(&flags).is_err());
         for (flags, message) in [
+            (vec!["--device", "auto"], "expects"),
+            (vec!["--device", "cpu", "--device", "cuda"], "duplicate"),
+            (vec!["--inspect", "--device", "cpu"], "only"),
             (vec!["--stop", ""], "bytes"),
             (vec!["--stop", "--raw-output"], "needs a value"),
             (vec!["--inspect", "--stop=--private"], "only"),

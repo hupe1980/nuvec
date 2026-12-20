@@ -1,13 +1,23 @@
 # Releasing
 
-Rust, Python and JavaScript share the workspace version. Run `python3 scripts/checks/version.py` to check all manifests. The release command updates the manifests and lockfiles together. Use Python 3.11 or later.
+Rust, Python and JavaScript share the workspace version. Run `python3 scripts/checks/version.py` with Python 3.11+ to check the manifests and local packages in all three Cargo lockfiles. This read-only check works offline. The site examples use their own published dependencies.
 
 1. Commit the release changes and concise user-facing notes under `## [Unreleased]` in `CHANGELOG.md`.
 2. For kernel, scheduler or model changes, run `just bench-parity --tier smoke --baseline "$previous" --out target/smoke.json` on the reference Mac in normal power mode on AC with other builds paused. The runner checks power and compiler activity around fresh workers. After interruption restore these conditions and use `--resume` with the same inputs. Probes can miss short bursts between samples. Verify the saved record with `just bench-validate --require-smoke "$previous" target/smoke.json`. Smoke and quick require at least 0.97× before rounding. A miss triggers one matched repeat of the section. Incomplete evidence exits with status 1. A confirmed regression exits with status 4. Fix it or obtain a release-owner exception and describe the cost in the changelog.
 3. Run `just release X.Y.Z`. It updates workspace versions and the changelog, runs CI, verifies all packages with a publish dry run, checks the public API, and creates the release commit and local tag.
 4. Push `main` and `vX.Y.Z` to `origin`. The release workflow checks the tagged commit’s CI, publishes the workspace to crates.io, and creates the GitHub release. Verify the workflow and package versions before announcing the release.
 
-Rust 1.97.0 is the release compiler. Install stable Rust alongside it for the API comparison. Both sides use stable rustdoc because the published 0.22.0 requires Rust 1.99. Run `just msrv` to test an independent consumer. If a release fails because of 1.97, restore 1.99 across the workspace, toolchain, workflows, remote builder and docs before retrying. Rebuild and verify all artifacts together.
+Release candidate tags such as `vX.Y.Z-rc.1` use the stable workspace version and its changelog section. They create a GitHub prerelease only. Cargo and PyPI publication require the stable tag.
+
+## Rehearse a version change
+
+In a disposable copy of the source tree, run `python3 scripts/checks/version.py --set X.Y.Z` with a higher stable version. This is the preparation step of `just release`. It refreshes the three lockfiles with Cargo and moves the Unreleased notes under the new version. It creates no commit or tag. Review the diff and run `just test-scripts release`.
+
+A preparation error or keyboard interrupt restores the original release files. A process kill or disk failure can interrupt recovery. Check the diff before retrying. Later CI or packaging failures leave the candidate intact for inspection. Run the full release from the original clean checkout after fixing the cause.
+
+Rust 1.97.0 is the release compiler. Install stable Rust alongside it for the API comparison. Use the same stable rustdoc for both sides of the comparison. Run `just msrv` to test an independent consumer. If a release fails because of 1.97, restore 1.99 across the workspace, toolchain, workflows, remote builder and docs before retrying. Rebuild and verify all artifacts together.
+
+For a pre-1.0 minor bump, the default semver comparison can skip every rule. To review potential breaks explicitly, run `cargo +stable semver-checks --package nuvec --package nuvec-lm --release-type patch` after the regular API check finishes.
 
 Keep a separate Cargo target directory for each checkout. If a candidate used another tree’s target directory, rebuild in a fresh directory before recording results.
 
@@ -21,7 +31,9 @@ mkdir -p javascript/dist
 bash javascript/scripts/pack.sh "$(python3 scripts/checks/version.py)" javascript/dist
 ```
 
-The packer installs the tarball in a clean consumer directory and runs the public examples. Only the portable package goes to the npm publishing job. For separate hardware checks run `bash javascript/scripts/pack-native.sh metal` on Apple Silicon or `bash javascript/scripts/pack-native.sh cuda` on Linux x64 with the CUDA toolchain. These local native builds are excluded from publication. Run the installed dense network tests on each target GPU. Cross-compilation alone cannot verify execution.
+The packer installs the tarball in a clean consumer directory and runs the public examples. CI and the release packer also compile the strict TypeScript consumer there. With TypeScript installed, run `NUVEC_TSC=tsc bash javascript/scripts/check-pack.sh` to include that check locally.
+
+Only the portable package goes to the npm publishing job. For separate hardware checks run `bash javascript/scripts/pack-native.sh metal` on Apple Silicon or `bash javascript/scripts/pack-native.sh cuda` on Linux x64 with the CUDA toolchain. These local native builds are excluded from publication. Run the installed dense network tests on each target GPU. Cross-compilation alone cannot verify execution.
 
 Before dispatch, record `npm view nuvec@latest version dist.integrity maintainers`. Confirm the maintainer, repository and trusted publisher on npm. Keep the prior version available. If validation fails after publication, an authorized maintainer can run `npm dist-tag add "nuvec@$previous" latest` with the recorded version and confirm `npm view nuvec@latest version dist.integrity`. Consumers pinned to the affected version need a new release.
 
@@ -36,7 +48,7 @@ version=$(python3 scripts/checks/version.py)
 gh workflow run release.yml --ref main -f npm_version="$version" -f npm_publish_sha256=''
 ```
 
-Only for an authorized, unpublished version, set `reviewed` to that archive digest and rerun with `-f npm_publish_sha256="$reviewed"` in place of the blank input. The rebuilt archive must match the reviewed bytes. Only the publisher can request OIDC credentials. Configure npm for `hupe1980/nuvec`, `release.yml` and the main-only `npm` environment. Verify `npm view nuvec@latest version dist.attestations` after publication.
+Only for an authorized, unpublished version, set `reviewed` to that archive digest and rerun with `-f npm_publish_sha256="$reviewed"` in place of the blank input. The rebuilt archive must match the reviewed bytes. Use the same workflow and checkout path for both runs. Local Wasm builds in different directories can produce different digests. Only the publisher can request OIDC credentials. Configure npm for `hupe1980/nuvec`, `release.yml` and the main-only `npm` environment. Verify `npm view nuvec@latest version dist.attestations` after publication.
 
 ## Python distributions
 

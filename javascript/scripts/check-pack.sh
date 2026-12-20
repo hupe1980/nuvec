@@ -16,7 +16,8 @@ check
   cd "$work"
   mkdir approved
   cp "$archive" approved/
-  npm publish "./approved/nuvec-$version.tgz" --dry-run --offline --ignore-scripts --access public
+  # Keep the offline dry run independent of cached registry versions.
+  npm publish --cache "$work/npm-cache" "./approved/nuvec-$version.tgz" --dry-run --offline --ignore-scripts --access public
 )
 printf 'unexpected' >> "$archive"
 if check 2>/dev/null >/dev/null; then

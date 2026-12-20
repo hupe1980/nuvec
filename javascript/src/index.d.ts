@@ -100,6 +100,9 @@ export namespace nn {
   /** Packed affine inference on CPU or browser WebGPU. */
   class QuantizedLinear implements Layer {
     constructor(bytes: Uint8Array, format: AffineFormat);
+    /** Load complete layers by exact dotted prefix. The caller chooses execution order. */
+    static loadMany(bytes: Uint8Array, format: AffineFormat): ReadonlyMap<string, QuantizedLinear>;
+    static loadMany(response: Response, format: AffineFormat): Promise<ReadonlyMap<string, QuantizedLinear>>;
     /** Stream packed weights. Invalid format options leave the response unread. */
     static fromResponse(response: Response, format: AffineFormat): Promise<QuantizedLinear>;
     forward(x: Tensor): Tensor;

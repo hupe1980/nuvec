@@ -18,6 +18,12 @@ JavaScript records operations and shapes. In a browser, [`nuvec/lazy`](@/docs/ja
 
 CPU evaluation and autodiff use a separate Wasm file. The browser checks its size and SHA-256 digest before compilation. Callers share the compiled module, which runs the same Rust layers and differentiation rules as native Nuvec. Async evaluation uses a worker. Synchronous reads run on the calling thread.
 
+The optional [language decoder](@/docs/javascript.md#run-qwen3-in-a-browser) loads the Rust tokenizer on demand. A worker checks the tokenizer and checkpoint against digests supplied by the application. It reads the weights in 16 MiB chunks.
+
+During generation, Rust plans the layers and WebGPU executes them. Each workgroup normalizes and rotates one query or key head in a single pass. Keys go straight into the request’s cache. Only the selected four-byte token ID returns to Rust at each step.
+
+In the feed-forward layer, one kernel reads the four-bit gate and up matrices and writes `SiLU(gate) × up` directly. This saves two temporary buffers. The checkpoint keeps its original tensor names and layout.
+
 For a [batch of sequences](@/docs/javascript.md#how-do-i-process-a-batch-of-sequences), one shared matrix acts on every token. Nuvec treats contiguous leading axes as rows without copying or rearranging the data. A layer maps `[batch, length, inputs]` to `[batch, length, outputs]`.
 
 Rust validates the layer sequence, checks reshape sizes and folds transposed weights into matrix products. The WebGPU worker runs the chain in one compute pass. Each layer reads the previous result on the GPU. Only the final array returns to the CPU.

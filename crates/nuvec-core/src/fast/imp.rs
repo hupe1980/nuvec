@@ -325,7 +325,11 @@ pub(crate) fn record_or_fallback(op: FastOp, inputs: Vec<Array>) -> Result<Vec<A
     let x = &inputs[0];
     let gpu = match op {
         #[cfg(all(feature = "cuda", target_os = "linux"))]
-        FastOp::RmsNorm { .. } if default_stream().device.kind == DeviceKind::Cuda => true,
+        FastOp::RmsNorm { .. } | FastOp::Rope { .. }
+            if default_stream().device.kind == DeviceKind::Cuda =>
+        {
+            true
+        }
         FastOp::Softmax { .. } | FastOp::LogSumExp | FastOp::CausalSoftmax { .. } => {
             rows_on_gpu(x.dtype(), x.size(), x.dims().last().copied().unwrap_or(1))
         }

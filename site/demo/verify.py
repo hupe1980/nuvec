@@ -1,7 +1,8 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["nuvec==0.22.0", "numpy"]
+# dependencies = ["nuvec==0.23.0", "numpy"]
 # ///
+import argparse
 import hashlib
 from pathlib import Path
 
@@ -22,6 +23,67 @@ def scores_for(name):
     return scores
 
 
+def packed_scores():
+    # Unpack the low nibble first and compare against dense NumPy products.
+    def project(name, inputs):
+        data = (assets / f"{name}.safetensors").read_bytes()
+        state = nv.load_safetensors(data)
+        words = state["weight"].numpy()
+        shifts = np.arange(0, 32, 4, dtype=np.uint32)
+        codes = ((words[..., None] >> shifts) & 15).reshape(-1, 64)
+        weights = codes.astype(np.float32) * state["scales"].numpy() + state["biases"].numpy()
+        return inputs @ weights.T + state["bias"].numpy()
+
+    return project("digits", np.maximum(project("hidden", x), 0))
+
+
+def verify_classifier():
+    """Check the combined export before serving its integrity hash."""
+    data = (assets / "classifier.safetensors").read_bytes()
+    assert len(data) == 3864
+    state = nv.load_safetensors(data)
+    for name, outputs in (("hidden", 64), ("digits", 10)):
+        layer = nv.load_safetensors((assets / f"{name}.safetensors").read_bytes())
+        for key, width, dtype in (
+            ("weight", (8,), np.uint32),
+            ("scales", (1,), np.float32),
+            ("biases", (1,), np.float32),
+            ("bias", (), np.float32),
+        ):
+            field = f"{name}.{key}"
+            values = state.pop(field).numpy()
+            assert values.shape == (outputs, *width) and values.dtype == dtype, field
+            assert np.isfinite(values).all(), field
+            np.testing.assert_array_equal(values, layer[key].numpy(), err_msg=field)
+    assert not state, "unexpected classifier fields"
+
+
+def check_packed(device):
+    """Compare the Rust export with the independent two-file NumPy reference."""
+    reference = packed_scores()
+    expected = reference.argmax(1)
+    assert (expected == labels).sum() == 1701
+    with nv.device(device):
+        state = nv.load_safetensors((assets / "classifier.safetensors").read_bytes())
+
+        def layer(name):
+            return nv.nn.QuantizedLinear.from_weights(state, name, bits=4, group_size=64)
+
+        model = nv.nn.Sequential(layer("hidden"), nv.nn.ReLU(), layer("digits"))
+        for size in (1, 8, len(x), 1):
+            inputs = nv.array(x[:size])
+            before = nv.cuda_stats()
+            with nv.guard_host_reads():
+                result = model(inputs)
+                assert result.device == device
+            scores = result.numpy()
+            if device == "cuda":
+                assert nv.cuda_stats().kernel_launches > before.kernel_launches
+            np.testing.assert_allclose(scores, reference[:size], rtol=0, atol=2e-5)
+            np.testing.assert_array_equal(scores.argmax(1), expected[:size])
+            print(device, size, "max error", np.max(np.abs(scores - reference[:size])))
+
+
 def predict(name):
     return scores_for(name).argmax(axis=1)
 
@@ -33,6 +95,13 @@ def macro_f1(values):
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--packed-device", choices=("cpu", "metal", "cuda"))
+    args = parser.parse_args()
+    verify_classifier()
+    if args.packed_device:
+        check_packed(args.packed_device)
+        raise SystemExit
     train_path = Path(__file__).with_name("train.bin")
     train = np.fromfile(train_path, dtype=np.uint8).reshape(3823, 65)
     assert hashlib.sha256(train.tobytes()).hexdigest() == "028f5e244ee9135dbe3d8c684583e6518709a7b05293a4c5ecd652eafb9f4689"
@@ -50,3 +119,8 @@ if __name__ == "__main__":
     print(f"Fixed {(~before & after).sum()}, new mistakes {(before & ~after).sum()}")
     # The published reference card quotes these counts.
     assert (before.sum(), after.sum(), (before & ~after).sum()) == (1606, 1699, 40)
+    packed = packed_scores()
+    assert packed.shape == (1797, 10) and np.isfinite(packed).all()
+    correct = (packed.argmax(axis=1) == labels).sum()
+    print(f"Four-bit network: {correct}/1797")
+    assert correct == 1701

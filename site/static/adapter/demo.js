@@ -1,3 +1,4 @@
+import { classes, count, loadTest, paint, read } from "./digits.js";
 import { drawingPad } from "./ink.js";
 
 const section = document.querySelector("#adapter");
@@ -5,23 +6,8 @@ const get = id => section.querySelector("#" + id);
 const form = get("digits");
 const { device, run } = form.elements;
 const group = get("group");
-const count = 1797;
 const guess = get("guess");
 let layers, benchmark, groups, position, revision = 0;
-
-async function read(path, size, integrity) {
-  try {
-    const file = await fetch(new URL(path, import.meta.url), {
-      integrity, redirect: "error", signal: AbortSignal.timeout(10000)
-    });
-    if (!file.ok) throw Error();
-    const bytes = new Uint8Array(await file.arrayBuffer());
-    if (bytes.length !== size) throw Error();
-    return bytes;
-  } catch {
-    throw Error("assets");
-  }
-}
 
 async function loadLayer(nv, name) {
   const bytes = await read(`${name}.safetensors`, 2768, form.dataset[name]);
@@ -29,25 +15,9 @@ async function loadLayer(nv, name) {
   return new nv.nn.Linear(weights.get("weight"), weights.get("bias"));
 }
 
-async function loadTest(nv) {
-  const data = await read("test.bin", count * 65, form.dataset.test);
-  const rows = Array.from({ length: count }, (_, i) => {
-    const start = i * 65;
-    const pixels = Array.from(data.subarray(start, start + 64), v => v / 16);
-    const label = data[start + 64];
-    if (label > 9 || pixels.some(v => v > 1)) throw Error("assets");
-    return { pixels, label };
-  });
-  return { rows, input: nv.array(rows.map(row => row.pixels)) };
-}
-
 async function predict(layer, scope, input, length) {
   const scores = await layer.forward(input).eval({ device: scope });
-  if (scores.length !== length * 10 || !scores.every(Number.isFinite)) throw Error("assets");
-  return Array.from({ length }, (_, i) => {
-    const row = scores.subarray(i * 10, i * 10 + 10);
-    return row.indexOf(Math.max(...row));
-  });
+  return classes(scores, length);
 }
 
 function show(index) {
@@ -58,11 +28,7 @@ function show(index) {
 }
 
 function render(pixels, before, after, label, caption) {
-  const ctx = get("sample").getContext("2d");
-  pixels.forEach((v, i) => {
-    ctx.fillStyle = `hsl(228 22% ${8 + 92 * v}%)`;
-    ctx.fillRect(i % 8, Math.floor(i / 8), 1, 1);
-  });
+  paint(get("sample"), pixels);
   get("label").textContent = label;
   get("before").textContent = before;
   get("after").textContent = after;
@@ -122,7 +88,7 @@ async function evaluate(sketch) {
   try {
     const nv = await import("./runtime/lazy.js");
     layers ??= await Promise.all(["base", "adapted"].map(name => loadLayer(nv, name)));
-    if (!sketch) benchmark ??= await loadTest(nv);
+    if (!sketch) benchmark ??= await loadTest(nv, form.dataset.test);
     const input = sketch ? nv.array([sketch]) : benchmark.input;
     const infer = (layer, scope) => predict(layer, scope, input, sketch ? 1 : count);
     await nv.withDevice(device.value, async scope => {

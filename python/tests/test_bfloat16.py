@@ -134,6 +134,7 @@ def test_bfloat16_projection(device):
         assert all(t.device == device for t in (x, *q.arrays))
         y = nv.quantized_matmul(x, q)
         assert y.device == device and y.shape == (1, 1) and y.dtype == bf
+        assert y.item() == 40.0 and bool(y)
         np.testing.assert_array_equal(y.numpy().view(np.uint16), [[0x4220]])
 
 
@@ -301,3 +302,77 @@ if find_spec("ml_dtypes"):
         check=True,
         timeout=30,
     )
+
+
+def test_bfloat_scalar_without_snapshot(monkeypatch):
+    bf16 = pytest.importorskip("ml_dtypes").bfloat16
+    for value in (1.0078125, -0.0, np.inf, np.nan):
+        x = nv.array(np.array([value], dtype=bf16))
+        monkeypatch.setattr(nv.Array, "numpy", lambda self: pytest.fail("unexpected snapshot"))
+        actual = x.item()
+        assert type(actual) is float
+        assert actual == value or (np.isnan(value) and np.isnan(actual))
+        assert bool(x) == bool(value)
+
+
+@pytest.mark.parametrize("device", ["metal", "cuda"])
+def test_pending_device_scalar(device):
+    report = next(row for row in nv.device_report() if row.backend == device)
+    if not report.is_ready:
+        pytest.skip(str(report))
+    with nv.device(device):
+        dtypes = [nv.float32, nv.float16]
+        if find_spec("ml_dtypes"):
+            dtypes.append(nv.bfloat16)
+        for dtype in dtypes:
+            x = nv.array([[1.5]], dtype=dtype)
+            value = x @ x
+            assert value.device == device
+            with nv.guard_host_reads():
+                with pytest.raises(RuntimeError, match="implicit truth"):
+                    bool(value)
+                assert not value.is_evaluated
+                assert value.item() == 2.25
+            assert bool(value) and value.item() == 2.25
+
+
+def test_cuda_half_product():
+    report = next(row for row in nv.device_report() if row.backend == "cuda")
+    if os.environ.get("NUVEC_REQUIRE_GPU") == "1":
+        assert report.is_ready, report
+    if not report.is_ready:
+        pytest.skip(str(report))
+    with nv.device("cuda"):
+        dtypes = [nv.float16]
+        if find_spec("ml_dtypes"):
+            dtypes.append(nv.bfloat16)
+        for dtype in dtypes:
+            # Rounding each partial sum to either half format would lose the unit.
+            x = nv.array([[4096, 1, -4096]], dtype=dtype)
+            w = nv.array([[1], [1], [1]], dtype=dtype)
+            y = x @ w
+            assert y.device == "cuda" and y.dtype == dtype
+            assert nv.cuda_profile(y).code == "experimental_dtype"
+            with pytest.raises(RuntimeError, match="unsupported_dtype"):
+                (y + y).eval()
+            assert not y.is_evaluated
+            np.testing.assert_array_equal(y.numpy(), [[1]])
+
+
+@pytest.mark.parametrize("device", ["cpu", "metal", "cuda"])
+def test_numpy_out_float(device):
+    report = next(row for row in nv.device_report() if row.backend == device)
+    if device == "cuda" and os.environ.get("NUVEC_REQUIRE_GPU") == "1":
+        assert report.is_ready, report
+    if not report.is_ready:
+        pytest.skip(str(report))
+    with nv.device(device):
+        dtypes = [nv.float16, nv.float32]
+        if find_spec("ml_dtypes"):
+            dtypes.append(nv.bfloat16)
+        for dtype in dtypes:
+            x = nv.array([[1, 2], [3, 4]], dtype=dtype)
+            dst = np.zeros((2, 2), dtype=dtype)
+            for y, expected in [(x @ x, [[7, 10], [15, 22]]), (x, [[1, 2], [3, 4]])]:
+                assert y.numpy(out=dst) is dst
+                np.testing.assert_array_equal(dst, expected)

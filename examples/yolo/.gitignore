@@ -1,0 +1,4 @@
+*.safetensors
+*.jpg
+*.png
+*.rgb

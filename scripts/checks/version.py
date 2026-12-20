@@ -1,15 +1,33 @@
-"""Check the shared release version, or update all manifests before packaging."""
+"""Check the shared version or prepare manifests, Cargo locks and release notes."""
 
 import argparse
 import json
 import re
+import subprocess
 import tomllib
+from datetime import date
 from pathlib import Path
+
+ROOT = Path("Cargo.toml")
+NPM = Path("javascript/package.json")
+NOTES = Path("CHANGELOG.md")
+BINDINGS = tuple(
+    Path(f"javascript/rust/{name}/Cargo.toml") for name in ("native", "wasm")
+)
+MANIFESTS = (ROOT, *BINDINGS)
+LOCKS = tuple(path.with_suffix(".lock") for path in MANIFESTS)
+
+
+def number(version):
+    if not re.fullmatch(r"(?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*)){2}", version, re.ASCII):
+        raise SystemExit("expected X.Y.Z")
+    return tuple(map(int, version.split(".")))
 
 
 def check():
-    workspace = tomllib.loads(Path("Cargo.toml").read_text())["workspace"]
+    workspace = tomllib.loads(ROOT.read_text())["workspace"]
     version = workspace["package"]["version"]
+    number(version)
     for name, dependency in workspace["dependencies"].items():
         if (
             isinstance(dependency, dict)
@@ -17,13 +35,8 @@ def check():
             and dependency.get("version") != version
         ):
             raise SystemExit(f"{name} must use workspace version {version}")
-    versions = {
-        "javascript/package.json": json.loads(
-            Path("javascript/package.json").read_text()
-        )["version"]
-    }
-    for target in ("native", "wasm"):
-        path = Path(f"javascript/rust/{target}/Cargo.toml")
+    versions = {NPM: json.loads(NPM.read_text())["version"]}
+    for path in BINDINGS:
         versions[path] = tomllib.loads(path.read_text())["package"]["version"]
     for path, actual in versions.items():
         if actual != version:
@@ -35,9 +48,82 @@ def check():
     if (
         python["package"]["version"] != {"workspace": True}
         or "version" not in project["dynamic"]
+        or "version" in project
     ):
         raise SystemExit("Python must inherit the Cargo workspace version")
+    for name, dep in python.get("dependencies", {}).items():
+        if isinstance(dep, dict) and "path" in dep and dep.get("version") != version:
+            raise SystemExit(
+                f"Python dependency {name} needs a version or workspace inheritance"
+            )
+    for path, root in zip(
+        LOCKS, ("nuvec-python", "nuvec-node", "nuvec-wasm"), strict=True
+    ):
+        local = {
+            p["name"]: p["version"]
+            for p in tomllib.loads(path.read_text())["package"]
+            if "source" not in p and p["name"].startswith("nuvec")
+        }
+        if local.get(root) != version or any(v != version for v in local.values()):
+            raise SystemExit(f"{path} must lock local Nuvec packages at {version}")
     return version
+
+
+def release_notes(current, target):
+    text = NOTES.read_text()
+    heading = "## [Unreleased]\n"
+    section = text.partition(heading)[2].partition("\n## ")[0]
+    if text.count(heading) != 1 or not re.search(r"^- \S", section, re.MULTILINE):
+        raise SystemExit("expected one Unreleased section with release notes")
+    if f"## [{target}]" in text or f"[{target}]:" in text:
+        raise SystemExit(f"duplicate changelog entry for {target}")
+    links = re.findall(r"^\[Unreleased\]: (.*)$", text, re.MULTILINE)
+    suffix = f"v{current}...HEAD"
+    if len(links) != 1 or not links[0].endswith("/compare/" + suffix):
+        raise SystemExit(
+            f"expected a single Unreleased link ending in /compare/{suffix}"
+        )
+    base = links[0].removesuffix(suffix)
+    text = text.replace(heading, f"{heading}\n## [{target}] - {date.today()}\n")
+    return text.replace(
+        f"[Unreleased]: {links[0]}",
+        f"[Unreleased]: {base}v{target}...HEAD\n[{target}]: {base}v{current}...v{target}",
+    )
+
+
+def prepare(current, target):
+    if number(target) <= number(current):
+        raise SystemExit(f"release version must be newer than {current}")
+    updates = {NOTES: release_notes(current, target)}
+    for path in (*MANIFESTS, NPM):
+        prefix = (
+            r'^  "version": '
+            if path == NPM
+            else r'^(?:version = |nuvec[\w-]* = \{ path = "crates/[^"]+", version = )'
+        )
+        updates[path] = re.sub(
+            f'({prefix})"{re.escape(current)}"',
+            rf'\g<1>"{target}"',
+            path.read_text(),
+            flags=re.MULTILINE,
+        )
+    originals = {path: path.read_bytes() for path in (*updates, *LOCKS)}
+    try:
+        for path, text in updates.items():
+            path.write_text(text)
+        for path in MANIFESTS:
+            subprocess.run(
+                ["cargo", "update", "--workspace", "--quiet", "--manifest-path", path],
+                check=True,
+            )
+        if check() != target:
+            raise SystemExit("failed to update workspace version")
+    except BaseException:
+        # Cargo can replace a lock before a later workspace fails or is interrupted.
+        for path, data in originals.items():
+            if not path.exists() or path.read_bytes() != data:
+                path.write_bytes(data)
+        raise
 
 
 def main():
@@ -46,31 +132,13 @@ def main():
     target = parser.parse_args().target
     current = check()
     if target is not None:
-        if not re.fullmatch(r"(?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*)){2}", target, re.ASCII):
-            parser.error("expected X.Y.Z")
-        for path in [
-            Path("Cargo.toml"),
-            Path("javascript/package.json"),
-            Path("javascript/rust/native/Cargo.toml"),
-            Path("javascript/rust/wasm/Cargo.toml"),
-        ]:
-            text = path.read_text()
-            prefix = (
-                r'^  "version": '
-                if path.suffix == ".json"
-                else r'^(?:version = |nuvec[\w-]* = \{ path = "crates/[^"]+", version = )'
-            )
-            path.write_text(
-                re.sub(
-                    f'({prefix})"{re.escape(current)}"',
-                    rf'\g<1>"{target}"',
-                    text,
-                    flags=re.MULTILINE,
-                )
-            )
-        if check() != target:
-            raise SystemExit("failed to update workspace version")
-    print(check())
+        try:
+            prepare(current, target)
+        except subprocess.CalledProcessError as error:
+            raise SystemExit(
+                f"Cargo failed for {error.cmd[-1]}. Release files restored."
+            ) from None
+    print(target or current)
 
 
 if __name__ == "__main__":

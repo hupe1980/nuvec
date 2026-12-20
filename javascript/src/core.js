@@ -1,3 +1,4 @@
+import { planning } from "./wasm/planner.js";
 import { execute } from "./wasm/execute.js";
 // Intrinsic accessors work across realms and ignore shadowed properties.
 const typedArray = Object.getPrototypeOf(Float32Array.prototype);
@@ -10,24 +11,6 @@ const lengthOf = Object.getOwnPropertyDescriptor(typedArray, "length").get;
 const bufferOf = Object.getOwnPropertyDescriptor(typedArray, "buffer").get;
 const offsetOf = Object.getOwnPropertyDescriptor(typedArray, "byteOffset").get;
 const bufferLength = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength").get;
-
-let planner;
-function wasmBytes(encoded) {
-  if (Uint8Array.fromHex) return Uint8Array.fromHex(encoded);
-  const bytes = new Uint8Array(encoded.length / 2);
-  const digit = (c) => (c <= 57 ? c - 48 : c - 87);
-  for (let i = 0; i < bytes.length; i++)
-    bytes[i] =
-      (digit(encoded.charCodeAt(2 * i)) << 4) |
-      digit(encoded.charCodeAt(2 * i + 1));
-  return bytes;
-}
-
-function planning() {
-  return (planner ??= new WebAssembly.Instance(
-    new WebAssembly.Module(wasmBytes("NUVEC_PLANNER_BYTES")),
-  ).exports);
-}
 
 function lowerWasm(steps) {
   const wasm = planning();
@@ -159,6 +142,12 @@ export function createAPI(openGPU, host, lower = lowerWasm) {
       );
     const index = new DataView(wasm.memory.buffer);
     const declared = index.getUint32(cursor, true);
+    if (!declared) {
+      const field = new TextDecoder("utf-8", { ignoreBOM: true }).decode(
+        new Uint8Array(index.buffer, cursor + 8, index.getUint32(cursor + 4, true)),
+      );
+      throw new RangeError(`Invalid Safetensors field ${JSON.stringify(field)}`);
+    }
     if (length !== undefined && declared !== length)
       throw new RangeError("Invalid Safetensors file length");
     // Consume this view synchronously before another load can reuse the planner.
@@ -226,7 +215,8 @@ export function createAPI(openGPU, host, lower = lowerWasm) {
     return n + 8;
   }
 
-  async function readCheckpoint(response, packed) {
+  async function readCheckpoint(response, packed, format) {
+    if (packed) checkAffineFormat(format);
     if (!response.body || response.bodyUsed)
       throw new TypeError("Expected an unread Safetensors response body");
     const reader = response.body.getReader();
@@ -261,9 +251,9 @@ export function createAPI(openGPU, host, lower = lowerWasm) {
           length = declared;
           prefix = null;
           const fill = (offset, target) => ranges.push({ offset, target });
-          result = packed
-            ? new PackedWeights({ index, cursor, fill })
-            : decodeTensors({ index, cursor, fill });
+          const source = { index, cursor, fill };
+          result = packed === 2 ? decodeTensors(source, true)
+            : packed ? new PackedWeights(source) : decodeTensors(source);
           // Packed fields may appear in any order. Rust has checked all ranges.
           if (packed) ranges.sort((a, b) => a.offset - b.offset);
         }
@@ -323,7 +313,7 @@ export function createAPI(openGPU, host, lower = lowerWasm) {
     return decodeTensors(checkpoint(bytes, false));
   }
 
-  function decodeTensors({ index, cursor, fill }) {
+  function decodeTensors({ index, cursor, fill }, namedPacked = false) {
     const read = () => {
       const n = index.getUint32(cursor, true);
       cursor += 4;
@@ -333,11 +323,16 @@ export function createAPI(openGPU, host, lower = lowerWasm) {
     const result = new Map();
     const count = read();
     for (let i = 0; i < count; i++) {
-      const offset = read();
-      const shape = Array.from({ length: read() }, read);
+      const offset = namedPacked ? 0 : read();
+      const shape = namedPacked ? undefined : Array.from({ length: read() }, read);
       const n = read();
       const name = decoder.decode(new Uint8Array(index.buffer, cursor, n));
       cursor += n;
+      if (namedPacked) {
+        result.set(name, new PackedWeights({ index, cursor, fill }));
+        cursor += 6 * 4;
+        continue;
+      }
       const data = new Float32Array(size(shape));
       fill(offset, new Uint8Array(data.buffer));
       result.set(name, node(shape, "input", [], data));
@@ -875,8 +870,11 @@ export function createAPI(openGPU, host, lower = lowerWasm) {
     validate() {
       // Packed words may encode NaNs. Only the two parameter arrays and bias are floats.
       const { weights, bias, n, k } = this;
-      if (!weights.subarray(n * (k / 64) * 8).every(Number.isFinite))
-        throw new RangeError("Expected finite scales and offsets");
+      const groups = n * (k / 64);
+      if (!weights.subarray(groups * 8, groups * 9).every(Number.isFinite))
+        throw new RangeError("Expected finite scales");
+      if (!weights.subarray(groups * 9).every(Number.isFinite))
+        throw new RangeError("Expected finite biases (offsets)");
       if (bias && !bias.every(Number.isFinite))
         throw new RangeError("Expected finite bias");
     }
@@ -884,9 +882,24 @@ export function createAPI(openGPU, host, lower = lowerWasm) {
 
   class QuantizedLinear {
     #layer;
-    static async fromResponse(response, format) {
+    static loadMany(source, format) {
+      function finish(layers) {
+        for (const [name, weights] of layers) {
+          try {
+            layers.set(name, new QuantizedLinear(weights));
+          } catch (error) {
+            throw new RangeError(`Invalid packed layer ${JSON.stringify(name.slice(0, 160))}: ${error.message}`);
+          }
+        }
+        return layers;
+      }
+      if (kind.call(source) === undefined && typeof source?.ok === "boolean")
+        return readCheckpoint(source, 2, format).then(finish);
       checkAffineFormat(format);
-      return new QuantizedLinear(await readCheckpoint(response, true));
+      return finish(decodeTensors(checkpoint(source, 2), true));
+    }
+    static async fromResponse(response, format) {
+      return new QuantizedLinear(await readCheckpoint(response, true, format));
     }
     constructor(bytes, format) {
       if (!(bytes instanceof PackedWeights)) {

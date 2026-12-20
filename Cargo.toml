@@ -25,6 +25,7 @@ nuvec-gpu = { path = "crates/nuvec-gpu", version = "0.23.0" }
 nuvec-io = { path = "crates/nuvec-io", version = "0.23.0" }
 nuvec-kernels = { path = "crates/nuvec-kernels", version = "0.23.0" }
 nuvec-nn = { path = "crates/nuvec-nn", version = "0.23.0" }
+nuvec-lm = { path = "crates/nuvec-lm", version = "0.23.0" }
 nuvec-macros = { path = "crates/nuvec-macros", version = "0.23.0" }
 
 bytemuck = { version = "1", features = ["derive", "extern_crate_alloc"] }
@@ -94,3 +95,7 @@ missing_safety_doc = "deny"
 # suites' CPU reference paths are 20–40× slower unoptimized. Dependents ignore this.
 [profile.dev]
 opt-level = 1
+
+# Stripping the extension can misalign the Mach-O string table on macOS 27.
+[profile.release.package.nuvec-python]
+strip = "none"

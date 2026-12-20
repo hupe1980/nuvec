@@ -3,6 +3,6 @@
   "private": true,
   "type": "module",
   "dependencies": {
-    "nuvec": "0.22.0"
+    "nuvec": "0.23.0"
   }
 }

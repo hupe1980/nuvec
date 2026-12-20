@@ -1122,13 +1122,33 @@ pub(crate) fn quantized_matmul(
         && transpose
         && bits == 4
         && group_size == 64
-        && x.0.dtype == DType::F32
+        && matches!(x.0.dtype, DType::F32 | DType::BF16)
         && matches!(x.0.shape.as_slice(), [batch @ .., 1, k] if *k > 0 && batch.iter().all(|&d| d == 1))
         && w.0.shape.len() == 2
         && operands.iter().all(|(m, _)| m.flags.row_contiguous)
         && cfg!(target_endian = "little")
     {
         let mut out = output::<f32>(w.0.shape[0])?;
+        if x.0.dtype == DType::BF16 {
+            let input = cast(x, DType::F32)?;
+            nuvec_cpu::affine_row_bf16(
+                input.typed::<f32>(),
+                row_slice(w)?,
+                row_slice(operands[2])?,
+                row_slice(operands[3])?,
+                out.typed_mut::<f32>(),
+            )
+            .map_err(|e| crate::Error::InvalidArgument(e.to_string()))?;
+            let mut rounded = output::<bf16>(w.0.shape[0])?;
+            for (dst, &v) in rounded
+                .typed_mut::<bf16>()
+                .iter_mut()
+                .zip(out.typed::<f32>())
+            {
+                *dst = bf16::from_f32(v);
+            }
+            return Ok(rounded);
+        }
         nuvec_cpu::affine_row(
             row_slice(x)?,
             row_slice(w)?,

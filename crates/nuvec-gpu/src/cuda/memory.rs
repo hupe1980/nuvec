@@ -34,6 +34,8 @@ pub struct MemoryStats {
 #[derive(Default)]
 struct State {
     free: HashMap<usize, Vec<sys::CUdeviceptr>>,
+    // At most one idle block whose first four bytes are known to be zero.
+    zero: Option<sys::CUdeviceptr>,
     stats: MemoryStats,
 }
 
@@ -82,7 +84,7 @@ impl Pool {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn alloc(&self, len: usize) -> Result<(sys::CUdeviceptr, usize)> {
+    fn alloc(&self, len: usize) -> Result<(sys::CUdeviceptr, usize, bool)> {
         if len > isize::MAX as usize {
             return Err(CudaError::OutOfMemory(len));
         }
@@ -134,11 +136,18 @@ impl Pool {
         };
         s.stats.active += size;
         s.stats.peak = s.stats.peak.max(s.stats.active);
-        Ok((ptr, size))
+        let zero = s.zero == Some(ptr);
+        if zero {
+            s.zero = None;
+        }
+        Ok((ptr, size, zero))
     }
 
-    fn free(&self, ptr: sys::CUdeviceptr, size: usize) {
+    fn free(&self, ptr: sys::CUdeviceptr, size: usize, zero: bool) {
         let mut s = self.lock();
+        if zero {
+            s.zero = Some(ptr);
+        }
         s.stats.active -= size;
         s.stats.cache += size;
         s.free.entry(size).or_default().push(ptr);
@@ -162,6 +171,9 @@ impl Pool {
                 let Some(p) = s.free.get_mut(&size).and_then(Vec::pop) else {
                     break;
                 };
+                if s.zero == Some(p) {
+                    s.zero = None;
+                }
                 // SAFETY: a block this pool allocated, not in use (it is in the cache).
                 unsafe { sys::cuMemFree_v2(p) };
                 s.stats.cache -= size;
@@ -213,6 +225,7 @@ pub struct Buffer {
     len: usize,
     size: usize,
     device: &'static Device,
+    zero: bool,
 }
 
 // SAFETY: a plain allocation handle; access is ordered by the caller (stream order on the
@@ -230,13 +243,21 @@ impl std::fmt::Debug for Buffer {
 impl Buffer {
     /// `len` bytes of uninitialised managed memory.
     pub fn new(device: &'static Device, len: usize) -> Result<Self> {
-        let (ptr, size) = device.pool.alloc(len)?;
-        Ok(Self {
-            ptr,
-            len,
-            size,
-            device,
-        })
+        Self::checkout(device, len).map(|(buffer, _)| buffer)
+    }
+
+    fn checkout(device: &'static Device, len: usize) -> Result<(Self, bool)> {
+        let (ptr, size, hit) = device.pool.alloc(len)?;
+        Ok((
+            Self {
+                ptr,
+                len,
+                size,
+                device,
+                zero: false,
+            },
+            hit,
+        ))
     }
 
     /// The device address.
@@ -275,12 +296,10 @@ impl Buffer {
         let mut host = Vec::<T>::new();
         host.try_reserve_exact(count)
             .map_err(|_| CudaError::OutOfMemory(bytes))?;
-        // SAFETY: the source is complete and valid for T. The spare slots accept
-        // arbitrary bytes, and become visible only after a successful copy.
-        unsafe {
-            self.read_into(offset, &mut host.spare_capacity_mut()[..count])?;
-            host.set_len(count);
-        }
+        // SAFETY: the caller guarantees completed, valid T values. The reserved slots fit.
+        unsafe { self.read_into(offset, &mut host.spare_capacity_mut()[..count])? };
+        // SAFETY: the synchronous copy initialized exactly count reserved slots.
+        unsafe { host.set_len(count) };
         Ok(host)
     }
 
@@ -374,9 +393,43 @@ impl Buffer {
     }
 }
 
+/// Array storage that discards proof of a scalar zero before any mutable access.
+pub struct ArrayBuffer(Buffer);
+
+impl From<Buffer> for ArrayBuffer {
+    fn from(buffer: Buffer) -> Self {
+        Self(buffer)
+    }
+}
+
+impl ArrayBuffer {
+    /// Check out a private positive FP32 zero, initializing it on a cache miss.
+    pub fn zero_f32(device: &'static Device) -> Result<Self> {
+        let (mut buffer, hit) = Buffer::checkout(device, 4)?;
+        if !hit {
+            buffer.copy_from_host(&[0; 4])?;
+        }
+        buffer.zero = true;
+        Ok(Self(buffer))
+    }
+}
+
+impl AsRef<Buffer> for ArrayBuffer {
+    fn as_ref(&self) -> &Buffer {
+        &self.0
+    }
+}
+
+impl AsMut<Buffer> for ArrayBuffer {
+    fn as_mut(&mut self) -> &mut Buffer {
+        self.0.zero = false;
+        &mut self.0
+    }
+}
+
 impl Drop for Buffer {
     fn drop(&mut self) {
-        self.device.pool.free(self.ptr, self.size);
+        self.device.pool.free(self.ptr, self.size, self.zero);
     }
 }
 
@@ -404,5 +457,49 @@ impl Device {
     /// Resets the peak to the current use.
     pub fn reset_peak(&self) {
         self.pool.reset_peak();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_checkout() {
+        let d = match Device::shared() {
+            Ok(d) => d,
+            Err(e) if std::env::var("NUVEC_REQUIRE_GPU").as_deref() == Ok("1") => panic!("{e}"),
+            Err(_) => return,
+        };
+        let pool = &d.pool;
+        d.clear_cache();
+        let initial = d.memory().active;
+        let zero = || ArrayBuffer::zero_f32(d).unwrap();
+        let x = zero();
+        let ptr = x.as_ref().device_ptr();
+        assert_ne!(ptr, zero().as_ref().device_ptr());
+        drop(x);
+        assert_eq!(pool.lock().zero, Some(ptr));
+        let mut y = zero();
+        assert_eq!(y.as_ref().device_ptr(), ptr);
+        assert!(pool.lock().zero.is_none());
+        y.as_mut().copy_from_host(&[1; 4]).unwrap();
+        drop(y);
+        assert!(pool.lock().zero.is_none());
+        drop(zero());
+        let (ordinary, hit) = Buffer::checkout(d, 8).unwrap();
+        assert!(hit);
+        assert_eq!(ordinary.device_ptr(), ptr);
+        assert!(pool.lock().zero.is_none());
+        drop(ordinary);
+        assert!(pool.lock().zero.is_none());
+        drop(zero());
+        d.clear_cache();
+        assert!(pool.lock().zero.is_none());
+        let old = d.set_cache_limit(0);
+        drop(zero());
+        d.set_cache_limit(old);
+        assert!(pool.lock().zero.is_none());
+        assert_eq!(d.memory().active, initial);
     }
 }

@@ -191,6 +191,9 @@ def test_lm(tmp_path):
     )
     (tmp_path / "chat_template.jinja").write_text("a")
     assert nv.lm.inspect(tmp_path).text == "Ready"
+    from nuvec.__main__ import main
+
+    assert main(["--check", "cpu", "--model", str(tmp_path)]) == 0
     model = nv.lm.LocalModel(tmp_path)
     chunks = []
     reply = model.generate("hi", chat=True, max_tokens=1, on_text=chunks.append)
@@ -1269,7 +1272,8 @@ def test_offline_cuda_profile() -> None:
     assert report.remedy
     assert nv.cuda_profile(x.sum(axis=0)).code == "unsupported_operation"
     assert nv.cuda_profile(nv.broadcast_to(x, (1,) * 7 + (2, 2))).code == "invalid_layout"
-    assert nv.cuda_profile(nv.array([1], dtype=nv.int32)).code == "unsupported_dtype"
+    assert nv.cuda_profile(nv.array([1], dtype=nv.int32)).code == "experimental_dtype"
+    assert nv.cuda_profile(nv.array([1], dtype=nv.int16)).code == "unsupported_dtype"
     assert nv.cuda_profile().code == "empty_graph"
     assert not y.is_evaluated
     assert nv.array([1.0]).device == "cpu"
@@ -1315,3 +1319,81 @@ def test_cuda_host_report_preserves_native_refusal(monkeypatch, status, code):
     result = nv.cuda_support(y)
     assert (result.status, result.code, result.operation, result.remedy) == report
     assert not y.is_evaluated
+
+
+@pytest.mark.parametrize("dtype", list("?bhiqBHIQefdF"))
+def test_scalar_without_snapshot(monkeypatch, dtype):
+    kind = np.dtype(dtype).kind
+    value = {
+        "u": 2 ** (np.dtype(dtype).itemsize * 8) - 1,
+        "i": -1,
+        "c": 2 - 3j,
+        "b": True,
+        "f": -0.0,
+    }[kind]
+    source = np.array([0, value], dtype=dtype)
+    x = nv.array(source)[1:].reshape(1, 1)
+    monkeypatch.setattr(nv.Array, "numpy", lambda self: pytest.fail("unexpected snapshot"))
+    expected = source[1].item()
+    actual = x.item()
+    assert type(actual) is type(expected) and actual == expected
+    assert bool(x) == bool(expected)
+    if kind == "f":
+        assert np.signbit(actual)
+
+
+def test_scalar_read_boundaries():
+    with nv.guard_host_reads():
+        for n in (0, 2):
+            x = nv.ones(n) + 1
+            with pytest.raises(ValueError, match="ambiguous"):
+                bool(x)
+            with pytest.raises(ValueError, match="needs one element"):
+                x.item()
+            assert not x.is_evaluated
+        x = nv.ones(1) + 1
+        with pytest.raises(RuntimeError, match="implicit truth"):
+            bool(x)
+        assert not x.is_evaluated
+        assert x.item() == x.item() == 2
+    with pytest.raises(ValueError, match="traced"):
+        nv.grad(lambda x: x * x.item())(nv.array(1.0))
+
+
+@pytest.mark.parametrize("dtype", list("?bhiqBHIQefdF"))
+def test_numpy_out(dtype):
+    host = np.arange(6).reshape(2, 3).astype(dtype)
+    x = nv.array(host).T
+    storage = np.ones(8, dtype=dtype)
+    out = storage[1:-1].reshape(3, 2)
+    for _ in range(2):
+        assert x.numpy(out=out) is out
+        np.testing.assert_array_equal(out, host.T)
+        out.fill(0)
+    np.testing.assert_array_equal(x.numpy(), host.T)
+    assert storage[0] == storage[-1] == 1
+    for shape in [(), (2, 0)]:
+        dst = np.empty(shape, dtype=dtype)
+        assert nv.array(np.ones(shape, dtype=dtype)).numpy(out=dst) is dst
+        assert dst.all()
+
+
+def test_numpy_out_validation():
+    x = nv.ones((2, 3)) + 1
+    dst = np.zeros((2, 3), dtype=np.float32)
+    readonly = dst.view()
+    readonly.flags.writeable = False
+    misaligned = np.ndarray(dst.shape, dtype=dst.dtype, buffer=bytearray(dst.nbytes + 1), offset=1)
+    for bad in ([], dst.astype("f8"), dst.byteswap().view(dst.dtype.newbyteorder())):
+        with pytest.raises(TypeError, match="out"):
+            x.numpy(out=bad)
+    for bad in (dst.reshape(3, 2), dst[:, ::-1], readonly, misaligned):
+        with pytest.raises(ValueError, match="out"):
+            x.numpy(out=bad)
+    assert not x.is_evaluated and not dst.any()
+    with pytest.raises(ValueError, match="traced"):
+        nv.grad(lambda a: a * a.numpy(out=dst).sum())(nv.array(dst))
+    assert not dst.any()
+    with nv.guard_host_reads():
+        assert x.numpy(out=dst) is dst
+    assert (dst == 2).all()

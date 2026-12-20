@@ -8,7 +8,8 @@ Run these commands from the repository root. Use `just --list` to find available
 | Filter by subject | `just test-scripts gpu` · also `forecasting`, `inference`, `performance`, `release`, `training` |
 | Filter by filename | `just test-scripts 'test_chronos*.py'` |
 | Build an independent Rust consumer on the minimum compiler | `just msrv` |
-| Verify Rust, Python and JavaScript versions | `python3 scripts/checks/version.py` |
+| Check shared manifests and lockfiles offline | `python3 scripts/checks/version.py` |
+| Test [release preparation and recovery](../RELEASING.md#rehearse-a-version-change) | `just test-scripts release` |
 | Check [wheel staging](../RELEASING.md) | `just test-scripts test_python_release.py` |
 | Preview the site | `zola --root site serve` |
 | Check documentation claims | `bash scripts/checks/check_docs_claims.sh` |

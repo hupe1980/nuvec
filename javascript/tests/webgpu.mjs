@@ -10,6 +10,33 @@ test("worker module initializes before a GPU is requested", async (t) => {
   assert.equal(typeof self.onmessage, "function");
 });
 
+test("worker rejects concurrent commands throughout startup", async (t) => {
+  const replies = [];
+  const original = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  t.after(() => {
+    if (original) Object.defineProperty(globalThis, "navigator", original);
+    else delete globalThis.navigator;
+    delete globalThis.isSecureContext;
+    delete globalThis.postMessage;
+    delete globalThis.self;
+  });
+  globalThis.self = {};
+  globalThis.isSecureContext = true;
+  globalThis.postMessage = (reply) => replies.push(reply);
+  let finish;
+  const adapter = new Promise((resolve) => { finish = resolve; });
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true, value: { gpu: { requestAdapter: () => adapter } },
+  });
+  await import("../src/webgpu/worker.js?startup");
+  const opening = self.onmessage({ data: { id: 0, op: "open" } });
+  await self.onmessage({ data: { id: 1, op: "run" } });
+  assert.deepEqual(replies, [{ id: 1, error: "busy" }]);
+  finish(null);
+  await opening;
+  assert.deepEqual(replies[1], { id: 0, error: "adapter" });
+});
+
 const limits = new Proxy({}, { get: () => 2 ** 30 });
 test("reject excess work and binding sizes before dispatch", () => {
   assert.throws(() => checkShape([4096, 1024, 1024], limits), {
@@ -34,7 +61,7 @@ test("loss, cancellation and retired replies cannot cross generations", async (t
     postMessage({ id, op }) {
       if (op === "open")
         queueMicrotask(() =>
-          this.onmessage({ data: { id, version: 7, limits } }),
+          this.onmessage({ data: { id, version: 9, limits } }),
         );
     }
     terminate() {
@@ -112,7 +139,7 @@ test("copy inputs, reuse only matching parameters and reject malformed replies",
     postMessage(request, transfer) {
       this.last = structuredClone(request, { transfer });
       const { id, op } = request;
-      if (op === "open") this.onmessage({ data: { id, version: 7, limits } });
+      if (op === "open") this.onmessage({ data: { id, version: 9, limits } });
     }
     terminate() {
       this.closed = true;
@@ -163,7 +190,10 @@ test("copy inputs, reuse only matching parameters and reject malformed replies",
     { bias: Float32Array.of(0) },
   ]) {
     const next = s.run({ x: data.x, layers: [{ ...layer, ...changed }] });
-    assert.ok(worker.last.layers);
+    const sent = worker.last.layers[0];
+    if (changed.flags === 2 || changed.bias) assert.equal(sent.weights, null);
+    if (changed.flags === 2 || changed.weights) assert.equal(sent.bias, null);
+    if (changed.flags === 8 || changed.eps) assert.ok(sent.weights && sent.bias);
     reply();
     await next;
     const reset = s.run(request);
@@ -200,11 +230,11 @@ test("opening owns the slot and failure releases it", async (t) => {
   const opening = open();
   await assert.rejects(open(), { code: "busy" });
   assert.equal(starts, 1);
-  worker.onmessage({ data: { id: 0, version: 0, limits } });
+  worker.onmessage({ data: { id: 0, version: 8, limits } });
   await assert.rejects(opening, { code: "invalid_reply" });
   assert(worker.closed);
   const retry = open();
-  worker.onmessage({ data: { id: 0, version: 7, limits } });
+  worker.onmessage({ data: { id: 0, version: 9, limits } });
   const s = await retry;
   await assert.rejects(open(), { code: "busy" });
   s.dispose();
@@ -428,4 +458,62 @@ test("packed planning counts metadata, output guard and both readback copies", (
   assert.throws(() => checkPlan([packed], new Proxy({}, {
     get: (_, key) => key === "maxComputeWorkgroupsPerDimension" ? 767 : 2 ** 30,
   })), {code:"limits"});
+});
+
+test("only unchanged components at the same projection slot can be retained", async (t) => {
+  const messages = [];
+  globalThis.isSecureContext = true;
+  globalThis.Worker = class {
+    postMessage({ id, op, layers, x }, transfer) {
+      const data = op === "open" ? { id, version: 9, limits } : { id, values: new Float32Array(x.length) };
+      messages.push(structuredClone({ layers, x }, { transfer }));
+      this.onmessage({ data });
+    }
+    terminate() {}
+  };
+  t.after(() => {
+    delete globalThis.Worker;
+    delete globalThis.isSecureContext;
+  });
+  const session = await createSession({ backend: "webgpu" });
+  t.after(() => session.dispose());
+  for (const packed of [undefined, true]) {
+    const a = new Float32Array(packed ? 640 : 4096);
+    const b = a.slice();
+    const bias = new Float32Array(64);
+    async function run(rows, first, second, offset, flags = 0) {
+      const shape = [rows, 64, 64];
+      const layers = [
+        { shape, flags, packed, weights: first, bias: offset },
+        { shape, flags: 0, packed, weights: second },
+      ];
+      await session.run({ layers, x: new Float32Array(rows * 64) });
+      return messages.at(-1).layers;
+    }
+    await run(1, a, b, bias);
+    for (let i = 0; i < 100; ++i) {
+      const next = await run(i % 2 ? 1 : 8, a, b, bias, i % 2 ? 0 : 1024);
+      assert.equal(next[0].bias, null);
+      assert.deepEqual(next.map(layer => layer.weights), [null, null]);
+    }
+    const changed = await run(1, a, b, bias.slice());
+    assert.equal(changed[0].weights, null);
+    assert.ok(changed[0].bias instanceof Float32Array);
+    const swapped = await run(1, b, a, undefined);
+    assert.equal(swapped[0].bias, undefined);
+    assert.ok(swapped.every(layer => layer.weights instanceof Float32Array));
+  }
+});
+
+test("decoder rejects malformed layouts and parameters before opening an adapter", async () => {
+  globalThis.self = {};
+  try {
+    const { decoder } = await import("../src/webgpu/worker.js");
+    const planner = { decoder_block: () => 0 };
+    for (const layout of [[16, 7, 128], [16, 8, 2 ** 32 + 128], [], null]) {
+      await assert.rejects(decoder(planner, null, layout), { code: "shape" });
+    }
+    const empty = { decoder_block: () => 4, memory: { buffer: new ArrayBuffer(52) } };
+    await assert.rejects(decoder(empty, new Uint32Array(2), [16,8,128]), { code: "weights" });
+  } finally { delete globalThis.self; }
 });

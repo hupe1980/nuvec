@@ -1,6 +1,7 @@
 """Offline checks for the paid CUDA runner. No credentials or GPU required."""
 
 import os
+import re
 import signal
 import subprocess
 import tempfile
@@ -478,22 +479,9 @@ class RemoteTests(unittest.TestCase):
 
     def test_missing_array_cases(self):
         kernel = self.root / "kernel"
-        names = (
-            "elementwise_matches_the_cpu",
-            "strided_and_broadcast_operands_match_the_cpu",
-            "row_sums_match_the_cpu",
-            "tile_gemm_matches_the_cpu",
-            "invalid_views_fail_before_dispatch",
-            "projection_bias_and_row_sum_match_the_cpu",
-            "full_precision_gemm_reuses_tiles",
-            "patch_projection_row_tails",
-            "tall_projection_row_tails",
-            "encoder_input_bounds",
-            "attention_row_tails",
-            "attention_bounds",
-            "packed_bounds",
-            "cached_grouped_attention",
-        )
+        # Simulate the real kernel test list so this fixture only omits array tests.
+        source = remote.ROOT / "crates/nuvec-gpu/tests/cuda_spike.rs"
+        names = re.findall(r"^#\[test\]\s+fn (\w+)\(", source.read_text(), re.MULTILINE)
         kernel.write_text(
             '#!/bin/sh\nif [ "$2" = "--ignored" ]; then exit 0; fi\n'
             + "".join(f"echo '{name}: test'\n" for name in names)

@@ -28,7 +28,24 @@ test -x "$T"
 echo "== tests (one process each)"
 tests=$(timeout 60 "$T" --list)
 ignored=$(timeout 60 "$T" --list --ignored)
-for t in elementwise_matches_the_cpu strided_and_broadcast_operands_match_the_cpu row_sums_match_the_cpu tile_gemm_matches_the_cpu invalid_views_fail_before_dispatch projection_bias_and_row_sum_match_the_cpu full_precision_gemm_reuses_tiles patch_projection_row_tails tall_projection_row_tails encoder_input_bounds attention_row_tails attention_bounds packed_bounds cached_grouped_attention; do
+kernel_tests=(
+  elementwise_matches_the_cpu
+  strided_and_broadcast_operands_match_the_cpu
+  row_sums_match_the_cpu
+  tile_gemm_matches_the_cpu
+  invalid_views_fail_before_dispatch
+  projection_bias_and_row_sum_match_the_cpu
+  full_precision_gemm_reuses_tiles
+  small_batch_products
+  patch_projection_row_tails
+  tall_projection_row_tails
+  encoder_input_bounds
+  attention_row_tails
+  attention_bounds
+  packed_bounds
+  cached_grouped_attention
+)
+for t in "${kernel_tests[@]}"; do
   require_case "$t"
   timeout 600 "$T" "$t" --exact --nocapture
 done
@@ -37,7 +54,7 @@ timeout 600 "$T" --test-threads=1
 echo "== compute-sanitizer memcheck (FR-014)"
 timeout 900 compute-sanitizer --tool memcheck --error-exitcode 42 --print-limit 5 "$T" --test-threads=1
 for tool in initcheck synccheck racecheck; do
-  for case_name in full_precision_gemm_reuses_tiles tall_projection_row_tails attention_row_tails; do
+  for case_name in full_precision_gemm_reuses_tiles small_batch_products tall_projection_row_tails attention_row_tails; do
     timeout 600 compute-sanitizer --tool "$tool" --error-exitcode 42 --print-limit 5 \
       "$T" "$case_name" --exact
   done
@@ -56,7 +73,7 @@ print(path)')
   tests=$(timeout 60 "$T" --list)
   ignored=$(timeout 60 "$T" --list --ignored)
   if [[ $target == cuda_arrays ]]; then
-    for name in hidden_device profile_attention readback_snapshots packed_projection cache_writes rejects_before_launch upload_checks_extent_and_owns_bytes \
+    for name in hidden_device profile_attention readback_snapshots packed_projection half_products cache_writes scalar_zero_reuse rejects_before_launch upload_checks_extent_and_owns_bytes \
                 upload_from_mapped_offset refused_upload_is_a_failed_array \
                 allocation_failure_does_not_poison_next_graph views_and_empty_rows reuses_weights_across_requests projection_oracle; do
       require_case "hardware::$name"
@@ -87,6 +104,12 @@ if [[ -n ${CUDA_PROFILE_GPU:-} ]]; then
     env -u NUVEC_CUDA_TF32 timeout 120 compute-sanitizer --tool "$tool" --error-exitcode 42 "$probe" --kernels "$cell"
   done
 fi
+# Function lookup deliberately requests an absent symbol. Run outside API sanitization.
+for case_name in cuda::device::tests::function_identity cuda::memory::tests::zero_checkout; do
+  timeout 600 cargo test --release --locked -p nuvec-gpu --features cuda --lib "$case_name" -- --exact |
+    grep -F "test $case_name ... ok"
+done
+
 if [[ ${TESTS_ONLY:-0} == 1 ]]; then exit 0; fi
 timeout 900 cargo build --locked --release -p nuvec-gpu --features cuda --example cuda_bench
 echo "== nuvec benchmark (full f32)"

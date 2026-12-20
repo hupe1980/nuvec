@@ -8,6 +8,40 @@ group = "Project"
 
 Run `just ci` for formatting, lint, workspace tests, documentation, Miri and Metal checks. The Rust tests read checked-in reference data. Regenerating the fixtures requires Python and the pinned MLX environment.
 
+## How do I check package versions?
+
+Run the command for your application from its project directory. For Python, activate the environment you use to run the model.
+
+| Package | Command |
+|---|---|
+| Rust | `cargo tree -p nuvec --depth 0` |
+| Python | `python -c "from importlib.metadata import version; print(version('nuvec'))"` |
+| JavaScript | `npm ls nuvec --depth=0` |
+
+In a Nuvec checkout, `python3 scripts/checks/version.py` checks the source manifests and Cargo lockfiles offline. An installed package can differ from the checkout.
+
+## How do I test the WebGPU decoder?
+
+The single-layer test creates its own four-bit weights and tokenizer. From the repository root, build and serve the JavaScript package in a temporary directory. Use Node.js 24+, npm, Rust and Python 3.
+
+```sh
+rustup target add wasm32-unknown-unknown
+out=$(mktemp -d)
+version=$(node -p "require('./javascript/package.json').version")
+bash javascript/scripts/pack.sh "$version" "$out"
+tar -xzf "$out/nuvec-$version.tgz" -C "$out"
+cp javascript/tests/decoder-model.mjs "$out/"
+python3 -m http.server 8000 --bind 127.0.0.1 --directory "$out"
+```
+
+Open `http://127.0.0.1:8000/` in a browser with hardware WebGPU. Run this in the developer console.
+
+```js
+await (await import("./decoder-model.mjs")).trial()
+```
+
+Expect token `65` and text `"b"`. The test rejects a malformed layer, checks the gate and up weights are in the right order, and repeats a short prompt after 512 tokens to check that histories stay separate. Stop the server with Ctrl+C.
+
 ## Recorded MLX results
 
 Array fixtures cover dtype promotion, noncontiguous views, gradients, batching and keyed random streams. Element-wise GPU tests compare output hashes with MLX, including every float16 and bfloat16 input word for unary functions. Product tolerances account for dtype and reduction length.

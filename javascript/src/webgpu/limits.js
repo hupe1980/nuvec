@@ -177,3 +177,9 @@ export function smallBatch({ shape: [m, k, n], flags, eps, attention }, limits) 
     n / 4 <= limits.maxComputeWorkgroupsPerDimension
   );
 }
+
+// Rows and activation change dispatch, not the physical matrix layout.
+export function projectionLayout({ shape, flags, eps, attention, qkv, packed }) {
+  if (eps !== undefined || attention || qkv || (flags & 508)) return;
+  return [shape[1], shape[2], !!packed, flags & 1].join("/");
+}

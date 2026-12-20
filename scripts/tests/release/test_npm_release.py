@@ -7,8 +7,11 @@ import sys
 import tempfile
 import textwrap
 import unittest
+from contextlib import chdir
 from pathlib import Path
+from unittest.mock import patch
 
+from scripts.checks import version
 from scripts.tests import ROOT
 
 FLOW = (ROOT / ".github/workflows/release.yml").read_text()
@@ -20,6 +23,9 @@ class NpmRelease(unittest.TestCase):
         with tempfile.TemporaryDirectory() as work:
             for name in (
                 "Cargo.toml",
+                "Cargo.lock",
+                "javascript/rust/native/Cargo.lock",
+                "javascript/rust/wasm/Cargo.lock",
                 "python/Cargo.toml",
                 "python/pyproject.toml",
                 "javascript/package.json",
@@ -39,20 +45,30 @@ class NpmRelease(unittest.TestCase):
                     capture_output=True,
                 )
 
-            self.assertEqual(run("--set", "99.1.2").stdout.strip(), "99.1.2")
-            self.assertEqual(run().stdout.strip(), "99.1.2")
-            self.assertNotEqual(run("--set", "01.2.3").returncode, 0)
+            current = run()
+            self.assertEqual(current.returncode, 0, current.stderr)
+            version = current.stdout.strip()
             for name, old, new in [
                 (
                     "Cargo.toml",
-                    'nuvec", version = "99.1.2"',
+                    f'nuvec", version = "{version}"',
                     'nuvec", version = "99.1.3"',
                 ),
-                ("javascript/package.json", "99.1.2", "99.1.3"),
-                ("javascript/rust/native/Cargo.toml", "99.1.2", "99.1.3"),
-                ("javascript/rust/wasm/Cargo.toml", "99.1.2", "99.1.3"),
+                ("javascript/package.json", version, "99.1.3"),
+                ("javascript/rust/native/Cargo.toml", version, "99.1.3"),
+                ("javascript/rust/wasm/Cargo.toml", version, "99.1.3"),
+                (
+                    "Cargo.lock",
+                    f'name = "nuvec"\nversion = "{version}"',
+                    'name = "nuvec"\nversion = "99.1.3"',
+                ),
                 ("python/Cargo.toml", "version.workspace = true", 'version = "1.2.3"'),
                 ("python/pyproject.toml", '"version", ', ""),
+                (
+                    "python/Cargo.toml",
+                    "nuvec-lm.workspace = true",
+                    'nuvec-lm = { path = "../crates/nuvec-lm" }',
+                ),
             ]:
                 with self.subTest(name=name):
                     path = Path(work, name)
@@ -60,6 +76,105 @@ class NpmRelease(unittest.TestCase):
                     path.write_text(original.replace(old, new, 1))
                     self.assertNotEqual(run().returncode, 0)
                     path.write_text(original)
+
+    def test_prepare_release(self):
+        # Three real, dependency-free workspaces make Cargo failure reproducible offline.
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+
+            def write(name, text):
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text)
+                return path
+
+            def run(version):
+                return subprocess.run(
+                    [
+                        sys.executable,
+                        ROOT / "scripts/checks/version.py",
+                        "--set",
+                        version,
+                    ],
+                    cwd=root,
+                    check=False,
+                    text=True,
+                    capture_output=True,
+                )
+
+            def snapshot():
+                return {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+            write(
+                "Cargo.toml",
+                '[workspace]\nmembers = ["python"]\n[workspace.package]\nversion = "1.9.0"\n[workspace.dependencies]\n',
+            )
+            write(
+                "python/Cargo.toml",
+                '[package]\nname = "nuvec-python"\nversion.workspace = true\n',
+            )
+            write("python/pyproject.toml", '[project]\ndynamic = ["version"]\n')
+            write("python/src/lib.rs", "")
+            write("javascript/package.json", '{\n  "version": "1.9.0"\n}\n')
+            for name, package in (("native", "node"), ("wasm", "wasm")):
+                base = f"javascript/rust/{name}"
+                write(
+                    f"{base}/Cargo.toml",
+                    f'[workspace]\n[package]\nname = "nuvec-{package}"\nversion = "1.9.0"\n',
+                )
+                write(f"{base}/src/lib.rs", "")
+            for directory in (
+                root,
+                root / "javascript/rust/native",
+                root / "javascript/rust/wasm",
+            ):
+                subprocess.run(
+                    ["cargo", "generate-lockfile", "--offline"],
+                    cwd=directory,
+                    check=True,
+                )
+
+            notes = "## [Unreleased]\n\n- Test\n\n## [1.9.0] - 2026-01-01\n\n[Unreleased]: https://example.org/compare/v1.9.0...HEAD\n"
+            for target, content in [
+                ("1.9.0", notes),
+                ("1.8.9", notes),
+                ("01.2.3", notes),
+                ("1.10.0-rc.1", notes),
+                ("1.10.0", notes + notes),
+                ("1.10.0", notes.replace("- Test", "")),
+                ("1.10.0", notes.replace("v1.9.0", "v1.8.0")),
+                ("1.10.0", notes + "## [1.10.0]\n"),
+            ]:
+                with self.subTest(target=target, notes=content):
+                    write("CHANGELOG.md", content)
+                    before = snapshot()
+                    self.assertNotEqual(run(target).returncode, 0)
+                    self.assertEqual(snapshot(), before)
+
+            changelog = write("CHANGELOG.md", notes)
+            last = root / "javascript/rust/wasm/src/lib.rs"
+            last.unlink()
+            before = snapshot()
+            failed = run("1.10.0")
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertIn("wasm", failed.stderr)
+            self.assertNotIn("Traceback", failed.stderr)
+            self.assertEqual(snapshot(), before)
+            last.touch()
+            before = snapshot()
+            with (
+                chdir(root),
+                patch.object(subprocess, "run", side_effect=KeyboardInterrupt),
+                self.assertRaises(KeyboardInterrupt),
+            ):
+                version.prepare("1.9.0", "1.10.0")
+            self.assertEqual(snapshot(), before)
+            result = run("1.10.0")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("compare/v1.9.0...v1.10.0", changelog.read_text())
+            self.assertIn("## [1.10.0] - ", changelog.read_text())
+            for path in root.rglob("Cargo.lock"):
+                self.assertIn('version = "1.10.0"', path.read_text())
 
     def check_boundary(self, workflow):
         jobs = workflow.split("\n  npm-package:\n", 1)[1].split("\n  check:\n", 1)[0]
@@ -78,6 +193,12 @@ class NpmRelease(unittest.TestCase):
         )
         self.assertIn("permissions:\n      contents: read\n    outputs:", build)
         self.assertIn('bash javascript/scripts/pack.sh "$VERSION" dist', build)
+        ci = (ROOT / ".github/workflows/ci.yml").read_text()
+        install = next(line for line in ci.splitlines() if "typescript@" in line)
+        self.assertIn(install.split("run: ")[1], build)
+        self.assertIn(
+            'NUVEC_TSC="$RUNNER_TEMP/nuvec-types/node_modules/.bin/tsc"', build
+        )
         self.assertTrue((ROOT / "javascript/scripts/pack.sh").is_file())
         self.assertNotIn("id-token", build)
         self.assertNotIn("npm publish", build)

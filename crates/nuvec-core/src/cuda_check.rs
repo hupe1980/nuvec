@@ -28,6 +28,13 @@ pub struct CudaProfile {
     pub remedy: &'static str,
 }
 
+pub(crate) fn storage_supported(dtype: DType) -> bool {
+    matches!(
+        dtype,
+        DType::F32 | DType::F16 | DType::BF16 | DType::U32 | DType::I32
+    )
+}
+
 fn valid_layout(out: &Output) -> bool {
     out.shape.len() <= MAX_DIMS
         && out.size <= i32::MAX as usize
@@ -71,9 +78,12 @@ pub(crate) fn profile(arrays: &[Array], order: &[Arc<Node>]) -> Result<CudaProfi
                     Primitive::QuantizedMatmul { .. } | Primitive::AsType(_) => {
                         Some("experimental_dtype")
                     }
-                    Primitive::SliceUpdate { .. } | Primitive::Concatenate { .. } => {
-                        Some("experimental_operation")
-                    }
+                    Primitive::SliceUpdate { .. }
+                    | Primitive::Concatenate { .. }
+                    | Primitive::GatherAxis { .. }
+                    | Primitive::Dequantize { .. }
+                    | Primitive::ArgReduce { .. }
+                    | Primitive::Fast(FastOp::Rope { .. }) => Some("experimental_operation"),
                     Primitive::Fast(FastOp::Attention { causal, .. })
                         if *causal
                             || inputs[0].dims()[3] != 64
@@ -115,7 +125,7 @@ pub(crate) fn profile(arrays: &[Array], order: &[Arc<Node>]) -> Result<CudaProfi
                 "Reduce the rank, extent or stride.",
             ));
         }
-        if !matches!(a.dtype(), DType::F32 | DType::BF16 | DType::U32) {
+        if !storage_supported(a.dtype()) {
             return Ok(refusal("graph", "unsupported_dtype", "Use float32 inputs."));
         }
         if report.status == "candidate" && (a.dtype() != DType::F32 || a.size() == 0) {
@@ -189,6 +199,56 @@ fn check(node: &Node, op: &Primitive, inputs: &[Array]) -> std::result::Result<(
     // Typed operations are deliberately narrow. The remaining kernels
     // below assume four bytes per floating element.
     match op {
+        Primitive::GatherAxis { axis: 0 }
+            if inputs[0].ndim() == 2
+                && inputs[0].dims()[0] > 0
+                && inputs[0].flags().row_contiguous
+                && matches!(out.dtype, DType::F32 | DType::U32)
+                && matches!(inputs[1].dtype(), DType::I32 | DType::U32)
+                && (out.shape[1] == 1 || inputs[1].strides()[1] == 0)
+                && (out.shape[0] <= 1 || inputs[1].strides()[0] == 1) =>
+        {
+            return Ok(());
+        }
+        Primitive::Dequantize { quant, .. }
+            if *quant == crate::Quant::affine(64, 4)
+                && out.dtype == DType::F32
+                && inputs.len() == 3
+                && inputs[0].dtype() == DType::U32
+                && inputs[1..].iter().all(|x| x.dtype() == DType::F32)
+                && inputs.iter().all(|x| x.flags().row_contiguous) =>
+        {
+            return Ok(());
+        }
+        Primitive::ArgReduce {
+            op: crate::primitive::ArgReduceOp::Max,
+            axis,
+        } if *axis + 1 == inputs[0].ndim()
+            && inputs[0].dtype() == DType::F32
+            && inputs[0].flags().row_contiguous
+            && inputs[0].dims()[*axis] > 0 =>
+        {
+            return Ok(());
+        }
+        Primitive::Fast(FastOp::Rope {
+            traditional: false,
+            forward: true,
+            dims,
+            ..
+        }) if inputs.len() == 2
+            && inputs[1].dtype() == DType::I32
+            && inputs[1].size() == 1
+            && out.dtype == DType::F32
+            && inputs[0].dtype() == DType::F32
+            && out.shape.last() == Some(dims) =>
+        {
+            return Ok(());
+        }
+        Primitive::Broadcast(_) | Primitive::Reshape(_)
+            if matches!(out.dtype, DType::U32 | DType::I32) && inputs[0].flags().row_contiguous =>
+        {
+            return Ok(());
+        }
         Primitive::QuantizedMatmul {
             quant, transpose, ..
         } => {
@@ -203,13 +263,32 @@ fn check(node: &Node, op: &Primitive, inputs: &[Array]) -> std::result::Result<(
         Primitive::AsType(_)
             if matches!(
                 (inputs[0].dtype(), out.dtype),
-                (DType::F32, DType::BF16) | (DType::BF16, DType::F32)
+                (DType::F32, DType::BF16 | DType::F16) | (DType::BF16 | DType::F16, DType::F32)
             ) && inputs[0].flags().row_contiguous =>
         {
             return Ok(());
         }
+        Primitive::Matmul
+            if matches!(out.dtype, DType::F16 | DType::BF16)
+                && inputs
+                    .iter()
+                    .all(|a| a.ndim() == 2 && a.dtype() == out.dtype)
+                && inputs[0].shape()[1] != 0 =>
+        {
+            return Ok(());
+        }
         Primitive::Squeeze(_) | Primitive::ExpandDims(_) | Primitive::Slice { .. }
-            if matches!(out.dtype, DType::BF16 | DType::U32) && out.flags.row_contiguous =>
+            if matches!(out.dtype, DType::U32 | DType::I32) && out.flags.row_contiguous =>
+        {
+            return Ok(());
+        }
+        Primitive::Squeeze(_)
+        | Primitive::ExpandDims(_)
+        | Primitive::Slice { .. }
+        | Primitive::Reshape(_)
+        | Primitive::Transpose(_)
+        | Primitive::Copy
+            if matches!(out.dtype, DType::F16 | DType::BF16) && inputs[0].dtype() == out.dtype =>
         {
             return Ok(());
         }
@@ -218,7 +297,7 @@ fn check(node: &Node, op: &Primitive, inputs: &[Array]) -> std::result::Result<(
     if out.dtype != DType::F32 || inputs.iter().any(|x| x.dtype() != DType::F32) {
         return Err(invalid(
             "unsupported_dtype",
-            "requires f32 outside packed projection and contiguous bf16 conversions",
+            "use float32 for this operation or convert a contiguous half input to float32",
         ));
     }
     match op {

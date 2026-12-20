@@ -40,8 +40,9 @@
 //! `matmul` broadcasts batch dimensions and uses a SIMD GEMM on the CPU.
 //!
 //! Linux defaults to CPU. The `cuda` feature enables explicit [`Device::cuda`]
-//! selection for f32 graphs and contiguous group-64 affine four-bit products
-//! with f32 or bf16 operands. Unsupported CUDA operations return an error.
+//! selection for f32 graphs, same-type f16 or bf16 matrix products (cuTile),
+//! and contiguous group-64 affine four-bit products with f32 or bf16 operands.
+//! Half matrix products accumulate in f32 and return the input dtype. Unsupported CUDA operations return an error.
 //!
 //! On Apple Silicon the CPU and Metal share memory. Operations without a Metal
 //! kernel (for example float64) run on the CPU over the same memory.

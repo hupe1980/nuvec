@@ -1,12 +1,14 @@
 +++
 title = "LLM runtime"
-description = "Load a local checkpoint with nuvec-lm, stream tokens, train adapters and measure decoding throughput on Apple Silicon."
+description = "Load a local checkpoint with nuvec-lm, stream tokens, train adapters and run Qwen3 on NVIDIA CUDA or Apple Metal."
 weight = 90
 [extra]
 group = "Libraries"
 +++
 
 `nuvec-lm` loads language models and generates text the way [mlx-lm](https://github.com/ml-explore/mlx-lm) does — the same model definitions, checkpoint conventions, samplers and decode loop — on nuvec instead of MLX.
+
+For browser inference, [run four-bit Qwen3-0.6B or Qwen3-0.6B-Base on WebGPU](@/docs/javascript.md#run-qwen3-in-a-browser) with two local files. The model list below covers the Rust runtime.
 
 ## Supported models
 
@@ -58,6 +60,19 @@ In Rust, `nuvec_lm::inspect(source)?` returns the same report. It reads local me
 | `files`, `issues`, `warnings` | Per-shard breakdown, suggested repairs and conversion caveats |
 
 Totals cover successfully inspected files. Runtime conversion, KV state and workspaces can change memory use. Inspection is optional. Opening a model does not repeat the inspection.
+
+## Run Qwen3 on CUDA
+
+From a source checkout on a [supported NVIDIA host](@/docs/gpu.md#can-i-run-a-quantized-decoder-on-cuda), download the checkpoint once. The example reads the downloaded directory.
+
+```sh
+hf download mlx-community/Qwen3-0.6B-4bit --revision 73e3e38d981303bc594367cd910ea6eb48349da8 --local-dir ./qwen3
+cargo run --release --locked -p nuvec-lm --features nuvec/cuda --example generate -- \
+  --device cuda --model ./qwen3 --ignore-chat-template \
+  --prompt "The capital of France is" --max-tokens 16
+```
+
+Choose `--device cpu` or `--device metal` to run the same prompt elsewhere. Omit the CUDA feature on a Mac. An explicit device request fails if that backend is unavailable.
 
 ## First GPU request
 

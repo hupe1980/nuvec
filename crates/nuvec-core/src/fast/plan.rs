@@ -531,7 +531,21 @@ pub(crate) fn plan(key: &RouteKey) -> Result<Plan> {
                 || key.sinks
                 || key.window.is_some()
             {
-                return Err(Error::InvalidArgument("CUDA attention requires f32, width 64/128/256, grouped heads and no mask or causal Lq <= Lk".into()));
+                return Err(Error::InvalidArgument(format!(
+                    "CUDA attention requires f32, matching widths 64/128/256, grouped heads, \
+                     no sinks or window and no mask or causal Lq <= Lk. Got {:?}, widths {}/{}, \
+                     heads {}/{}, mask {:?}, lengths {}/{}, sinks {}, window {:?}",
+                    key.dtype,
+                    key.d,
+                    key.dv,
+                    key.hq,
+                    key.hkv,
+                    key.mask,
+                    key.lq,
+                    key.lk,
+                    key.sinks,
+                    key.window
+                )));
             }
             let fits = |heads: usize, len: usize| {
                 key.b.saturating_mul(heads).saturating_mul(len) <= i32::MAX as usize / key.d
@@ -654,6 +668,15 @@ fn cuda_attention_plan() {
         };
         assert_eq!(plan(&grouped).unwrap().route, Route::Tiled);
     }
+    let invalid = RouteKey {
+        dtype: DType::F16,
+        ..key
+    };
+    let message = plan(&invalid).err().unwrap().to_string();
+    assert!(
+        message.contains("F16") && message.contains("heads 12/12"),
+        "{message}"
+    );
     for unsupported in [
         RouteKey { d: 32, ..key },
         RouteKey { dv: 32, ..key },

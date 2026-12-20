@@ -39,6 +39,8 @@ For a stream of unknown length, `nuvec::io::safetensors_prefix(&prefix)?` return
 
 JavaScript [loads Safetensors weights](@/docs/javascript.md#load-safetensors-weights) from a `Uint8Array` or an unread fetch `Response`. The response reader writes directly into tensor storage. The file limit applies per request. Budget separately for network buffers and concurrent downloads. Your application verifies authenticity.
 
+For four-bit projections, export each Rust layer with `save_weights`. Use [QuantizedLinear.fromResponse](@/docs/javascript.md#chain-two-packed-layers) in the browser to load the packed files and run them as one network.
+
 ## How do I batch training arrays?
 
 Pass features and labels together so the same row indices select both. Columns can have different shapes and dtypes. They need the same row count and device.

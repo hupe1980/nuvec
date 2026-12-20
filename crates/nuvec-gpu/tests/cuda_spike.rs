@@ -498,6 +498,28 @@ fn projection_bias_and_row_sum_match_the_cpu() {
 }
 
 #[test]
+fn small_batch_products() {
+    let Some(d) = device() else { return };
+    if tile::F32Mode::current() != tile::F32Mode::F32 {
+        return;
+    }
+    for (n, k) in [
+        (128, 256),
+        (160, 288),
+        (1024, 512),
+        (256, 1024),
+        (2048, 2048),
+        (255, 512),
+        (256, 513),
+    ] {
+        for m in 1..=4 {
+            check_product(d, m, n, k, 2);
+        }
+    }
+    check_product(d, 5, 256, 512, 2);
+}
+
+#[test]
 fn full_precision_gemm_reuses_tiles() {
     let Some(d) = device() else { return };
     if tile::F32Mode::current() != tile::F32Mode::F32 {

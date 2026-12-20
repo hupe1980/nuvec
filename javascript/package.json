@@ -14,7 +14,8 @@
     "webassembly",
     "wasm",
     "simd",
-    "safetensors"
+    "safetensors",
+    "llm"
   ],
   "license": "(MIT OR Apache-2.0)",
   "repository": {
@@ -34,6 +35,10 @@
       "types": "./index.d.ts",
       "node": "./node.js",
       "default": "./lazy.js"
+    },
+    "./lm": {
+      "types": "./lm.d.ts",
+      "browser": "./lm.js"
     }
   },
   "files": [
@@ -52,7 +57,13 @@
     "webgpu/worker.js",
     "LICENSE-MIT",
     "LICENSE-APACHE",
-    "THIRD_PARTY_NOTICES"
+    "THIRD_PARTY_NOTICES",
+    "lm.js",
+    "lm.d.ts",
+    "lm-worker.js",
+    "wasm/language.wasm",
+    "wasm/assets.js",
+    "wasm/planner.js"
   ],
   "publishConfig": {
     "tag": "latest",

@@ -6,7 +6,7 @@ weight = 70
 group = "GPU"
 +++
 
-nuvec implements MLX's quantization modes bit for bit — **affine** and the floating-point formats **MXFP4**, **MXFP8** and **NVFP4** — so mlx-community checkpoints load without conversion and products match MLX's.
+Nuvec supports affine packing and the floating-point formats MXFP4, MXFP8 and NVFP4. Check the encoding, group size and backend before loading a model. For a Python inference example, [restore two packed layers](@/docs/python.md#how-do-i-restore-a-packed-network).
 
 ## Affine
 
@@ -16,7 +16,9 @@ Weights are split into groups of `group_size` values along each row (32, 64 or 1
 w ≈ scale · code + bias
 ```
 
-4-bit weights with groups of 64 take about 4.5 bits per weight including scales and biases: about a quarter of `bfloat16`'s memory and bandwidth.
+With 16-bit scales and biases, four-bit groups of 64 use 4.5 bits per weight. With float32 parameters they use 5 bits.
+
+For single-token CPU inference, use a contiguous float32 or bfloat16 row and transposed four-bit weights with groups of 64. Nuvec reads packed codes directly. The bfloat16 path rounds the scaled codes and biased weights before accumulating in float32.
 
 ```rust
 # use nuvec::prelude::*;

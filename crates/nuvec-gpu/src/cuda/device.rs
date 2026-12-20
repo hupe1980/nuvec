@@ -1,5 +1,5 @@
 //! The process-wide CUDA device: ordinal 0, its context, one stream, its facts and the
-//! module cache.
+//! kernel function cache.
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -7,9 +7,20 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use cuda_core::sys;
+use nuvec_kernels::cuda::ptx::{self, DType, Op};
 
 use super::error::{CudaError, Result, check, driver};
 use super::memory::Pool;
+
+/// All code-generation inputs. Runtime extents, strides and pointers are launch arguments.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) enum Program {
+    Static(&'static str, &'static str),
+    Elementwise(Op, DType, Option<usize>),
+    CopyRows(usize),
+    RowSum(DType),
+    RmsNorm,
+}
 
 /// What the GPU is.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,9 +55,8 @@ pub struct Device {
     info: DeviceInfo,
     launches: AtomicU64,
     pub(crate) pool: Pool,
-    /// Loaded PTX modules by source hash, with their functions by name.
-    modules: Mutex<HashMap<u64, Arc<cuda_core::Module>>>,
-    functions: Mutex<HashMap<(u64, String), Arc<cuda_core::Function>>>,
+    // Each cuda-core function owns its module.
+    functions: Mutex<HashMap<Program, Arc<cuda_core::Function>>>,
 }
 
 // SAFETY: the context, stream and module handles are thread-safe driver objects (cuda-core
@@ -158,7 +168,6 @@ impl Device {
             stream,
             info,
             launches: AtomicU64::new(0),
-            modules: Mutex::default(),
             functions: Mutex::default(),
         })
     }
@@ -189,54 +198,50 @@ impl Device {
         unsafe { self.stream.synchronize() }.map_err(driver("cuStreamSynchronize"))
     }
 
-    /// The function `name` of the PTX module `ptx`, loaded (and cached) on first use.
-    pub(crate) fn function(&self, ptx: &str, name: &str) -> Result<Arc<cuda_core::Function>> {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        ptx.hash(&mut h);
-        let key = h.finish();
-        if let Some(f) = lock(&self.functions).get(&(key, name.to_string())) {
+    /// Look up the function before generating PTX. Compile outside the cache lock.
+    pub(crate) fn function(&self, key: Program) -> Result<Arc<cuda_core::Function>> {
+        if let Some(f) = lock(&self.functions).get(&key) {
             return Ok(f.clone());
         }
-        // The guard must end before the miss path locks the map again.
-        let cached = lock(&self.modules).get(&key).cloned();
-        let module = match cached {
-            Some(m) => m,
-            None => {
-                let m =
-                    self.device
-                        .load_module_from_ptx_src(ptx)
-                        .map_err(|e| CudaError::Driver {
-                            call: "cuModuleLoadData",
-                            message: format!("{e} (PTX of {name})"),
-                        })?;
-                lock(&self.modules).insert(key, m.clone());
-                m
-            }
-        };
-        let f = Arc::new(
-            module
+        let load = |ptx: &str, name: &str| {
+            self.device
+                .load_module_from_ptx_src(ptx)
+                .map_err(|e| CudaError::Driver {
+                    call: "cuModuleLoadData",
+                    message: format!("{e} (PTX of {name})"),
+                })?
                 .load_function(name)
-                .map_err(driver("cuModuleGetFunction"))?,
-        );
-        lock(&self.functions).insert((key, name.to_string()), f.clone());
-        Ok(f)
+                .map_err(driver("cuModuleGetFunction"))
+        };
+        let generated = |kernel: ptx::Kernel| load(&kernel.ptx, &kernel.name);
+        let function = match key {
+            Program::Static(code, name) => load(code, name),
+            Program::Elementwise(op, dtype, dims) => generated(ptx::elementwise(op, dtype, dims)),
+            Program::CopyRows(dims) => generated(ptx::copy_rows(dims)),
+            Program::RowSum(dtype) => generated(ptx::row_sum(dtype)),
+            Program::RmsNorm => generated(ptx::rms_norm()),
+        }?;
+        let f = Arc::new(function);
+        let cached = lock(&self.functions)
+            .entry(key)
+            .or_insert_with(|| f.clone())
+            .clone();
+        Ok(cached)
     }
 
-    /// Launches `f` on the stream with a 1-D grid and these arguments (each a pointer to
+    /// Launches `f` on the stream with an (X, Y) grid and these arguments (each a pointer to
     /// the argument's value).
     pub(crate) fn launch(
         &self,
         f: &cuda_core::Function,
-        grid: u32,
+        grid: (u32, u32),
         block: u32,
-        shared: u32,
         args: &mut [*mut c_void],
     ) -> Result<()> {
         self.device
             .bind_to_thread()
             .map_err(driver("cuCtxSetCurrent"))?;
-        // SAFETY: the handle of a function this device's module cache keeps loaded.
+        // SAFETY: the borrowed function keeps its CUDA module loaded through launch.
         let function = unsafe { f.cu_function() };
         // SAFETY: `function` was loaded in this context; `args` point at values of the
         // kernel's parameter types, alive for the call (the driver copies them); device
@@ -245,9 +250,9 @@ impl Device {
         unsafe {
             cuda_core::launch_kernel(
                 function,
-                (grid.max(1), 1, 1),
+                (grid.0.max(1), grid.1, 1),
                 (block, 1, 1),
-                shared,
+                0,
                 self.stream.cu_stream(),
                 args,
             )
@@ -264,5 +269,40 @@ impl Device {
     /// Successful nuvec kernel launches on this device across all threads.
     pub fn kernel_launches(&self) -> u64 {
         self.launches.load(Ordering::Relaxed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn function_identity() {
+        let d = match Device::shared() {
+            Ok(d) => d,
+            Err(e) if std::env::var("NUVEC_REQUIRE_GPU").as_deref() == Ok("1") => panic!("{e}"),
+            Err(_) => return,
+        };
+        let base = Program::Elementwise(Op::Copy, DType::F32, Some(0));
+        let f = d.function(base).unwrap();
+        for other in [
+            Program::Elementwise(Op::Copy, DType::F32, None),
+            Program::Elementwise(Op::Copy, DType::F32, Some(1)),
+            Program::Elementwise(Op::Copy, DType::F16, Some(0)),
+            Program::Elementwise(Op::Add, DType::F32, Some(0)),
+            Program::CopyRows(0),
+        ] {
+            assert!(!Arc::ptr_eq(&f, &d.function(other).unwrap()));
+        }
+        let invalid = Program::Static(&nuvec_kernels::cuda::sgemm::GUARDED.ptx, "missing");
+        for _ in 0..2 {
+            assert!(d.function(invalid).is_err());
+            assert!(!lock(&d.functions).contains_key(&invalid));
+        }
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| assert!(Arc::ptr_eq(&f, &d.function(base).unwrap())));
+            }
+        });
     }
 }

@@ -55,7 +55,7 @@ pub(crate) fn import(data: Data, dtype: DType, shape: &[usize]) -> Result<Data> 
 }
 
 pub(crate) fn upload(src: &[u8], dtype: DType, shape: &[usize]) -> Result<Data> {
-    if !matches!(dtype, DType::F32 | DType::BF16 | DType::U32) {
+    if !crate::cuda_check::storage_supported(dtype) {
         return Err(Error::unsupported_dtype("CUDA input", dtype));
     }
     let stream = crate::default_stream();
@@ -63,6 +63,10 @@ pub(crate) fn upload(src: &[u8], dtype: DType, shape: &[usize]) -> Result<Data> 
         return Err(Error::UnsupportedDevice(stream.device));
     }
     let bytes = crate::shape::checked_nbytes(shape, dtype.size())?;
+    if shape.is_empty() && dtype == DType::F32 && src == [0; 4] {
+        let zero = nuvec_gpu::cuda::ArrayBuffer::zero_f32(runtime()?).map_err(error)?;
+        return Ok(Data::new(Storage::from_cuda(zero)));
+    }
     let mut buffer = Buffer::new(runtime()?, bytes).map_err(error)?;
     buffer.copy_from_host(src).map_err(error)?;
     Ok(Data::new(Storage::from_cuda(buffer)))
@@ -103,7 +107,15 @@ fn elementwise(d: &'static Device, op: Op, out: &mut Buffer, inputs: &[Operand<'
         .zip(&layouts)
         .map(|(&input, s)| view(input, s))
         .collect::<Result<Vec<_>>>()?;
-    kernels::elementwise_strided(d, op, F32, out, &views, shape).map_err(error)?;
+    kernels::elementwise_strided(
+        d,
+        op,
+        projection_dtype(inputs[0].0.dtype)?,
+        out,
+        &views,
+        shape,
+    )
+    .map_err(error)?;
     d.synchronize().map_err(error)?;
     #[cfg(test)]
     if tests::FAIL_COMPLETION.replace(false) {
@@ -211,6 +223,7 @@ fn typed_input((_, data): Operand<'_>) -> Result<(&Buffer, usize)> {
 fn projection_dtype(dtype: DType) -> Result<Ty> {
     match dtype {
         DType::F32 => Ok(Ty::F32),
+        DType::F16 => Ok(Ty::F16),
         DType::BF16 => Ok(Ty::BF16),
         _ => Err(Error::unsupported_dtype("CUDA projection", dtype)),
     }
@@ -221,6 +234,61 @@ pub(crate) fn compute(op: &Primitive, inputs: &[Operand<'_>], out: &Output) -> R
     let mut result = allocate(d, out)?;
     if out.size != 0 {
         match op {
+            Primitive::GatherAxis { .. } => {
+                let table = &inputs[0].0.shape;
+                kernels::take_rows(
+                    d,
+                    &mut result,
+                    typed_input(inputs[0])?,
+                    typed_input(inputs[1])?,
+                    [table[0], table[1], out.shape[0]],
+                    inputs[1].0.dtype == DType::I32,
+                )
+                .map_err(error)?;
+                d.synchronize().map_err(error)?;
+            }
+            Primitive::Dequantize { .. } => {
+                kernels::unpack4(
+                    d,
+                    &mut result,
+                    [
+                        typed_input(inputs[0])?,
+                        typed_input(inputs[1])?,
+                        typed_input(inputs[2])?,
+                    ],
+                    out.size / 64,
+                )
+                .map_err(error)?;
+                d.synchronize().map_err(error)?;
+            }
+            Primitive::ArgReduce { axis, .. } => {
+                kernels::row_argmax(
+                    d,
+                    &mut result,
+                    typed_input(inputs[0])?,
+                    out.size,
+                    inputs[0].0.shape[*axis],
+                )
+                .map_err(error)?;
+                d.synchronize().map_err(error)?;
+            }
+            Primitive::Fast(FastOp::Rope {
+                dims, base, scale, ..
+            }) => {
+                let mut scratch = None;
+                let x = dense(d, inputs[0], &mut scratch)?;
+                kernels::rotate_halves(
+                    d,
+                    &mut result,
+                    x,
+                    typed_input(inputs[1])?,
+                    [out.size / dims, out.shape[out.shape.len() - 2], *dims],
+                    f32::from_bits(*base),
+                    f32::from_bits(*scale),
+                )
+                .map_err(error)?;
+                d.synchronize().map_err(error)?;
+            }
             Primitive::AsType(_) => {
                 kernels::convert(
                     d,
@@ -312,7 +380,8 @@ pub(crate) fn compute(op: &Primitive, inputs: &[Operand<'_>], out: &Output) -> R
                 let x = dense(d, inputs[0], &mut a)?;
                 let y = dense(d, inputs[1], &mut b)?;
                 let dims = (out.shape[0], out.shape[1], inputs[0].0.shape[1]);
-                tile::gemm(d, F32, &mut result, x, y, dims).map_err(error)?;
+                tile::gemm(d, projection_dtype(out.dtype)?, &mut result, x, y, dims)
+                    .map_err(error)?;
             }
             Primitive::Reduce {
                 op: ReduceOp::Sum, ..

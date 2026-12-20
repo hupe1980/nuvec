@@ -469,20 +469,13 @@ api-check:
 
 # A release: version bump, changelog section, every gate, then a commit and tag `vX.Y.Z`
 # (not pushed). Benchmarks are separate (RELEASING.md).
+[positional-arguments]
 release version:
     #!/usr/bin/env bash
     set -euo pipefail
-    v="{{version}}"
+    v="$1"
     [ -z "$(git status --porcelain)" ] || { echo "commit or stash your changes first"; exit 1; }
-    prev=$(sed -n 's|^\[Unreleased\]: .*/compare/v\([0-9.]*\)\.\.\.HEAD$|\1|p' CHANGELOG.md)
-    [ -n "$prev" ] || { echo "missing previous release link"; exit 1; }
     python3 scripts/checks/version.py --set "$v"
-    for manifest in Cargo.toml javascript/rust/{native,wasm}/Cargo.toml; do
-        cargo update -w -q --manifest-path "$manifest"
-    done
-    if ! grep -q "^## \[$v\]" CHANGELOG.md; then
-        perl -0pi -e "s/^## \[Unreleased\]\n/## [Unreleased]\n\n## [$v] - $(date +%F)\n/m; s|^\[Unreleased\]: (.*)v\Q$prev\E\.\.\.HEAD|[Unreleased]: \${1}v$v...HEAD\n[$v]: \${1}v$prev...v$v|m" CHANGELOG.md
-    fi
     just msrv
     just ci
     cargo publish --workspace --dry-run --locked --allow-dirty

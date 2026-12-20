@@ -14,6 +14,8 @@ CARGO_ENCODED_RUSTFLAGS+=$'\037--cfg=nuvec_dense_wasm'
 export CARGO_ENCODED_RUSTFLAGS
 args=(--locked --release --target wasm32-unknown-unknown --target-dir target)
 out=target/wasm32-unknown-unknown/release
+cargo build "${args[@]}" --features language
+cp "$out/nuvec_wasm.wasm" "$out/language.wasm"
 cargo build "${args[@]}" --features planner
 cp "$out/nuvec_wasm.wasm" "$out/planner.wasm"
 cargo build "${args[@]}"

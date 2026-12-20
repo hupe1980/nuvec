@@ -134,7 +134,11 @@ mod hardware {
                 valid.eval().unwrap();
             }
             assert_eq!(result.to_vec::<f32>().unwrap(), [7., 10., 15., 22.]);
-            assert!(Array::from([1_i32]).eval().is_err());
+            let ids = Array::from([i32::MIN, -1, 0, i32::MAX]);
+            assert_eq!(ids.to_vec::<i32>().unwrap(), [i32::MIN, -1, 0, i32::MAX]);
+            let before = device.kernel_launches();
+            assert!((&ids + &ids).eval().is_err());
+            assert_eq!(device.kernel_launches(), before);
             assert!(x.i(9).eval().is_err());
             assert!(x.matmul(&Array::from([1_f32; 3])).eval().is_err());
         });
@@ -173,6 +177,51 @@ mod hardware {
             );
             assert_eq!(device.kernel_launches(), launches);
             assert_eq!(result.to_vec::<f32>().unwrap(), [1.; 256]);
+        });
+    }
+
+    #[test]
+    fn token_rows_and_decode() {
+        run(|| {
+            use nuvec_core::{Quantized, fast};
+            let ids = Array::from([9i32, 1, -2, i32::MIN, i32::MAX]).i(1..);
+            let table = Array::from_slice(&[1u32, 2, 3, 4], [2, 2]);
+            assert_eq!(
+                table.take(&ids, 0).to_vec::<u32>().unwrap(),
+                [3, 4, 1, 2, 1, 2, 3, 4]
+            );
+            let ids = Array::from([u32::MAX, 0]);
+            let table = Array::from_slice(&[0x76543210u32; 16], [2, 8]);
+            let s = Array::from_slice(&[1f32, 2.], [2, 1]);
+            let b = Array::from_slice(&[0f32, -1.], [2, 1]);
+            let rows =
+                Quantized::affine(table.take(&ids, 0), s.take(&ids, 0), b.take(&ids, 0), 64, 4);
+            let values = rows.dequantize(None).to_vec::<f32>().unwrap();
+            for (i, &v) in values.iter().enumerate() {
+                let code = (i % 8) as f32;
+                assert_eq!(v, if i < 64 { code * 2. - 1. } else { code });
+            }
+            let mut logits = vec![f32::NEG_INFINITY; 3 * 513];
+            logits[257] = 3.;
+            logits[512] = 3.;
+            logits[513 + 511] = f32::NAN;
+            logits[513 + 9] = f32::NAN;
+            let logits = Array::from_slice(&logits, [3, 513]);
+            assert_eq!(logits.argmax(-1).to_vec::<u32>().unwrap(), [257, 9, 0]);
+            let x = Array::from_slice(&[1f32; 2 * 128], [1, 1, 2, 128]);
+            let y = fast::rope(&x, 128, false, Some(1e6), 1., &Array::from(1i32), None);
+            for (i, &v) in y.to_vec::<f32>().unwrap().iter().enumerate() {
+                let angle = (1 + i / 128) as f32 * 1e6f32.powf(-((i % 64) as f32) / 64.);
+                let sign = if i % 128 < 64 { -1. } else { 1. };
+                assert!((v - (angle.cos() + sign * angle.sin())).abs() < 1e-5);
+            }
+            let count = Runtime::shared().unwrap().kernel_launches();
+            assert!(
+                fast::rope(&x, 128, true, Some(1e6), 1., &Array::from(0i32), None)
+                    .eval()
+                    .is_err()
+            );
+            assert_eq!(Runtime::shared().unwrap().kernel_launches(), count);
         });
     }
 
@@ -260,6 +309,66 @@ mod hardware {
     }
 
     #[test]
+    fn half_products() {
+        run(|| {
+            use nuvec_core::{DType, bf16, f16, schedule};
+            let device = Runtime::shared().unwrap();
+            let ties = [
+                -0_f32,
+                1. + 1. / 2048.,
+                1. + 3. / 2048.,
+                1. + 1. / 256.,
+                1. + 3. / 256.,
+                2_f32.powi(-24),
+                2_f32.powi(-133),
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+            ];
+            for dtype in [DType::F16, DType::BF16] {
+                let x = Array::from_slice(&[0_f32, 0., 1., 2., 3., 4.], [3, 2]).astype(dtype);
+                let w = Array::from_slice(&[1_f32, 2., 3., 4.], [2, 2]).astype(dtype);
+                let y = x.i((1.., ..)).matmul(&w.t());
+                let before = device.kernel_launches();
+                assert!(
+                    schedule(std::slice::from_ref(&y))
+                        .eval_qualified_cuda()
+                        .is_err()
+                );
+                assert!(y.sin().eval().is_err());
+                assert_eq!(device.kernel_launches(), before);
+                assert_eq!(y.dtype(), dtype);
+                assert_eq!(
+                    y.astype(DType::F32).to_vec::<f32>().unwrap(),
+                    [5., 11., 11., 25.]
+                );
+                let rounded = Array::from(ties).astype(dtype);
+                let expected = if dtype == DType::F16 {
+                    let values = ties.map(f16::from_f32);
+                    assert_eq!(rounded.to_vec::<f16>().unwrap(), values);
+                    values.map(f16::to_f32)
+                } else {
+                    let values = ties.map(bf16::from_f32);
+                    assert_eq!(rounded.to_vec::<bf16>().unwrap(), values);
+                    values.map(bf16::to_f32)
+                };
+                let actual = rounded.astype(DType::F32).to_vec::<f32>().unwrap();
+                assert_eq!(
+                    actual.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                    expected.map(f32::to_bits)
+                );
+                for (m, k, n) in [(1, 1, 1), (3, 5, 7), (128, 128, 128)] {
+                    let a = Array::from_slice(&vec![1_f32; m * k], [m, k]).astype(dtype);
+                    let b = Array::from_slice(&vec![0.5_f32; k * n], [k, n]).astype(dtype);
+                    assert_eq!(
+                        a.matmul(&b).astype(DType::F32).to_vec::<f32>().unwrap(),
+                        vec![k as f32 * 0.5; m * n]
+                    );
+                }
+            }
+        });
+    }
+
+    #[test]
     fn cache_writes() {
         run(|| {
             use nuvec_core::{DType, ops};
@@ -317,12 +426,37 @@ mod hardware {
     }
 
     #[test]
+    fn scalar_zero_reuse() {
+        run(|| {
+            let device = Runtime::shared().unwrap();
+            let baseline = device.memory().active;
+            for bits in [0, 0, 0x80000000, 0, 0x7fc01234, 0, 1, 0] {
+                let x = Array::from(f32::from_bits(bits));
+                assert_eq!(x.to_vec::<f32>().unwrap()[0].to_bits(), bits);
+            }
+            assert_eq!(device.memory().active, baseline);
+            let old = device.set_memory_limit(baseline);
+            let refused = Array::from(0_f32).check().is_err();
+            device.set_memory_limit(old);
+            assert!(refused);
+            let x = Array::from([-1.0_f32, -0.0, 2.0, f32::NAN]);
+            for _ in 0..3 {
+                let y = x.maximum(0.0).to_vec::<f32>().unwrap();
+                assert_eq!(y[0].to_bits(), 0);
+                assert_eq!(y[1].to_bits(), 0);
+                assert_eq!(y[2], 2.0);
+                assert!(y[3].is_nan());
+            }
+        });
+    }
+
+    #[test]
     fn upload_checks_extent_and_owns_bytes() {
         run(|| {
             let device = Runtime::shared().unwrap();
             let initial = device.memory().active;
             assert!(Array::from_slice(&[1_f32; 2], [3]).check().is_err());
-            assert!(Array::from([1_i32]).check().is_err());
+            assert!(Array::from_slice(&[1_i16], [1]).check().is_err());
             assert_eq!(device.memory().active, initial);
 
             let mut raw = nuvec_gpu::cuda::Buffer::new(device, 4).unwrap();
@@ -358,8 +492,13 @@ mod hardware {
             let expected = file.bytes()[4..16].to_vec();
             let x = file.array(4, DType::F32, &[3]).unwrap();
             let y = ranges.array(4, DType::F32, &[3]).unwrap();
-            assert!(file.array(4, DType::I32, &[3]).is_err());
+            let ids = file.array(4, DType::I32, &[3]).unwrap();
+            assert!(file.array(4, DType::I16, &[3]).is_err());
             drop((file, ranges));
+            assert_eq!(
+                bytemuck::cast_slice::<_, u8>(&ids.to_vec::<i32>().unwrap()),
+                expected
+            );
             for a in [x, y] {
                 let v = a.to_vec::<f32>().unwrap();
                 assert_eq!(bytemuck::cast_slice::<_, u8>(&v), expected);
@@ -548,7 +687,11 @@ fn offline_cuda_profile() {
         check(&x.broadcast_to([1, 1, 1, 1, 1, 1, 1, 2, 2])).code,
         "invalid_layout"
     );
-    assert_eq!(check(&Array::from([1_i32])).code, "unsupported_dtype");
+    assert_eq!(check(&Array::from([1_i32])).code, "experimental_dtype");
+    assert_eq!(
+        check(&Array::from_slice(&[1_i16], [1])).code,
+        "unsupported_dtype"
+    );
     assert_eq!(
         check(&x.astype(nuvec_core::DType::BF16)).status,
         "experimental"
@@ -625,4 +768,24 @@ fn strict_cuda_never_submits_or_moves_cpu_work() {
         assert_eq!(default_stream(), before);
         assert_eq!(projection.to_vec::<f32>().unwrap(), [7., 10., 15., 22.]);
     });
+}
+
+#[test]
+fn offline_half_products() {
+    use nuvec_core::{Array, DType, schedule};
+    let x = Array::from_slice(&[1_f32; 6], [3, 2]);
+    let check = |a: &Array| schedule(std::slice::from_ref(a)).cuda_profile().unwrap();
+    for dtype in [DType::F16, DType::BF16] {
+        let half = x.astype(dtype);
+        let y = half.i((1.., ..)).matmul(&half.t());
+        assert_eq!(y.dtype(), dtype);
+        assert_eq!(check(&y).status, "experimental");
+        assert_eq!(check(&y.astype(DType::F32)).status, "experimental");
+        assert_eq!(check(&y.sin()).status, "unsupported");
+        assert_eq!(check(&half.t().astype(DType::F32)).status, "unsupported");
+        let batched = half.reshape([1, 3, 2]);
+        let weights = half.reshape([1, 2, 3]);
+        assert_eq!(check(&batched.matmul(&weights)).status, "unsupported");
+        assert!(!half.is_evaluated());
+    }
 }

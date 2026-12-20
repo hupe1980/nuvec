@@ -2,6 +2,9 @@
 
 from typing import assert_type
 
+import numpy as np
+from numpy.typing import NDArray
+
 import nuvec as nv
 
 
@@ -53,3 +56,7 @@ def affine_weights(x: nv.Array, w: nv.Array) -> None:
 def check_bfloat16(x: nv.Array) -> None:
     assert_type(x.astype(nv.bfloat16), nv.Array)
     assert_type(nv.ones((2, 64), dtype=nv.bfloat16), nv.Array)
+
+
+def check_output(x: nv.Array, dst: NDArray[np.float16]) -> None:
+    assert_type(x.numpy(out=dst), NDArray[np.float16])

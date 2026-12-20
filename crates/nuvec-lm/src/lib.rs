@@ -549,6 +549,25 @@ pub(crate) fn load_model_with(dir: &Path, stage: Option<StagePlan<'_>>) -> Resul
     if config.tie_word_embeddings {
         weights.retain(|name, _| !name.starts_with("lm_head."));
     }
+    // Keep packed codes intact. CUDA attention and normalization use f32,
+    // so widen only the small floating parameters of affine Qwen3 layers.
+    if config.model_type == "qwen3"
+        && config
+            .quantization
+            .as_ref()
+            .is_some_and(|q| q.default == Quant::affine(64, 4))
+        && nuvec::default_stream().device.backend() == "cuda"
+    {
+        for (name, tensor) in &mut weights {
+            if matches!(tensor.dtype(), nuvec::DType::BF16 | nuvec::DType::F16)
+                && (name.ends_with(".scales")
+                    || name.ends_with(".biases")
+                    || name.ends_with("norm.weight"))
+            {
+                *tensor = tensor.astype(nuvec::DType::F32);
+            }
+        }
+    }
     let quantization = config.quantization.clone();
     // mlx-lm's rule: a layer the config names takes its entry; any other layer with scales is
     // recognised from its tensors (`infer_quant_config`), with a global scale when the

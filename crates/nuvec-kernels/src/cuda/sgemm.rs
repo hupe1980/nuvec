@@ -1,5 +1,6 @@
 //! Row-major f32 products. The complete kernel uses a 64 × 64 tile.
-//! Threads own one 4 × 4 patch in a 32-row tile or two patches 32 rows apart in a full tile.
+//! Small batches use one warp per row and group of 32 columns. Tiled kernels assign
+//! each thread one 4 × 4 patch in a 32-row tile or two patches 32 rows apart in a full tile.
 use std::fmt::Write;
 use std::sync::LazyLock;
 
@@ -28,6 +29,98 @@ pub fn guarded_blocks(m: usize, n: usize, k: usize) -> Option<u32> {
 pub static GUARDED: LazyLock<Kernel> = LazyLock::new(|| Kernel {
     name: "nuvec_guarded_sgemm".into(),
     ptx: include_str!("guarded.ptx").into(),
+});
+
+/// Grid X counts groups of 32 columns. Grid Y selects independent rows.
+/// The measured limits also keep every flat matrix index below 2²².
+pub fn vector_blocks(m: usize, n: usize, k: usize, cc: (u32, u32)) -> Option<(u32, u32)> {
+    ((1..=4).contains(&m)
+        && matches!(cc, (8, 6 | 9))
+        && (128..=2048).contains(&n)
+        && (256..=2048).contains(&k)
+        && n.is_multiple_of(32)
+        && k.is_multiple_of(32))
+    .then_some(((n / 32) as u32, m as u32))
+}
+
+/// Small-batch product for the complete warps admitted by [`vector_blocks`].
+pub static VECTOR: LazyLock<Kernel> = LazyLock::new(|| {
+    let name = "nuvec_vector_sgemm";
+    let mut ptx = format!(
+        r#".version 8.0
+.target sm_80
+.address_size 64
+.visible .entry {name}(
+    .param .u64 out_ptr, .param .u64 a_ptr, .param .u64 b_ptr,
+    .param .u32 cols, .param .u32 depth, .param .u32 rows
+)
+.reqntid 32, 1, 1
+{{
+    .reg .u32 col, k, n, idx, row;
+    .reg .u64 x, y, z, offset;
+    .reg .pred more;
+    .reg .f32 a<32>, b<32>, c;
+    ld.param.u32 n, [cols];
+    ld.param.u32 k, [depth];
+    ld.param.u64 x, [a_ptr];
+    ld.param.u64 y, [b_ptr];
+    ld.param.u64 z, [out_ptr];
+    mov.u32 row, %ctaid.y;
+    mul.lo.u32 idx, row, k;
+    mul.wide.u32 offset, idx, 4;
+    add.u64 x, x, offset;
+    mul.lo.u32 idx, row, n;
+    mul.wide.u32 offset, idx, 4;
+    add.u64 z, z, offset;
+    mov.u32 idx, %tid.x;
+    mov.u32 col, %ctaid.x;
+    mad.lo.u32 col, col, 32, idx;
+    mul.wide.u32 offset, col, 4;
+    add.u64 z, z, offset;
+    mov.f32 c, 0f00000000;
+DOT:
+"#
+    );
+    // Issue independent loads first, then accumulate in the guarded kernel's order.
+    for i in 0..32 {
+        writeln!(
+            ptx,
+            "    mad.lo.u32 idx, n, {i}, col;
+    mul.wide.u32 offset, idx, 4;
+    add.u64 offset, y, offset;
+    ld.global.f32 b{i}, [offset];"
+        )
+        .unwrap();
+    }
+    for i in (0..32).step_by(4) {
+        writeln!(
+            ptx,
+            "    ld.global.v4.f32 {{a{i},a{},a{},a{}}}, [x+{}];",
+            i + 1,
+            i + 2,
+            i + 3,
+            i * 4
+        )
+        .unwrap();
+    }
+    for i in 0..32 {
+        writeln!(ptx, "    fma.rn.f32 c, a{i}, b{i}, c;").unwrap();
+    }
+    ptx.push_str(
+        "    add.u64 x, x, 128;
+    mad.lo.u32 col, n, 32, col;
+    sub.u32 k, k, 32;
+    setp.ne.u32 more, k, 0;
+    @more bra DOT;
+    st.global.f32 [z], c;
+    ret;
+}
+",
+    );
+    Kernel {
+        name: name.into(),
+        ptx,
+    }
 });
 
 /// Grid size for complete tiles. Byte offsets within each matrix fit in u32.
@@ -279,6 +372,39 @@ LOOP:
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn vector_grid_requires_complete_warps_and_depth_steps() {
+        for cc in [(8, 6), (8, 9)] {
+            for (n, k) in [
+                (128, 256),
+                (256, 1024),
+                (1024, 512),
+                (2048, 2048),
+                (160, 288),
+            ] {
+                for m in 1..=4 {
+                    assert_eq!(vector_blocks(m, n, k, cc), Some((n as u32 / 32, m as u32)));
+                }
+                for m in [0, 5, usize::MAX] {
+                    assert_eq!(vector_blocks(m, n, k, cc), None);
+                }
+                assert_eq!(vector_blocks(1, n - 1, k, cc), None);
+                assert_eq!(vector_blocks(1, n, k + 1, cc), None);
+            }
+            for (n, k) in [
+                (96, 512),
+                (256, 224),
+                (2080, 512),
+                (256, 2080),
+                (usize::MAX, 512),
+            ] {
+                assert_eq!(vector_blocks(1, n, k, cc), None);
+            }
+        }
+        assert_eq!(vector_blocks(1, 1024, 512, (9, 0)), None);
+        assert_eq!(VECTOR.ptx.matches("fma.rn.f32").count(), 32);
+    }
+
     #[test]
     fn guarded_grid_counts_partial_tiles() {
         assert_eq!(guarded_blocks(1, 1, 1), Some(1));

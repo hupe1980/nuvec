@@ -25,13 +25,23 @@ for device in nuvec::device_report() {
 
 `Device::from_backend("cpu")?`, `Device::from_backend("metal")?` and `Device::from_backend("cuda")?` resolve the requested device without changing the thread's stream. Use `nuvec::with_stream(device, || ...)` to run a scoped computation. Unknown or unavailable names return an error.
 
+## Which models can I run?
+
+| Workload | Metal | CUDA | Browser WebGPU |
+|---|---|---|---|
+| Two-layer [four-bit digit classifier](@/docs/javascript.md#run-a-four-bit-digit-classifier) | Python | Python CUDA build on A40 and L4 | JavaScript |
+| [YOLOv8n detection and pose](https://github.com/hupe1980/nuvec/tree/main/examples/yolo) | Rust example | Unsupported | Unsupported |
+| [Qwen3-0.6B-4bit text generation](@/docs/python.md#inspect-and-run-a-local-model) | Rust and Python | [Greedy decoding](#can-i-run-a-quantized-decoder-on-cuda) on A40 and L4 | [Streaming greedy completions, including the Base variant](@/docs/javascript.md#run-qwen3-in-a-browser) |
+
+Check the exact checkpoint with `python -m nuvec --check cuda --model /path/to/checkpoint`. In a browser, choose WebGPU or Wasm explicitly.
+
 ## Does nuvec support CUDA?
 
 Yes. Rust supports float32 projections on NVIDIA A40 and L4 with driver 595.112.07 on Linux x86-64. Build with CUDA 13.2. Check GPU availability with `DeviceReport::cuda()`, then run the projection below to verify kernel execution and readback. A ready device can still reject an unsupported operation or dtype.
 
 Linux uses the CPU by default. Rust and [Python](@/docs/python.md#how-do-i-run-python-on-cuda) source builds with the `cuda` feature can run f32 projections on NVIDIA GPU 0. Private Python [`+cu13` wheels](@/docs/python.md#how-do-i-switch-between-cpu-and-cuda-wheels) target x86_64 Linux with glibc 2.28+. Standard Linux wheels use the CPU.
 
-To build, use CUDA Toolkit 13.2+ (13.3+ for Hopper), libclang and a compatible driver. The GPU must support compute capability 8.0 or later and concurrent managed access. Once installed, default float32 projections require only the NVIDIA driver for PTX compilation. Keep `tileiras` available for TF32 or explicit tile overrides. Enable `features = ["cuda"]` on your `nuvec` dependency.
+To build, use CUDA Toolkit 13.2+ (13.3+ for Hopper), libclang and a compatible driver. The GPU must support compute capability 8.0 or later and concurrent managed access. Once installed, default float32 projections require only the NVIDIA driver for PTX compilation. Keep the CUDA toolkit on `PATH` for float16, bfloat16, TF32 or explicit tile overrides. Enable `features = ["cuda"]` on your `nuvec` dependency.
 
 ```rust,no_run
 use nuvec::{Array, Device, Result, with_stream};
@@ -76,7 +86,9 @@ If a CUDA evaluation fails, discard its outputs. To retry on CPU, rebuild the gr
 
 ### Can I run a quantized decoder on CUDA?
 
-No. Use CPU or Metal for supported models. The CUDA check verifies individual array operations.
+Yes. Rust and Python CUDA builds run greedy generation with [Qwen3-0.6B-4bit](https://huggingface.co/mlx-community/Qwen3-0.6B-4bit/tree/73e3e38d981303bc594367cd910ea6eb48349da8) on A40 and L4. Use a local snapshot with affine four-bit weights and groups of 64. The codes stay packed. Scales, group offsets and normalization weights widen to float32 for attention and the key/value cache. The same prompt can produce different text on CPU, Metal and CUDA because their arithmetic differs.
+
+[Run the Rust example](@/docs/llm.md#run-qwen3-on-cuda) or [check the Python build](@/docs/python.md#inspect-and-run-a-local-model). This path covers single requests with a dense cache and greedy token selection. Use CPU or Metal for sampling and quantized caches.
 
 `nuvec::memory::cuda_device_info()?` reports the name, compute capability and total device bytes for ordinal zero without changing selection. It can initialize the runtime. In development builds, `driver_release` is the installed NVIDIA release from NVML, or `None` if unavailable. The integer `driver_version` is the CUDA API level, for example 13020 for CUDA 13.2. Total bytes are a hardware limit. Check free memory and reserve space for weights, temporary buffers and growing request state separately.
 
@@ -158,7 +170,7 @@ target/release/examples/cuda_projection large cuda streaming
 
 Use `small cpu streaming` for a CPU smoke test. The example reports milliseconds and peak live GPU bytes. The two host modes check every response against an independent f64 calculation outside the timer.
 
-This path supports 2D matrix products, addition, multiplication, elementwise maximum, natural exponential, sigmoid, views and 2D row sums. Mixed devices and unsupported operations return errors. Use CPU or Metal for transforms and language model inference. The [fixed Chronos-2 forecast](@/docs/forecasting.md#how-do-i-check-a-python-wheel) also runs on a private CUDA wheel.
+This path supports 2D matrix products, addition, multiplication, elementwise maximum, natural exponential, sigmoid, views and 2D row sums. Mixed devices and unsupported operations return errors. Use CPU or Metal for transforms. The [Qwen3 decoder](#can-i-run-a-quantized-decoder-on-cuda) uses additional operations outside the strict projection profile. The [fixed Chronos-2 forecast](@/docs/forecasting.md#how-do-i-check-a-python-wheel) also runs on a private CUDA wheel.
 
 ### Why do some CUDA requests take longer?
 
@@ -174,18 +186,71 @@ For a CPU check on macOS or Linux, build the release example without `--features
 
 ### Which precision does CUDA use?
 
-Matrix products use full f32 operands by default. Pass the original dimensions to `[M, K] @ [K, N]`. Nuvec chooses a kernel automatically. Vectorized kernels require K divisible by 8 and each matrix smaller than 4 GiB. For partial 64-row tiles, the size check rounds M up to the next multiple of 64.
+For **float16 or bfloat16**, use two matrices with the same dtype and a nonzero inner dimension. The cuTile kernel accumulates in float32 and rounds the result to the input dtype. Leave `tileiras` on `PATH` at runtime. The first call can compile a kernel. Contiguous matrices starting at offset zero avoid packing. Nuvec packs other supported views on the GPU.
+
+On Python, [reuse a matching NumPy destination](@/docs/python.md#how-do-i-reuse-a-numpy-output-buffer) for repeated host transfers. Use ordinary evaluation for these products. The strict profile covers float32. Convert the contiguous result to float32 before bias addition or activation. See the [Python example](@/docs/python.md#how-do-i-run-a-cuda-matrix-product).
+
+**Float32** matrix products use full precision by default. Pass the original dimensions to `[M, K] @ [K, N]`. Nuvec chooses a kernel automatically. Vectorized kernels require K divisible by 8 and each matrix smaller than 4 GiB. For partial 64-row tiles, the size check rounds M up to the next multiple of 64.
 
 | Compute capability | Shape | Tile |
 |---|---|---|
+| 8.6 and 8.9 | M from 1 through 4, N from 128 through 2048 and K from 256 through 2048, both multiples of 32 | 1 × 32 |
 | 8.6 | M and N divisible by 64 | 64 × 64 |
 | 8.6 | M, N and K each at least 1024, M divisible by 4, N divisible by 64, final row tile partial | 64 × 64 with guarded final rows |
 | 8.6 and 8.9 | M from 32 through 256 divisible by 4 and not by 64, N at least 512 and divisible by 32, K at least 1024 | 32 × 32 with guarded final rows |
 | Any supported GPU | Remaining supported shapes | 32 × 32 with general bounds checks |
 
+For example, `[4, 512] @ [512, 1024]` uses one warp per group of 32 output columns in each row on A40 and L4. Each lane accumulates one output in increasing K order. Padding to 32 rows skips this path.
+
+CUDA reuses compiled functions on the same device. Changing batch size can reuse a pointwise kernel when the operation, dtype and indexing mode match. Warm up each workload before measuring steady-state latency.
+
+For `x.maximum(0.0)` in Rust or `nv.relu(x)` in Python, CUDA can skip uploading the float32 zero when the allocator returns a block that still contains it. The block follows the normal cache and memory limits. Negative zero keeps its sign when uploaded.
+
 The [Chronos-2 input embedding](@/docs/benchmarks.md#chronos-2-input-embedding) uses the short projection kernel with 208 rows. It needs no padding or temporary matrix. The [first encoder block](@/docs/benchmarks.md#how-do-i-check-group-isolation) also exercises 53-token time attention and two-token group attention. For all 12 blocks, run the [wheel comparison](@/docs/forecasting.md#how-do-i-check-a-python-wheel).
 
 Setting `NUVEC_CUDA_GEMM_TILES` to a tile size such as `64,64,32` forces cuTile. The optional TF32 modes use one product (`1`) or three products with split operands (`3`). They can change the result.
+
+### Should I batch CUDA requests?
+
+If several inputs are ready and share weights, pass them as rows of one matrix. For example, four inputs of width 512 give `x` shape `[4, 512]`. With `w` shaped `[512, 1024]` and `bias` shaped `[1024]`, `nv.relu(x @ w + bias)` returns one row per input. Read the result once. If latency matters and only one row is ready, send it immediately.
+
+To compare both strategies on your GPU, run this from a checkout with the [CUDA wheel](@/docs/python.md#how-do-i-run-python-on-cuda) installed.
+
+```sh
+python python/benchmarks/cuda_requests.py
+```
+
+Each JSON line reports completed requests, median and p95 request latency in microseconds, and rows per second. Four callers share resident weights and each submits a new request after its previous result arrives. Ready batches of two to four rows use one caller. Timings include host readback and exclude input preparation, warmup and time spent waiting for a batch to fill.
+
+### How do I measure CUDA request latency under load?
+
+From a checkout with the CUDA wheel installed, replay 1,000 simulated arrivals at a target rate of 8,000 requests per second with a 500 µs budget.
+
+```sh
+python python/benchmarks/cuda_requests.py --rate 8000 --deadline-us 500
+```
+
+The same seeded Poisson schedule runs four times with batch caps of 1, 4, 4 and 1. One caller takes only rows already waiting. It never waits to fill a batch. By default, inputs and weights are already on the GPU.
+
+To include input normalization and upload, use `--input-mode host`. This example sends two rows together and another 2 ms later.
+
+```sh
+printf '0\n0\n2000\n' > gaps.txt
+python python/benchmarks/cuda_requests.py --intervals-us gaps.txt --input-mode host
+```
+
+Supply either a rate or a local file with one nonnegative integer gap in microseconds per line. Start with zero. The file can contain up to 4,096 gaps, 64 KiB and 10 seconds of arrivals. Only the timing comes from the file. The benchmark generates synthetic inputs and keeps weights on the GPU.
+
+| JSON field | Meaning |
+|---|---|
+| `p95_us` | 95th percentile from each scheduled arrival through host readback |
+| `wait_p95_us` | Time before dispatch, including backlog and host wakeup delay |
+| `preparation_p95_us` | Host normalization time per batch, zero for resident inputs |
+| `service_p95_us` | Remaining batch time including any input upload and synchronous readback |
+| `wake_p95_us` | Delay after an idle sleep, or `null` if the caller never slept |
+| `misses` | Requests that exceeded the budget, including late arrivals in a batch |
+
+Compare misses and total p95 in both orders. Percentiles do not add. This local replay excludes networking. Repeat with your own traffic before setting a service limit.
 
 ### How do I compare CUDA float32 performance?
 
@@ -299,7 +364,7 @@ assert!(!y.is_evaluated());
 | Status | Meaning |
 |---|---|
 | `candidate` | Pending operations fit the default FP32 subset. Check the host before execution. |
-| `experimental` | A variant such as packed projection or causal attention needs separate testing. |
+| `experimental` | A variant such as half-precision matmul, packed projection or causal attention needs separate testing. |
 | `unsupported` | Check `operation`, `code` and `remedy` for the first blocker. |
 
 A rank-two FP32 matrix product with bias, sigmoid and a row sum is a candidate. Summing columns instead reports `unsupported_operation`. Unmasked, contiguous self-attention with matching heads and width 64 is a candidate. Causal attention is experimental.

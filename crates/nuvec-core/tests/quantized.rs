@@ -2584,3 +2584,30 @@ fn packed_bytes_overflow() {
     assert!(q.nbytes().unwrap_err().to_string().contains("overflow"));
     assert!(!repeated.is_evaluated());
 }
+
+#[test]
+fn packed_cpu_bf16_row_matches_dense_bits() {
+    with_stream(Device::cpu(), || {
+        let mut rng = Rng::new(0x338);
+        for k in [64, 320, 4096] {
+            for group in [32, 64] {
+                let x = random(&mut rng, &[2, k], DType::BF16).i(1..);
+                let matrix = random(&mut rng, &[68, k], DType::BF16);
+                let (w, s, b) = parts(aq(&matrix, group, 4));
+                let q = qw(&w.i(1..), &s.i(1..), &b.i(1..), group, 4);
+                let strided = random(&mut rng, &[k, 2], DType::BF16).i((.., 0..1)).t();
+                for a in [x.clone(), x.reshape([1, 1, k]), strided] {
+                    let actual = a.quantized_matmul(&q, true).to_vec::<bf16>().unwrap();
+                    let expected = a.matmul(&q.dequantize(None).t()).to_vec::<bf16>().unwrap();
+                    assert_eq!(actual.len(), 67);
+                    assert!(
+                        actual
+                            .iter()
+                            .zip(expected)
+                            .all(|(a, b)| a.to_bits() == b.to_bits())
+                    );
+                }
+            }
+        }
+    });
+}

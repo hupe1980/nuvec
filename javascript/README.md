@@ -12,6 +12,23 @@ For browser GPU inference, [load the CPU runtime on demand](#how-do-i-avoid-down
 
 [Draw a digit and compare predictions before and after LoRA](https://hupe1980.github.io/nuvec/#adapter). Rust trains it on Metal. Python and the browser load the same fused weights.
 
+## Stream a local completion
+
+The optional browser entry `nuvec/lm` runs a tied-embedding four-bit decoder on WebGPU. Load the model once to reuse weights and GPU bindings. Pass the full prompt to `generate` each time. Each call gets a fresh key and value cache. After a context error, retry with a shorter prompt. Supply a trusted checkpoint descriptor, the original four-bit Safetensors file and its tokenizer. The worker reads separate gate and up weights directly. The [browser example](https://hupe1980.github.io/nuvec/docs/javascript/) shows how to identify two supported snapshots and switch between them.
+
+```js
+import { loadDecoder } from "nuvec/lm";
+
+const model = await loadDecoder({ checkpoint, weights, tokenizer });
+try {
+  await model.generate("The capital of France is", {
+    onText(chunk) { answer.append(chunk); },
+  });
+} finally {
+  model.dispose();
+}
+```
+
 ## Differentiate a function
 
 ```js
@@ -191,6 +208,22 @@ For GPU inference, use stored keys and values, reuse a single tensor, or project
 
 WebGPU accepts up to 2,048 keys per head. Node Metal supports different query and value widths. Node CUDA requires matching widths of 64, 128 or 256 and at least as many keys as queries for causal attention.
 
+### Can I run a single query against a longer history on WebGPU?
+
+Yes. Pass just the current query and the full key and value history. With three equal scores, each head returns the mean of the three values.
+
+```js
+import * as nv from "nuvec";
+
+const q = nv.array([0, 0], [1, 2, 1, 1]);
+const k = nv.array([0, 0, 0], [1, 1, 3, 1]);
+const v = nv.array([2, 4, 12], [1, 1, 3, 1]);
+const y = nv.scaledDotProductAttention(q, k, v, { causal: true });
+console.log(await y.eval({ device: "gpu" })); // Float32Array [6, 6]
+```
+
+Your app supplies the history for this operation. [Language generation](#stream-a-local-completion) manages its own cache.
+
 ## How do I split and merge attention heads?
 
 Project the same input into queries, keys and values. Split the feature dimension with `reshape`, then move heads before tokens with `transpose`.
@@ -297,6 +330,8 @@ For bytes already in memory, `nv.loadSafetensors(bytes)` takes a `Uint8Array` an
 
 ## Run a four-bit linear layer
 
+Choose one image or inspect mistakes across the test set. [Try a two-layer digit classifier](https://hupe1980.github.io/nuvec/docs/javascript/#run-a-four-bit-digit-classifier) on Wasm CPU or WebGPU and inspect its mistakes.
+
 Export a float32 Rust layer with `QuantizedLinear::from_linear(&linear).save_weights(path)?`. JavaScript loads the packed words directly. An invalid format leaves the response unread so you can retry. The input width must match the layer and be divisible by 64.
 
 ```js
@@ -310,16 +345,26 @@ const x = nv.array(new Float32Array(1024).fill(1), [1, 1024]);
 const values = await layer.forward(x).eval({ device: "gpu" });
 ```
 
-Chain up to 32 packed layers. Each projection can apply ReLU or error-function GELU after its optional bias. WebGPU copies only the final result back to JavaScript.
+### Load several packed layers from one file
+
+Save a Rust module containing up to 32 `QuantizedLinear` layers with `model.save_weights(path)?`. Each layer needs a distinct name. Use the exact dotted prefix for nested layers. The file stores parameters. Your code chooses the layer order and activation.
 
 ```js
-// The first layer's output width must match the next layer's input width.
-const head = await nv.nn.QuantizedLinear.fromResponse(
-  await fetch("/head.safetensors"), format
+import * as nv from "nuvec";
+
+const layers = await nv.nn.QuantizedLinear.loadMany(
+  await fetch("/model.safetensors"), { bits: 4, groupSize: 64 }
 );
-const model = new nv.nn.Sequential(layer, new nv.nn.GELU(), head);
+const up = layers.get("up");
+const down = layers.get("down");
+if (!up || !down) throw new Error("Expected up and down layers");
+
+const model = new nv.nn.Sequential(up, new nv.nn.GELU(), down);
+const x = nv.array(new Float32Array(64).fill(1), [1, 64]);
 const scores = await model.forward(x).eval({ device: "gpu" });
 ```
+
+This example expects 64 input features and matching hidden widths. With a `Uint8Array`, `loadMany` returns the map synchronously. If a field is invalid, check the layer and field in the error. A failed load returns no partial model. Fetch a fresh response before retrying a consumed stream. Each projection can apply ReLU or error-function GELU after its optional bias. WebGPU copies only the final result back to JavaScript.
 
 Use browser WebGPU or set `device: "cpu"` for Wasm in browsers and Node.js. Start with a materialized float32 array. Packed networks are inference-only. Evaluate the result before using other operations. Native Node GPUs do not accept packed layers.
 
@@ -327,16 +372,16 @@ For a layer with `k` inputs and `n` outputs, the file contains U32 `weight` of s
 
 ## Reuse weights on WebGPU
 
-Create the layer once. Keep the same batch shape and await each evaluation inside one device scope.
+Create layers once and await each evaluation inside one device scope. Plain dense and four-bit layers can reuse unchanged weights when the batch size or activation changes. Keep each layer in the same position. A new scope uploads its own weights on the first call.
 
 ```js
 import * as nv from "nuvec/lazy";
 
 const layer = new nv.nn.Linear([[2, 1]], [1]);
 await nv.withDevice("gpu", async device => {
-  for (const batch of [[[1, 2]], [[3, 4]]]) {
+  for (const batch of [[[1, 2]], [[3, 4], [5, 6]]]) {
     const y = layer.forward(nv.array(batch));
-    console.log(await y.eval({ device })); // [5], then [11]
+    console.log(await y.eval({ device })); // [5], then [11, 17]
   }
 });
 ```

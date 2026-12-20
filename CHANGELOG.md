@@ -6,6 +6,37 @@ All notable changes to nuvec are documented here. The format follows
 
 ## [Unreleased]
 
+### Performance
+
+- WebGPU generation reuses model bindings and balances prompt chunks across wider projection tiles. Fused rotary normalization and SwiGLU projections remove four temporary buffers and four dispatches per layer.
+
+### Fixed
+
+- Single-row CPU generation with contiguous four-bit, group-64 bfloat16 weights avoids expanding the full matrix on each step.
+- WebGPU rejects a first request that tries to reuse startup weights. Invalid packed parameters identify the layer and distinguish scales, offsets and output bias.
+
+### Added
+
+- Replay CUDA request intervals from a local file and measure host preparation, queue delay and service time separately.
+
+- Stream up to 512 evaluated positions with `loadDecoder` from `nuvec/lm`. The browser example switches between verified Qwen3-0.6B and Qwen3-0.6B-Base snapshots. The Rust tokenizer loads on demand.
+
+- Generate text greedily with four-bit Qwen3-0.6B on CUDA in Rust and Python. The Rust `generate` example accepts `--device cpu|metal|cuda` and reports CUDA peak allocator bytes.
+- Run YOLOv8n detection and pose on JPEG or PNG images with the standalone Rust CPU and Metal example.
+- Python restores named affine layers with `nn.QuantizedLinear.from_weights`. The CLI checks a local language model with `--check DEVICE --model SOURCE`.
+- CUDA accepts signed 32-bit input storage, contiguous slices and readback. Integer arithmetic remains unsupported.
+
+- Python `array.numpy(out=dst)` fills a reusable NumPy array with a matching shape and dtype.
+- Rust and Python CUDA builds multiply matching float16 or bfloat16 matrices with float32 accumulation. These products require `tileiras` at runtime.
+- JavaScript `nn.QuantizedLinear.loadMany` loads named four-bit layers from one Safetensors file or response.
+
+### Changed
+
+- CUDA can skip repeated uploads of scalar float32 zero during ReLU inference.
+- CUDA specializes float32 projections with one to four rows on compute capabilities 8.6 and 8.9 and reuses pointwise kernels without regenerating PTX.
+- Browser WebGPU reuses unchanged dense and packed weights across batch sizes and activations in one device scope.
+- Python scalar reads and truth tests use Rust directly without an intermediate NumPy array.
+
 ## [0.23.0] - 2026-12-19
 
 ### Added

@@ -1,7 +1,7 @@
 //! Safe native boundary for the typed nuvec Python package.
 #![forbid(unsafe_code)]
 use half::{slice::HalfBitsSliceExt, vec::HalfFloatVecExt};
-use numpy::{IntoPyArray, PyReadonlyArray1};
+use numpy::{IntoPyArray, PyReadonlyArray1, PyReadwriteArray1};
 use nuvec::{Array, DType, Device, Error, Stream, graph, linalg, ops};
 use pyo3::exceptions::{PyMemoryError, PyOSError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -29,6 +29,17 @@ fn dtype(name: &str) -> PyResult<DType> {
 
 #[pyclass(module = "nuvec._native", frozen)]
 struct Tensor(Array);
+
+impl Tensor {
+    fn check_numpy_export(&self) -> PyResult<()> {
+        if graph::is_tracer(&self.0) {
+            return Err(PyValueError::new_err(
+                "cannot convert a traced array to NumPy. Use nuvec operations inside transforms",
+            ));
+        }
+        Ok(())
+    }
+}
 
 fn wrap(a: Array) -> PyResult<Tensor> {
     a.check().map(Tensor).map_err(error)
@@ -106,12 +117,81 @@ impl Tensor {
     fn eval(&self, py: Python<'_>) -> PyResult<()> {
         py.detach(|| self.0.eval()).map_err(error)
     }
-    fn numpy<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+    #[getter]
+    fn size(&self) -> usize {
+        self.0.size()
+    }
+
+    fn item(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        use DType::*;
+        use pyo3::IntoPyObjectExt;
         if graph::is_tracer(&self.0) {
             return Err(PyValueError::new_err(
-                "cannot convert a traced array to NumPy. Use nuvec operations inside transforms",
+                "cannot read a traced array. Use nuvec operations inside transforms",
             ));
         }
+        macro_rules! read {
+            ($ty:ty) => {
+                py.detach(|| self.0.item::<$ty>()).map_err(error)?
+            };
+        }
+        match self.0.dtype() {
+            Bool => read!(bool).into_py_any(py),
+            U8 => read!(u8).into_py_any(py),
+            U16 => read!(u16).into_py_any(py),
+            U32 => read!(u32).into_py_any(py),
+            U64 => read!(u64).into_py_any(py),
+            I8 => read!(i8).into_py_any(py),
+            I16 => read!(i16).into_py_any(py),
+            I32 => read!(i32).into_py_any(py),
+            I64 => read!(i64).into_py_any(py),
+            F32 => read!(f32).into_py_any(py),
+            F64 => read!(f64).into_py_any(py),
+            F16 => read!(nuvec::f16).to_f32().into_py_any(py),
+            BF16 => read!(nuvec::bf16).to_f32().into_py_any(py),
+            Complex64 => {
+                let v = read!(nuvec::Complex64);
+                pyo3::types::PyComplex::from_doubles(py, v.re.into(), v.im.into()).into_py_any(py)
+            }
+            _ => Err(PyTypeError::new_err("unsupported scalar dtype")),
+        }
+    }
+
+    fn copy_to_numpy(&self, py: Python<'_>, out: &Bound<'_, PyAny>) -> PyResult<()> {
+        self.check_numpy_export()?;
+        // Finish pending work before taking the exclusive Python buffer borrow.
+        if !self.0.is_evaluated() {
+            self.eval(py)?;
+        }
+        macro_rules! write {
+            ($ty:ty $(, $half:ty)?) => {{
+                let mut dst = out.extract::<PyReadwriteArray1<'_, $ty>>()?;
+                let slice = dst.as_slice_mut()
+                    .map_err(|_| PyValueError::new_err("out must be contiguous and aligned"))?;
+                $(let slice = slice.reinterpret_cast_mut::<$half>();)?
+                self.0.copy_to_slice(slice).map_err(error)
+            }};
+        }
+        use DType::*;
+        match self.0.dtype() {
+            U8 => write!(u8),
+            U16 => write!(u16),
+            U32 => write!(u32),
+            U64 => write!(u64),
+            I8 => write!(i8),
+            I16 => write!(i16),
+            I32 => write!(i32),
+            I64 => write!(i64),
+            F16 => write!(nuvec::f16),
+            BF16 => write!(u16, nuvec::bf16),
+            F32 => write!(f32),
+            F64 => write!(f64),
+            _ => Err(PyTypeError::new_err("unsupported NumPy output dtype")),
+        }
+    }
+
+    fn numpy<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        self.check_numpy_export()?;
         macro_rules! read {
             ($ty:ty) => {{
                 py.detach(|| self.0.to_vec::<$ty>())

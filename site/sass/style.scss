@@ -424,3 +424,24 @@ pre:hover .copy, .copy:focus { opacity: 1; }
     &:focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
   }
 }
+
+#packed {
+  button[hidden] { display: none; }
+  padding: 1.2rem;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--surface);
+  label { display: flex; flex-wrap: wrap; align-items: center; gap: .75rem; margin-bottom: 1rem; }
+  select { font: inherit; color: inherit; background: var(--surface); padding: .5rem; border: 1px solid var(--border); border-radius: 6px; min-height: 44px; }
+  .cta { margin: 0; }
+  button { min-height: 44px; }
+  @media (max-width: 480px) { button { width: 100%; } }
+  p { margin-bottom: 0; }
+  button:disabled { opacity: 0.6; cursor: wait; }
+  #mistakes:not([hidden]) {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 1rem;
+    margin-top: 1rem; padding-top: 1rem; border-top: 1px solid var(--border);
+    canvas { width: 5rem; height: 5rem; image-rendering: pixelated; border-radius: 6px; }
+    span { flex: 1 1 10rem; }
+  }
+}

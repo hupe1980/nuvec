@@ -10,7 +10,7 @@ from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import cache
-from typing import Any, Self
+from typing import Any, Self, TypeVar, overload
 
 import numpy as np
 from numpy.typing import DTypeLike, NDArray
@@ -22,6 +22,7 @@ Shape = int | Sequence[int]
 Axis = int | Sequence[int] | None
 
 
+_Destination = TypeVar("_Destination", bound=NDArray[Any])
 _guard_reads = ContextVar("nuvec_guard_host_reads", default=False)
 
 
@@ -179,7 +180,7 @@ class Array:
 
     @property
     def size(self) -> int:
-        return math.prod(self.shape)
+        return self._tensor.size
 
     @property
     def dtype(self) -> np.dtype[Any]:
@@ -218,16 +219,40 @@ class Array:
             raise ValueError("truth value of an array with zero or multiple elements is ambiguous")
         if _guard_reads.get():
             raise RuntimeError("implicit truth test blocked. Use bool(x.item()) explicitly.")
-        return bool(self.numpy().item())
+        return bool(self._tensor.item())
 
     def eval(self) -> Self:
         """Evaluate this graph and return the same array."""
         self._tensor.eval()
         return self
 
-    def numpy(self) -> NDArray[Any]:
-        """Evaluate and return an independent, writable NumPy array."""
-        return self._tensor.numpy().view(self.dtype).reshape(self.shape)
+    @overload
+    def numpy(self, *, out: None = None) -> NDArray[Any]: ...
+
+    @overload
+    def numpy(self, *, out: _Destination) -> _Destination: ...
+
+    def numpy(self, *, out: NDArray[Any] | None = None) -> NDArray[Any]:
+        """Return a writable snapshot or synchronously fill an exclusive NumPy destination."""
+        if out is None:
+            return self._tensor.numpy().view(self.dtype).reshape(self.shape)
+        if not isinstance(out, np.ndarray):
+            raise TypeError("out must be a NumPy array")
+        dst = np.asarray(out)
+        if dst.dtype != self.dtype:
+            raise TypeError(f"out must have dtype {self.dtype}, got {dst.dtype}")
+        if dst.shape != self.shape:
+            raise ValueError(f"out must have shape {self.shape}, got {dst.shape}")
+        if not (dst.flags.writeable and dst.flags.c_contiguous and dst.flags.aligned):
+            raise ValueError("out must be writable, C-contiguous and aligned")
+        if dst.dtype.kind in "bc":
+            np.copyto(dst, self.numpy(), casting="no")
+        else:
+            flat = dst.reshape(-1)
+            if dst.dtype.name == "bfloat16":
+                flat = flat.view(np.uint16)
+            self._tensor.copy_to_numpy(flat)
+        return out
 
     def __array__(self, dtype: DTypeLike | None = None, copy: bool | None = None) -> NDArray[Any]:
         if copy is False:
@@ -278,7 +303,7 @@ class Array:
         """Read a single element as a Python scalar."""
         if self.size != 1:
             raise ValueError(f"item() needs one element, got shape {self.shape}")
-        return self.numpy().item()
+        return self._tensor.item()
 
     def tolist(self) -> Any:
         return self.numpy().tolist()

@@ -10,6 +10,8 @@ python -m pip install nuvec
 
 Run `python -m nuvec --check cpu` to verify a float32 matrix product. [Choose a device and workload](https://hupe1980.github.io/nuvec/#workloads) for packed weights or bfloat16.
 
+To test a local language model, run `python -m nuvec --check cpu --model /path/to/checkpoint`. Use `--check metal` on Apple Silicon or `--check cuda` for [four-bit Qwen3-0.6B](https://hupe1980.github.io/nuvec/docs/gpu/#can-i-run-a-quantized-decoder-on-cuda) on NVIDIA A40 and L4. The check loads weights and attempts a short greedy request. A matrix product alone cannot verify generation.
+
 For [bfloat16 arrays](https://hupe1980.github.io/nuvec/docs/python/#how-do-i-use-bfloat16-in-python), run `python -m pip install "nuvec[bf16]"`. The extra provides NumPy interoperability through `ml-dtypes`.
 
 For NVIDIA support, [build a private `+cu13` wheel](https://hupe1980.github.io/nuvec/docs/python/#how-do-i-run-python-on-cuda). Default projections require x86_64 Linux, glibc 2.28+ and the NVIDIA driver. [Switch variants by wheel path](https://hupe1980.github.io/nuvec/docs/python/#how-do-i-switch-between-cpu-and-cuda-wheels) and keep using `import nuvec`.
@@ -34,6 +36,10 @@ assert gradient.tolist() == [2.0, 4.0, 6.0]
 
 Compile the loss and its gradient together with `step = nv.compile(nv.value_and_grad(loss))`. Call `value, gradient = step(x)` and inspect [trace reuse](https://hupe1980.github.io/nuvec/docs/python/#how-do-i-compile-a-loss-and-its-gradients) with `step.cache_info()`.
 
+### Reuse a NumPy output
+
+Use `result.numpy()` to keep a snapshot. To overwrite an existing host array, call [`result.numpy(out=dst)`](https://hupe1980.github.io/nuvec/docs/python/#how-do-i-reuse-a-numpy-output-buffer). Match the shape and dtype, and give the call exclusive access to the writable, aligned, C-contiguous destination.
+
 ### Wait for a complete step
 
 Keep the result together until you need the individual values.
@@ -50,7 +56,7 @@ loss, (dx, dw) = result
 assert loss.item() == 8
 ```
 
-For timing, start before the step and stop after evaluation. Measure host reads separately. [Compare eager and compiled runs](https://hupe1980.github.io/nuvec/docs/benchmarks/#when-does-compiling-a-gradient-help) over the number of steps you actually run.
+For timing, start before the step and stop after evaluation. Measure host reads separately. Use `loss.item()` to read one scalar directly from Rust. The array must have exactly one element. Reading it waits for pending work. [Compare eager and compiled runs](https://hupe1980.github.io/nuvec/docs/benchmarks/#when-does-compiling-a-gradient-help) over the number of steps you actually run.
 
 ## Fit a dense layer
 
@@ -126,11 +132,15 @@ Run `python -m nuvec` to see available devices. Use `python -m nuvec --check cpu
 
 Run `python -m nuvec --check cpu --workload packed --json` to check four-bit packing order and group parameters offline. Use `metal` on Apple Silicon or `cuda` with the local CUDA wheel.
 
-Development builds can inspect pending operations on CPU with `report = nv.cuda_profile(result)`. Use `nv.cuda_support(result)` for the host decision. Strict `nv.eval_qualified_cuda(result)` raises before dispatch on all current builds.
+For repeated [CUDA projections](https://hupe1980.github.io/nuvec/docs/python/#how-do-i-run-a-cuda-matrix-product), keep weights on the device and use `nv.relu(x)` for the activation. Send a single ready row immediately. To [measure queue time and missed deadlines](https://hupe1980.github.io/nuvec/docs/gpu/#how-do-i-measure-cuda-request-latency-under-load) from a checkout, run `python python/benchmarks/cuda_requests.py --rate 8000 --deadline-us 500`. Add `--input-mode host` to include normalization and upload. Use `--intervals-us gaps.txt` in place of `--rate 8000` to replay a burst.
+
+The [CUDA wheel](https://hupe1980.github.io/nuvec/docs/python/#how-do-i-run-a-cuda-matrix-product) supports matching float16 or bfloat16 matrices with float32 accumulation. Keep `tileiras` on `PATH` for these products. Use `nv.cuda_profile(result)` to inspect pending operations offline and `nv.cuda_support(result)` to check the host. Strict `nv.eval_qualified_cuda(result)` requires a qualified float32 graph and host.
 
 Use `nv.validate(gradient)` to check a pending graph and [`nv.guard_host_reads()`](https://hupe1980.github.io/nuvec/docs/python/#how-can-i-check-a-graph-without-running-it) to catch implicit NumPy conversions.
 
 ## Reuse packed weights
+
+Use `nv.nn.QuantizedLinear(packed, bias)` with `nv.nn.Sequential`. For named Safetensors components, use [QuantizedLinear.from_weights](https://hupe1980.github.io/nuvec/docs/python/#how-do-i-restore-a-packed-network).
 
 [Join compatible projections](https://hupe1980.github.io/nuvec/docs/python/#how-do-i-combine-packed-projections) once with `nv.Quantized.concat_rows([q, k, v])`.
 

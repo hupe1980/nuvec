@@ -18,7 +18,7 @@ mod lapack;
 pub mod linalg;
 mod matmul;
 
-pub use few_rows::{EXACT_ROWS, FEW_ROWS, affine_row};
+pub use few_rows::{EXACT_ROWS, FEW_ROWS, affine_row, affine_row_bf16};
 pub use matmul::{Gemm, MatView, MatmulError, matmul};
 
 /// The version of this crate.

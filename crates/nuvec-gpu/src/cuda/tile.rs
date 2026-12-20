@@ -10,7 +10,7 @@ use nuvec_kernels::cuda::ptx::DType;
 use nuvec_kernels::cuda::sgemm;
 use nuvec_kernels::cuda::tile::kernels;
 
-use super::device::Device;
+use super::device::{Device, Program};
 use super::error::{CudaError, Result};
 use super::memory::Buffer;
 
@@ -113,19 +113,21 @@ pub fn gemm(
         && std::env::var_os("NUVEC_CUDA_GEMM_TILES").is_none()
     {
         let cc = device.info().compute_capability;
-        let (kernel, grid, threads) = if let Some(grid) = sgemm::blocks(m, n, k, cc) {
-            (&*sgemm::KERNEL, grid, sgemm::THREADS)
+        let (kernel, grid, threads) = if let Some(grid) = sgemm::vector_blocks(m, n, k, cc) {
+            (&*sgemm::VECTOR, grid, 32)
+        } else if let Some(grid) = sgemm::blocks(m, n, k, cc) {
+            (&*sgemm::KERNEL, (grid, 1), sgemm::THREADS)
         } else if let Some(grid) = sgemm::tall_blocks(m, n, k, cc) {
-            (&*sgemm::TALL_KERNEL, grid, sgemm::THREADS)
+            (&*sgemm::TALL_KERNEL, (grid, 1), sgemm::THREADS)
         } else if let Some(grid) = sgemm::row_blocks(m, n, k, cc) {
-            (&*sgemm::ROW_KERNEL, grid, sgemm::ROW_THREADS)
+            (&*sgemm::ROW_KERNEL, (grid, 1), sgemm::ROW_THREADS)
         } else {
             let grid = sgemm::guarded_blocks(m, n, k).ok_or_else(|| {
                 CudaError::InvalidArgument("f32 matrix exceeds the array indexing limit".into())
             })?;
-            (&*sgemm::GUARDED, grid, sgemm::GUARDED_THREADS)
+            (&*sgemm::GUARDED, (grid, 1), sgemm::GUARDED_THREADS)
         };
-        let function = device.function(&kernel.ptx, &kernel.name)?;
+        let function = device.function(Program::Static(&kernel.ptx, &kernel.name))?;
         let (mut z, mut a, mut b) = (out.device_ptr(), x.device_ptr(), y.device_ptr());
         let (mut cols, mut depth, mut rows) = (n as u32, k as u32, m as u32);
         let mut args = [
@@ -136,7 +138,7 @@ pub fn gemm(
             (&raw mut depth).cast(),
             (&raw mut rows).cast(),
         ];
-        device.launch(&function, grid, threads, 0, &mut args)?;
+        device.launch(&function, grid, threads, &mut args)?;
         return device.synchronize();
     }
     let (bm, bn, bk) = gemm_tiles(dtype, m, n, device.info().compute_capability);

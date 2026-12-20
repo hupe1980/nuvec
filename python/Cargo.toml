@@ -19,7 +19,7 @@ cuda = ["nuvec/cuda"]
 [dependencies]
 half.workspace = true
 nuvec = { workspace = true, features = ["accelerate"] }
-nuvec-lm = { path = "../crates/nuvec-lm" }
+nuvec-lm.workspace = true
 nuvec-nn.workspace = true
 numpy = { version = "0.30", features = ["half"] }
 pyo3 = { version = "0.30", features = ["abi3-py311"] }

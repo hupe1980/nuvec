@@ -340,7 +340,51 @@ class Inventory(unittest.TestCase):
         (bundle / "inventory.json").write_text("{}")
         self.assertNotEqual(check().returncode, 0)
 
+    def test_release_tags(self):
+        step = FLOW.split("id: version\n        run: |\n", 1)[1].split("\n\n", 1)[0]
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            checker = root / "scripts/checks/version.py"
+            checker.parent.mkdir(parents=True)
+            checker.write_text('print("1.2.3")')
+            output = root / "output"
+            for tag, expected in [
+                ("v1.2.3", "false"),
+                ("v1.2.3-rc.1", "true"),
+                ("v1.2.4", None),
+                ("v1.2.3-rc.", None),
+                ("v1.2.3-rc.1-extra", None),
+                ("v1.2.3-rc.01", None),
+            ]:
+                for notes in ["## [1.2.3]", "## [1x2x3]", "## [1.2.3]\n## [1.2.3]"]:
+                    (root / "CHANGELOG.md").write_text(notes + "\n")
+                    output.write_text("")
+                    result = subprocess.run(
+                        ["bash", "-ec", step],
+                        check=False,
+                        cwd=root,
+                        capture_output=True,
+                        env=dict(
+                            os.environ, GITHUB_REF_NAME=tag, GITHUB_OUTPUT=str(output)
+                        ),
+                    )
+                    if expected and notes == "## [1.2.3]":
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertEqual(
+                            output.read_text(),
+                            f"version={tag[1:]}\nprerelease={expected}\n",
+                        )
+                    else:
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertEqual(output.read_text(), "")
+
     def test_job_order(self):
+        cargo = FLOW.split("\n  publish:\n")[1].split("\n  pypi:\n")[0]
+        self.assertIn("    if: needs.check.outputs.prerelease == 'false'\n", cargo)
+        github = FLOW.split("\n  github-release:\n")[1]
+        for job in ("check", "api", "distributions", "publish", "pypi"):
+            self.assertIn(f"needs.{job}.result == 'success'", github)
+
         gate = FLOW.split("\n  distributions:\n")[1].split("\n  publish:\n")[0]
         self.assertNotIn("write", gate)
         self.assertIn("needs.check.outputs.prerelease", gate)

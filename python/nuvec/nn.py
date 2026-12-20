@@ -1,10 +1,12 @@
 """Lazy neural network layers and losses backed by Nuvec's Rust graph."""
 
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from ctypes import c_float
 
 from ._array import Array, asarray, rms_norm, softmax
+from ._device import device
+from ._quantized import Quantized, dequantize, quantized_matmul
 
 
 class Linear:
@@ -23,6 +25,72 @@ class Linear:
     def forward(self, x: Array) -> Array:
         bias = None if self.bias is None else self.bias._tensor
         return Array._wrap(x._tensor.linear(self.weight._tensor, bias))
+
+    __call__ = forward
+
+
+class QuantizedLinear:
+    """Apply packed affine weights and an optional per-output bias lazily."""
+
+    __slots__ = ("bias", "q")
+
+    def __init__(self, q: Quantized, bias: Array | None = None) -> None:
+        if not isinstance(q, Quantized):
+            raise TypeError("expected Quantized weights")
+        if q.weight.ndim != 2 or not all(q.weight.shape):
+            raise ValueError("weight must be a nonempty matrix of packed words")
+        if any(a.device != q.weight.device for a in (q.scales, q.biases)):
+            raise ValueError("weight, scales and biases must share a device")
+        if bias is not None:
+            if not isinstance(bias, Array):
+                raise TypeError("bias must be an array")
+            if (
+                bias.shape != (q.weight.shape[0],)
+                or bias.device != q.weight.device
+                or bias._tensor.dtype != q.scales._tensor.dtype
+            ):
+                raise ValueError(
+                    "bias must match the scales dtype and device with one value per output"
+                )
+        # Reuse the Rust shape checks without evaluating or retaining a dense weight.
+        with device(q.weight.device):
+            dequantize(q)
+        self.q = q
+        self.bias = bias
+
+    @classmethod
+    def from_weights(
+        cls, state: Mapping[str, Array], prefix: str = "", *, group_size: int, bits: int
+    ) -> "QuantizedLinear":
+        """Select weight, scales, biases and optional bias by exact dotted name."""
+        if not isinstance(state, Mapping) or not isinstance(prefix, str):
+            raise TypeError("expected a tensor mapping and a string prefix")
+        base = f"{prefix}." if prefix else ""
+
+        def field(name: str) -> Array:
+            key = base + name
+            if key not in state:
+                raise KeyError(key)
+            value = state[key]
+            if not isinstance(value, Array):
+                raise TypeError(f"{key} must be a nuvec array")
+            return value
+
+        q = Quantized(
+            field("weight"), field("scales"), field("biases"), group_size=group_size, bits=bits
+        )
+        bias = field("bias") if base + "bias" in state else None
+        try:
+            return cls(q, bias)
+        except (ValueError, OverflowError) as exc:
+            fields = ", ".join(base + k for k in ("weight", "scales", "biases"))
+            if bias is not None:
+                fields += f", {base}bias"
+            raise ValueError(f"{fields}: {exc}") from exc
+
+    def forward(self, x: Array) -> Array:
+        out = quantized_matmul(x, self.q)
+        return out if self.bias is None else out + self.bias
 
     __call__ = forward
 

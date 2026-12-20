@@ -5,7 +5,7 @@ name: release
 #   1. the tag, the workspace version and CHANGELOG.md must agree;
 #   2. the tagged commit must have passed CI;
 #   3. the API, semver and stable distribution checks pass;
-#   4. every crate is published to crates.io, in dependency order;
+#   4. for stable tags, every publishable crate is published to crates.io, in dependency order;
 #   5. stable tags publish the tested Python artifacts via PyPI Trusted Publishing;
 #   6. a GitHub release is created with the changelog's notes.
 #
@@ -66,7 +66,8 @@ jobs:
         run: |
           python3 scripts/checks/version.py
           mkdir dist
-          bash javascript/scripts/pack.sh "$VERSION" dist
+          npm install --prefix "$RUNNER_TEMP/nuvec-types" --ignore-scripts --no-audit --no-fund typescript@7.0.2
+          NUVEC_TSC="$RUNNER_TEMP/nuvec-types/node_modules/.bin/tsc" bash javascript/scripts/pack.sh "$VERSION" dist
           echo "digest=$(shasum -a 256 "dist/nuvec-$VERSION.tgz" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       - id: upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -149,11 +150,11 @@ jobs:
         run: |
           tag="${GITHUB_REF_NAME#v}"
           version="$(python3 scripts/checks/version.py)"
-          if [[ "${tag%%-rc.*}" != "${version}" ]]; then
+          if [[ ! "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[1-9][0-9]*)?$ || "${tag%%-rc.*}" != "$version" ]]; then
             echo "tag ${GITHUB_REF_NAME} does not match the workspace version ${version}" >&2; exit 1
           fi
-          if ! grep -q "^## \[${version}\]" CHANGELOG.md; then
-            echo "CHANGELOG.md has no section for ${version}" >&2; exit 1
+          if ! awk -v v="[$version]" '$1=="##" && $2==v {n++} END {exit n!=1}' CHANGELOG.md; then
+            echo "CHANGELOG.md needs exactly one section for ${version}" >&2; exit 1
           fi
           echo "version=${tag}" >> "${GITHUB_OUTPUT}"
           if [[ "${tag}" == *-rc.* ]]; then
@@ -229,6 +230,7 @@ jobs:
 
   publish:
     name: Publish to crates.io
+    if: needs.check.outputs.prerelease == 'false'
     needs: [check, api, python, distributions]
     # Packages are verified by building them; the Metal toolchain is optional (the shader
     # sources are embedded when it is missing).
@@ -294,18 +296,20 @@ jobs:
 
   github-release:
     name: GitHub release
-    needs: [check, publish, pypi]
+    needs: [check, api, distributions, publish, pypi]
     if: >-
-      !cancelled() && needs.publish.result == 'success' &&
-      (needs.pypi.result == 'success' || needs.check.outputs.prerelease == 'true')
+      !cancelled() && needs.check.result == 'success' && needs.api.result == 'success' &&
+      needs.distributions.result == 'success' &&
+      (needs.check.outputs.prerelease == 'true' ||
+       (needs.publish.result == 'success' && needs.pypi.result == 'success'))
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Release notes from the changelog
         run: |
-          version="${{ needs.check.outputs.version }}"
+          version="${GITHUB_REF_NAME#v}"
           awk -v v="${version%%-rc.*}" '
-            $0 ~ "^## \\[" v "\\]" { found = 1; next }
+            $1 == "##" && $2 == "[" v "]" { found = 1; next }
             found && /^## \[/ { exit }
             found && /^\[[0-9]/ { exit }
             found { print }
@@ -318,4 +322,4 @@ jobs:
           flags=()
           if [[ "${{ needs.check.outputs.prerelease }}" == "true" ]]; then flags+=(--prerelease); fi
           gh release create "${GITHUB_REF_NAME}" --verify-tag \
-            --title "nuvec ${{ needs.check.outputs.version }}" --notes-file notes.md "${flags[@]}"
+            --title "nuvec ${GITHUB_REF_NAME#v}" --notes-file notes.md "${flags[@]}"

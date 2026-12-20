@@ -13,5 +13,5 @@ pub mod tile;
 pub use device::{Device, DeviceInfo};
 pub use driver::driver_release;
 pub use error::{CudaError, Result};
-pub use memory::{Buffer, MemoryStats};
+pub use memory::{ArrayBuffer, Buffer, MemoryStats};
 pub use nuvec_kernels::cuda::ptx;

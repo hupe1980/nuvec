@@ -1,5 +1,5 @@
 import { sameLayers, packProjection } from "../core.js";
-import { checkPlan } from "./limits.js";
+import { checkPlan, projectionLayout } from "./limits.js";
 
 const remedies = {
   backend: "Select webgpu explicitly.",
@@ -117,7 +117,7 @@ export async function createSession({ backend, signal } = {}) {
     const reply = await send(
       { op: "open" },
       [],
-      (data) => data.version === 7 && !!data.limits,
+      (data) => data.version === 9 && !!data.limits,
       signal,
     );
     limits = reply.limits;
@@ -150,11 +150,16 @@ export async function createSession({ backend, signal } = {}) {
             }
             const { shape, weights, bias, flags, eps, attention, packed } = layer;
             const [, w, b] = plan.counts[i];
-            const wc =
-                (eps !== undefined || attention) && weights === undefined
-                  ? undefined
-                  : snapshot(weights, w),
-              bc = bias === undefined ? undefined : snapshot(bias, b);
+            const old = current?.[i];
+            const layout = projectionLayout(layer);
+            const reuse = old && layout && layout === projectionLayout(old);
+            // null retains the acknowledged slot. undefined removes the component.
+            function component(value, previous, size) {
+              if (value === undefined) return;
+              return reuse && value === previous ? null : snapshot(value, size);
+            }
+            const wc = component(weights, old?.weights, w);
+            const bc = component(bias, old?.bias, b);
             if (wc) transfer.push(wc.buffer);
             if (bc) transfer.push(bc.buffer);
             return { shape, flags, eps, attention, packed, weights: wc, bias: bc };

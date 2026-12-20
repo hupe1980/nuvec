@@ -174,3 +174,32 @@ def test_unavailable_never_runs_fallback(monkeypatch, capsys):
     assert cli.main([]) == 0
     assert "Try python" not in capsys.readouterr().out
     verify.assert_not_called()
+
+
+def test_model_requires_device_and_excludes_other_workloads():
+    for args in [(), ("--check", "cpu", "--workload", "packed")]:
+        result = run("--model", "unused", *args)
+        assert result.returncode == 2 and not result.stdout
+
+
+def test_model_check_redacts_source(tmp_path):
+    result = run("--check", "cpu", "--model", str(tmp_path / "secret-path"), "--json")
+    assert result.returncode == 1
+    assert "secret-path" not in result.stdout + result.stderr
+    check = json.loads(result.stdout)["check"]
+    assert check["reason"] == "checkpoint" and check["status"] == "failed"
+
+
+def test_model_metadata_does_not_prove_generation(monkeypatch, capsys):
+    from nuvec import __main__ as cli
+
+    model = Mock()
+    model.generate.side_effect = ValueError("private payload")
+    monkeypatch.setattr(nv.lm, "LocalModel", Mock(return_value=model))
+    monkeypatch.setattr(nv.lm, "inspect", Mock(return_value=Mock(text="Ready")))
+    previous = nv.current_device()
+    assert cli.main(["--check", "cpu", "--model", "private", "--json"]) == 1
+    output = capsys.readouterr().out
+    assert "private" not in output
+    assert json.loads(output)["check"]["reason"] == "generation"
+    assert nv.current_device() == previous

@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,">
+<title>Local Qwen3 completion · Nuvec</title>
+<style>
+  :root { color-scheme: light dark; font: 1rem/1.5 system-ui; }
+  body { max-width: 38rem; margin: 8vh auto; padding: 0 1rem; }
+  label, input, textarea { display: block; margin: .5rem 0 1rem; }
+  input, textarea, button { font: inherit; max-width: 100%; }
+  textarea, button { box-sizing: border-box; padding: .6rem 1rem; border-radius: .5rem; }
+  textarea { width: 100%; }
+  output { display: block; white-space: pre-wrap; overflow-wrap: anywhere; }
+</style>
+<main>
+  <h1>Complete a prompt</h1>
+  <p>Choose <code>model.safetensors</code> and <code>tokenizer.json</code> from
+    <a href="https://huggingface.co/mlx-community/Qwen3-0.6B-4bit/tree/73e3e38d981303bc594367cd910ea6eb48349da8">Qwen3-0.6B</a> or
+    <a href="https://huggingface.co/mlx-community/Qwen3-0.6B-Base-4bit/tree/f493c65c2f0ff5a5fe37cc435cf8e2f1b6e72cf7">Qwen3-0.6B-Base</a>.
+    Your files and prompt stay in this tab.</p>
+  <form>
+    <label>Local files <input id="files" type="file" multiple required></label>
+    <label>Prompt <textarea id="prompt" rows="3" required maxlength="4096">The capital of France is</textarea></label>
+    <button id="generate">Complete</button>
+    <button type="button" id="stop" disabled>Stop</button>
+  </form>
+  <p id="status" role="status"></p>
+  <output aria-label="Completion"></output>
+</main>
+<script type="module" src="./main.js"></script>
+</html>

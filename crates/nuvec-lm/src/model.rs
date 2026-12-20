@@ -720,6 +720,11 @@ impl KvCache {
         let keep = self.keep();
         let from = keep.map_or(start, |keep| (prev - keep).max(start));
         let n = prev - from + l;
+        // Avoid zero-filling a full 256-token slab on short CUDA requests.
+        // Double the first buffers, then resume fixed-step growth.
+        if keep.is_none() && n < CACHE_STEP && nuvec::default_stream().device.backend() == "cuda" {
+            return (from, (n.max(32) as u32).next_power_of_two() as i32 - n);
+        }
         let room = if keep.is_some() { CACHE_STEP } else { 0 };
         (
             from,

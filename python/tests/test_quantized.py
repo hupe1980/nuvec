@@ -151,3 +151,60 @@ def test_concat_rows_device_mismatch():
         assert nv.current_device() == "cpu"
         with pytest.raises(ValueError, match="device"):
             nv.Quantized.concat_rows([cpu, metal])
+
+
+@pytest.mark.parametrize("device", ["cpu", "metal"])
+@pytest.mark.parametrize(("group_size", "bits"), [(64, 4), (32, 8)])
+def test_packed_layer(device, group_size, bits):
+    if device == "metal" and not nv.device_report()[1].is_ready:
+        pytest.skip("Metal unavailable")
+    with nv.device(device):
+        q = nv.quantize(nv.ones((3, 64)), group_size=group_size, bits=bits)
+        bias = nv.array([1.0, 0.0, -1.0])
+        state = dict(zip(("weight", "scales", "biases"), q.arrays, strict=True))
+        named = {f"net.1.{k}": a for k, a in state.items()}
+        named.update({"net.1.bias": bias, "net.10.bias": nv.ones((1,))})
+        load = nv.nn.QuantizedLinear.from_weights
+        with nv.guard_host_reads():
+            root = load(state, group_size=group_size, bits=bits)
+            layer = load(named, "net.1", group_size=group_size, bits=bits)
+            assert named["net.1.weight"] is q.weight
+            named.clear()
+            assert layer.bias is bias and layer.q.weight is q.weight
+            assert root.bias is None and not q.weight.is_evaluated
+            model = nv.nn.Sequential(layer, nv.nn.ReLU())
+        for shape in [(64,), (1, 64), (8, 64), (2, 4, 64)]:
+            with nv.guard_host_reads():
+                x = nv.ones(shape)
+                result = model(x)
+                assert not result.is_evaluated
+            np.testing.assert_array_equal(result.numpy(), nv.relu(root(x) + bias).numpy())
+
+
+def test_packed_layer_invalid_fields():
+    with nv.device("cpu"), nv.guard_host_reads():
+        q = nv.quantize(nv.ones((3, 64)))
+        state = {"a.weight": q.weight, "a.1.scales": q.scales, "a.biases": q.biases}
+
+        def load():
+            return nv.nn.QuantizedLinear.from_weights(state, "a", group_size=64, bits=4)
+
+        with pytest.raises(KeyError, match=r"a\.scales"):
+            load()
+        state["a.scales"] = q.scales
+        for key, value, error in [
+            ("weight", nv.ones((3, 8)), ValueError),
+            ("weight", nv.zeros((0, 8), dtype=nv.uint32), ValueError),
+            ("scales", nv.ones((3, 2)), ValueError),
+            ("biases", nv.ones((3, 1), dtype=nv.float16), ValueError),
+            ("bias", nv.ones((1,)), ValueError),
+            ("bias", nv.ones((3,), dtype=nv.int32), ValueError),
+            ("bias", None, TypeError),
+        ]:
+            with pytest.raises(error, match=rf"a\.{key}"):
+                nv.nn.QuantizedLinear.from_weights(
+                    {**state, f"a.{key}": value}, "a", group_size=64, bits=4
+                )
+        with pytest.raises(ValueError):
+            nv.nn.QuantizedLinear(nv.Quantized(*q.arrays, bits=7))
+        assert load().q.weight is q.weight

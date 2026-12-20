@@ -43,7 +43,7 @@ with nv.device("cpu"):
     print(value.device, value.item())  # cpu 6.0
 ```
 
-`nv.eval` completes all three arrays. Only `value.item()` reads a numerical result into Python. Leaving the block restores the previous device.
+`nv.eval` completes all three arrays. Only `value.item()` reads a numerical result into Python. It accepts any shape with one element and copies the scalar directly from Rust. A pending GPU result still requires synchronization. Empty and multi-element arrays raise an error before execution. Leaving the block restores the previous device.
 
 ## Fit a dense layer
 
@@ -166,13 +166,13 @@ Use `with nv.device("metal"):` for Apple Metal or `with nv.device("cpu"):` for C
 
 ## How do I run Python on CUDA?
 
-For float32 projections, build a private x86_64 Linux wheel on an NVIDIA host. From the repository root, use standard CPython 3.11+ with venv (the private wheel uses the GIL-enabled abi3 build), Rust 1.97+, libclang and CUDA Toolkit 13.2+ (13.3+ for Hopper). The check creates a fresh environment and saves the wheel after the GPU tests pass. It tests the base install first, then installs the BF16 extra to check conversion and a packed product. Choose a new output directory.
+For CUDA projections, build an x86_64 Linux wheel on an NVIDIA host. From the repository root, use standard CPython 3.11+ with venv (the private wheel uses the GIL-enabled abi3 build), Rust 1.97+, libclang and CUDA Toolkit 13.2+ (13.3+ for Hopper). The check creates a fresh environment and saves the wheel after the GPU tests pass. It tests the base install first, then installs the BF16 extra to check conversion and a packed product. Choose a new output directory.
 
 ```sh
 bash python/check-cuda.sh --output target/cuda-wheels
 ```
 
-The private wheel targets x86_64 Linux with glibc 2.28+ (`getconf GNU_LIBC_VERSION`). GPU 0 needs compute capability 8.0+, concurrent managed access and a compatible NVIDIA driver. Default projections run without Rust or the CUDA toolkit. TF32 and explicit tile overrides still need `tileiras`.
+The private wheel targets x86_64 Linux with glibc 2.28+ (`getconf GNU_LIBC_VERSION`). GPU 0 needs compute capability 8.0+, concurrent managed access and a compatible NVIDIA driver. Default float32 projections run without Rust or the CUDA toolkit. Half-precision products, TF32 and explicit tile overrides need `tileiras` at runtime.
 
 ### How do I switch between CPU and CUDA wheels?
 
@@ -205,6 +205,8 @@ If you rebuilt the **same variant and version**, pip may keep the existing file.
 
 CPU stays the default. Create all inputs in the CUDA scope. Reuse weights across calls and read back only the results you need.
 
+Use `nv.relu(x @ w + b)` for a projection with ReLU. [Batch ready inputs](@/docs/gpu.md#should-i-batch-cuda-requests) along the first axis to share a single readback. CUDA can reuse the storage for float32 zero across calls. For other constants used in a loop, create the array once inside the CUDA scope.
+
 ```python
 import nuvec as nv
 
@@ -217,6 +219,20 @@ with nv.device("cuda"):
 ```
 
 This path supports float32 matrix products, broadcast addition, multiplication, elementwise maximum, exponentials, sigmoid, row sums, concatenation, RMS normalization and [attention](#how-do-i-run-bidirectional-attention). NumPy inputs often need `.astype("float32")`. Unsupported graphs raise an error. See [CUDA precision and requirements](@/docs/gpu.md#which-precision-does-cuda-use).
+
+For a **half-precision product**, keep the CUDA toolkit on `PATH`. Use matching two-dimensional inputs. The result retains their dtype. For bfloat16, install the wheel with the `bf16` extra and use `nv.bfloat16` for both matrices.
+
+```python
+import nuvec as nv
+
+with nv.device("cuda"):
+    x = nv.array([[1, 2]], dtype=nv.float16)
+    w = nv.array([[3], [4]], dtype=nv.float16)
+    y = x @ w
+    assert y.dtype == nv.float16 and y.item() == 11
+    scores = y.astype(nv.float32) + 1.0
+    assert scores.item() == 12
+```
 
 To inspect live allocations and kernel counts inside the CUDA scope, call [`nv.cuda_stats()`](@/docs/gpu.md#how-much-cuda-memory-is-my-graph-using) before and after evaluation.
 
@@ -281,6 +297,28 @@ np.testing.assert_allclose(y.numpy(), reference.numpy(), atol=1e-4)
 Pass `packed` directly to `nv.validate` or `nv.eval`, including alongside other results. Use `packed.arrays` to access the three components individually. For imported weights, validate a projection to check packing geometry.
 
 Quantization is lossy. Compare against the original floating weights separately to measure the effect on your application. Inspect `packed.nbytes` before evaluation. Like Rust’s `packed.nbytes()?`, this counts the visible bytes of every component, even when two components share storage. It excludes scratch space and allocator overhead. Check the actual workload before deciding whether it fits.
+
+### How do I restore a packed network?
+
+The [digit classifier](../../adapter/classifier.safetensors) uses two four-bit layers with a ReLU between them. Save the file as `classifier.safetensors`. For a local checkout, it lives in `site/static/adapter/`.
+
+```python
+from pathlib import Path
+import nuvec as nv
+
+with nv.device("cpu"):
+    state = nv.load_safetensors(Path("classifier.safetensors").read_bytes())
+    layer = nv.nn.QuantizedLinear.from_weights
+    model = nv.nn.Sequential(
+        layer(state, "hidden", bits=4, group_size=64),
+        nv.nn.ReLU(),
+        layer(state, "digits", bits=4, group_size=64),
+    )
+    scores = model(nv.ones((1, 64))).numpy()
+    assert scores.shape == (1, 10)
+```
+
+Select `metal` or `cuda` before loading the file to run on a supported GPU. Reuse the model with new rows. Each prefix selects `weight`, `scales`, `biases` and an optional `bias`. The plural field holds the offsets for quantization groups. The singular field adds one value per output. Omit the prefix for a single root layer.
 
 ### How do I combine packed projections?
 
@@ -540,7 +578,27 @@ np.testing.assert_allclose(result, [1.5, 5.5, 9.5])
 
 Imports snapshot host data. A noncontiguous, unaligned or non-native-endian source can require an extra packing step. Avoid mutating an input concurrently with import. Reuse an existing array with `nv.asarray(x)`. Supported NumPy types are bool, signed and unsigned 8/16/32/64-bit integers, float16/32/64 and complex64.
 
-Printing an array shows shape, dtype, device and evaluation state without reading its values. Use `.eval()` to finish work, `.item()` for a single element and `.numpy()` for a writable independent snapshot. NumPy takes ownership of the Rust buffer. For contiguous CUDA f32 arrays, export copies directly into that buffer and waits for completion. Requests for a no-copy NumPy view fail explicitly.
+Printing an array shows shape, dtype, device and evaluation state without reading its values. Use `.eval()` to finish work, `.item()` for a single element and `.numpy()` for a writable independent snapshot. NumPy takes ownership of the Rust buffer. Contiguous CUDA exports copy directly into that buffer and wait for completion. Requests for a no-copy NumPy view fail explicitly.
+
+## How do I reuse a NumPy output buffer?
+
+Pass `out=` when a loop writes successive results to the same host array. The call waits for completion and returns that array. Each write replaces its contents.
+
+```python
+import numpy as np
+import nuvec as nv
+
+w = nv.array([[2.0], [1.0]])
+out = np.empty((1, 1), dtype=np.float32)
+for row in ([[1.0, 2.0]], [[3.0, 4.0]]):
+    scores = nv.array(row) @ w
+    scores.numpy(out=out)
+    print(out[0, 0])  # 4.0, then 10.0
+```
+
+Use a writable, aligned, C-contiguous array with the exact shape and native dtype. Give the call exclusive access to the destination and its views until it returns. If a device transfer fails, discard the contents. Use `scores.numpy()` when each result must survive the next iteration.
+
+For contiguous CUDA results, exporting float16 or bfloat16 directly moves two bytes per element. Widening to float32 first doubles the transfer. Boolean and complex exports use a temporary snapshot.
 
 ## How do I use bfloat16 in Python?
 
@@ -714,11 +772,27 @@ Supported NumPy calls build lazy graphs with nuvec's type promotion. For precise
 
 Use `axis` and `keepdims` for reductions. Variance and standard deviation accept integer `ddof` (default 0). Argmin and argmax return uint32 indices along one axis or across the flattened input. Ties use the first occurrence.
 
-Omit `out=`, masked ufunc writes and explicit reduction dtypes. Cast before reducing with `x.astype(nv.float64)`. Unsupported NumPy operations using either dispatch protocol raise `TypeError` on nuvec arrays. Calls such as `np.asarray(x)` explicitly request host conversion. Use `x.numpy()` outside transforms to request an independent writable array.
+NumPy operation dispatch does not support `out=`, masked ufunc writes or explicit reduction dtypes. Use [`array.numpy(out=dst)`](#how-do-i-reuse-a-numpy-output-buffer) for host export. Cast before reducing with `x.astype(nv.float64)`. Unsupported NumPy operations using either dispatch protocol raise `TypeError` on nuvec arrays. Calls such as `np.asarray(x)` explicitly request host conversion. Use `x.numpy()` outside transforms to request an independent writable array.
 
 ## Inspect and run a local model
 
-Pass a local directory or a cached repository ID. These calls never download a model.
+Pass a local directory or a cached repository ID. These calls never download a model. To verify the selected device, run a short request first.
+
+```sh
+python -m nuvec --check cpu --model mlx-community/Qwen3-0.6B-4bit --json
+```
+
+The check loads the model and generates up to two tokens from the raw prompt `a`. It reports the failing stage without printing the source path or generated text. Exit codes are 0 for success, 1 for unavailable hardware or a failed check, and 2 for invalid arguments. Use `--check metal` on Apple Silicon. With the CUDA build, use `--check cuda` for [Qwen3-0.6B-4bit](@/docs/gpu.md#can-i-run-a-quantized-decoder-on-cuda). Keep loading and generation in the same scope.
+
+```python
+import nuvec as nv
+
+with nv.device("cuda"):
+    model = nv.lm.LocalModel("mlx-community/Qwen3-0.6B-4bit")
+    print(model.generate("The capital of France is", max_tokens=16).text)
+```
+
+`inspect` reads metadata only. A `Ready` result describes the local files. Test chat templates and longer contexts with your application inputs.
 
 ```python
 import nuvec as nv

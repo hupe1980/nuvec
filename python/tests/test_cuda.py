@@ -164,7 +164,10 @@ def test_cuda_maximum() -> None:
             nv.validate(actual)
             assert actual.device == "cuda"
             np.testing.assert_array_equal(actual.numpy(), ref)
-        assert not np.signbit(nv.relu(x).numpy()[0, 1])
+        for value in (0.0, -0.0, 1.0, 0.0):
+            scalar = nv.array(value).numpy()
+            assert scalar.item() == value and np.signbit(scalar) == np.signbit(value)
+            assert not np.signbit(nv.relu(x).numpy()[0, 1])
         with pytest.raises(RuntimeError, match="mixed devices"):
             nv.validate(nv.maximum(x, cpu))
 
@@ -201,6 +204,14 @@ def test_cuda_row_tiles() -> None:
     rng = np.random.default_rng(179)
     with nv.device("cuda"):
         for m, n, k in [
+            (1, 1024, 512),
+            (1, 256, 1024),
+            (1, 160, 288),
+            (1, 159, 288),
+            (2, 256, 1024),
+            (3, 160, 288),
+            (4, 1024, 512),
+            (5, 1024, 512),
             (36, 512, 1024),
             (40, 768, 3072),
             (168, 768, 3072),
@@ -322,8 +333,15 @@ def test_packed_weights() -> None:
         nv.validate(y)
         assert y.device == "cuda" and not y.is_evaluated
         np.testing.assert_array_equal(y.numpy(), [[48.0]] * 3)
+        dense = nv.dequantize(weights)
+        nv.validate(dense)
+        assert dense.device == "cuda" and not dense.is_evaluated
+        np.testing.assert_array_equal(dense.numpy(), np.tile(np.arange(8) * 0.5 - 1, (1, 8)))
+        other = nv.Quantized(
+            weights.weight, weights.scales, weights.biases, group_size=32, bits=8
+        )
         with pytest.raises(RuntimeError):
-            nv.validate(nv.dequantize(weights))
+            nv.validate(nv.dequantize(other))
 
 
 def test_cuda_concurrent_preflight() -> None:

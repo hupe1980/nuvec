@@ -8,7 +8,15 @@ The baseline selects the nearest class mean. A rank-six LoRA update trains for 1
 
 Sketches stay in the tab. The pad centers the ink, preserves its aspect ratio and fits it into a 24×32 region on a 32×32 grid. Each 4×4 block contributes one normalized pixel. The preview shows those 64 values. The test-set accuracy does not predict accuracy on freehand sketches.
 
-## Reproduce
+## Train a four-bit classifier on CPU
+
+In this directory, run `cargo run --locked --example packed`. It trains a 64 → 64 → 10 network on the same training split, then packs the two projections with four-bit affine weights. The supplied model classifies 1,701 of 1,797 test images correctly. The outputs are `hidden.safetensors` and `digits.safetensors` in `site/static/adapter`.
+
+The example also saves both named layers in `classifier.safetensors`. With a wheel built from this checkout, run `python verify.py --packed-device cpu` or substitute `metal` or `cuda`. This checks the single-file model against the independent two-file NumPy reference. Use the installed Python interpreter for this command. The inline uv dependencies target the released control.
+
+Rebuild with `just site-serve` from the repository root. Open **JavaScript and TypeScript → Run a four-bit digit classifier**. Choose an image and a device for one prediction. Choose the full set and select **Next mistake** to inspect errors. Rebuilding refreshes the integrity hashes.
+
+## Reproduce the Metal demo
 
 From this directory, train on an Apple Silicon Mac with Metal and check both exported layers in Python.
 
@@ -17,7 +25,9 @@ cargo run --locked
 uv run --python 3.13 verify.py
 ```
 
-Build the site and compare every browser prediction with Python. The full test requires Chrome with hardware WebGPU. It also checks Firefox, where a missing adapter allows an explicit CPU retry.
+## Check both demos
+
+Build the site and compare every browser score with Python. The four-bit check unpacks the saved words independently in NumPy. The full test requires Chrome with hardware WebGPU. It also checks Firefox, where a missing adapter allows an explicit CPU retry.
 
 ```sh
 (cd ../.. && just site)

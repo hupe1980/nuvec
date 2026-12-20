@@ -292,6 +292,14 @@ pub fn generate<'a>(
             "generate: empty prompt".into(),
         ));
     }
+    if prompt
+        .iter()
+        .any(|&id| id as usize >= model.config.vocab_size)
+    {
+        return Err(nuvec::Error::InvalidArgument(
+            "generate: prompt token outside the model vocabulary".into(),
+        ));
+    }
     options.validate()?;
     let wired = WiredLimit::new();
     let mut cache = model.new_cache_for(&options)?;

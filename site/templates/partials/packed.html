@@ -1,0 +1,26 @@
+<div id="packed"
+     data-model="sha256-{{ get_hash(path='static/adapter/classifier.safetensors', sha_type=256, base64=true) }}"
+     data-hidden="sha256-{{ get_hash(path='static/adapter/hidden.safetensors', sha_type=256, base64=true) }}"
+     data-digits="sha256-{{ get_hash(path='static/adapter/digits.safetensors', sha_type=256, base64=true) }}"
+     data-test="sha256-{{ get_hash(path='static/adapter/test.bin', sha_type=256, base64=true) }}">
+  <label>Test image
+    <select id="sample">
+      <option value="all">All 1,797 digits</option>
+      <option value="0">Image #1</option>
+      <option value="1">Image #2</option>
+      <option value="2">Image #3</option>
+    </select>
+  </label>
+  <div class="cta">
+    <button class="button primary" value="cpu" disabled>Run on Wasm CPU</button>
+    <button class="button ghost" value="gpu" disabled>Run on WebGPU</button>
+  </div>
+  <p role="status">Choose an image or the full test set, then select a device.</p>
+  <div id="mistakes" hidden>
+    <canvas width="8" height="8" aria-hidden="true"></canvas>
+    <span aria-live="polite"></span>
+    <button class="button ghost">Next mistake</button>
+  </div>
+  <noscript>Enable JavaScript to run the network.</noscript>
+</div>
+<script type="module" src="{{ get_url(path='adapter/packed.js') }}"></script>

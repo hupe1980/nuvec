@@ -59,6 +59,38 @@ def _verify(backend: str, workload: str | None) -> str | None:
     return None if result.item() == expected else "value"
 
 
+def _check_model(report: DeviceReport, source: str) -> dict[str, str]:
+    from . import lm
+
+    fields = {"backend": report.backend, "workload": "generation"}
+    if not report.is_ready:
+        return {**fields, "status": "unavailable"}
+    stage = "checkpoint"
+    try:
+        if lm.inspect(source).text != "Ready":
+            raise ValueError("incomplete checkpoint")
+        with device(report.backend):
+            stage = "load"
+            model = lm.LocalModel(source)
+            stage = "generation"
+            reply = model.generate("a", max_tokens=2)
+            if reply.generated_tokens == 2 or (
+                reply.generated_tokens == 1 and reply.finish_reason == "eos"
+            ):
+                return {**fields, "status": "passed"}
+    except (RuntimeError, ValueError, MemoryError, OSError, TypeError, OverflowError):
+        # Paths, model data and generated text stay out of diagnostic reports.
+        pass
+    action = {
+        "checkpoint": "Inspect the local snapshot with nuvec.lm.inspect(source).",
+        "load": "Check the tokenizer, weights and available device memory.",
+        "generation": "Run LocalModel.generate on CPU to isolate backend support.",
+    }[stage]
+    if stage == "generation" and report.backend == "cpu":
+        action = "Check that the tokenizer encodes 'a' and the model supports raw generation."
+    return {**fields, "status": "failed", "reason": stage, "action": action}
+
+
 def _check(report: DeviceReport, workload: str | None) -> dict[str, str]:
     backend = report.backend
     fields: dict[str, str] = {"backend": backend}
@@ -111,7 +143,13 @@ def main(argv: list[str] | None = None) -> int:
         choices=("cpu", "metal", "cuda"),
         help="verify a backend with a small offline check",
     )
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--model",
+        metavar="SOURCE",
+        help="load a local language model and generate up to two tokens",
+    )
+    mode.add_argument(
         "--workload",
         choices=("matmul", "packed", "bf16"),
         help="choose the --check workload (default: matmul)",
@@ -119,12 +157,17 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.workload and not args.check:
         parser.error(f"--workload requires --check. Try {_command('cpu', args.workload)}")
+    if args.model is not None and (not args.check or not args.model.strip()):
+        parser.error("--model requires --check and a local source")
     reports = device_report()
-    check = (
-        _check(next(r for r in reports if r.backend == args.check), args.workload)
-        if args.check
-        else None
-    )
+    check = None
+    if args.check:
+        selected = next(r for r in reports if r.backend == args.check)
+        check = (
+            _check_model(selected, args.model)
+            if args.model is not None
+            else _check(selected, args.workload)
+        )
     if args.json:
         print(
             json.dumps(
@@ -138,9 +181,9 @@ def main(argv: list[str] | None = None) -> int:
     else:
         print(f"nuvec {__version__}")
         for row in reports:
-            selected = " (selected)" if row.selected else ""
+            marker = " (selected)" if row.selected else ""
             hint = f"  {row.action}" if row.action else ""
-            print(f"{row.backend:5}  {row.status}{selected}{hint}")
+            print(f"{row.backend:5}  {row.status}{marker}{hint}")
         if check is None:
             ready = [r for r in reports if r.is_ready]
             if ready:
@@ -150,12 +193,22 @@ def main(argv: list[str] | None = None) -> int:
             label = {"packed": "packed 4-bit product", "bf16": "BF16 cast"}.get(
                 args.workload, "FP32 matmul"
             )
+            if args.model is not None:
+                label = "local text generation"
             print(f"{args.check} {label} {check['status']}")
             if check["status"] == "passed":
-                print("This verifies one operation. Check your model separately.")
+                if args.model is not None:
+                    print(
+                        "Short greedy request completed. Test longer prompts and chat separately."
+                    )
+                else:
+                    print("This verifies one operation. Check your model separately.")
             elif check["status"] == "unavailable":
                 if args.check != "cpu" and any(r.backend == "cpu" and r.is_ready for r in reports):
-                    print(f"Try {_command('cpu', args.workload)}")
+                    if args.model is not None:
+                        print("Retry with --check cpu and the same --model.")
+                    else:
+                        print(f"Try {_command('cpu', args.workload)}")
             elif "action" in check:
                 print(f"{check['reason']}: {check['action']}")
     return int(check is not None and check["status"] != "passed")

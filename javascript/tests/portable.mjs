@@ -334,8 +334,19 @@ const readme = await readFile(
 assert.match(readme, /^npm install nuvec$/m);
 assert.doesNotMatch(readme, /rustup|pack\.sh|\.tgz/);
 const { execFileSync } = await import("node:child_process");
-const examples = [...readme.matchAll(/```js\n([\s\S]*?)\n```/g)];
-assert.ok(examples.length >= 3);
+function example(heading) {
+  const section = readme.split("\n## ").find(s => s.startsWith(heading + "\n"));
+  const code = section?.match(/```js\n([\s\S]*?)\n```/);
+  assert.ok(code, heading);
+  return code[1];
+}
+await assert.rejects(import("nuvec/lm"), { code: "ERR_PACKAGE_PATH_NOT_EXPORTED" });
+execFileSync(process.execPath, ["--conditions=browser", "--input-type=module", "-e", `
+  import assert from "node:assert/strict";
+  import { loadDecoder } from "nuvec/lm";
+  await assert.rejects(loadDecoder({ weights: new Blob(), tokenizer: new Blob() }),
+    { code: "checkpoint" });
+`]);
 const runExample = (code) =>
   execFileSync(process.execPath, ["--input-type=module", "-e", code], {
     encoding: "utf8",
@@ -349,14 +360,14 @@ runExample(`
   const x=nv.array([[2,3]]).matmul([[1],[4]]);
   if((await x.eval())[0]!==14||x.item()!==14)throw Error("lazy CPU");
 `);
-assert.equal(runExample(examples[0][1]).trim(), "14 [ 2, 4, 6 ]");
+assert.equal(runExample(example("Differentiate a function")).trim(), "14 [ 2, 4, 6 ]");
 assert.equal(
-  runExample(examples[1][1] + "\nconsole.log(String(result));").trim(),
+  runExample(example("How do I run a projection off the main thread?") + "\nconsole.log(String(result));").trim(),
   "5,11",
 );
 
 assert.equal(
-  runExample(examples[2][1] + "\nconsole.log(String(predictions));").trim(),
+  runExample(example("Run a neural network") + "\nconsole.log(String(predictions));").trim(),
   "0,1,1,0",
 );
 const model = new nv.nn.Sequential(
@@ -1178,6 +1189,68 @@ for (const options of [{}, { causal: true, scale: 0.5 }]) {
   const input = nv.array(new Float32Array(128).fill(1), [2, 64]);
   const source = fixture({ __metadata__: { format: "mlx" } });
   const layer = new nv.nn.QuantizedLinear(source, format);
+  function named(names, mutate = () => {}) {
+    const header = {};
+    for (const [i, name] of names.entries()) {
+      for (const [key, field] of Object.entries(fields)) {
+        header[name + "." + key] = {
+          ...field, data_offsets: field.data_offsets.map(n => n + 44 * i),
+        };
+      }
+    }
+    mutate(header);
+    const data = checkpoint(JSON.stringify(header), Array(11 * names.length).fill(0));
+    const offset = data.length - 44 * names.length;
+    for (const [i] of names.entries()) data.set(source.slice(-44), offset + 44 * i);
+    return data;
+  }
+  const many = bytes => nv.nn.QuantizedLinear.loadMany(bytes, format);
+  assert.throws(() => many(named(["a.1", "a.10"], h => {
+    h["a.10.biases"].dtype = "U32";
+  })), /a\.10\.biases/);
+  const two = named(["a.10", "a.1"]);
+  const exact = ["a", "\uFEFFa", "__proto__", "constructor"];
+  const exactLayers = many(named(exact));
+  for (const key of exact) assert.ok(exactLayers.has(key));
+  assert.throws(() => many(named(exact, h => {
+    h["\uFEFFa.biases"].dtype = "U32";
+  })), /\uFEFFa\.biases/);
+  for (const [end, field] of [[12, "scales"], [8, "biases"], [4, "bias"]]) {
+    const broken = two.slice();
+    broken.fill(255, broken.length - end, broken.length - end + 4);
+    const diagnostic = new RegExp(`"a\\.1": Expected finite ${field}\\b`);
+    assert.throws(() => many(broken), diagnostic);
+    const response = fragmented(broken);
+    await assert.rejects(many(response), diagnostic);
+    assert.equal(response.body.locked, false);
+    assert.equal((await many(fragmented(two))).size, 2);
+  }
+  const bad = two.slice();
+  bad.fill(255, bad.length - 4);
+  const invalid = fragmented(two);
+  await assert.rejects(nv.nn.QuantizedLinear.loadMany(invalid, { bits: 8 }), RangeError);
+  assert.equal(invalid.bodyUsed, false);
+  for (const bytes of [
+    named(["a", "b"], h => { h.__metadata__ = { bits: "8" }; }),
+    named(["a", "b"], h => { h["b.bias"].data_offsets = [0, 4]; }),
+    named(["a", "b"], h => { h.bias = h["b.bias"]; delete h["b.bias"]; }),
+    source, bad, two.slice(0, -1), Uint8Array.of(...two, 0), named(["a..b"]),
+    named(["a", "b"], h => { delete h["b.biases"]; }),
+    named(["a", "b"], h => { h["b.scales"].shape = [1]; }),
+    named(Array.from({ length: 33 }, (_, i) => String(i))),
+  ]) {
+    assert.throws(() => many(bytes), RangeError);
+    const response = fragmented(bytes);
+    await assert.rejects(many(response), RangeError);
+    assert.equal(response.body.locked, false);
+  }
+  assert.equal(many(named(Array.from({ length: 32 }, (_, i) => String(i)))).size, 32);
+  for (const layers of [many(two), await many(invalid)]) {
+    assert.equal(layers.size, 2);
+    assert.equal(layers.get("a"), undefined);
+    for (const key of ["a.1", "a.10"])
+      assert.deepEqual(layers.get(key).forward(input).toList(), layer.forward(input).toList());
+  }
   const retry = fragmented(source);
   await assert.rejects(nv.nn.QuantizedLinear.fromResponse(retry, { ...format, bits: 8 }), RangeError);
   assert.equal(retry.bodyUsed, false);

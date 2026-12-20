@@ -1,6 +1,6 @@
 +++
 title = "JavaScript and TypeScript"
-description = "Install nuvec, differentiate float32 arrays and run a dense network in Node.js or a browser. Choose Wasm CPU or WebGPU and load Safetensors weights."
+description = "Run Qwen3 locally in a browser with WebGPU, load four-bit Safetensors weights and differentiate arrays in JavaScript or TypeScript with nuvec."
 weight = 12
 [extra]
 group = "Start"
@@ -9,6 +9,74 @@ group = "Start"
 Use ES modules in Node.js 24+ or a browser with WebAssembly SIMD. The [npm package](https://www.npmjs.com/package/nuvec) runs CPU operations through Rust compiled to Wasm. Browser GPU inference uses WebGPU.
 
 For browser GPU inference, [load the CPU runtime on demand](#how-do-i-avoid-downloading-the-cpu-runtime-for-webgpu) with `nuvec/lazy`.
+
+## Run Qwen3 in a browser
+
+The example uses `loadDecoder` from `nuvec/lm` for greedy WebGPU generation. It supplies the stop token and file digests in [checkpoint.js](https://github.com/hupe1980/nuvec/blob/main/javascript/examples/qwen3/checkpoint.js). Download `model.safetensors` and `tokenizer.json` from either [Qwen3-0.6B-4bit](https://huggingface.co/mlx-community/Qwen3-0.6B-4bit/tree/73e3e38d981303bc594367cd910ea6eb48349da8) or [Qwen3-0.6B-Base-4bit](https://huggingface.co/mlx-community/Qwen3-0.6B-Base-4bit/tree/f493c65c2f0ff5a5fe37cc435cf8e2f1b6e72cf7). Nuvec checks both files and processes the prompt locally.
+
+For a [complete Vite example](https://github.com/hupe1980/nuvec/tree/main/javascript/examples/qwen3), copy `index.html`, `main.js` and `checkpoint.js` into a Vite project with `nuvec` installed. It supports cancellation and reuses the loaded model. For a single completion, start with this file picker.
+
+```html
+<label>Qwen3 weights and tokenizer <input id="files" type="file" multiple></label>
+<output id="answer" aria-live="polite"></output>
+```
+
+Keep the trusted descriptor with your application. Never derive the expected hashes from user-selected files. Select both files together. This example asks for a single token so you can check the result.
+
+```js
+import { loadDecoder } from "nuvec/lm";
+import { identify } from "./checkpoint.js";
+
+const picker = document.querySelector("#files");
+const answer = document.querySelector("#answer");
+picker.onchange = async () => {
+  const files = Array.from(picker.files);
+  picker.disabled = true;
+  answer.textContent = "Loading Qwen3…";
+  let model;
+  try {
+    const weights = files.find(f => f.name === "model.safetensors");
+    model = await loadDecoder({
+      checkpoint: identify(weights),
+      weights,
+      tokenizer: files.find(f => f.name === "tokenizer.json"),
+    });
+    const result = await model.generate("The capital of France is", { maxTokens: 1 });
+    answer.textContent = result.text.trim(); // Paris
+  } catch (error) {
+    answer.textContent = error.message;
+  } finally {
+    model?.dispose();
+    picker.disabled = false;
+  }
+};
+```
+
+Serve over HTTPS or localhost. Allow module workers and serve Wasm as `application/wasm`. Allow up to 499 MB for GPU buffers plus browser and tokenizer memory. `model.residentBytes` reports persistent buffers. Each request reserves another 224 KiB per evaluated position for its key and value cache. The two local files total about 347 MB.
+
+### Which checkpoints work?
+
+Use either linked snapshot. The example uses file size to select a candidate, then verifies the header, tokenizer and weight digests. To switch, select both files again. The example releases the previous model before loading another. The decoder expects tied embeddings, RMS-normalized queries and keys, 128-wide heads, rotary base 1,000,000 and affine four-bit weights in groups of 64. File extensions alone cannot establish compatibility.
+
+### Stream a completion
+
+For multiple prompts, load the model once and await each call. Inside the example’s `try` block, replace the single-token request and output assignment with the following.
+
+```js
+answer.textContent = "";
+const result = await model.generate("The capital of France is", {
+  maxTokens: 16,
+  onText(chunk) { answer.append(chunk); },
+});
+```
+
+`onText` receives complete characters. The result contains the same text in `result.text` and the generated IDs in `result.tokens`. Keep the callback synchronous.
+
+Pass the whole prompt to `generate`. The worker balances the last two chunks automatically and keeps intermediate results on the GPU. Keep the model loaded to reuse weights and GPU bindings. Each call starts a new history.
+
+Use a raw prompt of up to 4,096 UTF-8 bytes. The limit is `promptTokens + maxTokens - 1 ≤ 512`. For example, 128 requested tokens leave room for a 385-token prompt. The default is 16 new tokens.
+
+Pass an `AbortSignal` as `signal` to cancel loading or generation. Cancelling active work or throwing inside `onText` closes the worker. Reload the model to continue. A context error leaves it open for a shorter prompt.
 
 ## How do I run a Metal-trained layer in the browser?
 
@@ -222,6 +290,22 @@ For GPU inference, use stored keys and values, reuse a single tensor, or project
 
 WebGPU accepts up to 2,048 keys per head. Node Metal supports different query and value widths. Node CUDA requires matching widths of 64, 128 or 256 and at least as many keys as queries for causal attention.
 
+### Can I run a single query against a longer history on WebGPU?
+
+Yes. Pass just the current query and the full key and value history. With three equal scores, each head returns the mean of the three values.
+
+```js
+import * as nv from "nuvec";
+
+const q = nv.array([0, 0], [1, 2, 1, 1]);
+const k = nv.array([0, 0, 0], [1, 1, 3, 1]);
+const v = nv.array([2, 4, 12], [1, 1, 3, 1]);
+const y = nv.scaledDotProductAttention(q, k, v, { causal: true });
+console.log(await y.eval({ device: "gpu" })); // Float32Array [6, 6]
+```
+
+Your app supplies the history for this operation. [Qwen3 generation](#run-qwen3-in-a-browser) manages its own cache.
+
 ## How do I split and merge attention heads?
 
 Project the same input into queries, keys and values. Split the feature dimension with `reshape`, then move heads before tokens with `transpose`.
@@ -326,6 +410,18 @@ With an unread `Response`, Nuvec validates the header and streams weights into t
 
 For bytes already in memory, `nv.loadSafetensors(bytes)` takes a `Uint8Array` and returns the map synchronously. Only load weights from a trusted source.
 
+## Run a four-bit digit classifier
+
+Choose one image to compare its label with the prediction, or test all 1,797 digits from 13 writers excluded from training. Use **Next mistake** to inspect errors. The model and test set load only after you select a device.
+
+{% include "partials/packed.html" %}
+
+The [Rust example](https://github.com/hupe1980/nuvec/blob/main/site/demo/examples/packed.rs) trains on 3,823 images using CPU. It exports two four-bit linear layers in Safetensors format. Each 8×8 digit becomes 64 inputs. ReLU separates the hidden layer from the ten output scores. The highest score selects the digit.
+
+Run `just site-serve` from the repository root to try the included weights. To retrain, run `cd site/demo && cargo run --locked --example packed`, then rebuild the site to refresh file integrity checks.
+
+Digits by E. Alpaydin and C. Kaynak, [UCI](https://doi.org/10.24432/C50P49), [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Images were repacked for browser use.
+
 ## Run a four-bit linear layer
 
 Export a float32 Rust layer with `QuantizedLinear::from_linear(&linear).save_weights(path)?`. JavaScript loads the packed words directly. An invalid format leaves the response unread so you can retry. The input width must match the layer and be divisible by 64.
@@ -341,16 +437,27 @@ const x = nv.array(new Float32Array(1024).fill(1), [1, 1024]);
 const values = await layer.forward(x).eval({ device: "gpu" });
 ```
 
-Chain up to 32 packed layers. Each projection can apply ReLU or error-function GELU after its optional bias. WebGPU copies only the final result back to JavaScript.
+### Chain two packed layers
+
+Serve the exported `hidden.safetensors` and `digits.safetensors` files from the same directory as your page. The model accepts one row per digit, with 64 pixel values between zero and one. This example uses a blank image to check the output shape.
 
 ```js
-// The first layer's output width must match the next layer's input width.
-const head = await nv.nn.QuantizedLinear.fromResponse(
-  await fetch("/head.safetensors"), format
-);
-const model = new nv.nn.Sequential(layer, new nv.nn.GELU(), head);
-const scores = await model.forward(x).eval({ device: "gpu" });
+import * as nv from "nuvec/lazy";
+
+async function layer(name) {
+  const response = await fetch(`./${name}.safetensors`);
+  if (!response.ok) throw new Error(`Cannot load ${name} (HTTP ${response.status})`);
+  return nv.nn.QuantizedLinear.fromResponse(response, { bits: 4, groupSize: 64 });
+}
+
+const [hidden, digits] = await Promise.all([layer("hidden"), layer("digits")]);
+const model = new nv.nn.Sequential(hidden, new nv.nn.ReLU(), digits);
+const x = nv.array(new Float32Array(64), [1, 64]);
+const scores = await model.forward(x).eval({ device: "cpu" });
+console.log(scores.length); // 10
 ```
+
+Set `device: "gpu"` in the browser to run the chain on WebGPU with one final readback. The [live example](#run-a-four-bit-digit-classifier) also verifies both files against hashes generated at build time.
 
 Use browser WebGPU or set `device: "cpu"` for Wasm in browsers and Node.js. Start with a materialized float32 array. Packed networks are inference-only. Evaluate the result before using other operations. Native Node GPUs do not accept packed layers.
 
@@ -358,16 +465,16 @@ For a layer with `k` inputs and `n` outputs, the file contains U32 `weight` of s
 
 ## Reuse weights on WebGPU
 
-Create the layer once. Keep the same batch shape and await each evaluation inside one device scope.
+Create layers once and await each evaluation inside one device scope. Plain dense and four-bit layers can reuse unchanged weights when the batch size or activation changes. Keep each layer in the same position. A new scope uploads its own weights on the first call.
 
 ```js
 import * as nv from "nuvec/lazy";
 
 const layer = new nv.nn.Linear([[2, 1]], [1]);
 await nv.withDevice("gpu", async device => {
-  for (const batch of [[[1, 2]], [[3, 4]]]) {
+  for (const batch of [[[1, 2]], [[3, 4], [5, 6]]]) {
     const y = layer.forward(nv.array(batch));
-    console.log(await y.eval({ device })); // [5], then [11]
+    console.log(await y.eval({ device })); // [5], then [11, 17]
   }
 });
 ```
