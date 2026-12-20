@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["nuvec==0.23.0", "numpy"]
+# dependencies = ["nuvec==0.24.0", "numpy"]
 # ///
 import argparse
 import hashlib

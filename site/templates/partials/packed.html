@@ -1,7 +1,5 @@
 <div id="packed"
      data-model="sha256-{{ get_hash(path='static/adapter/classifier.safetensors', sha_type=256, base64=true) }}"
-     data-hidden="sha256-{{ get_hash(path='static/adapter/hidden.safetensors', sha_type=256, base64=true) }}"
-     data-digits="sha256-{{ get_hash(path='static/adapter/digits.safetensors', sha_type=256, base64=true) }}"
      data-test="sha256-{{ get_hash(path='static/adapter/test.bin', sha_type=256, base64=true) }}">
   <label>Test image
     <select id="sample">

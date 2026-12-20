@@ -12,24 +12,14 @@ sample.onchange = () => {
 };
 
 async function load(nv) {
-  if (nv.nn.QuantizedLinear.loadMany) {
-    const [bytes, test] = await Promise.all([
-      read("classifier.safetensors", 3864, panel.dataset.model),
-      loadTest(nv, panel.dataset.test),
-    ]);
-    const layers = nv.nn.QuantizedLinear.loadMany(bytes, { bits: 4, groupSize: 64 });
-    if (layers.size !== 2 || !layers.has("hidden") || !layers.has("digits")) throw Error("layers");
-    const model = new nv.nn.Sequential(layers.get("hidden"), new nv.nn.ReLU(), layers.get("digits"));
-    return { model, test };
-  }
-  async function layer(name, size) {
-    const bytes = await read(name + ".safetensors", size, panel.dataset[name]);
-    return new nv.nn.QuantizedLinear(bytes, { bits: 4, groupSize: 64 });
-  }
-  const [hidden, digits, test] = await Promise.all([
-    layer("hidden", 3112), layer("digits", 736), loadTest(nv, panel.dataset.test),
+  const [bytes, test] = await Promise.all([
+    read("classifier.safetensors", 3864, panel.dataset.model),
+    loadTest(nv, panel.dataset.test),
   ]);
-  return { model: new nv.nn.Sequential(hidden, new nv.nn.ReLU(), digits), test };
+  const layers = nv.nn.QuantizedLinear.loadMany(bytes, { bits: 4, groupSize: 64 });
+  if (layers.size !== 2 || !layers.has("hidden") || !layers.has("digits")) throw Error("layers");
+  const model = new nv.nn.Sequential(layers.get("hidden"), new nv.nn.ReLU(), layers.get("digits"));
+  return { model, test };
 }
 
 export async function scores(device, index = null) {

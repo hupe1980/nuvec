@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["playwright>=1.50,<2", "nuvec==0.23.0", "numpy"]
+# dependencies = ["playwright>=1.50,<2", "nuvec==0.24.0", "numpy"]
 # ///
 """Exercise the built Pages tree with local Chrome and Playwright Firefox."""
 import base64
@@ -120,25 +120,19 @@ def test_packed(page, requests, gpu):
         page.wait_for_function("!document.querySelector('#packed button').disabled", timeout=25000)
         return panel.locator("[role=status]").inner_text()
 
-    named = page.evaluate("""async () =>
-      !!(await import("../../adapter/runtime/lazy.js")).nn.QuantizedLinear.loadMany""")
-    print("Classifier source", "one file" if named else "two files")
-    missing = "classifier" if named else "digits"
-    damaged = "classifier" if named else "hidden"
-    page.route(f"**/{missing}.safetensors", lambda route: route.fulfill(status=404), times=1)
+    page.route("**/classifier.safetensors", lambda route: route.fulfill(status=404), times=1)
     assert "verify" in run("cpu")
-    corrupt = bytearray((root / f"adapter/{damaged}.safetensors").read_bytes())
+    corrupt = bytearray((root / "adapter/classifier.safetensors").read_bytes())
     corrupt[-1] ^= 1
-    page.route(f"**/{damaged}.safetensors", lambda route: route.fulfill(body=bytes(corrupt)), times=1)
+    page.route("**/classifier.safetensors", lambda route: route.fulfill(body=bytes(corrupt)), times=1)
     assert "verify" in run("cpu")
-    if named:
-        wrong = (root / "adapter/classifier.safetensors").read_bytes().replace(b"hidden.", b"absent.")
-        integrity = "sha256-" + base64.b64encode(hashlib.sha256(wrong).digest()).decode()
-        original = panel.get_attribute("data-model")
-        panel.evaluate("(el, hash) => el.dataset.model = hash", integrity)
-        page.route("**/classifier.safetensors", lambda route: route.fulfill(body=wrong), times=1)
-        assert "Expected hidden and digits" in run("cpu")
-        panel.evaluate("(el, hash) => el.dataset.model = hash", original)
+    wrong = (root / "adapter/classifier.safetensors").read_bytes().replace(b"hidden.", b"absent.")
+    integrity = "sha256-" + base64.b64encode(hashlib.sha256(wrong).digest()).decode()
+    original = panel.get_attribute("data-model")
+    panel.evaluate("(el, hash) => el.dataset.model = hash", integrity)
+    page.route("**/classifier.safetensors", lambda route: route.fulfill(body=wrong), times=1)
+    assert "Expected hidden and digits" in run("cpu")
+    panel.evaluate("(el, hash) => el.dataset.model = hash", original)
     if not gpu:
         # Simulate a stalled asset and let the actual fetch deadline expire.
         page.evaluate("""() => {
@@ -216,7 +210,7 @@ def test_packed(page, requests, gpu):
         )
         assert panel.locator("#mistakes button").is_hidden()
         panel.locator("#sample").select_option("all")
-        assert sum(u.endswith(".safetensors") for u in requests) == (1 if named else 2)
+        assert sum(u.endswith(".safetensors") for u in requests) == 1
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
     if not gpu:
         # Hold a real prediction past cancellation, then deliver it after a retry.

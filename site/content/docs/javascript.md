@@ -437,25 +437,24 @@ const values = await layer.forward(x).eval({ device: "gpu" });
 
 ### Chain two packed layers
 
-Serve the exported `hidden.safetensors` and `digits.safetensors` files from the same directory as your page. The model accepts one row per digit, with 64 pixel values between zero and one. This example uses a blank image to check the output shape.
+Serve `classifier.safetensors` next to your page. The file contains two named layers. Each input row holds 64 pixel values between zero and one. A blank digit is enough to check the output shape.
 
 ```js
 import * as nv from "nuvec/lazy";
 
-async function layer(name) {
-  const response = await fetch(`./${name}.safetensors`);
-  if (!response.ok) throw new Error(`Cannot load ${name} (HTTP ${response.status})`);
-  return nv.nn.QuantizedLinear.fromResponse(response, { bits: 4, groupSize: 64 });
-}
-
-const [hidden, digits] = await Promise.all([layer("hidden"), layer("digits")]);
+const response = await fetch("./classifier.safetensors");
+if (!response.ok) throw new Error("Cannot load classifier");
+const layers = await nv.nn.QuantizedLinear.loadMany(response, { bits: 4, groupSize: 64 });
+const hidden = layers.get("hidden");
+const digits = layers.get("digits");
+if (!hidden || !digits) throw new Error("Expected hidden and digits layers");
 const model = new nv.nn.Sequential(hidden, new nv.nn.ReLU(), digits);
 const x = nv.array(new Float32Array(64), [1, 64]);
 const scores = await model.forward(x).eval({ device: "cpu" });
 console.log(scores.length); // 10
 ```
 
-Set `device: "gpu"` in the browser to run the chain on WebGPU with one final readback. The [live example](#run-a-four-bit-digit-classifier) also verifies both files against hashes generated at build time.
+Set `device: "gpu"` in the browser to run the chain on WebGPU with one final readback. The [live example](#run-a-four-bit-digit-classifier) checks the model against its build-time hash.
 
 Use browser WebGPU or set `device: "cpu"` for Wasm in browsers and Node.js. Start with a materialized float32 array. Packed networks are inference-only. Evaluate the result before using other operations. Native Node GPUs do not accept packed layers.
 
