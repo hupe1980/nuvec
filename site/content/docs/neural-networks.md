@@ -50,7 +50,7 @@ cargo run -p nuvec-nn --features cuda --example digits -- cuda
 
 The example reads the bundled weights and 1,797 labelled digits. Expect **1,701 correct**. It prints the first three predictions, including a two mistaken for an eight. Metal requires Apple Silicon. The CUDA example ran on NVIDIA A40 and L4. See [CUDA setup](@/docs/gpu.md#does-nuvec-support-cuda) for Linux.
 
-To use the [checkpoint](@/docs/first-prediction.md#rust) in your own program with `nuvec-nn` from source, load it once and share its arrays across layers.
+To use the [checkpoint](@/docs/first-prediction.md#rust) in your own program with `nuvec-nn`, load it once and share its arrays across layers.
 
 ```rust,no_run
 use nuvec::{Array, Quant, Result, io::load_safetensors};

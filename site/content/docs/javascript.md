@@ -10,13 +10,13 @@ Use ES modules in Node.js 24+ or a browser with WebAssembly SIMD. The [npm packa
 
 ## Run Qwen3 in a browser
 
-Use `npm install nuvec` in a Vite project. Check the installed version with `npm ls nuvec`. For **0.25.0**, copy `index.html`, `main.js` and `checkpoint.js` from the [matching Vite example](https://github.com/hupe1980/nuvec/tree/v0.25.0/javascript/examples/qwen3). Serve it over HTTPS or localhost in a browser with hardware WebGPU.
+Use `npm install nuvec` in a Vite project. Copy `index.html`, `main.js` and `checkpoint.js` from the [matching Vite example](https://github.com/hupe1980/nuvec/tree/main/javascript/examples/qwen3). Serve it over HTTPS or localhost in a browser with hardware WebGPU.
 
 1. Download `model.safetensors` and `tokenizer.json` from the same snapshot, either [Qwen3-0.6B-4bit](https://huggingface.co/mlx-community/Qwen3-0.6B-4bit/tree/73e3e38d981303bc594367cd910ea6eb48349da8) or [Qwen3-0.6B-Base-4bit](https://huggingface.co/mlx-community/Qwen3-0.6B-Base-4bit/tree/f493c65c2f0ff5a5fe37cc435cf8e2f1b6e72cf7).
 2. Select both files together and choose **Complete**. The worker checks the files and generates text locally.
-3. Choose **Stop** to interrupt the answer. In 0.25.0, **Complete** reloads the model after a stop.
+3. Choose **Stop** to interrupt the answer. Choose **Complete** again to reuse the loaded model.
 
-For a single completion, copy the [checkpoint descriptors](https://github.com/hupe1980/nuvec/blob/v0.25.0/javascript/examples/qwen3/checkpoint.js) and use this picker.
+For a single completion, copy the [checkpoint descriptors](https://github.com/hupe1980/nuvec/blob/main/javascript/examples/qwen3/checkpoint.js) and use this picker.
 
 ```html
 <label>Qwen3 weights and tokenizer <input id="files" type="file" multiple></label>
@@ -87,7 +87,7 @@ Use a raw prompt of up to 4,096 UTF-8 bytes. The example shows the byte count as
 
 To stop a load, call `loadDecoder({ ...selectCheckpoint(files), signal })`. Retry with a fresh controller.
 
-Pass a fresh signal for each request. Wait for the `cancelled` rejection before retrying. Source builds keep the verified model loaded and check for Stop between prompt chunks. Already submitted GPU work can finish. If you installed 0.25.0, load the model again after cancellation.
+Pass a fresh signal for each request. Wait for the `cancelled` rejection before retrying. The worker checks for cancellation between prompt chunks and keeps the model loaded. Already submitted GPU work can finish.
 
 ```js
 const controller = new AbortController();
@@ -206,7 +206,7 @@ const output = await model.forward(x).eval({ device: "gpu" });
 
 ### How do I get class probabilities in the browser?
 
-In a development build, finish a dense or four-bit classifier with `softmax()`. Wasm CPU and browser WebGPU both return a flat array in row order. Each row sums to one within rounding error.
+Finish a dense or four-bit classifier with `softmax()`. Wasm CPU and browser WebGPU both return a flat array in row order. Each row sums to one within rounding error.
 
 ```js
 const logits = nv.array([[2, 1], [1, 2]]);
@@ -304,7 +304,7 @@ console.log(await y.eval({ device: "gpu" })); // Float32Array [5, 11]
 ```
 
 - `await y.eval()` loads the CPU runtime for pending computation. Inputs and completed results return an independent copy without starting a worker.
-- Call `await nv.ready()` before taking gradients or reading computed results synchronously with `evalSync()`, `item()` or `toList()`.
+- Call `await nv.ready()` before taking gradients or evaluating a pending CPU graph synchronously.
 - Use `nuvec` for immediate synchronous access. Importing it anywhere on the same page prepares the CPU runtime. Node.js loads the binary on demand with either import.
 
 ## How do I run causal attention?
@@ -345,7 +345,7 @@ Your app supplies the history for this operation. [Qwen3 generation](#run-qwen3-
 
 ## How do I split and merge attention heads?
 
-Project the same input into queries, keys and values. This development example uses two query heads and one shared key/value head. Its one-channel heads run on WebGPU, Node Metal or CPU. Node CUDA needs 64, 128 or 256 channels per head.
+Project the same input into queries, keys and values. This example uses two query heads and one shared key/value head. Its one-channel heads run on WebGPU, Node Metal or CPU. Node CUDA needs 64, 128 or 256 channels per head.
 
 ```js
 import * as nv from "nuvec";
@@ -364,7 +364,7 @@ await out.eval({ device: "gpu" });
 
 For grouped-query attention, give K and V the same number of heads and keep the width of each head equal across Q, K and V. With four query heads and two KV heads, queries 0–1 share the first KV head and queries 2–3 share the second.
 
-Development builds combine three `matmul` or `Linear` projections of the same input into one GPU product. With 64 channels per head, the example ratio needs 512 output columns per token. Reuse weights and a `withDevice` scope to avoid repacking them.
+Nuvec combines three `matmul` or `Linear` projections of the same input into one GPU product. With 64 channels per head, the example ratio needs 512 output columns per token. Reuse weights and a `withDevice` scope to avoid repacking them.
 
 The second transpose restores token order before the residual addition. `reshape` preserves element count and can infer one dimension marked `-1`. `transpose()` reverses all axes. A permutation must list each axis once, with `-1` referring to the last axis. Both operations are lazy and differentiable. Use `await out.eval()` to run the same graph on CPU.
 
@@ -485,7 +485,7 @@ For a full block, use the attention output from the previous example as `x` befo
 
 ## How do I use SwiGLU?
 
-In development builds, `nv.swiglu(gate, up)` multiplies `SiLU(gate)` by `up`. Both tensors must have the same shape. For GPU execution, project the same input twice using `matmul` or `nn.Linear`. Put any bias inside the linear layer.
+`nv.swiglu(gate, up)` multiplies `SiLU(gate)` by `up`. Both tensors must have the same shape. For GPU execution, project the same input twice using `matmul` or `nn.Linear`. Put any bias inside the linear layer.
 
 ```js
 import * as nv from "nuvec";

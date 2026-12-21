@@ -126,11 +126,11 @@ Files whose tensors are not aligned to their element size are not mapped. mlx-co
 
 ## How do I keep selected weights after removing the file?
 
-In a development checkout, use `nuvec::io::load_safetensors_owned(path, Some(&["weight", "bias"]))?`. Pass `None` to read every tensor. The loader validates the full header and copies only the requested ranges into one shared buffer. Each name must exist and appear once. Keep the file unchanged until the call returns. You can then remove it or replace it.
+Use `nuvec::io::load_safetensors_owned(path, Some(&["weight", "bias"]))?`. Pass `None` to read every tensor. The loader validates the full header and copies only the requested ranges into one shared buffer. Each name must exist and appear once. Keep the file unchanged until the call returns. You can then remove it or replace it.
 
 ## How do I verify a checkpoint before loading it?
 
-With the development checkout, use `load_safetensors_checked` when you have an expected length and digest from a trusted source. The loader checks the size, reads the file into owned memory and calls your verifier before parsing the header. Replacing the path later cannot change the loaded tensors.
+Use `load_safetensors_checked` when you have an expected length and digest from a trusted source. The loader checks the size, reads the file into owned memory and calls your verifier before parsing the header. Replacing the path later cannot change the loaded tensors.
 
 ```rust,no_run
 use nuvec::io::{SafeTensors, load_safetensors_checked};

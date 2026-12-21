@@ -103,7 +103,7 @@ restored = nv.nn.Linear(**nv.load_safetensors(path.read_bytes()))
 print(restored(x).tolist())  # [[0.5], [2.0]]
 ```
 
-With a source build, pass a local path to inspect the header or read only selected tensors. The dtype is a string, so inspecting bfloat16 needs no NumPy dtype extension.
+Pass a local path to inspect the header or read only selected tensors. The dtype is a string, so inspecting bfloat16 needs no NumPy dtype extension.
 
 ```python
 info = nv.inspect_safetensors(path)
@@ -304,7 +304,7 @@ reference = x @ nv.dequantize(packed).T
 np.testing.assert_allclose(y.numpy(), reference.numpy(), atol=1e-4)
 ```
 
-In source builds, `packed.columns` validates the packing and returns the input width without evaluating the weights. For the matrix above it returns 64.
+`packed.columns` validates the packing and returns the input width without evaluating the weights. For the matrix above it returns 64.
 
 Pass `packed` directly to `nv.validate` or `nv.eval`, including alongside other results. Use `packed.arrays` to access the three components individually. For imported weights, validate a projection to check packing geometry.
 
@@ -482,7 +482,7 @@ The guard catches implicit conversions such as `np.asarray(y)` and scalar truth 
 
 ### Can I check CUDA compatibility without an NVIDIA driver?
 
-Development builds include `nv.cuda_profile`. Inspect the pending graph before reading the result.
+Use `nv.cuda_profile` to inspect the pending graph before reading the result.
 
 ```python
 import nuvec as nv

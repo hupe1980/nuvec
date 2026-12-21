@@ -130,7 +130,7 @@ restored = nv.nn.Linear(**nv.load_safetensors(path.read_bytes()))
 print(restored(x).tolist())  # [[0.5], [2.0]]
 ```
 
-With a source build, pass a local path to inspect the header or read only selected tensors. The dtype is a string, so inspecting bfloat16 needs no NumPy dtype extension.
+Pass a local path to inspect the header or read only selected tensors. The dtype is a string, so inspecting bfloat16 needs no NumPy dtype extension.
 
 ```python
 info = nv.inspect_safetensors(path)
@@ -146,7 +146,7 @@ Run `python -m nuvec` to see available devices. Use `python -m nuvec --check cpu
 
 Run `python -m nuvec --check cpu --workload packed --json` to check four-bit packing order and group parameters offline. Use `metal` on Apple Silicon or `cuda` with the local CUDA wheel.
 
-In a development CUDA build, use `nv.softmax(scores, axis=-1)` on a contiguous float32 matrix with 1–1,024 columns. Call `.numpy()` on the probabilities to transfer just the result.
+On CUDA, use `nv.softmax(scores, axis=-1)` on a contiguous float32 matrix with 1–1,024 columns. Call `.numpy()` on the probabilities to transfer just the result.
 
 For repeated [CUDA projections](https://hupe1980.github.io/nuvec/docs/python/#how-do-i-run-a-cuda-matrix-product), keep weights on the device and use `nv.relu(x)` for the activation. Send a single ready row immediately. To [measure queue time and missed deadlines](https://hupe1980.github.io/nuvec/docs/gpu/#how-do-i-measure-cuda-request-latency-under-load) from a checkout, run `python python/benchmarks/cuda_requests.py --rate 8000 --deadline-us 500`. Add `--input-mode host` to include normalization and upload. Use `--intervals-us gaps.txt` in place of `--rate 8000` to replay a burst.
 

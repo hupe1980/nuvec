@@ -6,24 +6,25 @@ All notable changes to nuvec are documented here. The format follows
 
 ## [Unreleased]
 
-- JavaScript adds `nv.nn.AttentionCache` for WebGPU and native Node GPU scopes. It accepts stored heads or lazy projections with optional RMSNorm and rotary encoding. Pass `output`, `residual` and `feedForward` to complete a SwiGLU decoder block with one readback. Node reuses packed weights when the token count changes. The browser loads the language decoder only for generation.
-- Rust and Python add a reusable causal attention cache with rollback. CUDA can read active prefixes directly from fixed-capacity key and value buffers and parallelize single-token attention for 64-wide heads.
-- JavaScript adds `nv.rope` for CPU rotation and gradients, plus projected self-attention on Node GPUs and WebGPU.
-- Python adds `nv.rope` for rotary attention. CUDA now supports adjacent pairs as well as split halves.
-- JavaScript adds `nv.swiglu(gate, up)` with CPU gradients and combined GPU projections. WebGPU and native Node reuse packed weights across alternating SwiGLU layers.
-- CUDA supports float32 division, including broadcast operands and the division steps in GELU.
-- JavaScript GPU inference packs grouped attention and SwiGLU projections with bulk row copies and tiled transposes. WebGPU on Apple GPUs uses smaller tiles for short float32 projections, including SwiGLU.
-- JavaScript `eval()` copies materialized values locally, including attention cache results. Scalar `item()` reads avoid a temporary array.
-- Compiled calls reuse output offsets and allocate one temporary array table per invocation.
-- Normalize float32 classifier scores on CUDA or finish a browser WebGPU classifier with `softmax()`. Both GPU paths support matrices with up to 1,024 columns. Four-bit JavaScript classifiers also support a final softmax on Wasm CPU.
-- Inspect Safetensors headers with Python `inspect_safetensors`. Read selected tensors from disk with Python `load_safetensors(path, names=...)` or Rust `io::load_safetensors_owned`.
-- Rust enables Metal by default on macOS. Disable default features on all Nuvec dependencies for a CPU-only Mac build without shaders or Metal linkage.
-- Check packed row width without building a graph using Rust `Quantized::columns()` or Python `Quantized.columns`. Python affine layers reject unexpected global scales.
-- Run the Rust `digits` example on CPU, Metal or CUDA. Enable `nuvec-nn/cuda` for NVIDIA devices.
-- Rust `QuantizedLinear` loads named layers with `from_state` or packed arrays with `from_weights`. DFlash reports unreadable bias tensors during loading.
-- WebGPU retries once when a cold browser returns no adapter. Hardware requirements and explicit CPU selection stay the same.
-- JavaScript array evaluation and browser generation now honor cancellation even when another listener blocks the abort event. The Qwen3 example preserves oversized prompts for editing.
-- Browser generation checks for cancellation between prompt chunks and reuses loaded weights after a successful stop. Await the cancellation before starting another prompt. The Qwen3 example also lets you unload the model without clearing the answer.
+### Added
+
+- Rust, Python and JavaScript support reusable causal attention caches with rollback. JavaScript can run projected attention, residuals and SwiGLU with one GPU readback.
+- Python and JavaScript add `nv.rope`. JavaScript adds `nv.swiglu` with CPU gradients.
+- Rust and Python can inspect pending CUDA graphs and run float32 softmax on up to 1,024 columns. JavaScript supports a final softmax for dense and four-bit classifiers on Wasm and WebGPU.
+- Python adds `inspect_safetensors` and selective loading with `load_safetensors(path, names=...)`. Rust adds `io::load_safetensors_owned`.
+- Rust adds packed `QuantizedLinear` constructors and a digit classifier example for CPU, Metal and CUDA. Rust and Python can inspect packed layer widths without evaluating weights.
+
+### Changed
+
+- Rust enables Metal by default on macOS. Disable default features on all Nuvec dependencies for a CPU-only build.
+- CUDA supports adjacent rotary pairs, float32 division and faster single-token attention for 64-wide heads. Compiled calls reuse output offsets.
+- JavaScript reuses packed attention and SwiGLU weights. Apple WebGPU uses smaller tiles for short projections. Reading a materialized tensor with `eval()` skips CPU worker startup.
+
+### Fixed
+
+- Browser generation handles cancellation between prompt chunks and keeps weights loaded after a stop. The Qwen3 example preserves oversized prompts for editing and can unload the model.
+- WebGPU retries a missing adapter once. JavaScript cancellation works even when another event listener blocks propagation.
+- Python affine layers reject unexpected global scales. DFlash reports unreadable biases during loading.
 
 ## [0.25.0] - 2026-12-20
 

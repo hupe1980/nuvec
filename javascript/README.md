@@ -14,7 +14,7 @@ For browser GPU inference, [load the CPU runtime on demand](#how-do-i-avoid-down
 
 ## Stream a local completion
 
-WebGPU requires a hardware adapter. For npm 0.25.0, use the [matching example](https://github.com/hupe1980/nuvec/tree/v0.25.0/javascript/examples/qwen3). A failed GPU request never switches to CPU automatically.
+WebGPU requires a hardware adapter. Use the [Qwen3 example](https://github.com/hupe1980/nuvec/tree/main/javascript/examples/qwen3). A failed GPU request never switches to CPU automatically.
 
 Use `nuvec/lm` to stream Qwen3-0.6B or Qwen3-0.6B-Base on WebGPU. The [browser example](https://hupe1980.github.io/nuvec/docs/javascript/#run-qwen3-in-a-browser) supplies the trusted file digests and stop token for each checkpoint.
 
@@ -33,7 +33,7 @@ try {
 }
 ```
 
-Pass a fresh `AbortSignal` for each call. Cancelling `loadDecoder` discards the worker. After aborting `generate`, wait for the rejection with `code === "cancelled"` before retrying. In source builds, Stop also works between long prompt chunks and keeps the model loaded. GPU work already submitted can finish. Reload after cancellation on 0.25.0, or after a timeout, worker failure or exception in `onText`.
+Pass a fresh `AbortSignal` for each call. Cancelling `loadDecoder` discards the worker. After aborting `generate`, wait for the rejection with `code === "cancelled"` before retrying. Stop works between prompt chunks and keeps the model loaded. GPU work already submitted can finish. Reload after a timeout, worker failure or exception in `onText`.
 
 ## Differentiate a function
 
@@ -105,7 +105,7 @@ const output = await model.forward(x).eval({ device: "gpu" });
 
 ### How do I get class probabilities in the browser?
 
-In a development build, finish a dense or four-bit classifier with `softmax()`. Wasm CPU and browser WebGPU both return a flat array in row order. Each row sums to one within rounding error.
+Finish a dense or four-bit classifier with `softmax()`. Wasm CPU and browser WebGPU both return a flat array in row order. Each row sums to one within rounding error.
 
 ```js
 const logits = nv.array([[2, 1], [1, 2]]);
@@ -203,7 +203,7 @@ console.log(await y.eval({ device: "gpu" })); // Float32Array [5, 11]
 ```
 
 - `await y.eval()` loads the CPU runtime for pending computation. Inputs and completed results return an independent copy without starting a worker.
-- Call `await nv.ready()` before taking gradients or reading computed results synchronously with `evalSync()`, `item()` or `toList()`.
+- Call `await nv.ready()` before taking gradients or evaluating a pending CPU graph synchronously.
 - Use `nuvec` for immediate synchronous access. Importing it anywhere on the same page prepares the CPU runtime. Node.js loads the binary on demand with either import.
 
 ## How do I run causal attention?
@@ -244,7 +244,7 @@ Your app supplies the history for this operation. [Language generation](#stream-
 
 ## How do I split and merge attention heads?
 
-Project the same input into queries, keys and values. This development example uses two query heads and one shared key/value head. Its one-channel heads run on WebGPU, Node Metal or CPU. Node CUDA needs 64, 128 or 256 channels per head.
+Project the same input into queries, keys and values. This example uses two query heads and one shared key/value head. Its one-channel heads run on WebGPU, Node Metal or CPU. Node CUDA needs 64, 128 or 256 channels per head.
 
 ```js
 import * as nv from "nuvec";
@@ -263,7 +263,7 @@ await out.eval({ device: "gpu" });
 
 For grouped-query attention, give K and V the same number of heads and keep the width of each head equal across Q, K and V. With four query heads and two KV heads, queries 0–1 share the first KV head and queries 2–3 share the second.
 
-Development builds combine three `matmul` or `Linear` projections of the same input into one GPU product. With 64 channels per head, the example ratio needs 512 output columns per token. Reuse weights and a `withDevice` scope to avoid repacking them.
+Nuvec combines three `matmul` or `Linear` projections of the same input into one GPU product. With 64 channels per head, the example ratio needs 512 output columns per token. Reuse weights and a `withDevice` scope to avoid repacking them.
 
 The second transpose restores token order before the residual addition. `reshape` preserves element count and can infer one dimension marked `-1`. `transpose()` reverses all axes. A permutation must list each axis once, with `-1` referring to the last axis. Both operations are lazy and differentiable. Use `await out.eval()` to run the same graph on CPU.
 
@@ -384,7 +384,7 @@ For a full block, use the attention output from the previous example as `x` befo
 
 ## How do I use SwiGLU?
 
-In development builds, `nv.swiglu(gate, up)` multiplies `SiLU(gate)` by `up`. Both tensors must have the same shape. For GPU execution, project the same input twice using `matmul` or `nn.Linear`. Put any bias inside the linear layer.
+`nv.swiglu(gate, up)` multiplies `SiLU(gate)` by `up`. Both tensors must have the same shape. For GPU execution, project the same input twice using `matmul` or `nn.Linear`. Put any bias inside the linear layer.
 
 ```js
 import * as nv from "nuvec";

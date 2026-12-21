@@ -2,17 +2,17 @@
 
 use crate::{DeviceInfo, MemoryStats};
 
-/// A Metal device. Never available on this target.
+/// A Metal device. Unavailable in this build.
 #[derive(Debug, Clone)]
 pub struct Device(std::convert::Infallible);
 
 impl Device {
-    /// Always `None`: Metal exists only on Apple platforms.
+    /// Returns `None` when built without Metal.
     pub fn system_default() -> Option<Device> {
         None
     }
 
-    /// Always `None`: Metal exists only on Apple platforms.
+    /// Returns `None` when built without Metal.
     pub fn shared() -> Option<&'static Device> {
         None
     }
