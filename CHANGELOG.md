@@ -6,6 +6,8 @@ All notable changes to nuvec are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.26.0] - 2026-12-21
+
 ### Added
 
 - Rust, Python and JavaScript support reusable causal attention caches with rollback. JavaScript can run projected attention, residuals and SwiGLU with one GPU readback.
@@ -1017,7 +1019,8 @@ The first release: MLX's programming model in pure Rust, with an LLM runtime at 
 - Decode at 0.97–1.04× and prefill at a geometric mean of 1.04× of mlx-lm 0.32.2 across
   seven models on an Apple M4 Pro (`just bench-parity`).
 
-[Unreleased]: https://github.com/hupe1980/nuvec/compare/v0.25.0...HEAD
+[Unreleased]: https://github.com/hupe1980/nuvec/compare/v0.26.0...HEAD
+[0.26.0]: https://github.com/hupe1980/nuvec/compare/v0.25.0...v0.26.0
 [0.25.0]: https://github.com/hupe1980/nuvec/compare/v0.24.0...v0.25.0
 [0.24.0]: https://github.com/hupe1980/nuvec/compare/v0.23.0...v0.24.0
 [0.23.0]: https://github.com/hupe1980/nuvec/compare/v0.22.0...v0.23.0

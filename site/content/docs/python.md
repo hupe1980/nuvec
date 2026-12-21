@@ -89,7 +89,7 @@ print(y.shape)  # (1, 2, 2)
 
 ## Save and restore weights
 
-Save a named weight and bias as Safetensors bytes. The file stores tensors without custom metadata.
+Save a named weight and bias as Safetensors bytes. Pass a path to inspect the header or load selected tensors. The dtype is a string, so inspecting bfloat16 needs no NumPy dtype extension.
 
 ```python
 from pathlib import Path
@@ -99,16 +99,12 @@ x = nv.array([[0.0], [2.0]])
 weight, bias = nv.array([[0.75]]), nv.array([0.5])
 path = Path("layer.safetensors")
 path.write_bytes(nv.save_safetensors({"weight": weight, "bias": bias}))
-restored = nv.nn.Linear(**nv.load_safetensors(path.read_bytes()))
-print(restored(x).tolist())  # [[0.5], [2.0]]
-```
 
-Pass a local path to inspect the header or read only selected tensors. The dtype is a string, so inspecting bfloat16 needs no NumPy dtype extension.
-
-```python
 info = nv.inspect_safetensors(path)
 print(info["weight"].shape, info["weight"].dtype)  # (1, 1) float32
-weights = nv.load_safetensors(path, names=["weight"])
+weights = nv.load_safetensors(path, names=["weight", "bias"])
+restored = nv.nn.Linear(**weights)
+print(restored(x).tolist())  # [[0.5], [2.0]]
 ```
 
 Use distinct, exact names. Omit `names` to load all tensors. The arrays share one owned buffer containing the selected values and alignment padding. Keeping one array keeps that buffer alive. Keep the file unchanged while reading it. Header validation checks structure and byte ranges. Verify the file's origin separately.

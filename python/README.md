@@ -116,7 +116,7 @@ For [incremental decoding](https://hupe1980.github.io/nuvec/docs/python/#how-do-
 
 ## Save and restore weights
 
-Save a named weight and bias as Safetensors bytes. The file stores tensors without custom metadata.
+Save a named weight and bias as Safetensors bytes. Pass a path to inspect the header or load selected tensors. The dtype is a string, so inspecting bfloat16 needs no NumPy dtype extension.
 
 ```python
 from pathlib import Path
@@ -126,16 +126,12 @@ x = nv.array([[0.0], [2.0]])
 weight, bias = nv.array([[0.75]]), nv.array([0.5])
 path = Path("layer.safetensors")
 path.write_bytes(nv.save_safetensors({"weight": weight, "bias": bias}))
-restored = nv.nn.Linear(**nv.load_safetensors(path.read_bytes()))
-print(restored(x).tolist())  # [[0.5], [2.0]]
-```
 
-Pass a local path to inspect the header or read only selected tensors. The dtype is a string, so inspecting bfloat16 needs no NumPy dtype extension.
-
-```python
 info = nv.inspect_safetensors(path)
 print(info["weight"].shape, info["weight"].dtype)  # (1, 1) float32
-weights = nv.load_safetensors(path, names=["weight"])
+weights = nv.load_safetensors(path, names=["weight", "bias"])
+restored = nv.nn.Linear(**weights)
+print(restored(x).tolist())  # [[0.5], [2.0]]
 ```
 
 For browser use, keep weights in float32 and use the same names and shapes. For [four-bit projections](https://hupe1980.github.io/nuvec/docs/python/#how-do-i-restore-a-packed-network), use `nv.nn.QuantizedLinear.from_weights`.
