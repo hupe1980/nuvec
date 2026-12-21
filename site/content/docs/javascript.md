@@ -10,9 +10,13 @@ Use ES modules in Node.js 24+ or a browser with WebAssembly SIMD. The [npm packa
 
 ## Run Qwen3 in a browser
 
-The example uses `loadDecoder` from `nuvec/lm` for greedy WebGPU generation. It supplies the stop token and file digests in [checkpoint.js](https://github.com/hupe1980/nuvec/blob/main/javascript/examples/qwen3/checkpoint.js). Download `model.safetensors` and `tokenizer.json` from either [Qwen3-0.6B-4bit](https://huggingface.co/mlx-community/Qwen3-0.6B-4bit/tree/73e3e38d981303bc594367cd910ea6eb48349da8) or [Qwen3-0.6B-Base-4bit](https://huggingface.co/mlx-community/Qwen3-0.6B-Base-4bit/tree/f493c65c2f0ff5a5fe37cc435cf8e2f1b6e72cf7). Nuvec checks both files and processes the prompt locally.
+Use `npm install nuvec` in a Vite project. Check the installed version with `npm ls nuvec`. For **0.25.0**, copy `index.html`, `main.js` and `checkpoint.js` from the [matching Vite example](https://github.com/hupe1980/nuvec/tree/v0.25.0/javascript/examples/qwen3). Serve it over HTTPS or localhost in a browser with hardware WebGPU.
 
-For a [complete Vite example](https://github.com/hupe1980/nuvec/tree/main/javascript/examples/qwen3), copy `index.html`, `main.js` and `checkpoint.js` into a Vite project with `nuvec` installed. It supports cancellation and reuses the loaded model. For a single completion, start with this file picker.
+1. Download `model.safetensors` and `tokenizer.json` from the same snapshot, either [Qwen3-0.6B-4bit](https://huggingface.co/mlx-community/Qwen3-0.6B-4bit/tree/73e3e38d981303bc594367cd910ea6eb48349da8) or [Qwen3-0.6B-Base-4bit](https://huggingface.co/mlx-community/Qwen3-0.6B-Base-4bit/tree/f493c65c2f0ff5a5fe37cc435cf8e2f1b6e72cf7).
+2. Select both files together and choose **Complete**. The worker checks the files and generates text locally.
+3. Choose **Stop** to interrupt the answer. In 0.25.0, **Complete** reloads the model after a stop.
+
+For a single completion, copy the [checkpoint descriptors](https://github.com/hupe1980/nuvec/blob/v0.25.0/javascript/examples/qwen3/checkpoint.js) and use this picker.
 
 ```html
 <label>Qwen3 weights and tokenizer <input id="files" type="file" multiple></label>
@@ -25,20 +29,25 @@ Keep the trusted descriptor with your application. Never derive the expected has
 import { loadDecoder } from "nuvec/lm";
 import { identify } from "./checkpoint.js";
 
+function selectCheckpoint(files) {
+  const selected = Array.from(files);
+  const weights = selected.find(f => f.name === "model.safetensors");
+  const tokenizer = selected.find(f => f.name === "tokenizer.json");
+  if (selected.length !== 2 || !weights || !tokenizer?.size) {
+    throw Error("Select model.safetensors and tokenizer.json together.");
+  }
+  return { checkpoint: identify(weights), weights, tokenizer };
+}
+
 const picker = document.querySelector("#files");
 const answer = document.querySelector("#answer");
 picker.onchange = async () => {
-  const files = Array.from(picker.files);
+  const files = picker.files;
   picker.disabled = true;
   answer.textContent = "Loading Qwen3…";
   let model;
   try {
-    const weights = files.find(f => f.name === "model.safetensors");
-    model = await loadDecoder({
-      checkpoint: identify(weights),
-      weights,
-      tokenizer: files.find(f => f.name === "tokenizer.json"),
-    });
+    model = await loadDecoder(selectCheckpoint(files));
     const result = await model.generate("The capital of France is", { maxTokens: 1 });
     answer.textContent = result.text.trim(); // Paris
   } catch (error) {
@@ -72,9 +81,27 @@ const result = await model.generate("The capital of France is", {
 
 Pass the whole prompt to `generate`. The worker balances the last two chunks automatically and keeps intermediate results on the GPU. Keep the model loaded to reuse weights and GPU bindings. Each call starts a new history.
 
-Use a raw prompt of up to 4,096 UTF-8 bytes. The limit is `promptTokens + maxTokens - 1 ≤ 512`. For example, 128 requested tokens leave room for a 385-token prompt. The default is 16 new tokens.
+Use a raw prompt of up to 4,096 UTF-8 bytes. The example shows the byte count as you type. It requests 32 new tokens, leaving up to 481 prompt tokens. If tokenization exceeds that limit, shorten the prompt and retry with the same loaded model. The limit is `promptTokens + maxTokens - 1 ≤ 512`. For example, 128 requested tokens leave room for a 385-token prompt. The default is 16 new tokens.
 
-Pass an `AbortSignal` as `signal` to cancel loading or generation. Cancelling active work or throwing inside `onText` closes the worker. Reload the model to continue. A context error leaves it open for a shorter prompt.
+### How do I stop generation and try another prompt?
+
+To stop a load, call `loadDecoder({ ...selectCheckpoint(files), signal })`. Retry with a fresh controller.
+
+Pass a fresh signal for each request. Wait for the `cancelled` rejection before retrying. Source builds keep the verified model loaded and check for Stop between prompt chunks. Already submitted GPU work can finish. If you installed 0.25.0, load the model again after cancellation.
+
+```js
+const controller = new AbortController();
+stopButton.onclick = () => controller.abort();
+try {
+  await model.generate(prompt, { signal: controller.signal, onText: appendText });
+} catch (error) {
+  if (error.code !== "cancelled") throw error;
+} finally {
+  stopButton.onclick = null;
+}
+```
+
+A shorter prompt can recover from a context error. Reload after a worker failure, a throwing callback or a timeout.
 
 ## How do I run a Metal-trained layer in the browser?
 
@@ -147,7 +174,7 @@ To use a GPU, call `await y.eval({ device: "gpu" })`. The same code works in a b
 | Native Node.js on Apple Silicon | Wasm worker | Metal |
 | Native Node.js on Linux x64 | Wasm worker | CUDA |
 
-GPU graphs can combine up to 32 stages including matrix products, Linear layers, normalization and attention with residual additions. GPU projections support ReLU and GELU. Unsupported expressions and unavailable devices raise errors. Use CPU for gradients and standalone softmax.
+GPU graphs can combine up to 32 stages including matrix products, Linear layers, normalization and attention with residual additions. GPU projections support ReLU and GELU. Unsupported expressions and unavailable devices raise errors. Use CPU for gradients.
 
 Reserve `evalSync()` for small CPU results. It blocks the calling thread.
 
@@ -176,6 +203,18 @@ Evaluate the complete network once per batch. The same call works in a GPU-enabl
 ```js
 const output = await model.forward(x).eval({ device: "gpu" });
 ```
+
+### How do I get class probabilities in the browser?
+
+In a development build, finish a dense or four-bit classifier with `softmax()`. Wasm CPU and browser WebGPU both return a flat array in row order. Each row sums to one within rounding error.
+
+```js
+const logits = nv.array([[2, 1], [1, 2]]);
+const probabilities = await logits.softmax().eval(); // CPU in Node.js or a browser
+// Approximately [0.731, 0.269, 0.269, 0.731]
+```
+
+For browser WebGPU, pass `{ device: "gpu" }` to `eval()`. Only the probabilities cross back to JavaScript. Use a nonempty matrix of finite scores with up to 1,024 columns and count softmax as the last of at most 32 GPU stages. Use CPU for wider rows. Packed layers support inference only. If you only need the winning class, compare the raw scores directly.
 
 ## How do I add a GPU residual connection?
 
@@ -264,7 +303,7 @@ const y = x.matmul([[2], [1]]).add([1]);
 console.log(await y.eval({ device: "gpu" })); // Float32Array [5, 11]
 ```
 
-- `await y.eval()` loads the CPU runtime on first use.
+- `await y.eval()` loads the CPU runtime for pending computation. Inputs and completed results return an independent copy without starting a worker.
 - Call `await nv.ready()` before taking gradients or reading computed results synchronously with `evalSync()`, `item()` or `toList()`.
 - Use `nuvec` for immediate synchronous access. Importing it anywhere on the same page prepares the CPU runtime. Node.js loads the binary on demand with either import.
 
@@ -306,25 +345,123 @@ Your app supplies the history for this operation. [Qwen3 generation](#run-qwen3-
 
 ## How do I split and merge attention heads?
 
-Project the same input into queries, keys and values. Split the feature dimension with `reshape`, then move heads before tokens with `transpose`.
+Project the same input into queries, keys and values. This development example uses two query heads and one shared key/value head. Its one-channel heads run on WebGPU, Node Metal or CPU. Node CUDA needs 64, 128 or 256 channels per head.
 
 ```js
 import * as nv from "nuvec";
 
 const x = nv.array([1, 2, 3, 1, 1, 0], [1, 3, 2]);
-const project = w => x.matmul(w).reshape([1, -1, 2, 1]).transpose([0, 2, 1, 3]);
-const q = project([[1, 1], [1, -1]]);
-const k = project([[0, 1], [1, 0]]);
-const v = project([[1, 0], [0, 1]]);
+const project = (weights, heads) =>
+  x.matmul(weights).reshape([1, 3, heads, 1]).transpose([0, 2, 1, 3]);
+const q = project([[1, 1], [1, -1]], 2);
+const k = project([[0], [1]], 1);
+const v = project([[1], [0]], 1);
 const y = nv.scaledDotProductAttention(q, k, v, { causal: true });
 const out = x.add(y.transpose([0, 2, 1, 3]).reshape(x.shape));
 console.log(out.shape); // [1, 3, 2]
 await out.eval({ device: "gpu" });
 ```
 
-Nuvec combines equal-width `matmul` or `Linear` projections with matching head layouts into one GPU product. For biased projections, pass the bias to `Linear`. Reuse the weights and a `withDevice` scope across calls to avoid repacking them.
+For grouped-query attention, give K and V the same number of heads and keep the width of each head equal across Q, K and V. With four query heads and two KV heads, queries 0–1 share the first KV head and queries 2–3 share the second.
+
+Development builds combine three `matmul` or `Linear` projections of the same input into one GPU product. With 64 channels per head, the example ratio needs 512 output columns per token. Reuse weights and a `withDevice` scope to avoid repacking them.
 
 The second transpose restores token order before the residual addition. `reshape` preserves element count and can infer one dimension marked `-1`. `transpose()` reverses all axes. A permutation must list each axis once, with `-1` referring to the last axis. Both operations are lazy and differentiable. Use `await out.eval()` to run the same graph on CPU.
+
+## How do I cache attention keys and values?
+
+Create one cache per layer inside a GPU scope. Pass only the new tokens as float32 tensors shaped `[batch, heads, tokens, width]`. The cache appends keys and values, applies causal attention and returns a tensor with the query shape.
+
+```js
+import * as nv from "nuvec";
+
+await nv.withDevice("gpu", async (device) => {
+  const cache = new nv.nn.AttentionCache(128, device);
+  const head = (value) => nv.array(new Float32Array(64).fill(value), [1, 1, 1, 64]);
+  const q = head(0), k = head(0);
+  await cache.attend(q, k, head(2));
+  const y = await cache.attend(q, k, head(6));
+  console.log(y.evalSync()[0]); // 4, the mean of both visible values
+});
+```
+
+Await each update. Use `cache.length` as the next rotary offset. Call `cache.truncate(length)` to discard a suffix or `cache.clear()` to reuse the allocation with the same layout. To cancel, pass `{ signal }` as the fourth argument. A cancelled update leaves the length unchanged. Open a new scope after cancelling in-flight work.
+
+WebGPU supports up to 2,048 tokens. Native Node builds use Metal or CUDA. CUDA accepts widths 64, 128 and 256. Allow `8 × batch × KV heads × capacity × width` bytes per layer, up to 64 MiB total for keys and values per scope. The scope releases the buffers when its callback ends.
+
+### Can I project and rotate tokens on the GPU?
+
+Yes. Project the same input three ways and pass the lazy results directly to `attend`. Use `x.matmul(w)` for weights shaped `[inputs, outputs]`. For `[outputs, inputs]`, create `const layer = new nv.nn.Linear(w)` and call `layer.forward(x)`. Nuvec packs the projections together on first use. Keep the weights outside the token loop. WebGPU on Apple GPUs selects a smaller tile for dense projections with up to eight rows (batch size × token count). Pass the full prompt together, then append only new tokens.
+
+For rotary encoding, rotate queries and keys with the same settings and set the offset to `cache.length`.
+
+Pass an optional `output` layer to combine the heads and project them on the GPU. Its input width must equal the query head count times the head width. Only the final `[batch, tokens, outputs]` tensor returns to JavaScript. Omit `output` to get separate heads or to use already materialized heads.
+
+For pre-normalized attention, call `norm.forward(x)` once and share the result across all three projections. Pass the original `x` as `residual` to add it before readback. Its shape must match the output exactly. For attention without RMSNorm, project `x` directly.
+
+```js
+import * as nv from "nuvec";
+
+const weight = (heads, phase) => nv.array(
+  Float32Array.from({ length: 8 * heads * 64 }, (_, i) => Math.sin(i + phase) / 8),
+  [8, heads * 64],
+);
+const wq = weight(4, 0), wk = weight(2, 1), wv = weight(2, 2);
+const norm = new nv.nn.RMSNorm();
+const output = new nv.nn.Linear(weight(4, 3)); // 4 × 64 inputs, 8 outputs
+const linear = (rows, cols, phase) => new nv.nn.Linear(nv.array(
+  Float32Array.from({ length: rows * cols }, (_, i) => Math.cos(i + phase) / 8),
+  [rows, cols],
+));
+const feedForward = {
+  norm: new nv.nn.RMSNorm(),
+  gate: linear(16, 8, 4),
+  up: linear(16, 8, 5),
+  down: linear(8, 16, 6),
+};
+
+await nv.withDevice("gpu", async (device) => {
+  const cache = new nv.nn.AttentionCache(128, device);
+  for (const n of [3, 1]) { // Three prompt tokens, then one new token.
+    const x = nv.array(new Float32Array(n * 8).fill(1), [1, n, 8]);
+    const z = norm.forward(x);
+    const project = (w, heads) =>
+      z.matmul(w).reshape([1, n, heads, 64]).transpose([0, 2, 1, 3]);
+    const positions = { offset: cache.length };
+    const q = nv.rope(project(wq, 4), positions);
+    const k = nv.rope(project(wk, 2), positions);
+    const y = await cache.attend(q, k, project(wv, 2), { output, residual: x, feedForward });
+    console.log(cache.length, y.shape); // 3 [1, 3, 8], then 4 [1, 1, 8]
+  }
+});
+```
+
+Pass `feedForward` to complete a decoder block with one GPU readback. Nuvec adds the attention output to `x`, applies RMSNorm, SwiGLU and the down projection, then adds the attention sum again. Read the returned tensor with `await y.eval()` for a flat copy or pass it directly to the next layer. Omit `feedForward` to return the attention sum. If the combined graph exceeds the device limits, evaluate the two halves separately.
+
+Use one cache per layer. Keep the batch size and head layout fixed as token counts change. Attention and SwiGLU share a pool of up to 32 execution plans within 64 MiB per GPU scope. Key and value buffers have a separate budget. Evicting a plan preserves token history.
+
+## How do I apply rotary positions?
+
+Use `nv.rope` after splitting attention heads. It rotates the last axis in pairs and advances the position along the token axis. The default pairs the two halves. Use `traditional: true` for adjacent pairs. Match the frequency base to the checkpoint.
+
+```js
+import * as nv from "nuvec";
+
+const x = nv.array([1, 2, 3, 4], [1, 2, 2]);
+const project = (phase) => {
+  const w = Float32Array.from({ length: 128 }, (_, i) => Math.sin(i + phase));
+  return x.matmul(nv.array(w, [2, 64]))
+    .reshape([1, 2, 1, 64]).transpose([0, 2, 1, 3]);
+};
+const positions = { offset: 0, base: 10000 };
+const q = nv.rope(project(0), positions);
+const k = nv.rope(project(1), positions);
+const v = project(2);
+const y = nv.scaledDotProductAttention(q, k, v, { causal: true });
+console.log((await y.eval({ device: "gpu" })).length); // 128
+```
+
+On GPU, use three projections of the same input and identical rotation settings for queries and keys. Leave values unchanged. The packed block reads back only the final result. For standalone rotation or gradients, use CPU. Inputs need an even width and 1–65,536 tokens. Positions must stay below 2²⁴. WebGPU attention accepts up to 2,048 keys.
 
 ## How do I add a transformer feed-forward layer?
 
@@ -345,6 +482,25 @@ console.log(await y.eval({ device: "gpu" })); // approximately [0, 4, 4, 0]
 ```
 
 For a full block, use the attention output from the previous example as `x` before calling `eval`. WebGPU applies GELU as it writes the first projection. Use WebGPU or Node Metal for this LayerNorm example.
+
+## How do I use SwiGLU?
+
+In development builds, `nv.swiglu(gate, up)` multiplies `SiLU(gate)` by `up`. Both tensors must have the same shape. For GPU execution, project the same input twice using `matmul` or `nn.Linear`. Put any bias inside the linear layer.
+
+```js
+import * as nv from "nuvec";
+
+const x = nv.array([[1, -2]]);
+const gate = x.matmul([[1, 0], [0, 1]]);
+const up = x.matmul([[2, 0], [0, 1]]);
+const hidden = nv.swiglu(gate, up);
+const y = x.add(hidden.matmul([[1, 0], [0, 1]]));
+console.log(await y.eval({ device: "gpu" })); // approximately [2.462, -1.523]
+```
+
+Use `await y.eval()` for CPU execution. CPU gradients work for both inputs. WebGPU combines both projections and applies the gate before writing the hidden tensor.
+
+For repeated inference, create the gate, up and down layers once outside the token loop. Run the loop inside one `nv.withDevice("gpu", ...)` callback. WebGPU and native Node can then reuse packed weights across alternating layers. Recreating tensors from the same numbers forces fresh uploads.
 
 ## Fit a dense layer
 
@@ -437,26 +593,11 @@ const values = await layer.forward(x).eval({ device: "gpu" });
 
 ### Chain two packed layers
 
-Serve `classifier.safetensors` next to your page. The file contains two named layers. Each input row holds 64 pixel values between zero and one. A blank digit is enough to check the output shape.
-
-```js
-import * as nv from "nuvec/lazy";
-
-const response = await fetch("./classifier.safetensors");
-if (!response.ok) throw new Error("Cannot load classifier");
-const layers = await nv.nn.QuantizedLinear.loadMany(response, { bits: 4, groupSize: 64 });
-const hidden = layers.get("hidden");
-const digits = layers.get("digits");
-if (!hidden || !digits) throw new Error("Expected hidden and digits layers");
-const model = new nv.nn.Sequential(hidden, new nv.nn.ReLU(), digits);
-const x = nv.array(new Float32Array(64), [1, 64]);
-const scores = await model.forward(x).eval({ device: "cpu" });
-console.log(scores.length); // 10
-```
+[Run the digit classifier in Node.js](@/docs/first-prediction.md#javascript) with two named projections and a ReLU. In a browser, replace the Node file reads with `fetch`. Check `response.ok`, pass the model response to `loadMany` and read the images with `new Uint8Array(await response.arrayBuffer())`.
 
 Set `device: "gpu"` in the browser to run the chain on WebGPU with one final readback. The [live example](#run-a-four-bit-digit-classifier) checks the model against its build-time hash.
 
-Use browser WebGPU or set `device: "cpu"` for Wasm in browsers and Node.js. Start with a materialized float32 array. Packed networks are inference-only. Evaluate the result before using other operations. Native Node GPUs do not accept packed layers.
+Use browser WebGPU or set `device: "cpu"` for Wasm in browsers and Node.js. Start with a materialized float32 array. Packed networks support ReLU or GELU after each layer and an optional final softmax. Evaluate before applying other operations. Native Node GPUs do not accept packed layers.
 
 For a layer with `k` inputs and `n` outputs, the file contains U32 `weight` of shape `[n, k/8]` (low nibble first), F32 `scales` and `biases` of shape `[n, k/64]`, and optional F32 `bias` of shape `[n]`. Each group uses `code * scale + offset`, where `biases` stores the offsets. The loader accepts the Rust exporter’s `format="mlx"` marker. Other optional metadata keys are `bits="4"`, `group_size="64"` and `mode="affine"`. The same 64 MiB file limit applies.
 
@@ -478,7 +619,8 @@ await nv.withDevice("gpu", async device => {
 ```
 
 `device.backend` identifies the selected implementation. Await `eval` to check that the work completed.
-If the adapter is unavailable or the graph raises `unsupported_graph`, retry with
+If the browser returns no hardware adapter, check WebGPU availability and retry. A software adapter cannot run this workload.
+If hardware is unavailable or the graph raises `unsupported_graph`, you can explicitly retry an array on CPU with
 `await y.eval({ device: "cpu" })`. Fix mismatched shapes (`shape`), invalid weight
 fields (`invalid_tensor`) and vector losses (`non_scalar_loss`) before retrying.
 

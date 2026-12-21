@@ -365,3 +365,29 @@ def test_cuda_concurrent_preflight() -> None:
         assert before is not None and after is not None
         assert after.active_bytes == before.active_bytes
         assert after.kernel_launches >= before.kernel_launches + 1000
+
+
+@pytest.mark.parametrize("width", [1, 10, 33, 129, 1024])
+def test_cuda_softmax(width: int) -> None:
+    a = np.random.default_rng(42).standard_normal((5, width), dtype=np.float32)
+    a[1] = 10000
+    a[2, -1] = -10000
+    with nv.device("cuda"):
+        x = nv.array(a)
+        y = nv.softmax(x[1:], axis=-1)
+        assert y.device == "cuda"
+        got = y.numpy()
+    logits = a[1:].astype(np.float64)
+    ex = np.exp(logits - logits.max(axis=1, keepdims=True))
+    np.testing.assert_allclose(got, ex / ex.sum(axis=1, keepdims=True), atol=2e-6, rtol=0)
+
+
+@pytest.mark.parametrize("traditional", [False, True])
+def test_cuda_rope(traditional: bool) -> None:
+    data = np.random.default_rng(42).normal(size=(2, 3, 5, 64)).astype(np.float32)
+    expected = nv.rope(nv.array(data), offset=17, traditional=traditional).numpy()
+    with nv.device("cuda"):
+        x = nv.array(data)
+    y = nv.rope(x, offset=17, traditional=traditional)
+    assert y.device == "cuda"
+    np.testing.assert_allclose(y.numpy(), expected, atol=1e-5)

@@ -17,7 +17,7 @@ enum Storage {
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     Cuda(nuvec_gpu::cuda::ArrayBuffer),
     Host(Vec<Align64>),
-    #[cfg(all(target_os = "macos", not(miri)))]
+    #[cfg(all(feature = "metal", target_os = "macos", not(miri)))]
     Metal(nuvec_gpu::Buffer),
 }
 
@@ -28,7 +28,7 @@ pub(crate) struct Buffer {
 }
 
 /// The GPU whose allocator array storage uses, if any.
-#[cfg(all(target_os = "macos", not(miri)))]
+#[cfg(all(feature = "metal", target_os = "macos", not(miri)))]
 fn device() -> Option<&'static nuvec_gpu::Device> {
     nuvec_gpu::Device::shared()
 }
@@ -93,7 +93,7 @@ impl Buffer {
     /// Storage for GPU work to write (an output of a kernel): as [`try_alloc`](Self::try_alloc),
     /// but it may reuse memory that committed GPU work still uses (as MLX does); GPU work is
     /// ordered after those uses, and CPU access waits for them.
-    #[cfg(all(target_os = "macos", not(miri)))]
+    #[cfg(all(feature = "metal", target_os = "macos", not(miri)))]
     pub(crate) fn try_alloc_gpu(len: usize) -> Result<Self> {
         match device() {
             Some(device) => {
@@ -109,7 +109,7 @@ impl Buffer {
     /// A buffer of `len` bytes with unspecified contents (a reused allocation holds stale
     /// bytes). For outputs that are overwritten entirely.
     pub(crate) fn try_alloc(len: usize) -> Result<Self> {
-        #[cfg(all(target_os = "macos", not(miri)))]
+        #[cfg(all(feature = "metal", target_os = "macos", not(miri)))]
         if let Some(device) = device() {
             let buffer = device
                 .new_buffer(len)
@@ -127,7 +127,7 @@ impl Buffer {
     /// The bytes of the file at `path`: memory-mapped without a copy where arrays live in
     /// Metal memory, read into host memory elsewhere.
     pub(crate) fn map_file(path: &std::path::Path) -> Result<Self> {
-        #[cfg(all(target_os = "macos", not(miri)))]
+        #[cfg(all(feature = "metal", target_os = "macos", not(miri)))]
         if let Some(device) = device() {
             let buffer = device.map_file(path).map_err(|e| match e {
                 // Over the memory limit (`active + mapped`): refused before anything is
@@ -152,7 +152,7 @@ impl Buffer {
         offset: usize,
         len: usize,
     ) -> Result<Self> {
-        #[cfg(all(target_os = "macos", not(miri)))]
+        #[cfg(all(feature = "metal", target_os = "macos", not(miri)))]
         if let Some(device) = device() {
             let buffer = device
                 .map_file_range(path, offset, len)
@@ -220,7 +220,7 @@ impl Buffer {
                 unsafe { buffer.as_ref().as_slice() }
             }
             Storage::Host(blocks) => &bytemuck::cast_slice(blocks)[..self.len],
-            #[cfg(all(target_os = "macos", not(miri)))]
+            #[cfg(all(feature = "metal", target_os = "macos", not(miri)))]
             Storage::Metal(buffer) => buffer
                 .contents()
                 .expect("no GPU work uses array storage during CPU access"),
@@ -232,7 +232,7 @@ impl Buffer {
             #[cfg(all(feature = "cuda", target_os = "linux"))]
             Storage::Cuda(_) => unreachable!("CUDA storage cannot be donated to the CPU"),
             Storage::Host(blocks) => &mut bytemuck::cast_slice_mut(blocks)[..self.len],
-            #[cfg(all(target_os = "macos", not(miri)))]
+            #[cfg(all(feature = "metal", target_os = "macos", not(miri)))]
             Storage::Metal(buffer) => buffer
                 .contents_mut()
                 .expect("no GPU work uses array storage during CPU access"),
@@ -261,7 +261,7 @@ impl Buffer {
     }
 
     /// The Metal buffer holding the bytes, if they live in unified GPU memory.
-    #[cfg(all(target_os = "macos", not(miri)))]
+    #[cfg(all(feature = "metal", target_os = "macos", not(miri)))]
     pub(crate) fn metal(&self) -> Option<&nuvec_gpu::Buffer> {
         match &self.storage {
             Storage::Metal(buffer) => Some(buffer),
@@ -270,7 +270,7 @@ impl Buffer {
     }
 
     /// The Metal buffer holding the bytes, mutably, if they live in unified GPU memory.
-    #[cfg(all(target_os = "macos", not(miri)))]
+    #[cfg(all(feature = "metal", target_os = "macos", not(miri)))]
     pub(crate) fn metal_mut(&mut self) -> Option<&mut nuvec_gpu::Buffer> {
         match &mut self.storage {
             Storage::Metal(buffer) => Some(buffer),
@@ -285,17 +285,20 @@ impl Buffer {
             #[cfg(all(feature = "cuda", target_os = "linux"))]
             Storage::Cuda(_) => false,
             Storage::Host(_) => true,
-            #[cfg(all(target_os = "macos", not(miri)))]
+            #[cfg(all(feature = "metal", target_os = "macos", not(miri)))]
             Storage::Metal(buffer) => !buffer.is_mapped() && !buffer.in_use(),
         }
     }
 
     /// Whether the bytes live in GPU-visible unified memory.
-    #[cfg_attr(not(all(test, target_os = "macos", not(miri))), allow(dead_code))]
+    #[cfg_attr(
+        not(all(test, feature = "metal", target_os = "macos", not(miri))),
+        allow(dead_code)
+    )]
     pub(crate) fn is_metal(&self) -> bool {
-        #[cfg(all(target_os = "macos", not(miri)))]
+        #[cfg(all(feature = "metal", target_os = "macos", not(miri)))]
         return matches!(self.storage, Storage::Metal(_));
-        #[cfg(not(all(target_os = "macos", not(miri))))]
+        #[cfg(not(all(feature = "metal", target_os = "macos", not(miri))))]
         false
     }
 }
@@ -362,7 +365,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(all(target_os = "macos", not(miri)))]
+    #[cfg(all(feature = "metal", target_os = "macos", not(miri)))]
     fn arrays_live_in_unified_memory() {
         let Some(device) = device() else { return };
         let before = device.memory();

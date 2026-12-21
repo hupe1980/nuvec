@@ -1,6 +1,6 @@
 //! Shared events: GPU work that waits for a value runs only once the CPU signals it.
 
-#![cfg(target_os = "macos")]
+#![cfg(all(feature = "metal", target_os = "macos"))]
 
 use std::time::{Duration, Instant};
 

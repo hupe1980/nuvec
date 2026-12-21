@@ -138,6 +138,32 @@ fn dense<'a>(
     Ok(packed)
 }
 
+// A prefix of [batch, heads, capacity, width] keeps the full head stride.
+// Offset slices, broadcasts and other permutations use the dense fallback.
+fn cache_pitch((meta, data): Operand<'_>) -> Option<usize> {
+    let &[batch, heads, keys, width] = meta.shape.as_slice() else {
+        return None;
+    };
+    let &[batch_stride, head_stride, token_stride, 1] = meta.strides.as_slice() else {
+        return None;
+    };
+    let stride = usize::try_from(head_stride).ok()?;
+    let n = heads.checked_mul(stride)?;
+    let elements = batch.checked_mul(n)?;
+    if data.offset != 0
+        || width == 0
+        || token_stride != width as isize
+        || !stride.is_multiple_of(width)
+        || stride / width < keys
+        || usize::try_from(batch_stride).ok()? != n
+        || elements > i32::MAX as usize
+        || elements > data.buffer.cuda().ok()?.len() / 4
+    {
+        return None;
+    }
+    Some(stride / width)
+}
+
 fn concatenate(
     d: &'static Device,
     result: &mut Buffer,
@@ -273,18 +299,22 @@ pub(crate) fn compute(op: &Primitive, inputs: &[Operand<'_>], out: &Output) -> R
                 d.synchronize().map_err(error)?;
             }
             Primitive::Fast(FastOp::Rope {
-                dims, base, scale, ..
+                dims,
+                base,
+                scale,
+                traditional,
+                ..
             }) => {
                 let mut scratch = None;
                 let x = dense(d, inputs[0], &mut scratch)?;
-                kernels::rotate_halves(
+                kernels::rotate_pairs(
                     d,
                     &mut result,
                     x,
                     typed_input(inputs[1])?,
                     [out.size / dims, out.shape[out.shape.len() - 2], *dims],
-                    f32::from_bits(*base),
-                    f32::from_bits(*scale),
+                    [f32::from_bits(*base), f32::from_bits(*scale)],
+                    *traditional,
                 )
                 .map_err(error)?;
                 d.synchronize().map_err(error)?;
@@ -335,9 +365,17 @@ pub(crate) fn compute(op: &Primitive, inputs: &[Operand<'_>], out: &Output) -> R
                 let (mut a, mut b, mut c) = (None, None, None);
                 let submitted = (|| {
                     let q = dense(d, inputs[0], &mut a)?;
-                    let k = dense(d, inputs[1], &mut b)?;
-                    let v = dense(d, inputs[2], &mut c)?;
-                    kernels::grouped_attention(
+                    let (k, v, pitch) = match (cache_pitch(inputs[1]), cache_pitch(inputs[2])) {
+                        (Some(p), Some(other)) if p == other => {
+                            (inputs[1].1.buffer.cuda()?, inputs[2].1.buffer.cuda()?, p)
+                        }
+                        _ => (
+                            dense(d, inputs[1], &mut b)?,
+                            dense(d, inputs[2], &mut c)?,
+                            inputs[1].0.shape[2],
+                        ),
+                    };
+                    kernels::pitched_attention(
                         d,
                         &mut result,
                         [q, k, v],
@@ -349,6 +387,7 @@ pub(crate) fn compute(op: &Primitive, inputs: &[Operand<'_>], out: &Output) -> R
                             inputs[1].0.shape[2],
                             out.shape[3],
                         ],
+                        pitch,
                         *causal,
                         f32::from_bits(*scale),
                     )
@@ -357,6 +396,12 @@ pub(crate) fn compute(op: &Primitive, inputs: &[Operand<'_>], out: &Output) -> R
                 let completed = d.synchronize().map_err(error);
                 submitted?;
                 completed?;
+            }
+            Primitive::Fast(FastOp::Softmax { .. }) => {
+                let (input, offset) = typed_input(inputs[0])?;
+                kernels::softmax(d, &mut result, input, offset, out.shape[0], out.shape[1])
+                    .map_err(error)?;
+                d.synchronize().map_err(error)?;
             }
             Primitive::Fast(FastOp::RmsNorm { eps }) => {
                 let (mut a, mut b) = (None, None);
@@ -397,6 +442,7 @@ pub(crate) fn compute(op: &Primitive, inputs: &[Operand<'_>], out: &Output) -> R
             }
             Primitive::Binary(BinaryOp::Add) => elementwise(d, Op::Add, &mut result, inputs)?,
             Primitive::Binary(BinaryOp::Multiply) => elementwise(d, Op::Mul, &mut result, inputs)?,
+            Primitive::Binary(BinaryOp::Divide) => elementwise(d, Op::Div, &mut result, inputs)?,
             Primitive::Unary(UnaryOp::Erf) => elementwise(d, Op::Erf, &mut result, inputs)?,
             Primitive::Unary(UnaryOp::Exp) => elementwise(d, Op::Exp, &mut result, inputs)?,
             Primitive::Unary(UnaryOp::Sigmoid) => elementwise(d, Op::Sigmoid, &mut result, inputs)?,

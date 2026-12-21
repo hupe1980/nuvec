@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["mlx==0.32.5"]
+# dependencies = ["mlx==0.33.0"]
 # ///
 """Compiled element-wise functions (GELU, SwiGLU gating, an Adam step): nuvec vs MLX on
 the same machine, uncompiled and compiled.
@@ -10,7 +10,7 @@ same method (one call per `async_eval`, sustained after a warm-up, best of three
 alternating the two programs twice, then prints microseconds per call and the nuvec/MLX
 time ratios with their geometric means.
 
-Usage: `just bench-compile`.
+Usage: `just bench-compile`. Use `uv run scripts/benchmarks/compile.py --replay` for CPU replay.
 """
 
 from __future__ import annotations
@@ -18,7 +18,9 @@ from __future__ import annotations
 import math
 import platform
 import subprocess
+import sys
 import time
+from functools import partial
 from pathlib import Path
 
 import mlx.core as mx
@@ -70,9 +72,10 @@ def mlx_results() -> dict[tuple[str, int, str], tuple[float, float]]:
                 mx.eval(xs)
                 reps = min(max(100_000_000 // n, 20), 4000)
 
-                def burst(run) -> float:
+                def burst(run, reps=reps) -> float:
                     t = time.perf_counter()
-                    for _ in range(reps):
+                    # Count the final synchronous call in reps, as in the Rust benchmark.
+                    for _ in range(reps - 1):
                         mx.async_eval(run())
                     mx.eval(run())
                     return (time.perf_counter() - t) / reps
@@ -81,8 +84,8 @@ def mlx_results() -> dict[tuple[str, int, str], tuple[float, float]]:
                     burst(run)
                     return min(burst(run) for _ in range(3)) * 1e6
 
-                plain = best(lambda: f(*xs))
-                fused = best(lambda: compiled(*xs))
+                plain = best(partial(f, *xs))
+                fused = best(partial(compiled, *xs))
                 out[(name, n, label)] = (plain, fused)
     return out
 
@@ -98,8 +101,16 @@ def nuvec_results() -> dict[tuple[str, int, str], tuple[float, float]]:
 
 
 def main() -> None:
+    if sys.argv[1:] == ["--replay"]:
+        print("CPU replay · steps, first trace + replay (ns), warm replay (ns), completed (ns)", flush=True)
+        subprocess.run(["cargo", "bench", "-q", "-p", "nuvec-compile", "--bench", "compile",
+                        "--", "--replay"], cwd=ROOT, check=True)
+        return
     runs = [(nuvec_results(), mlx_results()) for _ in range(2)]
-    best = lambda side, key, i: min(r[side][key][i] for r in runs)  # noqa: E731
+
+    def best(side, key, i):
+        return min(r[side][key][i] for r in runs)
+
     print(f"GPU compiled element-wise functions, {platform.machine()} {platform.mac_ver()[0]}; "
           f"MLX {mx.__version__}; µs per call (best of 3 bursts x 2 alternating runs)")
     print("| case | elements | dtype | nuvec µs (plain / compiled) | MLX µs (plain / compiled) "

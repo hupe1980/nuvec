@@ -102,14 +102,20 @@ mod fp8;
 mod hadamard;
 mod products;
 // Parts of it are only used by the Metal backend.
-#[cfg_attr(not(all(target_os = "macos", not(miri))), allow(dead_code))]
+#[cfg_attr(
+    not(all(feature = "metal", target_os = "macos", not(miri))),
+    allow(dead_code)
+)]
 mod fused;
 mod gpu;
 pub mod graph;
 mod index;
 mod indexing;
 // Parts of it are only used by the Metal backend.
-#[cfg_attr(not(all(target_os = "macos", not(miri))), allow(dead_code))]
+#[cfg_attr(
+    not(all(feature = "metal", target_os = "macos", not(miri))),
+    allow(dead_code)
+)]
 mod kernel;
 mod kernels;
 pub mod linalg;

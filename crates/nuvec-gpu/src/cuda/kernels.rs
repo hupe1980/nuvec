@@ -208,6 +208,42 @@ pub fn row_sum(
     device.launch(&f, (r, 1), ptx::ROW_THREADS, &mut args)
 }
 
+/// One full warp per contiguous f32 row. Offsets count elements.
+pub fn softmax(
+    device: &'static Device,
+    out: &mut Buffer,
+    input: &Buffer,
+    offset: usize,
+    rows: usize,
+    width: usize,
+) -> Result<()> {
+    if rows == 0
+        || !(1..=1024).contains(&width)
+        || rows
+            > (i32::MAX as usize)
+                .min(out.len() / 4)
+                .min((input.len() / 4).saturating_sub(offset))
+                / width
+    {
+        return Err(CudaError::InvalidArgument(
+            "softmax exceeds storage or indexing limits".into(),
+        ));
+    }
+    let items = width.div_ceil(32).next_power_of_two() as u32;
+    let f = device.function(Program::Softmax(items))?;
+    let (mut o, mut i, mut n) = (
+        out.device_ptr(),
+        input.device_ptr() + offset as u64 * 4,
+        count(width)?,
+    );
+    let mut args = [
+        (&raw mut o).cast(),
+        (&raw mut i).cast(),
+        (&raw mut n).cast(),
+    ];
+    device.launch(&f, (count(rows)?, 1), 32, &mut args)
+}
+
 /// Normalize contiguous f32 rows. A scalar weight is broadcast across each row.
 pub fn rms_norm(
     device: &'static Device,
@@ -274,8 +310,21 @@ pub fn attention(
 pub fn grouped_attention(
     device: &'static Device,
     out: &mut Buffer,
+    inputs: [&Buffer; 3],
+    dims: [usize; 6],
+    causal: bool,
+    scale: f32,
+) -> Result<()> {
+    pitched_attention(device, out, inputs, dims, dims[4], causal, scale)
+}
+
+/// Like [`grouped_attention`], with `pitch` token slots per KV head, including unused capacity.
+pub fn pitched_attention(
+    device: &'static Device,
+    out: &mut Buffer,
     [q, k, v]: [&Buffer; 3],
     [batch, heads, kv_heads, queries, keys, width]: [usize; 6],
+    pitch: usize,
     causal: bool,
     mut scale: f32,
 ) -> Result<()> {
@@ -300,7 +349,11 @@ pub fn grouped_attention(
             .ok_or_else(invalid)
     };
     let mut total = count(rows(heads, queries, q.len().min(out.len()))?)?;
-    rows(kv_heads, keys, k.len().min(v.len()))?;
+    if keys == 0 || pitch < keys {
+        return Err(invalid());
+    }
+    rows(kv_heads, pitch, k.len().min(v.len()))?;
+    let mut pitch = count(pitch)?;
     let (mut nq, mut nk) = (count(queries)?, count(keys)?);
     let (mut dst, mut a, mut b, mut c) = (
         out.device_ptr(),
@@ -308,16 +361,17 @@ pub fn grouped_attention(
         k.device_ptr(),
         v.device_ptr(),
     );
-    // Only the A40 encoder shape has paired latency and accuracy measurements.
-    let (code, blocks) = if [batch, heads, kv_heads, queries, keys, width]
-        == [1, 20, 20, 1500, 1500, 64]
+    // Keep prefill and wide batches on the row-parallel kernels.
+    let (code, blocks, threads) = if queries == 1 && width == 64 && keys >= 32 && total <= 64 {
+        (ptx::ATTENTION64_DECODE, total, 256)
+    } else if [batch, heads, kv_heads, queries, keys, width] == [1, 20, 20, 1500, 1500, 64]
         && !causal
         && device.info().compute_capability == (8, 6)
         && device.info().name == "NVIDIA A40"
     {
-        (ptx::ATTENTION64_GROUPED, nh * nq.div_ceil(16))
+        (ptx::ATTENTION64_GROUPED, nh * nq.div_ceil(16), 128)
     } else {
-        (code, total.div_ceil(4))
+        (code, total.div_ceil(4), 128)
     };
     let f = device.function(Program::Static(code, "attention"))?;
     let mut args = [
@@ -332,8 +386,9 @@ pub fn grouped_attention(
         (&raw mut ratio).cast(),
         (&raw mut masked).cast(),
         (&raw mut scale).cast(),
+        (&raw mut pitch).cast(),
     ];
-    device.launch(&f, (blocks, 1), 128, &mut args)
+    device.launch(&f, (blocks, 1), threads, &mut args)
 }
 
 fn dense_ptr((buffer, offset): (&Buffer, usize), len: usize, bytes: usize) -> Result<u64> {
@@ -494,14 +549,14 @@ pub fn unpack4(
 }
 
 /// Rotate consecutive head rows with one device-resident initial position.
-pub fn rotate_halves(
+pub fn rotate_pairs(
     device: &'static Device,
     out: &mut Buffer,
     x: &Buffer,
     offset: (&Buffer, usize),
     [rows, length, width]: [usize; 3],
-    base: f32,
-    mut scale: f32,
+    [base, mut scale]: [f32; 2],
+    traditional: bool,
 ) -> Result<()> {
     let n = bounded(rows, width)?;
     let half = width / 2;
@@ -513,7 +568,8 @@ pub fn rotate_halves(
     let mut pos = dense_ptr(offset, 1, 4)?;
     let mut exponent = -base.log2() / half as f32;
     let (mut pairs, mut half, mut len) = (count(n / 2)?, count(half)?, count(length)?);
-    let f = device.function(Program::Static(ptx::DECODE, "rotate_halves"))?;
+    let mut interleaved = u32::from(traditional);
+    let f = device.function(Program::Static(ptx::DECODE, "rotate_pairs"))?;
     device.launch(
         &f,
         (pairs.div_ceil(BLOCK), 1),
@@ -527,6 +583,7 @@ pub fn rotate_halves(
             (&raw mut len).cast(),
             (&raw mut exponent).cast(),
             (&raw mut scale).cast(),
+            (&raw mut interleaved).cast(),
         ],
     )
 }

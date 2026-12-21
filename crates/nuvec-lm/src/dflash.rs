@@ -19,7 +19,7 @@ use std::path::Path;
 
 use nuvec::fast::AttentionOptions;
 use nuvec::io::json::{self, Json};
-use nuvec::{Array, DType, Error, Param, Quant, Result, ops};
+use nuvec::{Array, DType, Error, Param, Quant, Quantized, Result, ops};
 use nuvec_nn::{Linear, QuantizedLinear, RmsNorm, Rope, RopeScaling};
 
 use crate::model::{Model, Projection};
@@ -77,14 +77,67 @@ struct Lazy {
 }
 
 impl Lazy {
+    fn required(&mut self, name: &str) -> Result<Array> {
+        self.remove(name)?.ok_or_else(|| {
+            Error::InvalidArgument(format!("DFlash drafter: missing tensor `{name}`"))
+        })
+    }
+
     /// The tensor `name`, if the checkpoint has it (taken once).
     fn remove(&mut self, name: &str) -> Result<Option<Array>> {
         let Some(path) = self.index.remove(name) else {
             return Ok(None);
         };
-        Ok(nuvec::io::load_safetensors_filtered(&path, |n| n == name)?
-            .tensors
-            .remove(name))
+        let mut tensors = nuvec::io::load_safetensors_filtered(&path, |n| n == name)?.tensors;
+        let tensor = tensors.remove(name).ok_or_else(|| {
+            Error::InvalidArgument(format!(
+                "DFlash drafter: indexed tensor `{name}` missing from {}",
+                path.display()
+            ))
+        })?;
+        Ok(Some(tensor))
+    }
+
+    fn projection(
+        &mut self,
+        name: &str,
+        quant: Option<Quant>,
+        requant: Option<Quant>,
+    ) -> Result<Projection> {
+        let weight = self.required(&format!("{name}.weight"))?;
+        let bias = self.remove(&format!("{name}.bias"))?;
+        Ok(match quant {
+            Some(q) if weight.dtype() == DType::U32 => {
+                let packed = Quantized::new(
+                    weight,
+                    self.required(&format!("{name}.scales"))?,
+                    Some(self.required(&format!("{name}.biases"))?),
+                    q,
+                );
+                Projection::Quantized(QuantizedLinear::from_weights(packed, bias)?)
+            }
+            None if weight.dtype() == DType::U32 => {
+                return Err(Error::InvalidArgument(format!(
+                    "DFlash drafter: missing quantization for `{name}`"
+                )));
+            }
+            _ => {
+                let linear = Linear::from_weights(weight, bias)?;
+                match requant {
+                    Some(q) => {
+                        // Evaluated one at a time, so the transient float copies of
+                        // quantization never coexist (peak memory stays near the
+                        // quantized drafter's).
+                        let q = QuantizedLinear::from_linear_with(&linear, q);
+                        let mut parts = vec![q.weight.clone(), q.scales.clone()];
+                        parts.extend(q.biases.clone());
+                        nuvec::eval(&parts)?;
+                        Projection::Quantized(q)
+                    }
+                    None => Projection::Dense(linear),
+                }
+            }
+        })
     }
 }
 
@@ -500,34 +553,31 @@ impl DFlashDrafter {
         }
         let mut weights = Lazy { index };
         // DFlash 2's plain tensors: the convolutions' base kernels and the codebooks.
-        let mut plain = |k: &str| {
-            weights
-                .remove(k)?
-                .ok_or_else(|| invalid(format!("missing tensor `{k}`")))
-        };
         let v2_tensors = match config.v2 {
             None => None,
             Some(_) => {
                 let mut bases = Vec::new();
                 for i in 0..config.layers {
                     bases.push((
-                        plain(&format!("layers.{i}.attention_conv.base_kernel"))?,
-                        plain(&format!("layers.{i}.mlp_conv.base_kernel"))?,
+                        weights.required(&format!("layers.{i}.attention_conv.base_kernel"))?,
+                        weights.required(&format!("layers.{i}.mlp_conv.base_kernel"))?,
                     ));
                 }
                 let codebook = |a: Array| match a.dtype() {
                     DType::U32 => Err(invalid("quantized selector codebooks".into())),
                     _ => Ok(a),
                 };
-                let predecessor = codebook(plain("candidate_selector.predecessor_codebook")?)?;
-                let successor = codebook(plain("candidate_selector.successor_codebook")?)?;
+                let predecessor =
+                    codebook(weights.required("candidate_selector.predecessor_codebook")?)?;
+                let successor =
+                    codebook(weights.required("candidate_selector.successor_codebook")?)?;
                 Some((bases, predecessor, successor))
             }
         };
         // DSpark's Markov embedding (a plain table).
         let markov_w1 = match config.dspark {
             Some(d) if d.markov_rank > 0 => {
-                let w1 = plain("markov_head.markov_w1.weight")?;
+                let w1 = weights.required("markov_head.markov_w1.weight")?;
                 if w1.dtype() == DType::U32 {
                     return Err(invalid("a quantized Markov embedding".into()));
                 }
@@ -535,43 +585,7 @@ impl DFlashDrafter {
             }
             _ => None,
         };
-        let mut take = |k: &str| {
-            weights
-                .remove(k)?
-                .ok_or_else(|| invalid(format!("missing tensor `{k}`")))
-        };
-        let mut projection = |name: &str| -> Result<Projection> {
-            let weight = take(&format!("{name}.weight"))?;
-            let bias = take(&format!("{name}.bias")).ok().map(Param::new);
-            Ok(match quant {
-                Some(q) if weight.dtype() == DType::U32 => Projection::Quantized(QuantizedLinear {
-                    weight,
-                    scales: take(&format!("{name}.scales"))?,
-                    biases: Some(take(&format!("{name}.biases"))?),
-                    bias,
-                    quant: q,
-                }),
-                _ => {
-                    let linear = Linear {
-                        weight: Param::new(weight),
-                        bias,
-                    };
-                    match requant {
-                        Some(q) => {
-                            // Evaluated one at a time, so the transient float copies of
-                            // quantization never coexist (peak memory stays near the
-                            // quantized drafter's).
-                            let q = QuantizedLinear::from_linear_with(&linear, q);
-                            let mut parts = vec![q.weight.clone(), q.scales.clone()];
-                            parts.extend(q.biases.clone());
-                            nuvec::eval(&parts)?;
-                            Projection::Quantized(q)
-                        }
-                        None => Projection::Dense(linear),
-                    }
-                }
-            })
-        };
+        let mut projection = |name: &str| weights.projection(name, quant, requant);
         let fc = projection("fc")?;
         let mut layers = Vec::new();
         for i in 0..config.layers {
@@ -642,7 +656,7 @@ impl DFlashDrafter {
         };
         let mut norm = |name: &str| -> Result<RmsNorm> {
             Ok(RmsNorm {
-                weight: Param::new(take(&format!("{name}.weight"))?),
+                weight: Param::new(weights.required(&format!("{name}.weight"))?),
                 eps: config.eps,
             })
         };
@@ -1006,5 +1020,25 @@ impl Drafter for DFlashDrafter {
             len: drafts.min(7),
             break_even: 1.0,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dflash_optional_bias_must_be_readable_if_indexed() {
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/dflash_qwen3/model.safetensors");
+        let mut weights = Lazy {
+            index: BTreeMap::from([("fc.weight".into(), path.clone())]),
+        };
+        assert!(weights.projection("fc", None, None).is_ok());
+        weights.index.insert("fc.weight".into(), path.clone());
+        weights
+            .index
+            .insert("fc.bias".into(), path.with_extension("missing"));
+        assert!(weights.projection("fc", None, None).is_err());
     }
 }

@@ -1,7 +1,8 @@
 //! Compiled element-wise functions on the GPU, compared against MLX by
 //! `scripts/benchmarks/compile.py` (`just bench-compile`). Prints
 //! `name<TAB>size<TAB>dtype<TAB>us_uncompiled<TAB>us_compiled` per case: time per call in
-//! sustained `async_eval` bursts after a warm-up. The cases and method match the script's.
+//! sustained `async_eval` bursts after a warm-up. With `--replay`, report CPU chain
+//! depth, first call, warm graph construction and completed evaluation in nanoseconds.
 
 use std::time::Instant;
 
@@ -60,10 +61,54 @@ const CASES: &[Case] = &[
     ("adam", 4, adam),
 ];
 
+/// Separate graph construction from completion. Keep the CPU chain unfused.
+fn replay() -> Result<()> {
+    set_default_stream(Stream::default_for(Device::cpu()));
+    let xs = [Array::from_slice(&[0.01_f32; 32], [32])];
+    for depth in [1, 32, 128] {
+        let run = compile_flat(move |xs: &[Array]| {
+            let mut y = xs[0].clone();
+            for _ in 0..depth {
+                y = y.tanh();
+            }
+            Ok(vec![y])
+        });
+        let start = Instant::now();
+        let cold = run(&xs)?;
+        let first = start.elapsed().as_nanos();
+        let expected = cold[0].to_vec::<f32>()?;
+        let measure = |complete: bool| -> Result<u128> {
+            let reps = if complete { 100 } else { 2000 };
+            let mut times = Vec::new();
+            for _ in 0..9 {
+                let t = Instant::now();
+                for _ in 0..reps {
+                    let y = run(&xs)?;
+                    if complete {
+                        nuvec_core::eval(&y)?;
+                    }
+                    std::hint::black_box(y);
+                }
+                times.push(t.elapsed().as_nanos() / reps);
+            }
+            times.sort_unstable();
+            Ok(times[4])
+        };
+        let host = measure(false)?;
+        let completed = measure(true)?;
+        assert_eq!(expected, run(&xs)?[0].to_vec::<f32>()?);
+        println!("replay\t{depth}\t{first}\t{host}\t{completed}");
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     // `cargo test --all-targets` runs bench binaries too: measure only under `cargo bench`.
     if !std::env::args().any(|a| a == "--bench") {
         return Ok(());
+    }
+    if std::env::args().any(|a| a == "--replay") {
+        return replay();
     }
     set_default_stream(Stream::default_for(Device::gpu(0)));
     for (dtype, label) in [(DType::F32, "float32"), (DType::F16, "float16")] {
@@ -77,7 +122,8 @@ fn main() -> Result<()> {
                 let reps = (100_000_000 / n).clamp(20, 4000);
                 let burst = |run: &dyn Fn() -> Result<Vec<Array>>| -> Result<f64> {
                     let t = Instant::now();
-                    for _ in 0..reps {
+                    // The last call waits for completion and counts toward reps.
+                    for _ in 1..reps {
                         async_eval(&run()?)?;
                     }
                     nuvec_core::eval(&run()?)?;

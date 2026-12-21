@@ -28,15 +28,15 @@ pub(crate) static DISPATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::
 
 /// Whether a Metal GPU is available to evaluate on.
 pub(crate) fn available() -> bool {
-    #[cfg(all(target_os = "macos", not(miri)))]
+    #[cfg(all(feature = "metal", target_os = "macos", not(miri)))]
     return nuvec_gpu::Device::shared().is_some();
-    #[cfg(not(all(target_os = "macos", not(miri))))]
+    #[cfg(not(all(feature = "metal", target_os = "macos", not(miri))))]
     false
 }
 
 /// The shared GPU's class letter for routing decisions (`'g'` when unknown).
 pub(crate) fn class() -> char {
-    #[cfg(all(target_os = "macos", not(miri)))]
+    #[cfg(all(feature = "metal", target_os = "macos", not(miri)))]
     if let Some(device) = nuvec_gpu::Device::shared() {
         return device.info().class.unwrap_or('g');
     }
@@ -45,7 +45,10 @@ pub(crate) fn class() -> char {
 
 /// The function constants that specialise the vector attention kernels' pipelines.
 // Read only by the Metal encoder.
-#[cfg_attr(not(all(target_os = "macos", not(miri))), allow(dead_code))]
+#[cfg_attr(
+    not(all(feature = "metal", target_os = "macos", not(miri))),
+    allow(dead_code)
+)]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct VectorFlags {
     pub(crate) has_mask: bool,
@@ -68,7 +71,7 @@ pub(crate) fn vector_threads(
     flags: VectorFlags,
     blocks: usize,
 ) -> usize {
-    #[cfg(all(target_os = "macos", not(miri)))]
+    #[cfg(all(feature = "metal", target_os = "macos", not(miri)))]
     if let Some(device) = nuvec_gpu::Device::shared() {
         use nuvec_gpu::Constant;
         let w = if flags.window { "_w" } else { "" };
@@ -91,21 +94,21 @@ pub(crate) fn vector_threads(
     1024
 }
 
-#[cfg(all(test, target_os = "macos", not(miri)))]
+#[cfg(all(test, feature = "metal", target_os = "macos", not(miri)))]
 pub(crate) use metal::fault;
-#[cfg(all(target_os = "macos", not(miri)))]
+#[cfg(all(feature = "metal", target_os = "macos", not(miri)))]
 pub(crate) use metal::{BufferSignal, ChunkStatus, GpuEval};
-#[cfg(not(all(target_os = "macos", not(miri))))]
+#[cfg(not(all(feature = "metal", target_os = "macos", not(miri))))]
 pub(crate) use stub::GpuEval;
 
 /// Whether `data` can be written in place as `meta`'s storage: the whole of a writable
 /// Metal buffer (not a mapped file), from offset 0.
 pub(crate) fn writable(data: &Data, meta: &Output) -> bool {
-    #[cfg(all(target_os = "macos", not(miri)))]
+    #[cfg(all(feature = "metal", target_os = "macos", not(miri)))]
     return data.offset == 0
         && data.buffer.len() == meta.size * meta.dtype.size()
         && data.buffer.metal().is_some_and(|b| !b.is_mapped());
-    #[cfg(not(all(target_os = "macos", not(miri))))]
+    #[cfg(not(all(feature = "metal", target_os = "macos", not(miri))))]
     {
         let _ = (data, meta);
         false
@@ -116,7 +119,10 @@ pub(crate) fn writable(data: &Data, meta: &Output) -> bool {
 /// 2^32 elements or more: every operand flat (the output's layout) or a scalar (dispatched
 /// in chunks of 2^31 elements), or all of them strided in at most three merged dimensions
 /// (64-bit offsets).
-#[cfg_attr(not(all(target_os = "macos", not(miri))), allow(dead_code))]
+#[cfg_attr(
+    not(all(feature = "metal", target_os = "macos", not(miri))),
+    allow(dead_code)
+)]
 pub(crate) fn large_elementwise(metas: &[&Output], shape: &[usize]) -> bool {
     let scalar = |m: &Output| m.size == 1 || m.strides.iter().all(|&s| s == 0);
     let flat = |m: &Output| m.flags.row_contiguous && m.shape.as_slice() == shape;
@@ -131,7 +137,10 @@ pub(crate) fn large_elementwise(metas: &[&Output], shape: &[usize]) -> bool {
     merged.len() <= 3 && merged.iter().all(|&d| d <= u32::MAX as usize)
 }
 
-#[cfg_attr(not(all(target_os = "macos", not(miri))), allow(dead_code))]
+#[cfg_attr(
+    not(all(feature = "metal", target_os = "macos", not(miri))),
+    allow(dead_code)
+)]
 /// Merges dimensions contiguous for every operand (fewer index divisions per element).
 fn collapse(shape: &[usize], strides: &[&[isize]]) -> (Vec<usize>, Vec<Vec<isize>>) {
     match strides {
@@ -151,7 +160,7 @@ fn collapse(shape: &[usize], strides: &[&[isize]]) -> (Vec<usize>, Vec<Vec<isize
     }
 }
 
-#[cfg(not(all(target_os = "macos", not(miri))))]
+#[cfg(not(all(feature = "metal", target_os = "macos", not(miri))))]
 mod stub {
     use super::*;
 
@@ -280,7 +289,7 @@ mod stub {
     }
 }
 
-#[cfg(all(target_os = "macos", not(miri)))]
+#[cfg(all(feature = "metal", target_os = "macos", not(miri)))]
 mod metal {
     use crate::array::{CollectiveStatus, NodeMap};
 

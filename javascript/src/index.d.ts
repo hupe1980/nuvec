@@ -22,12 +22,13 @@ export interface Tensor {
   relu(): Tensor;
   /** Error-function GELU. GPU support covers matmul, Linear and WebGPU QuantizedLinear results. */
   gelu(): Tensor;
+  /** Normalize the last axis. WebGPU accepts a final matrix of 1–1024 finite scores per row. */
   softmax(): Tensor;
   /** Keep CPU values without the lazy graph. Blocks the calling thread. */
   materialize(): Tensor;
   item(): number;
   toList(): TensorList;
-  /** Evaluate off the calling thread. Defaults to CPU. */
+  /** Return an owned copy. CPU reads of materialized tensors copy locally. Lazy CPU graphs run in a worker. */
   eval(options?: {
     device?: Device | DeviceScope;
     signal?: AbortSignal;
@@ -40,7 +41,14 @@ export function array(input: ArrayLikeInput, shape?: readonly number[]): Tensor;
 export function loadSafetensors(bytes: Uint8Array): Map<string, Tensor>;
 /** Read a complete fetch response with a 64 MiB decoded file limit. */
 export function loadSafetensors(response: Response): Promise<Map<string, Tensor>>;
-/** Attention over [batch, heads, length, width]. Causal sequences align at the end. GPU self-attention can pack three equal-width projections of one input. */
+/** Rotate [batch, ..., tokens, width]. GPU attention requires matching rotations on projected queries and keys. */
+export function rope(
+  x: Tensor,
+  options?: { offset?: number; traditional?: boolean; base?: number },
+): Tensor;
+/** SiLU(gate) times up. GPU evaluation requires two projections of the same input. */
+export function swiglu(gate: Tensor, up: Tensor): Tensor;
+/** Attention over [batch, heads, length, width]. Causal sequences align at the end. GPU self-attention can pack three projections of one input with equal head widths and fewer key/value heads. */
 export function scaledDotProductAttention(
   query: Tensor,
   key: Tensor,
@@ -91,6 +99,25 @@ export function withDevice<T>(
 ): Promise<Awaited<T>>;
 
 export namespace nn {
+  /** Causal inference with [batch, heads, tokens, width] chunks.
+   * Use materialized heads or three projections of one input. For RoPE, set offset to cache.length.
+   * The GPU scope owns the buffers. WebGPU supports up to 2048 tokens. */
+  class AttentionCache {
+    constructor(capacity: number, device: DeviceScope);
+    readonly capacity: number;
+    readonly length: number;
+    /** With an output layer, merge projected heads into [batch, tokens, outputs].
+     * For optional RMSNorm, share one normalized input across Q/K/V.
+     * The residual is the original tensor before normalization. Shapes must match.
+     * feedForward applies RMSNorm and SwiGLU, then adds the post-attention sum. */
+    attend(q: Tensor, k: Tensor, v: Tensor, options?: { signal?: AbortSignal } & (
+      | { output: Linear; residual: Tensor; feedForward: { norm: RMSNorm; gate: Linear; up: Linear; down: Linear } }
+      | { output: Linear; residual?: Tensor; feedForward?: never }
+      | { output?: never; residual?: never; feedForward?: never }
+    )): Promise<Tensor>;
+    truncate(length: number): void;
+    clear(): void;
+  }
   /** Mean squared error over all elements. Shapes must match exactly. */
   function mseLoss(prediction: Tensor, target: Tensor): Tensor;
   interface Layer {
@@ -120,6 +147,7 @@ export namespace nn {
   }
   /** Normalize the last axis by root mean square. Epsilon defaults to 1e-5. */
   class RMSNorm implements Layer {
+    private readonly rmsNormBrand: void;
     constructor(weight?: Tensor | ArrayLikeInput, eps?: number);
     readonly weight?: Tensor;
     readonly eps: number;

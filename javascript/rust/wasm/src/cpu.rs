@@ -43,7 +43,7 @@ pub extern "C" fn reserve(len: usize) -> usize {
 #[unsafe(no_mangle)]
 pub extern "C" fn push(op: usize, a: usize, b: usize, c: usize) -> bool {
     GRAPH.with_borrow_mut(|g| {
-        if g.instructions.len() >= MAX_NODES || !matches!(op, 0..=15 | 18..=23) {
+        if g.instructions.len() >= MAX_NODES || !matches!(op, 0..=15 | 18..=25) {
             return false;
         }
         g.instructions.push([op, a, b, c]);
@@ -222,6 +222,35 @@ impl Graph {
                         .ok_or_else(invalid)?;
                     Array::from_slice(data, &shape[..rank])
                 }
+                25 => {
+                    let x = at(a & 0xffff)?;
+                    let &[rows, width] = x.shape() else {
+                        return Err(invalid());
+                    };
+                    let length = (a >> 16) + 1;
+                    let offset = b & 0x7fff_ffff;
+                    let base = f32::from_bits(c as u32);
+                    if width <= 0
+                        || width % 2 != 0
+                        || !(rows as usize).is_multiple_of(length)
+                        || offset + length > 1 << 24
+                        || !base.is_finite()
+                        || base < 1.
+                    {
+                        return Err(invalid());
+                    }
+                    let heads = x.reshape([rows / length as i32, length as i32, width]);
+                    nuvec::fast::rope(
+                        &heads,
+                        width,
+                        b >> 31 != 0,
+                        Some(base),
+                        1.,
+                        &Array::from(offset as i32),
+                        None,
+                    )
+                    .reshape([rows, width])
+                }
                 1 => at(a)?.add(at(b)?),
                 2 => at(a)?.multiply(at(b)?),
                 3 => at(a)?.sum(..),
@@ -229,6 +258,8 @@ impl Graph {
                 5 => relu(at(a)?),
                 6 => gelu(at(a)?),
                 7 => at(a)?.softmax(-1),
+                // Use the differentiable Rust composition without linking the native graph compiler.
+                24 if at(a)?.shape() == at(b)?.shape() => nuvec_nn::silu(at(a)?).multiply(at(b)?),
                 8 => Linear::from_weights(
                     at(b)?.clone(),
                     if c == 0 {
@@ -470,15 +501,20 @@ fn gradient_budget_includes_primal_attention_scores() {
 #[unsafe(no_mangle)]
 pub extern "C" fn affine() -> usize {
     GRAPH.with_borrow_mut(|g| {
-        if !(1..=32).contains(&g.instructions.len()) {
+        // Softmax has no operands. Its row width comes from the validated final layer.
+        let (layers, normalize) = match g.instructions.as_slice() {
+            [layers @ .., [7, 0, 0, 0]] => (layers, true),
+            layers => (layers, false),
+        };
+        if !(1..=32).contains(&layers.len()) {
             return 0;
         }
-        let [_, rows, first, _] = g.instructions[0];
+        let [_, rows, first, _] = layers[0];
         let mut width = first;
         let mut work = 1 << 30;
         let mut space = MAX_VALUES - g.data.len();
         let mut end = 0;
-        for &[flags, m, k, n] in &g.instructions {
+        for &[flags, m, k, n] in layers {
             if flags > 5
                 || m != rows
                 || k != width
@@ -510,7 +546,7 @@ pub extern "C" fn affine() -> usize {
 
         let (input, mut rest) = g.data.split_at(rows * first);
         let mut previous = None;
-        for &[flags, m, k, n] in &g.instructions {
+        for &[flags, m, k, n] in layers {
             let groups = (k / 64) * n;
             let (words, tail) = rest.split_at(groups * 8);
             let (scales, tail) = tail.split_at(groups);
@@ -542,8 +578,38 @@ pub extern "C" fn affine() -> usize {
             previous = Some(y);
         }
         g.data = previous.unwrap();
+        if normalize {
+            for row in g.data.chunks_exact_mut(width) {
+                let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let mut sum = 0.0_f64;
+                for v in row.iter_mut() {
+                    *v = (*v - max).exp();
+                    sum += f64::from(*v);
+                }
+                let scale = sum.recip() as f32;
+                for v in row {
+                    *v *= scale;
+                }
+            }
+        }
         g.data.as_ptr() as usize
     })
+}
+
+#[test]
+fn affine_rejects_malformed_softmax() {
+    for steps in [
+        &[[7, 0, 0, 0]][..],
+        &[[0, 1, 64, 1], [7, 1, 0, 0]],
+        &[[7, 0, 0, 0], [0, 1, 64, 1]],
+        &[[0, 1, 64, 1], [7, 0, 0, 0], [7, 0, 0, 0]],
+    ] {
+        assert_ne!(reserve(74), 0);
+        for &[op, a, b, c] in steps {
+            assert!(push(op, a, b, c));
+        }
+        assert_eq!(affine(), 0);
+    }
 }
 
 #[test]

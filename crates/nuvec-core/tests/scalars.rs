@@ -177,7 +177,7 @@ fn earlier_failure_wins_over_overflow() {
     ));
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "metal", target_os = "macos"))]
 #[test]
 fn scalars_on_gpu() {
     if cfg!(miri) {

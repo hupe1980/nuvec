@@ -6,6 +6,50 @@ weight = 50
 group = "GPU"
 +++
 
+## Which package should I install?
+
+- **Rust** · Start with [nuvec](@/docs/getting-started.md). Use Metal on Apple Silicon or build with the [CUDA feature](#does-nuvec-support-cuda) on supported Linux hosts.
+- **Python** · The [standard wheel](@/docs/python.md#how-do-i-check-an-installed-wheel) runs on CPU and includes Metal on macOS. An NVIDIA driver alone cannot enable CUDA. Use a [CUDA build](@/docs/python.md#how-do-i-run-python-on-cuda) or run `python -m nuvec --check cpu`.
+- **JavaScript** · [npm install nuvec](@/docs/javascript.md) includes Wasm CPU and browser WebGPU. Native Node Metal and CUDA require a separate add-on. For gradients choose CPU explicitly.
+
+## Do I need a Metal feature in Cargo?
+
+No. On macOS, `cargo add nuvec` includes Metal automatically. The same applies to `nuvec-nn` and `nuvec-lm`. In a development checkout all three crates expose `accelerate` for CPU math routines. The `cuda` feature enables the NVIDIA backend on Linux.
+
+To run on CPU on a Mac, select `Device::cpu()` with `with_stream`. You can keep Metal available for other requests.
+
+To omit Metal from a **source build**, disable defaults on every Nuvec dependency. In a workspace checkout, try the same example both ways.
+
+```sh
+cargo run -p nuvec-nn --example digits --no-default-features -- cpu
+cargo run -p nuvec-nn --example digits --no-default-features --features metal -- metal
+```
+
+For `nuvec-lm`, enable `chat` explicitly if you still need chat templates. If another dependency enables Metal, `cargo tree -e features -i nuvec-core` shows which one. Published 0.25.0 builds Metal on macOS even with defaults disabled.
+
+## Which operations ran on each device?
+
+Read each pair from left to right. The first value is the result for a valid input. The second shows what happened when one input changed. Only the **plan** row predicts eligibility without hardware. **Unknown** means the planner gave no answer.
+
+| Route | Dense | Four-bit | Causal attention | First gradient |
+|---|---|---|---|---|
+| Rust CPU | 64 / Shape | 64 / Scales | Ones / Ones | [2, 4, 6] / Scalar |
+| Rust Metal | 64 / Shape | 64 / Scales | Ones / Ones | [2, 4, 6] / Scalar |
+| npm Wasm CPU | 64 / Shape | 64 / Scales | Ones / Ones | [2, 4, 6] / Scalar |
+| npm WebGPU | 64 / Shape | 64 / Scales | Ones / Ones | Use CPU / Scalar |
+| Rust CUDA plan only | Eligible / Unknown | Eligible / Unknown | Tiled / Width | Unknown / Unknown |
+| Rust CUDA A40 · 595.112.13 | 64 / Shape | 64 / Scales | Ones / Width | [2, 4, 6] / Scalar |
+| Rust CUDA L4 · 595.112.07 | 64 / Shape | 64 / Scales | Ones / Width | [2, 4, 6] / Scalar |
+
+These checks use contiguous float32 inputs. A number or **Ones** describes every output element. For each refusal, correct the input or choose another device explicitly.
+
+- **Dense** · Multiply all-ones matrices [2, 64] and [64, 8] with zero bias. **Shape** rejects seven bias values. Supply eight.
+- **Four-bit** · Project [1, 64] through eight affine U4 rows of ones with group size 64. **Scales** rejects seven scales. Supply one per row.
+- **Causal attention** · Zero queries and keys with unit values, all [1, 1, 2, 64]. The boundary uses width 63. **Width** means CUDA rejected it. Keep the model dimensions and select CPU for this case.
+- **First gradient** · Differentiate the sum of squares at [1, 2, 3]. **Scalar** means the loss was a vector without a seed. Sum it first. For **Use CPU**, evaluate the gradient with `await gradient.eval({ device: "cpu" })`.
+
+[Run the Rust checks](https://github.com/hupe1980/nuvec/blob/v0.25.0/crates/nuvec/tests/device_report.rs) with `cargo test -p nuvec --test device_report`. On CUDA add `--features cuda` and set `NUVEC_REQUIRE_CUDA=1`. The two NVIDIA rows identify the drivers used for these inputs only. The [browser checks](@/docs/javascript.md) used Chrome 159 on Apple Silicon. Other shapes, derivatives and drivers need their own checks.
+
 ## Which backend is selected?
 
 Call `nuvec::device_report()` to check backend availability. The entries are always CPU, Metal and CUDA in that order.
@@ -29,7 +73,7 @@ for device in nuvec::device_report() {
 
 | Workload | Metal | CUDA | Browser WebGPU |
 |---|---|---|---|
-| Two-layer [four-bit digit classifier](@/docs/javascript.md#run-a-four-bit-digit-classifier) | Python | Python CUDA build on A40 and L4 | JavaScript |
+| Two-layer [four-bit digit classifier](@/docs/javascript.md#run-a-four-bit-digit-classifier) | [Rust](@/docs/neural-networks.md#load-packed-layers-by-name) and Python | Rust and Python on A40 and L4 | JavaScript |
 | [YOLOv8n detection and pose](https://github.com/hupe1980/nuvec/tree/main/examples/yolo) | Rust example | Unsupported | Unsupported |
 | [Qwen3-0.6B-4bit text generation](@/docs/python.md#inspect-and-run-a-local-model) | Rust and Python | [Greedy decoding](#can-i-run-a-quantized-decoder-on-cuda) on A40 and L4 | [Streaming greedy completions, including the Base variant](@/docs/javascript.md#run-qwen3-in-a-browser) |
 
@@ -61,7 +105,9 @@ fn main() -> Result<()> {
 }
 ```
 
-For ReLU, use `x.maximum(0.0)` in Rust or [`nv.relu(x)`](@/docs/python.md#how-do-i-apply-relu) in Python. For SiLU, use `x.multiply(x.sigmoid())` in Rust or `nv.silu(x)` in Python. [SwiGLU](@/docs/python.md#how-do-i-use-swiglu) adds a second projection as a multiplicative input. CUDA runs these as separate elementwise operations. Rust builds from the development branch also support `x.erf()` on float32 CUDA arrays.
+For [rotary positions](@/docs/python.md#how-do-i-apply-rotary-positions), CUDA rotates full float32 heads in either split or adjacent pairs. Rust callers pass a scalar i32 offset to `nuvec::fast::rope`. Partial widths and custom frequency tensors require another backend.
+
+For ReLU, use `x.maximum(0.0)` in Rust or [`nv.relu(x)`](@/docs/python.md#how-do-i-apply-relu) in Python. For SiLU, use `x.multiply(x.sigmoid())` in Rust or `nv.silu(x)` in Python. [SwiGLU](@/docs/python.md#how-do-i-use-swiglu) adds a second projection as a multiplicative input. CUDA runs these as separate elementwise operations. Development builds support float32 `x.divide(y)` and `x.erf()` on CUDA. Together they let `nuvec_nn::gelu(&x)` use its standard error-function formula.
 
 CUDA can join f32 views with `nv.concatenate` and apply [RMS normalization](@/docs/python.md#how-do-i-normalize-token-embeddings) before a projection. Joining copies each nonempty input directly into its part of the output. Normalization may need a contiguous temporary for strided inputs.
 
@@ -70,6 +116,12 @@ For [bidirectional attention](@/docs/python.md#how-do-i-run-bidirectional-attent
 ### Which NVIDIA GPU is device zero?
 
 Nuvec selects the first visible CUDA device. To use the same physical GPU across processes, copy its full `GPU-…` identifier from `nvidia-smi -L` and set `CUDA_VISIBLE_DEVICES` to that identifier before starting each process. The selected GPU becomes device zero. [NVIDIA documents how visibility changes device order](https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/environment-variables.html).
+
+### How do I get class probabilities on CUDA?
+
+In a development checkout, use `scores.softmax(-1)` in Rust or `nv.softmax(scores, axis=-1)` in Python. Pass a contiguous float32 matrix with at least one row and 1–1,024 columns. Compute the probabilities on the same device as the scores and copy only the final result to the host. For a class index alone, compare scores directly.
+
+Ordinary CUDA evaluation accepts this operation. The strict projection profile rejects it. For wider rows, choose CPU or Metal before building the graph.
 
 ### How do I verify CUDA execution?
 
@@ -103,6 +155,10 @@ Yes. Rust and Python CUDA builds run greedy generation with [Qwen3-0.6B-4bit](ht
 `nuvec::memory::cuda_device_info()?` reports the name, compute capability and total device bytes for ordinal zero without changing selection. It can initialize the runtime. In development builds, `driver_release` is the installed NVIDIA release from NVML, or `None` if unavailable. The integer `driver_version` is the CUDA API level, for example 13020 for CUDA 13.2. Total bytes are a hardware limit. Check free memory and reserve space for weights, temporary buffers and growing request state separately.
 
 CUDA supports grouped f32 attention at widths 64, 128 and 256. Query heads must be a positive multiple of key heads. A causal query sees its prefix through the corresponding key, aligned at the end of the sequence. CUDA requires at least as many keys as queries.
+
+For [incremental attention](@/docs/neural-networks.md#how-do-i-cache-attention-keys-and-values), CUDA reads the active prefix directly when keys and values start at offset zero and have matching contiguous head storage with the same capacity. Other layouts can require a packing copy.
+
+For a single query token with 64 features per head, CUDA splits the active keys across thread groups once the prefix reaches 32 tokens. This path handles up to 64 query heads across the batch and combines partial results in one kernel. The threshold uses the number of live tokens, so reserving a larger cache won’t trigger it early.
 
 Rust supports float32 `slice_update` with a unit step and at most one partially selected axis. A write to `(.., .., start..end, ..)` can update a key or value cache. Retaining an earlier snapshot can require another full allocation. Drop unused views before the next write. Stepped or multi-axis subregions fail graph validation.
 

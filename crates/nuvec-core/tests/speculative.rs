@@ -39,7 +39,7 @@ fn reference(choices: &[u32], draft: &[u32], eos: &[u32]) -> (usize, u32, bool) 
 
 fn devices() -> Vec<Device> {
     let mut d = vec![Device::cpu()];
-    if cfg!(target_os = "macos") && !cfg!(miri) {
+    if cfg!(all(feature = "metal", target_os = "macos")) && !cfg!(miri) {
         set_default_stream(Stream::default_for(Device::gpu(0)));
         if (&Array::from(1.0f32) + 1.0).eval().is_ok() {
             d.push(Device::gpu(0));

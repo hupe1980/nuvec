@@ -138,6 +138,72 @@ impl Quant {
         self == Self::affine(64, 4)
     }
 
+    /// Validate the packed row layout without constructing a graph.
+    pub(crate) fn packed_columns(
+        self,
+        op: &str,
+        w: &Array,
+        scales: &Array,
+        biases: Option<&Array>,
+    ) -> Result<usize> {
+        let (group_size, bits) = self.checked(op)?;
+        let n = w.ndim();
+        let invalid = |what: String| Err(Error::InvalidArgument(format!("{op}: {what}")));
+        if w.dtype() != DType::U32 {
+            return invalid(format!("packed weights must be uint32, got {}", w.dtype()));
+        }
+        if self.mode == QuantMode::Affine {
+            let Some(biases) = biases else {
+                return invalid("missing affine biases".into());
+            };
+            if !matches!(scales.dtype(), DType::F16 | DType::BF16 | DType::F32)
+                || biases.dtype() != scales.dtype()
+                || biases.dims() != scales.dims()
+            {
+                return invalid(format!(
+                    "scales and biases must share a float dtype and shape, got {} {:?} and {} {:?}",
+                    scales.dtype(),
+                    scales.dims(),
+                    biases.dtype(),
+                    biases.dims()
+                ));
+            }
+        } else if scales.dtype() != DType::U8 {
+            return invalid(format!(
+                "scale type must be uint8 but received type {}",
+                scales.dtype()
+            ));
+        }
+        let overflow = || Error::InvalidArgument(format!("{op}: packed row width overflows usize"));
+        let packed = w
+            .dims()
+            .last()
+            .copied()
+            .unwrap_or(0)
+            .checked_mul(32)
+            .ok_or_else(overflow)?;
+        let groups = scales
+            .dims()
+            .last()
+            .copied()
+            .unwrap_or(0)
+            .checked_mul(group_size)
+            .ok_or_else(overflow)?;
+        if n < 2
+            || scales.ndim() != n
+            || w.dims()[..n - 1] != scales.dims()[..n - 1]
+            || packed != groups.checked_mul(bits).ok_or_else(overflow)?
+        {
+            return invalid(format!(
+                "packed weights {:?} and scales {:?} do not match group size {group_size} \
+                 and {bits} bits",
+                w.dims(),
+                scales.dims()
+            ));
+        }
+        Ok(groups)
+    }
+
     /// The group size and bit width, after MLX's checks for the mode.
     pub(crate) fn checked(self, op: &str) -> Result<(usize, usize)> {
         let invalid = |msg: String| Err(Error::InvalidArgument(format!("{op}: {msg}")));
@@ -262,6 +328,16 @@ impl Quantized {
     #[track_caller]
     pub fn dequantize(&self, dtype: impl Into<Option<DType>>) -> Array {
         crate::ops::dequantize(self, dtype)
+    }
+
+    /// Logical values per row after checking code and group metadata. This does
+    /// not build a graph, evaluate the arrays or check backend availability.
+    pub fn columns(&self) -> Result<usize> {
+        self.check()?;
+        let op = "Quantized::columns";
+        check_groups(op, self.quant.mode, &self.scales, self.biases.as_ref())?;
+        self.quant
+            .packed_columns(op, &self.weight, &self.scales, self.biases.as_ref())
     }
 
     /// Logical bytes of the codes and all present parameters, without evaluation.

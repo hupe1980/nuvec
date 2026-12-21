@@ -15,6 +15,45 @@ mod hardware {
     static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
+    fn division() {
+        run(|| {
+            let a = [1f32, -1., 0., -0., f32::MIN_POSITIVE, f32::INFINITY];
+            let b = [3f32, -0., 2.];
+            let x = Array::from_slice(&a, [6, 1]);
+            let y = Array::from_slice(&b, [1, 3]);
+            let result = x.divide(&y);
+            assert_eq!(result.device(), Device::cuda(0).unwrap());
+            let values = result.to_vec::<f32>().unwrap();
+            assert_eq!(values.len(), 18);
+            for (i, v) in values.iter().enumerate() {
+                let expected = a[i / 3] / b[i % 3];
+                if expected.is_nan() {
+                    assert!(v.is_nan());
+                } else {
+                    assert_eq!(v.to_bits(), expected.to_bits());
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn softmax_rows() {
+        run(|| {
+            super::check_probabilities();
+            for x in [
+                Array::from_slice(&[0f32; 1025], [1, 1025]),
+                Array::from_slice(&[0f32; 6], [2, 3]).t(),
+                Array::from_slice(&[] as &[f32], [0, 10]),
+            ] {
+                let y = x.softmax(-1);
+                let graph = nuvec_core::schedule(std::slice::from_ref(&y));
+                assert_eq!(graph.cuda_support().unwrap().code, "unsupported_softmax");
+                assert!(graph.validate().is_err());
+            }
+        });
+    }
+
+    #[test]
     fn hidden_device() {
         if std::env::var("CUDA_VISIBLE_DEVICES").as_deref() == Ok("") {
             assert!(Device::cuda(0).is_err());
@@ -181,6 +220,78 @@ mod hardware {
     }
 
     #[test]
+    fn attention_reads_cache_prefix_without_packing() {
+        run(|| {
+            use nuvec_core::fast::{AttentionOptions, scaled_dot_product_attention};
+            let device = Runtime::shared().unwrap();
+            for width in [64, 128, 256] {
+                let q = Array::from_slice(&vec![0f32; 2 * 4 * 2 * width], [2, 4, 2, width]);
+                let data: Vec<f32> = (0..4 * 7 * width).map(|i| (i / width) as f32).collect();
+                let store = Array::from_slice(&data, [2, 2, 7, width]);
+                let prefix = store.i((.., .., ..3, ..));
+                q.eval().unwrap();
+                prefix.eval().unwrap();
+                let y = scaled_dot_product_attention(
+                    &q,
+                    &prefix,
+                    &prefix,
+                    1.,
+                    &AttentionOptions::causal(),
+                );
+                let before = device.kernel_launches();
+                y.eval().unwrap();
+                assert_eq!(device.kernel_launches() - before, 1);
+                for (i, row) in y.to_vec::<f32>().unwrap().chunks_exact(width).enumerate() {
+                    let expected = (i / 4 * 7) as f32 + if i % 2 == 0 { 0.5 } else { 1. };
+                    assert!(row.iter().all(|v| (v - expected).abs() < 1e-5));
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn rotary_pairs() {
+        run(|| {
+            let data: Vec<_> = (0..120).map(|i| (i as f32 - 60.) / 64.).collect();
+            let x = Array::from_slice(&data, [2, 2, 5, 6]);
+            for traditional in [false, true] {
+                for offset in [-2i32, 17, i32::MAX] {
+                    let scale = if offset == i32::MAX { 1e-8 } else { 0.75 };
+                    let y = nuvec_core::fast::rope(
+                        &x,
+                        6,
+                        traditional,
+                        Some(256.),
+                        scale,
+                        &Array::from(offset),
+                        None,
+                    );
+                    let values = y.to_vec::<f32>().unwrap();
+                    for (row, input) in data.chunks_exact(6).enumerate() {
+                        for i in 0..3 {
+                            let (a, b) = if traditional {
+                                (2 * i, 2 * i + 1)
+                            } else {
+                                (i, i + 3)
+                            };
+                            let angle = (offset as f32 + (row % 5) as f32)
+                                * scale
+                                * 256f32.powf(-(i as f32) / 3.);
+                            let (s, c) = angle.sin_cos();
+                            assert!(
+                                (values[row * 6 + a] - (input[a] * c - input[b] * s)).abs() < 1e-5
+                            );
+                            assert!(
+                                (values[row * 6 + b] - (input[b] * c + input[a] * s)).abs() < 1e-5
+                            );
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    #[test]
     fn token_rows_and_decode() {
         run(|| {
             use nuvec_core::{Quantized, fast};
@@ -217,7 +328,7 @@ mod hardware {
             }
             let count = Runtime::shared().unwrap().kernel_launches();
             assert!(
-                fast::rope(&x, 128, true, Some(1e6), 1., &Array::from(0i32), None)
+                fast::rope(&x, 64, true, Some(1e6), 1., &Array::from(0i32), None)
                     .eval()
                     .is_err()
             );
@@ -676,6 +787,9 @@ fn offline_cuda_profile() {
     let y = (x.matmul(&x) + Array::from([1_f32, 2.])).sigmoid().sum(1);
     let check = |a: &Array| schedule(std::slice::from_ref(a)).cuda_profile().unwrap();
     assert_eq!(check(&y).status, "candidate");
+    let divided = x.divide(Array::from([3_f32, 2.]));
+    assert_eq!(check(&divided).status, "candidate");
+    assert!(!divided.is_evaluated());
     let bad = check(&y.sin());
     assert_eq!(
         (bad.status, bad.code, bad.operation),
@@ -787,5 +901,57 @@ fn offline_half_products() {
         let weights = half.reshape([1, 2, 3]);
         assert_eq!(check(&batched.matmul(&weights)).status, "unsupported");
         assert!(!half.is_evaluated());
+    }
+}
+
+fn check_probabilities() {
+    use nuvec_core::Array;
+    for width in [1, 10, 31, 32, 33, 127, 128, 129, 1000, 1024] {
+        for rows in [1, 4, 1797] {
+            let input: Vec<_> = (0..rows * width)
+                .map(|i| match i / width % 4 {
+                    0 => 10000.0,
+                    1 => {
+                        if i % width == width - 1 {
+                            10000.0
+                        } else {
+                            -10000.0
+                        }
+                    }
+                    _ => ((i * 73 % 193) as f32 - 96.) * 0.125,
+                })
+                .collect();
+            let x = Array::from_slice(&input, [rows as i32, width as i32]);
+            let p = x.softmax(-1);
+            assert_eq!(p.device(), x.device());
+            assert_eq!(p.shape(), x.shape());
+            let actual = p.to_vec::<f32>().unwrap();
+            for (row, y) in input.chunks(width).zip(actual.chunks(width)) {
+                let peak = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let exp = |v: &f32| (f64::from(*v) - f64::from(peak)).exp();
+                let total = row.iter().map(exp).sum::<f64>();
+                assert!((y.iter().copied().map(f64::from).sum::<f64>() - 1.).abs() < 1e-5);
+                for (v, &prob) in row.iter().zip(y) {
+                    assert!((f64::from(prob) - exp(v) / total).abs() < 2e-6);
+                }
+            }
+        }
+    }
+    let neg = f32::NEG_INFINITY;
+    let x = Array::from_slice(
+        &[neg, 0., neg, neg, f32::NAN, 0., f32::INFINITY, 1.],
+        [4, 2],
+    );
+    let y = x.softmax(-1).to_vec::<f32>().unwrap();
+    assert_eq!(&y[..2], &[0., 1.]);
+    assert!(y[2..].iter().all(|v| v.is_nan()), "{y:?}");
+}
+
+#[test]
+fn softmax_controls() {
+    nuvec_core::with_stream(Device::cpu(), check_probabilities);
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    if nuvec_core::device_report()[1].array_support() {
+        nuvec_core::with_stream(Device::gpu(0), check_probabilities);
     }
 }

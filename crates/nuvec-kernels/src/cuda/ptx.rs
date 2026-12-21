@@ -3,7 +3,9 @@
 //! and round to nearest even on store, so an f16/bf16 add or multiply is the IEEE result.
 //! Elementwise transcendentals use polynomial approximations. Online attention uses PTX ex2.
 
-pub use super::attention::{ATTENTION64, ATTENTION64_GROUPED, ATTENTION128, ATTENTION256};
+pub use super::attention::{
+    ATTENTION64, ATTENTION64_DECODE, ATTENTION64_GROUPED, ATTENTION128, ATTENTION256,
+};
 use std::fmt::Write;
 
 /// An element type of the generated kernels.
@@ -44,6 +46,8 @@ pub enum Op {
     Add,
     /// `a · b`.
     Mul,
+    /// IEEE division rounded to nearest, ties to even.
+    Div,
     /// Elementwise maximum, propagating either NaN.
     Maximum,
     /// `eᵃ`.
@@ -58,7 +62,7 @@ impl Op {
     /// Its operand count.
     pub fn arity(self) -> usize {
         match self {
-            Self::Add | Self::Mul | Self::Maximum => 2,
+            Self::Add | Self::Mul | Self::Div | Self::Maximum => 2,
             Self::Copy | Self::Exp | Self::Erf | Self::Sigmoid => 1,
         }
     }
@@ -68,6 +72,7 @@ impl Op {
             Self::Copy => "copy",
             Self::Add => "add",
             Self::Mul => "mul",
+            Self::Div => "div",
             Self::Maximum => "maximum",
             Self::Exp => "exp",
             Self::Erf => "erf",
@@ -321,9 +326,9 @@ impl Builder {
 
     fn apply(&mut self, op: Op, args: &[String]) -> String {
         match op {
-            Op::Add | Op::Mul => {
+            Op::Add | Op::Mul | Op::Div => {
                 let y = self.f();
-                let m = if op == Op::Add { "add" } else { "mul" };
+                let m = op.name();
                 self.i(format!("{m}.rn.f32 {y}, {}, {}", args[0], args[1]));
                 y
             }
@@ -597,6 +602,73 @@ fn float_conversion_abi() {
 /// Threads per block of [`row_sum`].
 pub const ROW_THREADS: u32 = 256;
 
+/// Stable softmax in registers. Each lane holds up to 32 adjacent warp tiles.
+/// Inactive columns contribute negative infinity to max and zero to the sum.
+pub fn softmax(items: u32) -> Kernel {
+    assert!(items.is_power_of_two() && items <= 32);
+    let name = format!("nuvec_softmax_{items}");
+    let params = [
+        ".param .u64 out".into(),
+        ".param .u64 in0".into(),
+        ".param .u32 len".into(),
+    ];
+    let mut b = Builder::default();
+    let (row, lane, n, index) = (b.r(), b.r(), b.r(), b.r());
+    let (src, dst) = (b.rd(), b.rd());
+    b.i(format!("mov.u32 {row}, %ctaid.x"));
+    b.i(format!("mov.u32 {lane}, %tid.x"));
+    b.i(format!("ld.param.u32 {n}, [len]"));
+    b.i(format!("ld.param.u64 {src}, [in0]"));
+    b.i(format!("ld.param.u64 {dst}, [out]"));
+    b.i(format!("mad.lo.u32 {index}, {row}, {n}, {lane}"));
+    let input = b.address(&src, &index, 4);
+    let output = b.address(&dst, &index, 4);
+    let peak = b.f();
+    b.i(format!("mov.f32 {peak}, 0fff800000"));
+    let mut values = Vec::new();
+    for j in 0..items {
+        let (col, valid, v) = (b.r(), b.p(), b.f());
+        b.i(format!("add.u32 {col}, {lane}, {}", j * 32));
+        b.i(format!("setp.lt.u32 {valid}, {col}, {n}"));
+        b.i(format!("mov.f32 {v}, 0fff800000"));
+        b.i(format!("@{valid} ld.global.f32 {v}, [{input}+{}]", j * 128));
+        b.i(format!("max.f32 {peak}, {peak}, {v}"));
+        values.push((v, valid));
+    }
+    let reduce = |b: &mut Builder, op: &str, acc: &str| {
+        for delta in [16, 8, 4, 2, 1] {
+            let other = b.f();
+            b.i(format!(
+                "shfl.sync.bfly.b32 {other}, {acc}, {delta}, 31, 0xffffffff"
+            ));
+            b.i(format!("{op}.f32 {acc}, {acc}, {other}"));
+        }
+    };
+    reduce(&mut b, "max", &peak);
+    let sum = b.f();
+    b.i(format!("mov.f32 {sum}, 0f00000000"));
+    for (v, _) in &values {
+        b.i(format!("sub.f32 {v}, {v}, {peak}"));
+        b.i(format!("mul.f32 {v}, {v}, 0f3fb8aa3b"));
+        b.i(format!("ex2.approx.f32 {v}, {v}"));
+        b.i(format!("add.f32 {sum}, {sum}, {v}"));
+    }
+    reduce(&mut b, "add", &sum);
+    b.i(format!("rcp.rn.f32 {sum}, {sum}"));
+    for (j, (v, valid)) in values.iter().enumerate() {
+        b.i(format!("mul.f32 {v}, {v}, {sum}"));
+        b.i(format!(
+            "@{valid} st.global.f32 [{output}+{}], {v}",
+            j * 128
+        ));
+    }
+    b.i("ret");
+    Kernel {
+        ptx: b.finish(&name, &params, None),
+        name,
+    }
+}
+
 /// The sum of each contiguous row: parameters `(out, in, len, rows)`, one block of
 /// [`ROW_THREADS`] per row. Each thread accumulates a strided share in f32, warps reduce
 /// with shuffles, and the first warp reduces the warps' sums; the result is rounded to
@@ -764,6 +836,7 @@ mod tests {
             Op::Copy,
             Op::Add,
             Op::Mul,
+            Op::Div,
             Op::Maximum,
             Op::Exp,
             Op::Erf,
@@ -772,6 +845,10 @@ mod tests {
             for dtype in [DType::F32, DType::F16, DType::BF16] {
                 for dims in [None, Some(1), Some(4)] {
                     let k = elementwise(op, dtype, dims);
+                    if op == Op::Div {
+                        assert_eq!(op.arity(), 2);
+                        assert!(k.ptx.contains("div.rn.f32"));
+                    }
                     if op == Op::Maximum {
                         assert_eq!(op.arity(), 2);
                         assert!(k.ptx.contains("max.NaN.f32"));

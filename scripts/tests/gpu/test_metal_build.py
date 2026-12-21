@@ -30,16 +30,17 @@ class BuildInputs(unittest.TestCase):
         }
         self.env.pop("DOCS_RS", None)
 
-    def test_reused_script(self):
+    def run_script(self, *, metal):
         origin = str(self.root / "other")
         binary = self.root / "build-script"
+        features = ["--cfg", 'feature="metal"'] if metal else []
         subprocess.run(
-            ["rustc", "--edition=2024", self.pkg / "build.rs", "-o", binary],
+            ["rustc", "--edition=2024", *features, self.pkg / "build.rs", "-o", binary],
             env={**self.env, "CARGO_MANIFEST_DIR": origin},
             check=True,
             timeout=60,
         )
-        output = subprocess.check_output(
+        return subprocess.check_output(
             [binary],
             cwd=self.pkg,
             text=True,
@@ -51,6 +52,16 @@ class BuildInputs(unittest.TestCase):
                 "OUT_DIR": str(self.root),
             },
         )
+
+    def test_disabled_skips_shaders(self):
+        shutil.rmtree(self.shaders)
+        output = self.run_script(metal=False)
+        self.assertIn('nuvec_metallib="unavailable"', output)
+        for name in ("sources.rs", "nax_sources.rs"):
+            self.assertEqual((self.root / name).read_text(), "&[]")
+
+    def test_reused_script(self):
+        output = self.run_script(metal=True)
         for path in ("src/metal", "src/contracted.rs"):
             self.assertIn(f"cargo::rerun-if-changed={path}", output.splitlines())
         self.assertIn("separate target directories", output)
@@ -62,7 +73,7 @@ class BuildInputs(unittest.TestCase):
     def test_incremental_header(self):
         manifest = self.pkg / "Cargo.toml"
         manifest.write_text(
-            '[package]\nname="shader-test"\nversion="0.0.1"\nedition="2024"\n'
+            '[package]\nname="shader-test"\nversion="0.0.1"\nedition="2024"\n[features]\ndefault=["metal"]\nmetal=[]\n'
         )
         (self.pkg / "src/lib.rs").touch()
 

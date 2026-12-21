@@ -3,7 +3,7 @@
 //! allocates while peak memory is measured. Every test skips when no Metal device is
 //! available.
 
-#![cfg(target_os = "macos")]
+#![cfg(all(feature = "metal", target_os = "macos"))]
 
 mod common;
 

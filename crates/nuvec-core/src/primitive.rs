@@ -1415,49 +1415,7 @@ impl Primitive {
         groups: &[Array],
         quant: crate::Quant,
     ) -> Result<usize> {
-        let (group_size, bits) = quant.checked(self.name())?;
-        let scales = &groups[0];
-        let n = w.ndim();
-        let invalid =
-            |what: String| Err(Error::InvalidArgument(format!("{}: {what}", self.name())));
-        if w.dtype() != DType::U32 {
-            return invalid(format!("packed weights must be uint32, got {}", w.dtype()));
-        }
-        if quant.mode == crate::QuantMode::Affine {
-            let biases = &groups[1];
-            if !matches!(scales.dtype(), DType::F16 | DType::BF16 | DType::F32)
-                || biases.dtype() != scales.dtype()
-                || biases.dims() != scales.dims()
-            {
-                return invalid(format!(
-                    "scales and biases must share a float dtype and shape, got {} {:?} and {} {:?}",
-                    scales.dtype(),
-                    scales.dims(),
-                    biases.dtype(),
-                    biases.dims()
-                ));
-            }
-        } else if scales.dtype() != DType::U8 {
-            return invalid(format!(
-                "scale type must be uint8 but received type {}",
-                scales.dtype()
-            ));
-        }
-        let packed = w.dims().last().copied().unwrap_or(0) * 32;
-        let groups = scales.dims().last().copied().unwrap_or(0) * group_size;
-        if n < 2
-            || scales.ndim() != n
-            || w.dims()[..n - 1] != scales.dims()[..n - 1]
-            || packed != groups * bits
-        {
-            return invalid(format!(
-                "packed weights {:?} and scales {:?} do not match group size {group_size} \
-                 and {bits} bits",
-                w.dims(),
-                scales.dims()
-            ));
-        }
-        Ok(groups)
+        quant.packed_columns(self.name(), w, &groups[0], groups.get(1))
     }
 
     /// Validates an indexing operation's array and indices: integer indices with the

@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["mlx==0.32.5"]
+# dependencies = ["mlx==0.33.0"]
 # ///
 """GPU fused operations (normalisation, RoPE, softmax, log-sum-exp, cross entropy) and
 element-wise functions: nuvec
@@ -35,6 +35,8 @@ CASES = [
     ("layer_norm-prefill", (2048, 4096)),
     ("rope-decode", (1, 32, 1, 128)),
     ("rope-prefill", (1, 32, 2048, 128)),
+    ("rope-adjacent-decode", (1, 32, 1, 128)),
+    ("rope-adjacent-prefill", (1, 32, 2048, 128)),
     ("softmax-attn", (32, 512, 512)),
     ("logsumexp-vocab", (64, 32000)),
     ("cross_entropy-vocab", (64, 32000)),
@@ -123,7 +125,9 @@ def op(name: str, x: mx.array, w: mx.array, targets: mx.array) -> mx.array:
     if kind == "layer_norm":
         return mx.fast.layer_norm(x, w, w, 1e-5)
     if kind == "rope":
-        return mx.fast.rope(x, 128, traditional=False, base=10000.0, scale=1.0, offset=7)
+        return mx.fast.rope(
+            x, 128, traditional=name.startswith("rope-adjacent-"), base=10000.0, scale=1.0, offset=7
+        )
     if kind == "softmax":
         return mx.softmax(x, axis=-1, precise=True)
     if kind == "logsumexp":
@@ -187,6 +191,8 @@ def nuvec_results() -> dict[tuple[str, str], tuple[float, float]]:
 
 
 def main() -> None:
+    if not CASES:
+        raise SystemExit(f"No benchmark matches {FILTER!r}")
     runs = [(nuvec_results(), mlx_results()) for _ in range(2)]
     best = lambda side, key, i: min(r[side][key][i] for r in runs)  # noqa: E731
     print(f"GPU fused operations, {platform.machine()} {platform.mac_ver()[0]}; "

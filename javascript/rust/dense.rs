@@ -7,6 +7,8 @@
 // Mode bits select causal, shared QKV, token-major input, token-major output and packed QKV.
 // Bits 3..8 name a one-based residual input. Activation pairs encode
 // post-skip and pre-skip positions for ReLU (1,2) and GELU (10,11).
+pub(crate) const SWIGLU: usize = 1 << 13;
+pub(crate) const SOFTMAX: usize = 1 << 12;
 pub(crate) const SKIP: usize = 0x1f8;
 pub(crate) const GELU: usize = 1 << 10;
 pub(crate) type DensePlan = [[usize; 13]; 33];
@@ -58,7 +60,15 @@ pub(crate) fn dense_plan(steps: &[[usize; 4]], plan: &mut DensePlan) -> Option<(
                 .then(|| offset.checked_add(1))
                 .flatten()
         };
+        // A gated product consumes both halves before another operation can see it.
+        if plan[count][2] == SWIGLU && matches!(op, 1 | 5 | 6) {
+            return None;
+        }
         match op {
+            7 if i + 1 == steps.len() && count < 32 && width <= 1024 && b == 0 && c == 0 => {
+                count += 1;
+                plan[count] = [0, 0, SOFTMAX, m, width, width, 0, 0, 0, 0, 0, 0, 0];
+            }
             23 if steps[last][0] == 22 => {
                 let attn = &mut plan[count];
                 if b != attn[8] || c != m / attn[7] / b {
@@ -176,6 +186,14 @@ pub(crate) fn dense_plan(steps: &[[usize; 4]], plan: &mut DensePlan) -> Option<(
                     width = attention[5];
                     continue;
                 }
+                if let Some((end, stage)) = gated_product(steps, i, m, width) {
+                    sources[count] = last;
+                    count += 1;
+                    plan[count] = stage;
+                    last = end;
+                    width = stage[5] / 2;
+                    continue;
+                }
                 let [offset, bias, transpose, n] = product(steps, i, width)?;
                 let k = width;
                 sources[count] = last;
@@ -257,6 +275,45 @@ fn product(steps: &[[usize; 4]], i: usize, width: usize) -> Option<[usize; 4]> {
     Some([offset, shift, usize::from(transpose), n])
 }
 
+// Only adjacent branches with a common input can share one product.
+fn gated_product(
+    steps: &[[usize; 4]],
+    start: usize,
+    rows: usize,
+    width: usize,
+) -> Option<(usize, [usize; 13])> {
+    let mut second = start + 1;
+    while matches!(steps.get(second), Some([0 | 19, ..])) {
+        second += 1;
+    }
+    if *steps.get(second + 1)? != [24, start, second, 0] || steps[second][1] != steps[start][1] {
+        return None;
+    }
+    let [g, gb, gt, n] = product(steps, start, width)?;
+    let [u, ub, ut, up] = product(steps, second, width)?;
+    if n != up {
+        return None;
+    }
+    Some((
+        second + 1,
+        [
+            g,
+            gb,
+            SWIGLU,
+            rows,
+            width,
+            n.checked_mul(2)?,
+            u,
+            ub,
+            0,
+            0,
+            gt | (ut << 1),
+            0,
+            0,
+        ],
+    ))
+}
+
 // Match three independent products of one tensor, each split into token-major
 // heads. Only consume the branches if the attention operands match in order.
 fn packed_qkv(
@@ -278,23 +335,54 @@ fn packed_qkv(
     {
         return None;
     }
-    let n = h.checked_mul(d)?;
     let batch = rows / length;
+    let mut kv = h;
+    let mut rotation = [0; 2];
     for j in 0..3 {
         while matches!(steps.get(i), Some([0 | 19, ..])) {
             i += 1;
         }
         let mat = product(steps, i, width)?;
+        if j == 1 {
+            kv = mat[3] / d;
+            if kv == 0 || !h.is_multiple_of(kv) {
+                return None;
+            }
+        }
+        let count = if j == 0 { h } else { kv };
         if steps[i][1] != steps[start][1]
-            || mat[3] != n
-            || *steps.get(i + 1)? != [18, i, m, d]
-            || *steps.get(i + 2)? != [23, i + 1, length, h]
+            || mat[3] != count.checked_mul(d)?
+            || *steps.get(i + 1)? != [18, i, rows.checked_mul(count)?, d]
+            || *steps.get(i + 2)? != [23, i + 1, length, count]
         {
             return None;
         }
         heads[j] = i + 2;
         matrices[j] = mat;
         i += 3;
+        if j < 2 {
+            let mut params = [0; 2];
+            if let Some(&[25, slot, position, bits]) = steps.get(i) {
+                let base = f32::from_bits(u32::try_from(bits).ok()?);
+                if slot & 0xffff != heads[j]
+                    || slot >> 16 != length - 1
+                    || position > u32::MAX as usize
+                    || (position & 0x7fff_ffff) + length > 1 << 24
+                    || !d.is_multiple_of(2)
+                    || !base.is_finite()
+                    || base < 1.
+                {
+                    return None;
+                }
+                params = [position, bits];
+                heads[j] = i;
+                i += 1;
+            }
+            if j == 1 && params != rotation {
+                return None;
+            }
+            rotation = params;
+        }
     }
     let [20, key, value, scale] = *steps.get(i)? else {
         return None;
@@ -304,7 +392,7 @@ fn packed_qkv(
     };
     let scores = m.checked_mul(length)?;
     if [query, key, value] != heads
-        || steps[i + 1] != [21, batch, h, h]
+        || steps[i + 1] != [21, batch, h, kv]
         || causal > 1
         || !f32::from_bits(u32::try_from(scale).ok()?).is_finite()
         || scores > 1 << 24
@@ -320,7 +408,7 @@ fn packed_qkv(
         512,
         rows,
         width,
-        n.checked_mul(3)?,
+        q[3].checked_add(k[3].checked_mul(2)?)?,
         k[0],
         k[1],
         v[0],
@@ -329,7 +417,21 @@ fn packed_qkv(
         0,
         0,
     ];
-    let attention = [0, 0, 0, m, d, d, 0, batch, h, h, length, scale, 16 | causal];
+    let attention = [
+        rotation[0],
+        rotation[1],
+        0,
+        m,
+        d,
+        d,
+        0,
+        batch,
+        h,
+        kv,
+        length,
+        scale,
+        16 | causal,
+    ];
     Some((i + 2, projection, attention))
 }
 
@@ -554,6 +656,20 @@ fn independent_projections_require_matching_sources_shapes_and_head_order() {
     assert_eq!(plan[0][0], 2);
     assert_eq!(plan[1], [12, 0, 512, 3, 4, 18, 36, 61, 66, 0, 2, 0, 0]);
     assert_eq!(plan[2], [0, 0, 0, 6, 3, 3, 0, 1, 2, 2, 3, scale, 25]);
+    let mut grouped = steps;
+    grouped[5][2] = 3;
+    grouped[6][2] = 3;
+    grouped[8][2] = 3;
+    grouped[9][3] = 1;
+    grouped[10][3] = 3;
+    grouped[12][2] = 3;
+    grouped[13][3] = 1;
+    grouped[15][3] = 1;
+    assert!(dense_plan(&grouped, &mut plan).is_some());
+    assert_eq!(plan[1][5], 12);
+    assert_eq!(plan[2][9], 1);
+    grouped[13][3] = 2;
+    assert!(dense_plan(&grouped, &mut plan).is_none());
     for (i, bad) in [
         (7, [8, 1, 5, 7]),
         (6, [0, 60, 5, 0]),
@@ -589,5 +705,111 @@ fn gelu_preserves_residual_order_and_rejects_stacked_activations() {
         steps[3][0] = op;
         steps[4] = [6, 3, 0, 0];
         assert!(dense_plan(&steps[..5], &mut plan).is_none());
+    }
+}
+
+#[test]
+fn softmax_is_a_bounded_terminal_stage() {
+    let mut plan: DensePlan = [[0; 13]; 33];
+    let mut steps = [[0, 0, 4, 64], [0, 256, 64, 10], [4, 0, 1, 0], [7, 2, 0, 0]];
+    assert!(dense_plan(&steps, &mut plan).is_some());
+    assert_eq!(&plan[2][2..6], &[SOFTMAX, 4, 10, 10]);
+    steps[3][1] = 0;
+    assert!(dense_plan(&steps, &mut plan).is_none());
+    for width in [1, 1024, 1025] {
+        let row = [[0, 0, 1, width], [7, 0, 0, 0], [5, 1, 0, 0]];
+        assert_eq!(dense_plan(&row[..2], &mut plan).is_some(), width <= 1024);
+        assert!(dense_plan(&row, &mut plan).is_none());
+    }
+}
+
+#[test]
+fn gate_requires_matching_projections_and_preserves_output_width() {
+    let mut plan = [[0; 13]; 33];
+    let steps = [
+        [0, 0, 3, 4],
+        [0, 12, 4, 5],
+        [4, 0, 1, 0],
+        [0, 32, 5, 4],
+        [0, 52, 5, 0],
+        [8, 0, 3, 5],
+        [24, 2, 5, 0],
+        [0, 57, 5, 4],
+        [4, 6, 7, 0],
+        [1, 8, 0, 0],
+    ];
+    assert!(dense_plan(&steps, &mut plan).is_some());
+    assert_eq!(plan[1], [12, 0, SWIGLU, 3, 4, 10, 32, 53, 0, 0, 2, 0, 0]);
+    assert_eq!(plan[2][4], 5);
+    for (i, bad) in [
+        (5, [8, 1, 3, 5]),
+        (6, [24, 5, 2, 0]),
+        (1, [0, 12, 4, 6]),
+        (7, [5, 6, 0, 0]),
+    ] {
+        let mut invalid = steps;
+        invalid[i] = bad;
+        assert!(dense_plan(&invalid, &mut plan).is_none());
+    }
+}
+
+#[test]
+fn rotary_projections_must_agree_on_position_pairing_and_tokens() {
+    let mut plan = [[0; 13]; 33];
+    let base = 10000f32.to_bits() as usize;
+    let steps = [
+        [0, 0, 3, 4],
+        [0, 12, 4, 8],
+        [4, 0, 1, 0],
+        [18, 2, 6, 4],
+        [23, 3, 3, 2],
+        [25, 4 | (2 << 16), 17, base],
+        [0, 44, 4, 4],
+        [4, 0, 6, 0],
+        [18, 7, 3, 4],
+        [23, 8, 3, 1],
+        [25, 9 | (2 << 16), 17, base],
+        [0, 60, 4, 4],
+        [4, 0, 11, 0],
+        [18, 12, 3, 4],
+        [23, 13, 3, 1],
+        [20, 10, 14, 0],
+        [21, 1, 2, 1],
+        [22, 5, 1, 0],
+    ];
+    dense_plan(&steps, &mut plan).unwrap();
+    assert_eq!(&plan[2][..2], &[17, base]);
+
+    // Merge the heads, project back to four channels and add the original input.
+    let mut block = steps.to_vec();
+    block.extend([
+        [23, 17, 2, 3],
+        [18, 18, 3, 8],
+        [0, 76, 4, 8],
+        [8, 19, 20, 0],
+        [1, 21, 0, 0],
+    ]);
+    dense_plan(&block, &mut plan).unwrap();
+    assert_eq!(plan[2][12], 25);
+    assert_eq!(&plan[3][2..6], &[9, 3, 8, 4]);
+    block[22][2] = 6;
+    assert!(dense_plan(&block, &mut plan).is_none());
+
+    for (field, bad) in [
+        (1, 4 | (2 << 16)),
+        (1, 9),
+        (2, 18),
+        (2, 17 | 1 << 31),
+        (3, base + 1),
+    ] {
+        let mut invalid = steps;
+        invalid[10][field] = bad;
+        assert!(dense_plan(&invalid, &mut plan).is_none());
+    }
+    for (field, bad) in [(2, 1 << 24), (3, 0), (3, f32::NAN.to_bits() as usize)] {
+        let mut invalid = steps;
+        invalid[5][field] = bad;
+        invalid[10][field] = bad;
+        assert!(dense_plan(&invalid, &mut plan).is_none());
     }
 }

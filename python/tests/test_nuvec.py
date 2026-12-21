@@ -1438,3 +1438,63 @@ def test_workload_refusals_and_explicit_retry(backend):
             assert "286331153" not in str(failure.value)
             assert str(Path.cwd()) not in str(failure.value)
         assert nv.current_device() == backend
+
+
+@pytest.mark.parametrize("traditional", [False, True])
+def test_rope(traditional: bool) -> None:
+    data = np.random.default_rng(42).normal(size=(2, 3, 5, 6)).astype(np.float32)
+    x = nv.array(data)
+    y = nv.rope(x, offset=17, traditional=traditional, base=256)
+    assert not y.is_evaluated
+    expected = np.empty_like(data)
+    for i in range(3):
+        a, b = (2 * i, 2 * i + 1) if traditional else (i, i + 3)
+        angle = np.arange(17, 22) * 256 ** (-i / 3)
+        c, s = np.cos(angle), np.sin(angle)
+        expected[..., a] = data[..., a] * c - data[..., b] * s
+        expected[..., b] = data[..., b] * c + data[..., a] * s
+    np.testing.assert_allclose(y.numpy(), expected, atol=3e-6)
+    for i in range(5):
+        step = nv.rope(x[:, :, i : i + 1], offset=17 + i, traditional=traditional, base=256)
+        np.testing.assert_allclose(step.numpy(), expected[:, :, i : i + 1], atol=3e-6)
+
+    def loss(z: nv.Array) -> nv.Array:
+        rotated = nv.rope(z, offset=17, traditional=traditional)
+        return (rotated * rotated).sum()
+
+    np.testing.assert_allclose(nv.grad(loss)(x).numpy(), 2 * data, atol=1e-6)
+
+
+def test_rope_invalid_inputs() -> None:
+    x = nv.array(np.ones((1, 2, 4), dtype=np.float32))
+    for offset in (-1, 2**24 - 1):
+        with pytest.raises(ValueError, match="positions"):
+            nv.rope(x, offset=offset)
+    for base in (0, np.nan, np.inf, 1e40):
+        with pytest.raises(ValueError, match="base"):
+            nv.rope(x, base=base)
+    for shape in ((2, 4), (1, 2, 3), (1, 2, 0)):
+        with pytest.raises(ValueError, match="width"):
+            nv.rope(nv.array(np.ones(shape, dtype=np.float32)))
+
+
+@pytest.mark.parametrize("device", ["cpu", "metal", "cuda"])
+@pytest.mark.parametrize("traditional", [False, True])
+def test_rope_causal_decode(device: str, traditional: bool) -> None:
+    if not any(r.backend == device and r.is_ready for r in nv.device_report()):
+        pytest.skip(f"{device} unavailable")
+    rng = np.random.default_rng(42)
+    q, k, v = [rng.normal(size=(2, 5, h, 64)).astype(np.float32) for h in (4, 2, 2)]
+
+    def heads(data: np.ndarray) -> nv.Array:
+        return nv.array(data).swapaxes(1, 2)
+
+    with nv.device(device):
+        keys = nv.rope(heads(k), offset=17, traditional=traditional)
+        values = heads(v)
+        query = nv.rope(heads(q), offset=17, traditional=traditional)
+        step = nv.rope(heads(q[:, -1:]), offset=21, traditional=traditional)
+        full = nv.scaled_dot_product_attention(query, keys, values, causal=True)
+        last = nv.scaled_dot_product_attention(step, keys, values, causal=True)
+        assert last.device == full.device == device
+        np.testing.assert_allclose(last.numpy(), full.numpy()[:, :, -1:], atol=1e-5)

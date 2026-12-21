@@ -275,7 +275,7 @@ export function createAPI(openGPU, host, lower = lowerWasm) {
         position = end;
       }
     } catch (error) {
-      // A cloned response may defer cancellation until its other branch closes.
+      // A clone can defer cancellation.
       void reader.cancel().catch(() => {});
       throw error;
     } finally {
@@ -446,6 +446,8 @@ export function createAPI(openGPU, host, lower = lowerWasm) {
       signal?.throwIfAborted();
       if (typeof device === "string") {
         validate(device);
+        if (device === "cpu" && nodes.get(this).data) return this.evalSync();
+        if (signal) signal = AbortSignal.any([signal]);
         const request =
           device === "cpu" ? planGraph(this, 2 ** 30) : dense(this);
         const session = await open(device, signal);
@@ -459,10 +461,9 @@ export function createAPI(openGPU, host, lower = lowerWasm) {
       const scope = scopes.get(device);
       if (!scope)
         throw new TypeError("Expected cpu, gpu or a live device scope");
-      if (scope.signal)
-        signal = signal
-          ? AbortSignal.any([signal, scope.signal])
-          : scope.signal;
+      signal = signal
+        ? AbortSignal.any(scope.signal ? [signal, scope.signal] : [signal])
+        : scope.signal;
       signal?.throwIfAborted();
       return scope.session.run(
         device.name === "cpu" ? planGraph(this, 2 ** 30) : dense(this),
@@ -479,7 +480,7 @@ export function createAPI(openGPU, host, lower = lowerWasm) {
     item() {
       if (size(this.shape) !== 1)
         throw new RangeError("item requires one element");
-      return this.evalSync()[0];
+      return (nodes.get(this).data ?? evaluate(this)[0])[0];
     }
     toList() {
       const shape = this.shape;
@@ -548,9 +549,11 @@ export function createAPI(openGPU, host, lower = lowerWasm) {
     if (typeof fn !== "function")
       throw new TypeError("Expected a device callback");
     signal?.throwIfAborted();
+    // A private dependent signal keeps cancellation independent of caller listeners.
+    if (signal) signal = AbortSignal.any([signal]);
     const session = await open(name, signal);
     const device = Object.freeze({ name, backend: session.backend });
-    scopes.set(device, { session, signal });
+    scopes.set(device, { session, signal, nextCache: 1, cacheElements: 0 });
     try {
       signal?.throwIfAborted();
       return await fn(device);
@@ -607,15 +610,31 @@ export function createAPI(openGPU, host, lower = lowerWasm) {
     return { affine: true, steps, inputs, total: offset, length: size(output.shape) };
   }
 
-  function dense(output) {
+  function dense(output, residual) {
+    const node = nodes.get(output);
+    if (node.op === "softmax") {
+      const [m, n] = output.shape;
+      if (host || output.shape.length !== 2 || !m || !n || n > 1024)
+        throw Object.assign(new TypeError("GPU softmax requires a WebGPU matrix with 1–1024 columns"), { code: "unsupported_graph" });
+      if (packedInput(node.args[0])) {
+        const plan = affinePlan(node.args[0], 2 ** 30, true);
+        plan.layers.push({ shape: [m, n, n], flags: 4096 });
+        return plan;
+      }
+    }
     if (packedInput(output)) return affinePlan(output, 2 ** 30, true);
     const { steps, inputs } = planGraph(output, 2 ** 30, undefined, true);
     if (steps.some(([op]) => op === 16 || op === 17))
       throw new TypeError("General axis permutations require CPU");
     const plan = lower(steps);
+    if (residual && !plan) throw new TypeError("Use the original input as residual");
     if (!plan)
       throw Object.assign(
-        new TypeError("GPU evaluation requires a matmul, Linear, normalization or attention chain. For projected attention, use one input and matching head layouts. Use CPU for other expressions."),
+        new TypeError(steps.some(([op]) => op === codes.rope)
+          ? "GPU rope requires matching rotations on projected queries and keys. Use CPU for standalone rotation."
+          : steps.some(([op]) => op === codes.swiglu)
+          ? "GPU SwiGLU requires two equal-width matmul or Linear projections of the same input. Use CPU for other graphs."
+          : "GPU evaluation requires a matmul, Linear, normalization, attention or terminal softmax chain. Use CPU for other expressions."),
         { code: "unsupported_graph" },
       );
     const data = new Map(inputs);
@@ -627,21 +646,31 @@ export function createAPI(openGPU, host, lower = lowerWasm) {
         offset,
         offset + 7,
       );
-      if (flags === 512) {
+      if (flags === 4096) {
+        layers.push({ shape: [rows, k, n], flags });
+        continue;
+      }
+      if (flags === 512 || flags === 8192) {
         const pair = (j) => [
           data.get(plan[offset + j]),
           data.get(plan[offset + j + 1] - 1),
         ];
         layers.push({
           shape: [rows, k, n],
-          flags: 0,
-          qkv: [...pair(0), ...pair(6), ...pair(8), plan[offset + 10]],
+          flags: flags === 512 ? 0 : flags,
+          projections: [...pair(0), ...pair(6), ...(flags === 512 ? pair(8) : []), plan[offset + 10]],
         });
         continue;
       }
       const attention = plan[offset + 7]
         ? Array.from(plan.slice(offset + 7, offset + 13))
         : undefined;
+      if (attention?.[5] & 16) {
+        // Packed QKV reuses weight slots for RoPE.
+        if (bias) attention.push(weights, bias);
+        layers.push({ shape: [rows, k, n], flags, attention });
+        continue;
+      }
       layers.push({
         shape: [rows, k, n],
         weights: data.get(bits || attention ? weights - 1 : weights),
@@ -674,8 +703,16 @@ export function createAPI(openGPU, host, lower = lowerWasm) {
     argument: 13,
     rmsNorm: 14,
     layerNorm: 15,
+    swiglu: 24,
+    rope: 25,
   };
   function planGraph(output, limit, parameters, gpu = false) {
+    const root = nodes.get(output);
+    if (!parameters && !gpu && root.op === "softmax" && packedInput(root.args[0])) {
+      const plan = affinePlan(root.args[0], limit, false);
+      plan.steps.push([codes.softmax, 0, 0, 0]);
+      return plan;
+    }
     if (!parameters && packedInput(output))
       return affinePlan(output, limit, false);
     const ids = new Map(),
@@ -686,7 +723,7 @@ export function createAPI(openGPU, host, lower = lowerWasm) {
       total = 0,
       work = 0,
       values = 0;
-    // Build the primals first. Distinct slots keep aliases and captures independent.
+    // Separate aliased primals from captures.
     if (parameters) {
       for (let i = parameters.length - 1; i >= 0; i--)
         stack.push(parameters[i]);
@@ -699,7 +736,7 @@ export function createAPI(openGPU, host, lower = lowerWasm) {
         stack.pop();
         continue;
       }
-      const { op, args, data, norm, attention, axes } = nodes.get(t);
+      const { op, args, data, norm, attention, axes, rotation } = nodes.get(t);
       if (op === "affine")
         throw new TypeError("Evaluate the packed layer separately before other operations");
       const pending = args.find((x) => !ids.has(x));
@@ -747,6 +784,9 @@ export function createAPI(openGPU, host, lower = lowerWasm) {
         const rows = width ? data.length / width : (t.shape[0] ?? 0);
         steps.push([0, total, rows, width]);
         total += data.length;
+      } else if (rotation) {
+        // Input index and token count minus one fit in 16 bits each.
+        steps.push([codes.rope, ids.get(a) + (a.shape.at(-2) - 1) * 65536, ...rotation]);
       } else if (gpu && attention) {
         steps.push([22, ids.get(a), +attention.causal, 0]);
       } else if (gpu && op === "transpose" && axes === 0x4231) {
@@ -1084,6 +1124,29 @@ export function createAPI(openGPU, host, lower = lowerWasm) {
       return x.softmax();
     }
   }
+  function rope(x, options = {}) {
+    if (!nodes.has(x) || !options || typeof options !== "object" || Array.isArray(options) ||
+        Object.keys(options).some(k => !["base", "offset", "traditional"].includes(k)))
+      throw new TypeError("Expected a tensor and rope options { offset, traditional, base }");
+    const { offset = 0, traditional = false, base = 10000 } = options;
+    const length = x.shape.at(-2);
+    if (x.shape.length < 3 || !length || length > 65536 || !x.shape.at(-1) || x.shape.at(-1) % 2)
+      throw new RangeError("rope expects [batch, ..., 1–65536 tokens, even positive width]");
+    if (typeof traditional !== "boolean" || !Number.isInteger(offset) || offset < 0 ||
+        offset + length > 2 ** 24 || typeof base !== "number" || !(base >= 1) || !Number.isFinite(Math.fround(base)))
+      throw new RangeError("Expected boolean traditional, positions in [0, 2^24) and finite float32 base >= 1");
+    const result = node(x.shape, "rope", [x]);
+    nodes.get(result).rotation = [offset + (traditional ? 2 ** 31 : 0), new Uint32Array(Float32Array.of(base).buffer)[0]];
+    return result;
+  }
+
+  function swiglu(gate, up) {
+    if (!nodes.has(gate) || !nodes.has(up))
+      throw new TypeError("swiglu expects two tensors");
+    if (gate.shape.length !== up.shape.length || gate.shape.some((n, i) => n !== up.shape[i]))
+      throw new RangeError("swiglu expects equal shapes");
+    return node(gate.shape, "swiglu", [gate, up]);
+  }
   function mseLoss(prediction, target) {
     if (!nodes.has(prediction) || !nodes.has(target))
       throw new TypeError("mseLoss expects two tensors");
@@ -1094,7 +1157,117 @@ export function createAPI(openGPU, host, lower = lowerWasm) {
       throw new RangeError("mseLoss expects equal shapes");
     return node([], "mse", [prediction, target]);
   }
+  class AttentionCache {
+    #device;
+    #capacity;
+    #id;
+    #length = 0;
+    #layout;
+    #busy = false;
+    constructor(capacity, device) {
+      const scope = scopes.get(device);
+      if (!scope || device.name !== "gpu")
+        throw new TypeError("Pass a live GPU scope from withDevice");
+      if (!Number.isSafeInteger(capacity) || capacity < 1 || capacity > 2 ** 24 ||
+          (device.backend === "webgpu" && capacity > 2048))
+        throw new RangeError("Invalid cache capacity (WebGPU supports 1–2048 tokens)");
+      this.#capacity = capacity;
+      this.#device = device;
+      this.#id = scope.nextCache++;
+    }
+    get capacity() { return this.#capacity; }
+    get length() { return this.#length; }
+    truncate(length) {
+      if (this.#busy) throw new Error("Await the current cache update");
+      if (!Number.isSafeInteger(length) || length < 0 || length > this.#length)
+        throw new RangeError("Can only shorten the committed prefix");
+      this.#length = length;
+    }
+    clear() { this.truncate(0); }
+    async attend(q, k, v, { signal, output, residual, feedForward } = {}) {
+      const scope = scopes.get(this.#device);
+      if (!scope) throw new Error("The GPU scope ended");
+      if (this.#busy) throw new Error("Await the current cache update");
+      signal = signal ? AbortSignal.any(scope.signal ? [signal, scope.signal] : [signal]) : scope.signal;
+      signal?.throwIfAborted();
+      const inputs = [q, k, v].map(t => {
+        if (!nodes.has(t) || t.shape.length !== 4)
+          throw new TypeError("Pass [batch, heads, tokens, width] tensors");
+        return nodes.get(t).data;
+      });
+      const [b, h, n, d] = q.shape;
+      const kv = k.shape[1];
+      const layout = [b, h, kv, d].join();
+      if (h % kv || [k, v].some(t => t.shape.join() !== [b, kv, n, d].join()) ||
+          (this.#layout && layout !== this.#layout))
+        throw new RangeError("Incompatible attention cache layout");
+      const capacity = this.#capacity, start = this.#length;
+      if (start + n > capacity) throw new RangeError("Attention cache capacity exceeded");
+      const elements = 2 * b * kv * capacity * d;
+      if (!this.#layout && scope.cacheElements + elements > 2 ** 24)
+        throw new RangeError("GPU scope exceeds 64 MiB of cached keys and values");
+      const cache = { slot: this.#id, capacity, start, dims: [b, h, kv, n, d] };
+      let plan, shape = q.shape;
+      if (feedForward !== undefined || output !== undefined || residual !== undefined || !inputs.every(Boolean)) {
+        let y = scaledDotProductAttention(q, k, v, { causal: true });
+        if (output !== undefined) {
+          if (!(output instanceof Linear) || inputs.some(Boolean))
+            throw new TypeError("output requires Linear and three lazy projections");
+          y = output.forward(y.transpose([0, 2, 1, 3]).reshape([b, n, h * d]));
+          shape = y.shape;
+        }
+        if (residual !== undefined) {
+          if (!output || !nodes.has(residual) || residual.shape.join() !== shape.join())
+            throw new RangeError("residual requires a matching output layer");
+          y = y.add(residual);
+        }
+        if (feedForward !== undefined) {
+          const { norm, gate, up, down } = feedForward ?? {};
+          if (!residual || !(norm instanceof RMSNorm) || ![gate, up, down].every(l => l instanceof Linear))
+            throw new TypeError("feedForward requires a residual, RMSNorm and gate, up and down Linear layers");
+          const u = norm.forward(y);
+          y = down.forward(swiglu(gate.forward(u), up.forward(u))).add(y);
+        }
+        plan = dense(y, residual);
+        const layers = plan.layers;
+        const norm = +(layers[0].eps !== undefined);
+        const projection = layers[norm], a = layers[norm + 1]?.attention;
+        if (layers.length !== norm + (feedForward ? 6 : output ? 3 : 2) || layers[0].flags ||
+            (norm && layers[0].shape[0] !== b * n) ||
+            !projection?.projections || a?.[5] !== (output ? 25 : 17) ||
+            (residual && layers[norm + 2].flags !== 9) ||
+            (feedForward && layers.at(-1).flags !== 1 + 8 * (norm + 4)))
+          throw new TypeError("Use shared QKV input, optional RMSNorm and the original residual");
+        const scores = b * h * n * (start + n);
+        let work = 2 * scores * d;
+        for (const { shape: [rows, k, n], eps, attention } of layers)
+          if (!attention) work += rows * n * (eps === undefined ? k : 1);
+        if (scores > 2 ** 24 || work > 2 ** 30)
+          throw new RangeError("Cached attention exceeds the GPU work limit");
+        if (a.length === 8) {
+          if ((a[6] & 0x7fffffff) !== start)
+            throw new RangeError("Rotary offset must equal cache.length");
+          // Only the pairing is static.
+          a[6] -= start;
+        }
+      }
+      this.#busy = true;
+      try {
+        const data = await scope.session.attend(cache, plan ?? inputs, signal);
+        signal?.throwIfAborted();
+        if (!scopes.has(this.#device)) throw new Error("The GPU scope ended");
+        if (!this.#layout) scope.cacheElements += elements;
+        this.#layout = layout;
+        this.#length += n;
+        return node(shape, "input", [], data);
+      } finally {
+        this.#busy = false;
+      }
+    }
+  }
+
   const nn = Object.freeze({
+    AttentionCache,
     Linear,
     QuantizedLinear,
     Sequential,
@@ -1114,48 +1287,61 @@ export function createAPI(openGPU, host, lower = lowerWasm) {
     nn,
     loadSafetensors,
     saveSafetensors,
+    rope,
     scaledDotProductAttention,
+    swiglu,
   };
 }
 
-// Only immutable tensor storage from the facade reaches this cache.
-// Pack at the upload boundary so a warm scope keeps the original cache keys.
+// Pack on upload so cache hits reuse the original tensor identities.
 export function packProjection(layer) {
-  if (!layer.qkv) return layer;
-  const { shape, qkv } = layer;
-  const [, k, n] = shape,
-    width = n / 3;
+  if (!layer.projections) return layer;
+  const { shape, projections, flags } = layer;
+  const [, k, n] = shape;
   const weights = new Float32Array(k * n),
-    bias = qkv[1] || qkv[3] || qkv[5] ? new Float32Array(n) : undefined;
-  for (let j = 0; j < 3; j++) {
-    const matrix = qkv[2 * j],
-      offset = j * width;
-    if (qkv[2 * j + 1]) bias.set(qkv[2 * j + 1], offset);
-    const transposed = qkv[6] & (1 << j);
-    for (let i = 0; i < k; i++)
-      for (let c = 0; c < width; c++)
-        weights[i * n + offset + c] =
-          matrix[transposed ? c * k + i : i * width + c];
+    bias = projections[1] || projections[3] || projections[5] ? new Float32Array(n) : undefined;
+  let offset = 0;
+  for (let j = 0; j * 2 + 1 < projections.length; j++) {
+    const matrix = projections[2 * j],
+      width = matrix.length / k;
+    if (projections[2 * j + 1]) bias.set(projections[2 * j + 1], offset);
+    const transposed = projections.at(-1) & (1 << j);
+    if (!transposed && width >= 64) {
+      for (let i = 0; i < k; i++)
+        weights.set(matrix.subarray(i * width, (i + 1) * width), i * n + offset);
+    } else if (transposed) {
+      for (let start = 0; start < width; start += 32) {
+        const end = Math.min(start + 32, width);
+        for (let i = 0; i < k; i++)
+          for (let c = start; c < end; c++)
+            weights[i * n + offset + c] = matrix[c * k + i];
+      }
+    } else {
+      for (let i = 0; i < k; i++)
+        for (let c = 0; c < width; c++)
+          weights[i * n + offset + c] = matrix[i * width + c];
+    }
+    offset += width;
   }
-  return { shape, flags: 0, weights, bias };
+  return { shape, flags, weights, bias };
 }
 
-export function sameLayers(current, layers) {
+export function sameLayers(current, layers, cached = false) {
   return (
     current?.length === layers.length &&
-    layers.every(({ shape, weights, bias, flags, eps, attention, qkv, packed }, i) => {
+    layers.every(({ shape, weights, bias, flags, eps, attention, projections, packed }, i) => {
       const old = current[i];
       return (
-        (qkv ? qkv.every((v, j) => v === old.qkv?.[j]) : !old.qkv) &&
+        (projections ? projections.every((v, j) => v === old.projections?.[j]) : !old.projections) &&
         packed === old.packed &&
         weights === old.weights &&
         bias === old.bias &&
         flags === old.flags &&
         eps === old.eps &&
         (attention
-          ? attention.every((v, j) => v === old.attention?.[j])
+          ? attention.length === old.attention?.length && attention.every((v, j) => (cached && j === 3) || v === old.attention[j])
           : !old.attention) &&
-        shape.every((dim, j) => dim === old.shape[j])
+        shape.every((dim, j) => (cached && j === 0) || dim === old.shape[j])
       );
     })
   );

@@ -15,7 +15,7 @@ pub(super) struct Worker {
     /// Woken when the queue has drained.
     idle: Condvar,
     /// What the GPU work after a job waits for: raised to each job's value when it is done.
-    #[cfg(all(target_os = "macos", not(miri)))]
+    #[cfg(all(feature = "metal", target_os = "macos", not(miri)))]
     pub(super) event: std::sync::OnceLock<nuvec_gpu::Event>,
 }
 
@@ -24,17 +24,17 @@ struct State {
     jobs: VecDeque<Job>,
     /// A job is running.
     busy: bool,
-    #[cfg(all(target_os = "macos", not(miri)))]
+    #[cfg(all(feature = "metal", target_os = "macos", not(miri)))]
     started: bool,
     shut_down: bool,
     /// The value of the last job queued.
-    #[cfg(all(target_os = "macos", not(miri)))]
+    #[cfg(all(feature = "metal", target_os = "macos", not(miri)))]
     issued: u64,
     /// The value of the last job finished.
-    #[cfg(all(target_os = "macos", not(miri)))]
+    #[cfg(all(feature = "metal", target_os = "macos", not(miri)))]
     done: u64,
     /// What runs once a job is done, by its value (in order).
-    #[cfg(all(target_os = "macos", not(miri)))]
+    #[cfg(all(feature = "metal", target_os = "macos", not(miri)))]
     after: VecDeque<(u64, Job)>,
 }
 
@@ -58,7 +58,7 @@ impl Worker {
 
     /// Queues `job(value)`, which runs on the worker thread after every job queued before
     /// it; returns its value (one more than the previous job's).
-    #[cfg(all(target_os = "macos", not(miri)))]
+    #[cfg(all(feature = "metal", target_os = "macos", not(miri)))]
     pub(super) fn submit(
         self: &std::sync::Arc<Self>,
         job: impl FnOnce(u64) + Send + 'static,
@@ -79,7 +79,7 @@ impl Worker {
         value
     }
 
-    #[cfg(all(target_os = "macos", not(miri)))]
+    #[cfg(all(feature = "metal", target_os = "macos", not(miri)))]
     fn run(self: std::sync::Arc<Self>) {
         loop {
             let job = {
@@ -109,7 +109,7 @@ impl Worker {
 
     /// Marks the job of `value` done and runs what waits for it (on the worker thread, before
     /// the next job starts).
-    #[cfg(all(target_os = "macos", not(miri)))]
+    #[cfg(all(feature = "metal", target_os = "macos", not(miri)))]
     pub(super) fn finish(&self, value: u64) {
         let mut state = lock(&self.state);
         state.done = value;
@@ -123,7 +123,7 @@ impl Worker {
 
     /// Runs `f` once the job of `value` is done: at once if it is, otherwise when it
     /// [finishes](Self::finish).
-    #[cfg(all(target_os = "macos", not(miri)))]
+    #[cfg(all(feature = "metal", target_os = "macos", not(miri)))]
     pub(super) fn after(&self, value: u64, f: impl FnOnce() + Send + 'static) {
         let mut state = lock(&self.state);
         if state.done >= value {
@@ -143,7 +143,7 @@ impl Worker {
     }
 
     /// The worker's event, created on `device` at first use.
-    #[cfg(all(target_os = "macos", not(miri)))]
+    #[cfg(all(feature = "metal", target_os = "macos", not(miri)))]
     pub(super) fn event(&self, device: &nuvec_gpu::Device) -> crate::Result<&nuvec_gpu::Event> {
         if let Some(event) = self.event.get() {
             return Ok(event);

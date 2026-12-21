@@ -336,7 +336,7 @@ fn vmap_matches_a_loop() {
     assert_close("vmap shared", &got[0], &want[0], 1e-6);
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "metal", target_os = "macos"))]
 mod gpu {
     use super::*;
 
@@ -555,7 +555,7 @@ fn gathered_affine_products_with_an_empty_axis() {
         }
     };
     with_stream(Device::cpu(), check);
-    if cfg!(target_os = "macos") && common::require_gpu().is_some() {
+    if cfg!(all(feature = "metal", target_os = "macos")) && common::require_gpu().is_some() {
         with_stream(Device::gpu(0), check);
     }
 }
@@ -712,7 +712,7 @@ fn gather_mm_selects_batches() {
     assert!(int.gather_mm(&int, None, None, false).check().is_err());
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "metal", target_os = "macos"))]
 mod gather_gpu {
     use super::*;
 
@@ -1069,7 +1069,7 @@ mod gather_gpu {
 /// Few-row 4-bit products (nuvec's `qmv_rows`) equal the one-row product of each row bit for
 /// bit, so results do not depend on how many rows share a product (speculative
 /// verification and batching give plain decoding's numbers).
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "metal", target_os = "macos"))]
 #[test]
 fn few_row_products_equal_one_row_products_bit_for_bit() {
     nuvec_core::with_row_exact(|| {
@@ -1278,7 +1278,7 @@ fn fp_invalid_params_error() {
     assert!("fp4".parse::<QuantMode>().is_err());
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "metal", target_os = "macos"))]
 mod fp_gpu {
     use super::*;
 
@@ -2610,4 +2610,25 @@ fn packed_cpu_bf16_row_matches_dense_bits() {
             }
         }
     });
+}
+
+#[test]
+fn packed_columns_are_checked_without_evaluation() {
+    let x = Array::from_slice(&[1.0f32; 128], [2, 64]);
+    for bits in BITS {
+        let q = x.quantize(Quant::affine(32, bits));
+        assert_eq!(q.columns().unwrap(), 64);
+        assert!(!q.weight.is_evaluated());
+        assert!(!q.scales.is_evaluated());
+    }
+    let mut q = x.quantize(QuantMode::Mxfp4);
+    assert_eq!(q.columns().unwrap(), 64);
+    q.biases = Some(array![0.0]);
+    assert!(q.columns().is_err());
+    let mut q = x.quantize(Quant::default());
+    q.quant = Quant::affine(32, 4);
+    assert!(q.columns().is_err());
+    q.quant = Quant::default();
+    q.biases = None;
+    assert!(q.columns().is_err());
 }

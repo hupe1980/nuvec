@@ -8,6 +8,8 @@ The baseline selects the nearest class mean. A rank-six LoRA update trains for 1
 
 Sketches stay in the tab. The pad centers the ink, preserves its aspect ratio and fits it into a 24×32 region on a 32×32 grid. Each 4×4 block contributes one normalized pixel. The preview shows those 64 values. The test-set accuracy does not predict accuracy on freehand sketches.
 
+[Run the same three predictions in Rust, Python and JavaScript](../content/docs/first-prediction.md) using the files in `site/static/adapter/`.
+
 ## Train a four-bit classifier on CPU
 
 In this directory, run `cargo run --locked --example packed`. It trains a 64 → 64 → 10 network on the same training split, then packs the two projections with four-bit affine weights. The supplied model classifies 1,701 of 1,797 test images correctly. The browser loads both layers from `site/static/adapter/classifier.safetensors`.

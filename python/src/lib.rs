@@ -31,6 +31,16 @@ fn dtype(name: &str) -> PyResult<DType> {
 struct Tensor(Array);
 
 impl Tensor {
+    fn packed(&self, scales: &Self, biases: &Self, group_size: i32, bits: i32) -> nuvec::Quantized {
+        nuvec::Quantized::affine(
+            self.0.clone(),
+            scales.0.clone(),
+            biases.0.clone(),
+            group_size,
+            bits,
+        )
+    }
+
     fn check_numpy_export(&self) -> PyResult<()> {
         if graph::is_tracer(&self.0) {
             return Err(PyValueError::new_err(
@@ -244,14 +254,21 @@ impl Tensor {
         group_size: i32,
         bits: i32,
     ) -> PyResult<Self> {
-        let w = nuvec::Quantized::affine(
-            self.0.clone(),
-            scales.0.clone(),
-            biases.0.clone(),
-            group_size,
-            bits,
-        );
-        wrap(w.dequantize(None))
+        wrap(
+            self.packed(scales, biases, group_size, bits)
+                .dequantize(None),
+        )
+    }
+    fn packed_columns(
+        &self,
+        scales: &Tensor,
+        biases: &Tensor,
+        group_size: i32,
+        bits: i32,
+    ) -> PyResult<usize> {
+        self.packed(scales, biases, group_size, bits)
+            .columns()
+            .map_err(error)
     }
     fn quantized_matmul(
         &self,
@@ -262,13 +279,7 @@ impl Tensor {
         bits: i32,
         transpose: bool,
     ) -> PyResult<Self> {
-        let w = nuvec::Quantized::affine(
-            codes.0.clone(),
-            scales.0.clone(),
-            biases.0.clone(),
-            group_size,
-            bits,
-        );
+        let w = codes.packed(scales, biases, group_size, bits);
         wrap(self.0.quantized_matmul(&w, transpose))
     }
     fn astype(&self, name: &str) -> PyResult<Self> {
@@ -289,6 +300,20 @@ impl Tensor {
             .map(|(a, b, c)| graph::SliceArg::new(a, b, c))
             .collect::<Vec<_>>();
         graph::slice(&self.0, &args).map(Tensor).map_err(error)
+    }
+    fn rope(&self, offset: i32, traditional: bool, base: f32) -> PyResult<Self> {
+        let dims = self.0.shape().last().copied().unwrap_or(0);
+        nuvec::with_stream(self.0.stream(), || {
+            wrap(nuvec::fast::rope(
+                &self.0,
+                dims,
+                traditional,
+                Some(base),
+                1.,
+                &Array::from(offset),
+                None,
+            ))
+        })
     }
     #[pyo3(signature = (weight, eps))]
     fn rms_norm(&self, weight: Option<&Tensor>, eps: f32) -> PyResult<Self> {
@@ -730,29 +755,64 @@ fn save_safetensors<'py>(
     Ok(pyo3::types::PyBytes::new(py, &bytes))
 }
 
+type TensorMetadata = (String, Vec<usize>, &'static str, usize);
+
 #[pyfunction]
-fn load_safetensors(
-    py: Python<'_>,
-    data: &[u8],
-) -> PyResult<std::collections::BTreeMap<String, Tensor>> {
-    let state = py
-        .detach(|| nuvec::io::decode_safetensors(data))
-        .map_err(error)?;
-    Ok(state
+fn inspect_safetensors(py: Python<'_>, path: &str) -> PyResult<Vec<TensorMetadata>> {
+    py.detach(|| nuvec::io::safetensors_tensors(path))
+        .map(|items| {
+            items
+                .into_iter()
+                .map(|t| (t.name, t.shape, t.dtype.name(), t.bytes))
+                .collect()
+        })
+        .map_err(error)
+}
+
+type TensorMap = std::collections::BTreeMap<String, Tensor>;
+
+fn wrap_tensors(state: nuvec::io::SafeTensors) -> TensorMap {
+    state
         .tensors
         .into_iter()
         .map(|(k, v)| (k, Tensor(v)))
-        .collect())
+        .collect()
+}
+
+#[pyfunction]
+fn load_safetensors(py: Python<'_>, data: &[u8]) -> PyResult<TensorMap> {
+    py.detach(|| nuvec::io::decode_safetensors(data))
+        .map(wrap_tensors)
+        .map_err(error)
+}
+
+#[pyfunction]
+fn load_safetensors_path(
+    py: Python<'_>,
+    path: &str,
+    names: Option<Vec<String>>,
+) -> PyResult<TensorMap> {
+    py.detach(|| {
+        let names = names
+            .as_ref()
+            .map(|keys| keys.iter().map(String::as_str).collect::<Vec<_>>());
+        nuvec::io::load_safetensors_owned(path, names.as_deref())
+    })
+    .map(wrap_tensors)
+    .map_err(error)
 }
 
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add_class::<Tensor>()?;
+    m.add_class::<AttentionCache>()?;
     m.add_class::<Model>()?;
     m.add_class::<Compiled>()?;
     macro_rules! export {($($f:ident),*)=>{$(m.add_function(wrap_pyfunction!($f,m)?)?;)*}}
     export!(
+        inspect_safetensors,
+        load_safetensors_path,
         load_safetensors,
         save_safetensors,
         inspect,
@@ -912,5 +972,36 @@ impl Compiled {
             .map(wrap)
             .collect::<PyResult<Vec<_>>>()?;
         Ok((tensors, layout).into_pyobject(py)?.unbind().into_any())
+    }
+}
+
+#[pyclass(module = "nuvec._native")]
+struct AttentionCache(nuvec_nn::AttentionCache);
+
+#[pymethods]
+impl AttentionCache {
+    #[new]
+    fn new(capacity: i32) -> PyResult<Self> {
+        nuvec_nn::AttentionCache::new(capacity)
+            .map(Self)
+            .map_err(error)
+    }
+    fn __len__(&self) -> usize {
+        self.0.len() as usize
+    }
+    #[getter]
+    fn capacity(&self) -> i32 {
+        self.0.capacity()
+    }
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+    fn truncate(&mut self, length: i32) -> PyResult<()> {
+        self.0.truncate(length).map_err(error)
+    }
+    fn attend(&mut self, py: Python<'_>, q: &Tensor, k: &Tensor, v: &Tensor) -> PyResult<Tensor> {
+        py.detach(|| self.0.attend(&q.0, &k.0, &v.0))
+            .map(Tensor)
+            .map_err(error)
     }
 }

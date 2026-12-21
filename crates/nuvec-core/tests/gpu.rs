@@ -1,7 +1,7 @@
 //! Evaluation on the GPU stream: MLX fixtures, GPU-vs-CPU differential tests, fallback,
 //! and long graphs. Every test skips when no Metal device is available.
 
-#![cfg(target_os = "macos")]
+#![cfg(all(feature = "metal", target_os = "macos"))]
 
 mod common;
 #[path = "common/fixture.rs"]

@@ -13,12 +13,16 @@ export const minimum = {
 };
 export const guard = 32;
 // threatspec: verifies 272-webgpu-session/SR-001
-export function checkShape(shape, limits, norm = false, attention, affine = false) {
+export function checkShape(shape, limits, norm = false, attention, affine = false, softmax = false) {
   if (!Array.isArray(shape) || shape.length !== 3) throw fail("shape");
   const [m, k, n] = shape;
   let input = m * k;
   let weights = norm ? n : k * n,
     bias = n;
+  if (softmax) {
+    if (!norm || n > 1024 || k !== n) throw fail("shape");
+    weights = bias = 0;
+  }
   if (affine) {
     if (k % 64 || norm || attention !== undefined) throw fail("shape");
     weights = (k / 64) * n * 10;
@@ -27,7 +31,7 @@ export function checkShape(shape, limits, norm = false, attention, affine = fals
     if (
       norm ||
       !Array.isArray(attention) ||
-      attention.length !== 6 ||
+      (attention.length !== 6 && attention.length !== 8) ||
       ![...attention].every(
         (v) => Number.isInteger(v) && v >= 0 && v <= 0xffffffff,
       )
@@ -35,8 +39,12 @@ export function checkShape(shape, limits, norm = false, attention, affine = fals
       throw fail("shape");
     const [batch, h, kv, keys, bits, mode] = attention;
     const packed = mode & 16;
-    if (packed) input *= 3;
     const shared = mode & 18;
+    if (attention.length === 8) {
+      const base = new Float32Array(Uint32Array.of(attention[7]).buffer)[0];
+      if (!packed || k % 2 || !Number.isFinite(base) || base < 1 ||
+          (attention[6] & 0x7fffffff) + keys > 2 ** 24) throw fail("shape");
+    }
     if (
       !batch ||
       !h ||
@@ -48,9 +56,10 @@ export function checkShape(shape, limits, norm = false, attention, affine = fals
       h % kv ||
       m % (batch * h) ||
       !Number.isFinite(new Float32Array(Uint32Array.of(bits).buffer)[0]) ||
-      (shared ? h !== kv || m !== batch * h * keys || k !== n : mode & 4)
+      (shared ? (!packed && h !== kv) || m !== batch * h * keys || k !== n : mode & 4)
     )
       throw fail("shape");
+    if (packed) input += 2 * batch * kv * keys * k;
     const rows = shared ? 0 : batch * kv * keys;
     weights = rows * k;
     bias = rows * n;
@@ -74,6 +83,7 @@ export function checkShape(shape, limits, norm = false, attention, affine = fals
     throw fail("limits");
   const required = {
     ...minimum,
+    maxComputeWorkgroupSizeX: norm || attention ? 64 : minimum.maxComputeWorkgroupSizeX,
     maxUniformBufferBindingSize: attention ? 48 : 16,
     maxComputeWorkgroupStorageSize: attention ? 8448 : 2048,
     maxBufferSize: 4 * Math.max(...lengths),
@@ -87,7 +97,7 @@ export function checkShape(shape, limits, norm = false, attention, affine = fals
   return lengths;
 }
 
-// Validate the whole chain before snapshotting weights or allocating GPU buffers.
+// Validate before allocating.
 export function checkPlan(layers, limits) {
   if (!Array.isArray(layers) || !layers.length || layers.length > 32)
     throw fail("shape");
@@ -98,7 +108,14 @@ export function checkPlan(layers, limits) {
     scores = 0,
     work = 0;
   const counts = layers.map(
-    ({ shape, flags, eps, bias, attention, weights, packed, qkv }, i) => {
+    ({ shape, flags, eps, bias, attention, weights, packed, projections }, i) => {
+      const gated = flags === 8192;
+      if (gated && (shape?.[2] % 2 !== 0 || eps !== undefined || attention !== undefined || packed !== undefined))
+        throw fail("shape");
+      const softmax = flags === 4096;
+      if (softmax && (i !== layers.length - 1 || eps !== undefined || packed !== undefined ||
+          weights !== undefined || bias !== undefined || attention !== undefined || projections !== undefined))
+        throw fail("shape");
       const norm = eps !== undefined;
       if (
         norm &&
@@ -108,18 +125,18 @@ export function checkPlan(layers, limits) {
           (!(flags & 1) && bias !== undefined))
       )
         throw fail("shape");
-      if (packed !== layers[0].packed ||
+      if ((!softmax && packed !== layers[0].packed) ||
           (packed !== undefined && (packed !== true || (flags !== 0 && flags !== 2 && flags !== 1024) ||
-            qkv || (i && (shape?.[0] !== rows || shape?.[1] !== width)))))
+            projections || (i && (shape?.[0] !== rows || shape?.[1] !== width)))))
         throw fail("shape");
-      const lengths = checkShape(shape, limits, norm, attention, packed);
+      const lengths = checkShape(shape, limits, norm || softmax, attention, packed, softmax);
       const [m, k, n] = shape;
       if (
         (i && lengths[0] !== rows * width) ||
         (!i && attention?.[5] & 16) ||
         !Number.isInteger(flags) ||
         flags < 0 ||
-        flags > 4095 ||
+        (!gated && flags > 4096) ||
         flags & 512
       )
         throw fail("shape");
@@ -133,7 +150,8 @@ export function checkPlan(layers, limits) {
         if (r * c !== m * n) throw fail("shape");
       }
       rows = m;
-      width = n;
+      width = gated ? n / 2 : n;
+      if (gated) lengths[3] = m * width + guard;
       if (attention) {
         if (
           flags & 1 ||
@@ -145,14 +163,14 @@ export function checkPlan(layers, limits) {
         scores += m * attention[3];
         work += m * attention[3] * (k + n);
         bytes += 32;
-      } else if (!norm) work += m * k * n;
+      } else if (!softmax) work += norm ? m * n : m * k * n;
       if (scores > 2 ** 24 || work > 2 ** 30) throw fail("limits");
       tiles += attention
         ? 0
-        : norm
+        : norm || softmax
           ? m * Math.ceil(n / 64)
           : Math.ceil(m / 32) * Math.ceil(n / 32) * Math.ceil(k / 8);
-      // Each intermediate is also the next input. Stage only the final result.
+      // Stage only the final result.
       bytes +=
         16 + 4 * ((i ? 0 : lengths[0]) + lengths[1] + lengths[2] + lengths[3]);
       if (i === layers.length - 1) bytes += 4 * lengths[3];
@@ -160,7 +178,7 @@ export function checkPlan(layers, limits) {
       return lengths;
     },
   );
-  return { counts, bytes, output: rows * width };
+  return { counts, bytes, output: rows * width, work };
 }
 
 // Called only after checkPlan. A 16-lane reduction consumes 64 features per step.
@@ -168,7 +186,7 @@ export function smallBatch({ shape: [m, k, n], flags, eps, attention }, limits) 
   return (
     eps === undefined &&
     attention === undefined &&
-    (flags === 1 || flags === 3) &&
+    ((flags & ~504) === 1 || flags === 3) &&
     m <= 4 &&
     k >= 512 &&
     k % 64 === 0 &&
@@ -179,7 +197,60 @@ export function smallBatch({ shape: [m, k, n], flags, eps, attention }, limits) 
 }
 
 // Rows and activation change dispatch, not the physical matrix layout.
-export function projectionLayout({ shape, flags, eps, attention, qkv, packed }) {
-  if (eps !== undefined || attention || qkv || (flags & 508)) return;
-  return [shape[1], shape[2], !!packed, flags & 1].join("/");
+export function projectionLayout({ shape, flags, eps, attention, projections, packed }) {
+  if (flags === 4096 || eps !== undefined || attention || projections) return;
+  return [shape[1], shape[2], !!packed, flags & ~(2 | 1024)].join("/");
+}
+
+// Capacity sets the pitch, even for short prefixes.
+export function checkCache({ slot, dims, start, capacity }, limits) {
+  if (!Array.isArray(dims) || dims.length !== 5 ||
+      ![slot, capacity, ...dims].every(x => Number.isSafeInteger(x) && x > 0) ||
+      !Number.isSafeInteger(start) || start < 0 || start + dims[3] > capacity)
+    throw fail("shape");
+  const [b, h, kv, n, d] = dims;
+  const rows = b * h * n;
+  const scale = new Uint32Array(Float32Array.of(1 / Math.sqrt(d)).buffer)[0];
+  const [output, reserved] = checkShape(
+    [rows, d, d], limits, false, [b, h, kv, capacity, scale, 1],
+  );
+  return { rows, scale, output, reserved };
+}
+
+// Evict in upload order on both sides.
+export class PlanPool {
+  #entries = new Map();
+  #gates = new WeakMap();
+  #next = 0;
+  // Gate keys select candidates. Reuse requires full plan equality.
+  layerSlot(layers) {
+    const gate = layers.find(layer => layer.flags === 8192)?.projections?.[0];
+    if (!gate) return 0;
+    if (!this.#gates.has(gate)) this.#gates.set(gate, --this.#next);
+    return this.#gates.get(gate);
+  }
+  #bytes = 0;
+  #last;
+  get(slot) { return this.#entries.get(slot)?.plan; }
+  source(slot) { return this.get(slot) ?? this.get(this.#last); }
+  #drop(slot, keep) {
+    const entry = this.#entries.get(slot);
+    if (!entry) return;
+    this.#entries.delete(slot);
+    this.#bytes -= entry.bytes;
+    entry.plan.dispose?.(keep);
+  }
+  clear() {
+    for (const slot of this.#entries.keys()) this.#drop(slot);
+  }
+  put(slot, bytes, plan, keep) {
+    if (!Number.isSafeInteger(bytes) || bytes < 0 || bytes > 2 ** 26) throw fail("limits");
+    if (keep) this.#drop(this.#entries.has(slot) ? slot : this.#last, keep);
+    this.#drop(slot);
+    while (this.#entries.size >= 32 || this.#bytes + bytes > 2 ** 26)
+      this.#drop(this.#entries.keys().next().value);
+    this.#bytes += bytes;
+    this.#last = slot;
+    this.#entries.set(slot, { plan, bytes });
+  }
 }

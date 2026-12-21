@@ -14,6 +14,8 @@ keywords.workspace = true
 categories.workspace = true
 
 [features]
+default = ["metal"]
+metal = ["nuvec-core/metal"]
 # The experimental JACCL backend (RDMA over Thunderbolt 5); see the crate docs.
 jaccl = []
 
@@ -36,8 +38,8 @@ libc.workspace = true
 # Compiled functions with collectives (tests/ring.rs).
 nuvec-compile.workspace = true
 # Sharded layers (tests/sharded.rs). Path-only, so the published package has no cycle.
-nuvec = { path = "../nuvec" }
-nuvec-nn = { path = "../nuvec-nn" }
+nuvec = { path = "../nuvec", default-features = false }
+nuvec-nn = { path = "../nuvec-nn", default-features = false }
 
 [package.metadata.docs.rs]
 targets = ["aarch64-apple-darwin"]

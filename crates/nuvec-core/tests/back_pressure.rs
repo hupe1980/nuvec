@@ -1,6 +1,6 @@
 //! The in-flight counter is device-wide within a process. Keep this integration test
 //! in its own binary so the number of submitting threads is known.
-#![cfg(target_os = "macos")]
+#![cfg(all(feature = "metal", target_os = "macos"))]
 
 mod common;
 

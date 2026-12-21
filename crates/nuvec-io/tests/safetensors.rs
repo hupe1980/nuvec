@@ -567,3 +567,31 @@ fn the_aligned_cache_is_written_once_and_rebuilt_on_change() {
         std::fs::remove_file(&blocked),
     );
 }
+
+#[test]
+fn owned_selection_is_exact_and_outlives_the_file() {
+    use nuvec_io::load_safetensors_owned;
+    let _guard = MEMORY.lock().unwrap();
+    let path = temp("owned");
+    write_raw(
+        &path,
+        1,
+        &[
+            ("a", "U8", vec![3], vec![1, 2, 3]),
+            ("a.b", "F32", vec![1], 42f32.to_le_bytes().to_vec()),
+            ("empty", "U8", vec![0], vec![]),
+        ],
+    );
+    for names in [&[][..], &[""], &["a", "missing"], &["a", "a"]] {
+        assert!(load_safetensors_owned(&path, Some(names)).is_err());
+    }
+    let full = load_safetensors_owned(&path, None).unwrap();
+    let part = load_safetensors_owned(&path, Some(&["a.b", "empty"])).unwrap();
+    assert_eq!(part.tensors.len(), 2);
+    assert_eq!(part.tensors["empty"].size(), 0);
+    std::fs::write(&path, b"truncated").unwrap();
+    assert!(load_safetensors_owned(&path, Some(&["a"])).is_err());
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(full.tensors["a"].to_vec::<u8>().unwrap(), [1, 2, 3]);
+    assert_eq!(part.tensors["a.b"].to_vec::<f32>().unwrap(), [42.0]);
+}

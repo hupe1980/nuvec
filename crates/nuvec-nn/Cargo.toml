@@ -17,6 +17,9 @@ categories.workspace = true
 nuvec.workspace = true
 
 [features]
+default = ["metal"]
+metal = ["nuvec/metal"]
+cuda = ["nuvec/cuda"]
 accelerate = ["nuvec/accelerate"]
 
 [dev-dependencies]

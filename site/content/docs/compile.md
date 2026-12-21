@@ -12,7 +12,11 @@ group = "Core"
 - equal scalar constants are merged;
 - equal operations on equal inputs are computed once (common-subexpression elimination).
 
-On the GPU, chains of element-wise operations are then **fused** into one generated Metal kernel, with several outputs when needed. Fused kernels are built as `mx.compile` builds its: constant scalars are literals in the kernel, and Metal's default math functions apply, which only `power` uses. Results equal the uncompiled function's bit for bit except where `power` is fused, which can differ in the low bits, as in MLX. Later calls with the same signature replay the simplified graph without running your function again.
+Later calls with the same signature replay the simplified graph. Each call creates fresh lazy outputs, so you can keep a previous prediction while running the next batch. CUDA requires every recorded operation to support that device.
+
+To measure a cache hit, warm up once with the same signature. Time the call alone for graph construction. Include `nuvec::eval(&outputs)?` for completed execution. A host read also includes the cost of transferring results.
+
+On Metal, eligible element-wise chains **fuse** into one generated kernel, which can return several outputs. Scalar constants become literals. Fused `power` can differ in the low bits because it uses Metal’s fast math.
 
 ```rust
 use nuvec::prelude::*;

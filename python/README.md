@@ -36,6 +36,8 @@ assert gradient.tolist() == [2.0, 4.0, 6.0]
 
 Compile the loss and its gradient together with `step = nv.compile(nv.value_and_grad(loss))`. Call `value, gradient = step(x)` and inspect [trace reuse](https://hupe1980.github.io/nuvec/docs/python/#how-do-i-compile-a-loss-and-its-gradients) with `step.cache_info()`.
 
+Use `x.tolist()` for Python values or [copy CPU values into Nuvec](https://hupe1980.github.io/nuvec/docs/python/#can-i-import-a-cpu-tensor-through-dlpack) using NumPy and DLPack.
+
 ### Reuse a NumPy output
 
 Use `result.numpy()` to keep a snapshot. To overwrite an existing host array, call [`result.numpy(out=dst)`](https://hupe1980.github.io/nuvec/docs/python/#how-do-i-reuse-a-numpy-output-buffer). Match the shape and dtype, and give the call exclusive access to the writable, aligned, C-contiguous destination.
@@ -106,7 +108,11 @@ print(y.shape)  # (1, 2, 2)
 
 Use `nv.scaled_dot_product_attention(q, k, v, causal=True)` with `[batch, heads, length, width]` inputs. Causal attention aligns the last query with the last key. A single query sees the entire prefix. Queries before the first key produce zeros.
 
+For rotary attention, pass `nv.rope(q, offset=start)` and `nv.rope(k, offset=start)` to attention. Keep values unchanged. With a cache, rotate only the new queries and keys and set `start` to the number of preceding tokens. [Choose the checkpoint layout](https://hupe1980.github.io/nuvec/docs/python/#how-do-i-apply-rotary-positions).
+
 For multi-head projections, split features with `x.reshape(batch, tokens, heads, -1).transpose(0, 2, 1, 3)`. Exchange the middle axes again before merging heads.
+
+For [incremental decoding](https://hupe1980.github.io/nuvec/docs/python/#how-do-i-cache-attention-keys-and-values), create one `nv.nn.AttentionCache(capacity=2048)` per layer and request. Pass the queries, keys and values for new tokens to `cache.attend(q, k, v)`. Use `len(cache)` as the next rotary offset.
 
 ## Save and restore weights
 
@@ -124,13 +130,23 @@ restored = nv.nn.Linear(**nv.load_safetensors(path.read_bytes()))
 print(restored(x).tolist())  # [[0.5], [2.0]]
 ```
 
-For browser use, keep weights in float32 and use the same names and shapes.
+With a source build, pass a local path to inspect the header or read only selected tensors. The dtype is a string, so inspecting bfloat16 needs no NumPy dtype extension.
+
+```python
+info = nv.inspect_safetensors(path)
+print(info["weight"].shape, info["weight"].dtype)  # (1, 1) float32
+weights = nv.load_safetensors(path, names=["weight"])
+```
+
+For browser use, keep weights in float32 and use the same names and shapes. For [four-bit projections](https://hupe1980.github.io/nuvec/docs/python/#how-do-i-restore-a-packed-network), use `nv.nn.QuantizedLinear.from_weights`.
 
 ## Check your device
 
 Run `python -m nuvec` to see available devices. Use `python -m nuvec --check cpu --json` in CI to test a matrix product. Select a backend with [`nv.device("metal")`](https://hupe1980.github.io/nuvec/docs/python/#how-do-i-select-a-device) or `nv.device("cpu")`.
 
 Run `python -m nuvec --check cpu --workload packed --json` to check four-bit packing order and group parameters offline. Use `metal` on Apple Silicon or `cuda` with the local CUDA wheel.
+
+In a development CUDA build, use `nv.softmax(scores, axis=-1)` on a contiguous float32 matrix with 1–1,024 columns. Call `.numpy()` on the probabilities to transfer just the result.
 
 For repeated [CUDA projections](https://hupe1980.github.io/nuvec/docs/python/#how-do-i-run-a-cuda-matrix-product), keep weights on the device and use `nv.relu(x)` for the activation. Send a single ready row immediately. To [measure queue time and missed deadlines](https://hupe1980.github.io/nuvec/docs/gpu/#how-do-i-measure-cuda-request-latency-under-load) from a checkout, run `python python/benchmarks/cuda_requests.py --rate 8000 --deadline-us 500`. Add `--input-mode host` to include normalization and upload. Use `--intervals-us gaps.txt` in place of `--rate 8000` to replay a burst.
 

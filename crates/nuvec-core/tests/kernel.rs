@@ -2,7 +2,7 @@
 //! strides, 0-d inputs, outputs, atomics, attributes, templates), initial values, errors,
 //! and MLX source compatibility (mlx-lm's gated delta kernel, unchanged).
 
-#![cfg(target_os = "macos")]
+#![cfg(all(feature = "metal", target_os = "macos"))]
 
 mod common;
 

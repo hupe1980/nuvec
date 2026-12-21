@@ -52,8 +52,7 @@ class Quantized:
                         raise ValueError(
                             "concat_rows requires matching component dtypes and widths"
                         )
-                # Validate each boundary with the native shape rules. No graph is executed.
-                dequantize(q)
+                _ = q.columns  # Validate each layout before row counts can mask errors.
             if len(weights) == 1:
                 return first
             return Quantized(
@@ -63,6 +62,13 @@ class Quantized:
                 group_size=first.group_size,
                 bits=first.bits,
             )
+
+    @property
+    def columns(self) -> int:
+        """Logical row width, checked from packed metadata without evaluation."""
+        return self.weight._tensor.packed_columns(
+            self.scales._tensor, self.biases._tensor, self.group_size, self.bits
+        )
 
     @property
     def nbytes(self) -> int:

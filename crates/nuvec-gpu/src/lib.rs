@@ -6,7 +6,7 @@
 //! ## Metal
 //!
 //! ```no_run
-//! # #[cfg(target_os = "macos")]
+//! # #[cfg(all(feature = "metal", target_os = "macos"))]
 //! # fn main() -> nuvec_gpu::Result<()> {
 //! use nuvec_gpu::{Arg, Device};
 //!
@@ -24,7 +24,7 @@
 //! assert_eq!(&out.contents()?[..4], &3.0f32.to_le_bytes());
 //! # Ok(())
 //! # }
-//! # #[cfg(not(target_os = "macos"))]
+//! # #[cfg(not(all(feature = "metal", target_os = "macos")))]
 //! # fn main() {} // Metal exists only on Apple platforms
 //! ```
 //!
@@ -52,15 +52,15 @@ pub use info::{DeviceInfo, NaxReason, NaxStatus, physical_memory};
 pub use memory::{MemoryStats, allocation_size, mapping_size, page_size};
 pub use nuvec_kernels::{MODE as METALLIB_MODE, MetallibMode, NAX_MODE, NaxMode};
 
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "metal", target_os = "macos"))]
 mod metal;
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "metal", target_os = "macos"))]
 pub use metal::{
     Arg, Buffer, CommandBuffer, Constant, Deferred, Device, Event, Pending, Pipeline, Submitted,
     Timeline, profile,
 };
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(all(feature = "metal", target_os = "macos")))]
 mod stub;
 
 #[cfg(all(feature = "cuda", target_os = "linux"))]
@@ -69,7 +69,7 @@ pub mod cuda;
 /// Whether this build includes the low-level Linux CUDA kernels.
 pub const CUDA_COMPILED: bool = cfg!(all(feature = "cuda", target_os = "linux"));
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(all(feature = "metal", target_os = "macos")))]
 pub use stub::{Device, profile};
 
 /// The version of this crate.

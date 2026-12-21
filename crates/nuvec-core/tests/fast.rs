@@ -30,7 +30,7 @@ fn assert_close(name: &str, got: &Array, want: &Array, tol: f64) {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "metal", target_os = "macos"))]
 fn tolerance(dtype: DType) -> f64 {
     match dtype {
         DType::F32 => 2e-5,
@@ -140,7 +140,7 @@ fn invalid_arguments_are_rejected() {
     );
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "metal", target_os = "macos"))]
 mod gpu {
     use super::*;
 
@@ -2616,7 +2616,7 @@ fn attention_masked_rows() {
         assert!((forward.item::<f32>().unwrap() - reverse[1]).abs() < 1e-5);
     });
     check(Device::cpu());
-    #[cfg(target_os = "macos")]
+    #[cfg(all(feature = "metal", target_os = "macos"))]
     if crate::common::require_gpu().is_some() {
         check(Device::gpu(0));
     }
@@ -2692,14 +2692,14 @@ fn attention_small_cotangents() {
         })
     };
     check(Device::cpu());
-    #[cfg(target_os = "macos")]
+    #[cfg(all(feature = "metal", target_os = "macos"))]
     if crate::common::require_gpu().is_some() {
         check(Device::gpu(0));
     }
 }
 
 /// Equal logits imply uniform probabilities even when a score cannot be represented in BF16.
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "metal", target_os = "macos"))]
 #[test]
 fn attention_large_scores_preserve_value_gradients() {
     if crate::common::require_gpu().is_none() {
@@ -2915,7 +2915,7 @@ fn gated_delta_fallback_matches_a_direct_formula() {
     );
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "metal", target_os = "macos"))]
 mod attention_gpu {
     use super::*;
 
@@ -3119,7 +3119,7 @@ mod attention_gpu {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "metal", target_os = "macos"))]
 mod gated_delta_gpu {
     use super::*;
 
@@ -3364,7 +3364,7 @@ mod capped_attention {
 
     #[test]
     fn capped_equals_uncapped_and_the_window_formula() {
-        let gpu = cfg!(target_os = "macos")
+        let gpu = cfg!(all(feature = "metal", target_os = "macos"))
             && !cfg!(miri)
             && with_stream(Device::gpu(0), || (Array::from(1.0f32) * 2.0).eval()).is_ok();
         let devices: Vec<Device> = if gpu {
@@ -3580,7 +3580,7 @@ mod capped_attention {
 /// kernel (nuvec's boolean path is MLX's), and the float32 composition within tolerance,
 /// with keys as a slice of a larger cache, sinks, grouped heads and windows below, at and
 /// above the keys.
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "metal", target_os = "macos"))]
 mod windowed_kernels {
     use super::*;
     use nuvec_core::fast::{self, AttentionKernel, AttentionOptions};
@@ -3927,7 +3927,7 @@ fn gated_delta_steps_with_rounds_each_state_to_its_storage() {
             .unwrap()
     };
     let mut devices = vec![Device::cpu()];
-    if cfg!(target_os = "macos") && !cfg!(miri) {
+    if cfg!(all(feature = "metal", target_os = "macos")) && !cfg!(miri) {
         set_default_stream(Stream::default_for(Device::gpu(0)));
         if (&Array::from(1.0f32) + 1.0).eval().is_ok() {
             devices.push(Device::gpu(0));

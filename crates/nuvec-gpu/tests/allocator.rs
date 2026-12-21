@@ -1,7 +1,7 @@
 //! The caching allocator. Every test uses its own device (and so its own pool) and skips
 //! when no Metal device is available.
 
-#![cfg(target_os = "macos")]
+#![cfg(all(feature = "metal", target_os = "macos"))]
 
 use nuvec_gpu::{Arg, Device, GpuError};
 

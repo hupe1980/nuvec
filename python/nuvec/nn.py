@@ -4,9 +4,42 @@ import math
 from collections.abc import Callable, Mapping
 from ctypes import c_float
 
+from . import _native
 from ._array import Array, asarray, rms_norm, softmax
-from ._device import device
-from ._quantized import Quantized, dequantize, quantized_matmul
+from ._quantized import Quantized, quantized_matmul
+
+
+class AttentionCache:
+    """Fixed-capacity causal attention for one inference layer and one request."""
+
+    __slots__ = ("_cache",)
+
+    def __init__(self, capacity: int) -> None:
+        if isinstance(capacity, bool):
+            raise TypeError("capacity must be an integer token count")
+        self._cache = _native.AttentionCache(capacity)
+
+    @property
+    def capacity(self) -> int:
+        """Maximum number of tokens per batch entry."""
+        return self._cache.capacity
+
+    def __len__(self) -> int:
+        return len(self._cache)
+
+    def clear(self) -> None:
+        """Reset the length, keeping the allocation and its layout."""
+        self._cache.clear()
+
+    def truncate(self, length: int) -> None:
+        """Roll back to an earlier length between calls."""
+        if isinstance(length, bool):
+            raise TypeError("length must be an integer token count")
+        self._cache.truncate(length)
+
+    def attend(self, q: Array, k: Array, v: Array) -> Array:
+        """Append new float32 heads and evaluate new causal outputs on the input device."""
+        return Array._wrap(self._cache.attend(q._tensor, k._tensor, v._tensor))
 
 
 class Linear:
@@ -52,9 +85,7 @@ class QuantizedLinear:
                 raise ValueError(
                     "bias must match the scales dtype and device with one value per output"
                 )
-        # Reuse the Rust shape checks without evaluating or retaining a dense weight.
-        with device(q.weight.device):
-            dequantize(q)
+        _ = q.columns
         self.q = q
         self.bias = bias
 
@@ -76,6 +107,8 @@ class QuantizedLinear:
                 raise TypeError(f"{key} must be a nuvec array")
             return value
 
+        if base + "global_scale" in state:
+            raise ValueError(f"{base}global_scale is unsupported for affine layers")
         q = Quantized(
             field("weight"), field("scales"), field("biases"), group_size=group_size, bits=bits
         )

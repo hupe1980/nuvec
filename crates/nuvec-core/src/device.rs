@@ -189,10 +189,13 @@ impl DeviceReport {
     pub fn action(self) -> Option<&'static str> {
         Some(match self.status {
             BackendStatus::Ready => return None,
+            BackendStatus::NotBuilt if self.backend == "metal" && cfg!(target_os = "macos") => {
+                "Use CPU or rebuild with the 'metal' feature."
+            }
             BackendStatus::NotBuilt if self.backend == "metal" => {
                 "Use CPU or a macOS build on Apple Silicon."
             }
-            BackendStatus::NotBuilt if cfg!(target_os = "macos") => {
+            BackendStatus::NotBuilt if cfg!(all(feature = "metal", target_os = "macos")) => {
                 "This build lacks CUDA. Use Metal if ready or CPU."
             }
             BackendStatus::NotBuilt => "This build lacks CUDA. Use CPU or a CUDA build.",
@@ -238,13 +241,13 @@ impl DeviceReport {
 
     /// Report Metal availability without probing CUDA.
     pub fn metal() -> Self {
-        #[cfg(all(target_os = "macos", not(miri)))]
+        #[cfg(all(feature = "metal", target_os = "macos", not(miri)))]
         let metal = match nuvec_gpu::Device::try_shared() {
             Ok(Some(_)) => BackendStatus::Ready,
             Ok(None) => BackendStatus::NoDevice,
             Err(_) => BackendStatus::DriverError,
         };
-        #[cfg(not(all(target_os = "macos", not(miri))))]
+        #[cfg(not(all(feature = "metal", target_os = "macos", not(miri))))]
         let metal = BackendStatus::NotBuilt;
         Self::new("metal", metal)
     }
@@ -422,7 +425,9 @@ mod tests {
     #[test]
     fn default_is_the_default_device_and_settable_per_thread() {
         assert_eq!(default_stream().device, default_device());
-        let expected = if cfg!(all(target_os = "macos", not(miri))) && crate::gpu::available() {
+        let expected = if cfg!(all(feature = "metal", target_os = "macos", not(miri)))
+            && crate::gpu::available()
+        {
             Device::gpu(0)
         } else {
             Device::cpu()

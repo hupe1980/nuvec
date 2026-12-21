@@ -24,6 +24,8 @@ def test_round_trip(device, group_size, bits):
         with pytest.raises(FrozenInstanceError):
             q.bits = 8
         with nv.guard_host_reads():
+            assert q.columns == 128
+            assert not any(t.is_evaluated for t in q.arrays)
             nv.validate(q.arrays)
             nv.eval(q.arrays)
         restored = nv.dequantize(q).numpy()
@@ -64,8 +66,11 @@ def test_reject_invalid():
     q = nv.quantize(x)
     with pytest.raises(ValueError):
         nv.quantized_matmul(nv.ones(63), q)
+    malformed = nv.Quantized(q.weight, q.scales, nv.ones((2, 1)))
     with pytest.raises(ValueError):
-        nv.dequantize(nv.Quantized(q.weight, q.scales, nv.ones((2, 1))))
+        _ = malformed.columns
+    with pytest.raises(ValueError):
+        nv.dequantize(malformed)
 
 
 def test_packed_bytes():
@@ -200,6 +205,7 @@ def test_packed_layer_invalid_fields():
             ("bias", nv.ones((1,)), ValueError),
             ("bias", nv.ones((3,), dtype=nv.int32), ValueError),
             ("bias", None, TypeError),
+            ("global_scale", nv.ones((1,)), ValueError),
         ]:
             with pytest.raises(error, match=rf"a\.{key}"):
                 nv.nn.QuantizedLinear.from_weights(

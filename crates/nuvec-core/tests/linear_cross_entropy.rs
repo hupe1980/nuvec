@@ -275,7 +275,7 @@ fn invalid_arguments_are_errors() {
     );
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "metal", target_os = "macos"))]
 #[test]
 fn peak_memory_is_a_fraction_of_the_unchunked_loss() {
     if common::require_gpu().is_none() {

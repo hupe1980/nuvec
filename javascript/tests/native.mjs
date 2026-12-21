@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { checkGpu } from "./gpu.mjs";
 import * as nv from "nuvec";
 
 const device = "gpu";
@@ -81,7 +82,7 @@ await nv.withDevice("gpu", async (scope) => {
   await assert.rejects(run(expr), { code: "busy" });
   await pending;
   for (const bad of [expr.gelu().gelu(), expr.softmax(), expr.sum()])
-    await assert.rejects(run(bad), /matmul/);
+    await assert.rejects(run(bad), { code: "unsupported_graph" });
   let many = nv.array([[1]]);
   for (let i = 0; i < 32; i++) many = many.matmul([[1]]);
   assert.deepEqual(await run(many), Float32Array.of(1));
@@ -163,7 +164,6 @@ assert.deepEqual(await submitted, Float32Array.of(7));
 raw.dispose();
 assert.throws(() => raw.run(data));
 
-
 {
   const layer = new nv.nn.Linear([[2, 1]], [1]);
   const batch = nv.array([
@@ -186,82 +186,7 @@ assert.throws(() => raw.run(data));
   );
 }
 
-async function checkNorms(nv, metalOrBrowser) {
-  let maxError = 0;
-  await nv.withDevice("gpu", async (device) => {
-    for (const n of [1, 3, 63, 64, 65, 257, 1025]) {
-      const values = Float32Array.from({ length: 4 * n }, (_, i) =>
-        i < n ? 3 : Math.sin(i) * 2,
-      );
-      const x = nv.array(values, [2, 2, n]);
-      const scale = Float32Array.from(
-        { length: n },
-        (_, i) => 0.5 + (i % 7) / 8,
-      );
-      const bias = Float32Array.from({ length: n }, (_, i) => (i % 3) - 1);
-      const w = nv.array(scale),
-        b = nv.array(bias);
-      for (const center of metalOrBrowser ? [true, false] : [false]) {
-        for (const eps of [1e-5, 0.125]) {
-          const layer = center
-            ? new nv.nn.LayerNorm(w, b, eps)
-            : new nv.nn.RMSNorm(w, eps);
-          const y = await layer.forward(x).eval({ device });
-          if (y.length !== values.length) throw Error("wrong length");
-          for (let r = 0; r < 4; r++) {
-            const row = values.slice(n * r, n * (r + 1));
-            const mean = center ? row.reduce((a, v) => a + v, 0) / n : 0;
-            const inv =
-              1 /
-              Math.sqrt(row.reduce((a, v) => a + (v - mean) ** 2, 0) / n + eps);
-            row.forEach((v, j) => {
-              const expected =
-                (v - mean) * inv * scale[j] + (center ? bias[j] : 0);
-              const error = Math.abs(y[r * n + j] - expected);
-              if (!(error < 2e-5))
-                throw Error(
-                  "normalization " +
-                    [center, n, r, j, eps, y[r * n + j], expected],
-                );
-              maxError = Math.max(maxError, error);
-            });
-          }
-        }
-      }
-    }
-    const x = nv.array([
-      [1, 3],
-      [2, -1],
-    ]);
-    const norm = new nv.nn.RMSNorm();
-    const y = norm.forward(x);
-    const controls = [
-      y,
-      x.add(y),
-      norm.forward(
-        x.matmul([
-          [1, 2],
-          [3, 4],
-        ]),
-      ),
-      y.matmul([[2], [-1]]),
-    ];
-    if (metalOrBrowser)
-      controls.push(
-        new nv.nn.LayerNorm(undefined, [1, 2]).forward(x),
-        new nv.nn.LayerNorm().forward(y).relu(),
-      );
-    for (const expr of controls) {
-      const reference = expr.evalSync();
-      const actual = await expr.eval({ device });
-      if (!actual.every((v, i) => Math.abs(v - reference[i]) < 2e-5))
-        throw Error("norm chain " + actual + " vs " + reference);
-    }
-  });
-  return maxError;
-}
 const supportsLayerNorm = process.argv[2] === "metal";
-await checkNorms(nv, supportsLayerNorm);
 if (!supportsLayerNorm)
   await assert.rejects(
     new nv.nn.LayerNorm().forward(y).eval({ device }),
@@ -284,9 +209,71 @@ for (const attention of [
 ]) {
   assert.throws(() => new Dense([{ ...stage, attention }]));
 }
+// Four queries share two KV heads. A token stores (4 + 2 + 2) * 64 values.
+for (const width of [511, 513, 768]) {
+  const projection = { shape: [10, 1, width], weights: new Float32Array(width), flags: 0 };
+  const grouped = { shape: [40, 64, 64], flags: 0, attention: [2, 4, 2, 5, 0, 25] };
+  assert.throws(() => new Dense([projection, grouped]));
+}
+// A cached plan may change token count, but never mix batches or relax Dense.run.
+{
+  const cache = new addon.Cache(4096);
+  const weights = new Float32Array(192);
+  weights[128] = 1; // Zero queries and keys give uniform causal attention.
+  const model = new Dense([
+    { shape: [2, 1, 192], weights, flags: 0 },
+    { shape: [2, 64, 64], flags: 0, attention: [2, 1, 1, 1, 0x3e000000, 17] },
+  ]);
+  const project = (start, ...values) => cache.project(start, model, Float32Array.from(values));
+  const means = async task => Array.from((await task).filter((_, i) => i % 64 === 0));
+  assert.deepEqual(await means(project(0, 2, 6, 8, 12)), [2, 4, 8, 10]);
+  assert.throws(() => model.run(new Float32Array(4)));
+  await assert.rejects(async () => project(0, 1, 2, 3));
+  await assert.rejects(async () => project(0));
+  // These would overwrite the prefix if truncation came before validation.
+  for (const n of [2049, 2900, 4097])
+    await assert.rejects(async () => cache.project(0, model, new Float32Array(2 * n)));
+  assert.deepEqual(await means(project(2, 4, 10)), [4, 10]);
+  assert.deepEqual(await means(project(0, 1, 3, 5, 6, 8, 10)), [1, 2, 3, 6, 7, 8]);
+  model.dispose();
+}
+
+// Even a size-compatible dense tail must use token-major cached attention.
+{
+  const cache = new addon.Cache(8);
+  const input = { shape: [1, 1, 256], weights: new Float32Array(256), flags: 0 };
+  const heads = { shape: [2, 64, 64], flags: 0, attention: [1, 2, 1, 1, 0x3e000000, 17] };
+  const output = { shape: [1, 128, 7], weights: new Float32Array(128 * 7), flags: 1 };
+  const model = new Dense([input, heads, output]);
+  await assert.rejects(cache.project(0, model, Float32Array.of(1)), /connected dense layers/);
+  model.dispose();
+  // Slot two has the same element count, but is the packed QKV input to attention.
+  heads.attention[5] = 25;
+  const wrong = new Dense([input, heads, {
+    shape: [1, 128, 128], weights: new Float32Array(128 * 128), flags: 17,
+  }]);
+  await assert.rejects(cache.project(0, wrong, Float32Array.of(1)), /connected dense layers/);
+  wrong.dispose();
+  const badSkip = new Dense([input, heads,
+    { shape: [1,128,1], weights: new Float32Array(128), flags: 9 },
+    { shape: [1,1,1], eps: 1e-5, flags: 0 },
+    { shape: [1,1,2], weights: new Float32Array(2), flags: 8192 },
+    { shape: [1,1,1], weights: new Float32Array(1), flags: 9 },
+  ]);
+  await assert.rejects(cache.project(0, badSkip, Float32Array.of(1)), /connected dense layers/);
+  badSkip.dispose();
+
+  // Equal element counts cannot justify normalizing across token boundaries.
+  const merged = new Dense([
+    { shape: [1, 2, 2], eps: 1e-5, flags: 0 },
+    { ...input, shape: [2, 1, 256] },
+    { ...heads, shape: [4, 64, 64], attention: [1, 2, 1, 2, 0x3e000000, 17] },
+  ]);
+  await assert.rejects(cache.project(0, merged, Float32Array.of(1, 2)), /connected dense layers/);
+  merged.dispose();
+}
 const token = nv.array([1], [1, 1, 1, 1]);
-if (process.argv[2] === "metal") await checkAttention(nv);
-else
+if (process.argv[2] === "cuda")
   await assert.rejects(
     nv.scaledDotProductAttention(token, token, token).eval({ device }),
     /CPU/,
@@ -398,190 +385,11 @@ assert.throws(
   );
 }
 
-async function checkAttention(nv) {
-  let error = 0;
-  const tensor = (shape, seed = 0) =>
-    nv.array(
-      Float32Array.from({ length: shape.reduce((x, y) => x * y) }, (_, i) =>
-        Math.sin(i + seed),
-      ),
-      shape,
-    );
-  await nv.withDevice("gpu", async (device) => {
-    const check = async (y) => {
-      const reference = y.evalSync(),
-        actual = await y.eval({ device });
-      if (actual.length !== reference.length) throw Error("attention length");
-      actual.forEach((v, i) => {
-        error = Math.max(error, Math.abs(v - reference[i]));
-      });
-      if (!(error < 2e-5)) throw Error("attention error " + error);
-    };
-    const q = tensor([2, 4, 3, 5]);
-    for (const length of [2, 3, 65, 257]) {
-      const k = tensor([2, 2, length, 5], 1),
-        v = tensor([2, 2, length, 7], 2);
-      for (const options of [
-        { causal: true },
-        { scale: 0 },
-        { scale: -0.4, causal: true },
-        {},
-      ])
-        await check(nv.scaledDotProductAttention(q, k, v, options));
-    }
-    await check(nv.scaledDotProductAttention(q, q, q));
-    const x = tensor([2, 3, 8]),
-      h = x
-        .matmul(tensor([8, 8]))
-        .reshape([2, 3, 4, 2])
-        .transpose([0, 2, 1, 3]);
-    await check(
-      x.add(
-        nv
-          .scaledDotProductAttention(h, h, h, { causal: true })
-          .transpose([0, 2, 1, 3])
-          .reshape(x.shape),
-      ),
-    );
-    const tokens = tensor([2, 3, 4, 2]);
-    const heads = tokens.transpose([0, 2, 1, 3]);
-    const output = nv.scaledDotProductAttention(heads, heads, heads);
-    await check(tokens.add(output.transpose([0, 2, 1, 3])));
-    let refused = false;
-    try {
-      await heads.add(output).eval({ device });
-    } catch (e) {
-      refused = /CPU/.test(e.message);
-    }
-    if (!refused)
-      throw Error("logical head residual must not read token order");
-  });
-  return error;
-}
-async function checkProjections(nv) {
-  const tensor = (shape, seed = 0) =>
-    nv.array(
-      Float32Array.from(
-        { length: shape.reduce((x, y) => x * y) },
-        (_, i) => Math.sin(i + seed) * 0.25,
-      ),
-      shape,
-    );
-  const x = tensor([2, 5, 6]),
-    q = tensor([6, 8]),
-    k = tensor([8, 6], 1),
-    v = tensor([6, 8], 2),
-    bias = tensor([8], 3),
-    out = tensor([8, 6]);
-  let error = 0;
-  await nv.withDevice("gpu", async (device) => {
-    const heads = (t) => t.reshape([2, 5, 2, 4]).transpose([0, 2, 1, 3]);
-    const block = (input, weight, shift, source = input) => {
-      const a = heads(input.matmul(q)),
-        b = heads(new nv.nn.Linear(k).forward(source)),
-        c = heads(new nv.nn.Linear(weight.transpose(), shift).forward(input));
-      return input.add(
-        nv
-          .scaledDotProductAttention(a, b, c, { causal: true })
-          .transpose([0, 2, 1, 3])
-          .reshape([2, 5, 8])
-          .matmul(out),
-      );
-    };
-    const check = async (y) => {
-      const reference = y.evalSync(),
-        actual = await y.eval({ device });
-      if (actual.length !== reference.length) throw Error("projection length");
-      actual.forEach((v, i) => {
-        error = Math.max(error, Math.abs(v - reference[i]));
-      });
-      if (!(error < 2e-5)) throw Error("projection mismatch " + error);
-    };
-    await check(block(x, v, bias));
-    await check(block(tensor(x.shape, 1), v, bias));
-    await check(block(x, q, bias));
-    await check(block(x, q, undefined));
-    await check(block(x, v, tensor([8], 4)));
-    let rejected = false;
-    try {
-      await block(x, v, bias, tensor(x.shape, 2)).eval({ device });
-    } catch (e) {
-      rejected = /CPU/.test(e.message);
-    }
-    if (!rejected) throw Error("mixed projection sources");
-    await check(block(x, v, bias));
-  });
-  return error;
-}
-if (process.argv[2] === "metal") await checkProjections(nv);
-async function checkGelu(nv, center) {
-  let error = 0;
-  const tensor = (shape, seed = 0) =>
-    nv.array(
-      Float32Array.from(
-        { length: shape.reduce((x, y) => x * y) },
-        (_, i) => Math.sin(i + seed) * 0.125,
-      ),
-      shape,
-    );
-  await nv.withDevice("gpu", async (device) => {
-    const check = async (y) => {
-      const reference = y.evalSync(),
-        actual = await y.eval({ device });
-      if (actual.length !== reference.length) throw Error("GELU length");
-      actual.forEach((v, i) => {
-        error = Math.max(error, Math.abs(v - reference[i]));
-      });
-      if (!(error < 2e-5)) throw Error("GELU mismatch " + error);
-    };
-    const inputs = Array.from({ length: 1025 }, (_, i) => (i - 512) / 64);
-    const cut = Math.SQRT2 * 0.9277344;
-    inputs.push(-100, 100, cut - 1e-6, cut + 1e-6, -cut - 1e-6, -cut + 1e-6);
-    const x = nv.array(inputs, [inputs.length, 1]),
-      w = nv.array([[1]]);
-    const y = x.matmul(w);
-    for (const graph of [
-      y.gelu(),
-      y.relu(),
-      y,
-      y.gelu().add(x),
-      x.add(y).gelu(),
-      x.add(y.gelu()).gelu(),
-      y.relu().add(x).gelu(),
-      y.gelu().add(x).relu(),
-    ])
-      await check(graph);
-    // Use the same two 64-channel heads on Metal and CUDA.
-    const tokens = tensor([2, 5, 128]);
-    const norm = center ? new nv.nn.LayerNorm() : new nv.nn.RMSNorm();
-    const z = norm.forward(tokens);
-    const heads = (seed) =>
-      z
-        .matmul(tensor([128, 128], seed))
-        .reshape([2, 5, 2, 64])
-        .transpose([0, 2, 1, 3]);
-    const a = nv.scaledDotProductAttention(heads(1), heads(2), heads(3), {
-      causal: true,
-    });
-    const h = tokens.add(
-      a
-        .transpose([0, 2, 1, 3])
-        .reshape(tokens.shape)
-        .matmul(tensor([128, 128], 4)),
-    );
-    const ff = new nv.nn.Sequential(
-      new nv.nn.Linear(tensor([32, 128], 5), tensor([32])),
-      new nv.nn.GELU(),
-      new nv.nn.Linear(tensor([128, 32], 6), tensor([128])),
-    );
-    const output = h.add(ff.forward(norm.forward(h)));
-    await check(output);
-    await check(output);
-  });
-  return error;
-}
-await checkGelu(nv, false);
-if (supportsLayerNorm) await checkGelu(nv, true);
-for (const flags of [512, 1026, 2048, 2060, 4096])
+assert.throws(() => new Dense([{ shape: [1, 1, 3], flags: 8192, weights: new Float32Array(3) }]));
+for (const flags of [8193, 512, 1026, 2048, 2060, 4096])
   assert.throws(() => new Dense([{ ...stage, flags }]));
+
+const expired = await checkGpu(nv, process.argv[2]);
+await assert.rejects(expired.attend(y, y, y), /scope/);
+
 console.log(process.argv[2], "passed");

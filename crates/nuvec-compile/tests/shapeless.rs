@@ -9,7 +9,7 @@ use nuvec_core::{Array, DType, Device, Result, Stream, array, set_default_stream
 /// The streams to test on: the CPU, and the GPU when there is one.
 fn devices() -> Vec<Device> {
     let mut devices = vec![Device::cpu()];
-    if cfg!(target_os = "macos") && !cfg!(miri) {
+    if cfg!(all(feature = "metal", target_os = "macos")) && !cfg!(miri) {
         set_default_stream(Stream::default_for(Device::gpu(0)));
         if (&Array::from(1.0f32) + 1.0).eval().is_ok() {
             devices.push(Device::gpu(0));

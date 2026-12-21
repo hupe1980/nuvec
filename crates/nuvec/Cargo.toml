@@ -24,6 +24,8 @@ nuvec-macros.workspace = true
 nuvec-distributed.workspace = true
 
 [features]
+default = ["metal"]
+metal = ["nuvec-core/metal", "nuvec-compile/metal", "nuvec-io/metal", "nuvec-distributed/metal"]
 # Explicit NVIDIA array execution (Linux only).
 cuda = ["nuvec-core/cuda"]
 # Apple's LAPACK and dense f32 linear projections. Pure Rust on other targets.
@@ -37,8 +39,8 @@ trybuild.workspace = true
 sha2 = { version = "0.11", default-features = false }
 # `tests/api_surface.rs` pins the surfaces of nuvec-nn and nuvec-lm reached through the
 # facade. Path-only (no version), so the published package has no dependency cycle.
-nuvec-lm = { path = "../nuvec-lm" }
-nuvec-nn = { path = "../nuvec-nn" }
+nuvec-lm = { path = "../nuvec-lm", default-features = false, features = ["chat"] }
+nuvec-nn = { path = "../nuvec-nn", default-features = false }
 
 # Document the Metal API, which only exists on Apple targets.
 [package.metadata.docs.rs]

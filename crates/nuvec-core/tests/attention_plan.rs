@@ -8,7 +8,7 @@
 //! (`fast::plan_attention`): it is pure, validates as the op, honours the score cap, names
 //! the kernel that runs, and bounds the scratch memory the call holds.
 
-#![cfg(target_os = "macos")]
+#![cfg(all(feature = "metal", target_os = "macos"))]
 
 mod common;
 

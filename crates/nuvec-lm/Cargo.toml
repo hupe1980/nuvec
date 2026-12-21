@@ -22,7 +22,9 @@ minijinja = { workspace = true, optional = true }
 minijinja-contrib = { workspace = true, optional = true }
 
 [features]
-default = ["chat"]
+default = ["chat", "metal"]
+metal = ["nuvec/metal", "nuvec-nn/metal"]
+accelerate = ["nuvec/accelerate"]
 # Chat templates (`chat::ChatTemplate`), and chat and completion training data.
 chat = ["dep:minijinja", "dep:minijinja-contrib"]
 # Routing diagnostics (`model::record_routes`, the `route_overlap` example); off by default

@@ -6,7 +6,7 @@
 //!   `$OUT_DIR/nuvec.metallib` is built. The `.metal` files compile in parallel.
 //! - `source`: precompilation is disabled (`NUVEC_METALLIB=off`) or the toolchain is
 //!   missing. Shader sources are embedded for runtime compilation, and one warning is printed.
-//! - `unavailable`: the target is not macOS. No tools run.
+//! - `unavailable`: Metal is disabled or the target is outside macOS. No tools run.
 //!
 //! Under docs.rs (`DOCS_RS` set) no tool runs either: the mode is `source` with no shaders.
 //!
@@ -69,6 +69,13 @@ fn main() {
 
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("cargo sets OUT_DIR"));
     let src_dir = manifest.join("src/metal");
+    if !cfg!(feature = "metal") || env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
+        println!("cargo::rustc-cfg=nuvec_metallib=\"unavailable\"");
+        println!("cargo::rustc-cfg=nuvec_nax_metallib=\"absent\"");
+        write_sources(&out_dir, &src_dir, &[]);
+        write_named(&out_dir, &src_dir, &[], "nax_sources.rs");
+        return;
+    }
     // docs.rs has no Metal toolchain (and its sandbox has no `xcrun`).
     if env::var_os("DOCS_RS").is_some() {
         println!("cargo::rustc-cfg=nuvec_metallib=\"source\"");
@@ -83,9 +90,7 @@ fn main() {
     let require = env::var(REQUIRE).is_ok_and(|v| v == "1");
 
     let mut embedded: &[PathBuf] = &[];
-    let mode = if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
-        "unavailable"
-    } else if let Some(reason) = fallback_reason(require) {
+    let mode = if let Some(reason) = fallback_reason(require) {
         println!("cargo::warning={reason}; Metal shaders will be compiled at runtime");
         embedded = &files;
         "source"

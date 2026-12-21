@@ -6,11 +6,12 @@ import builtins
 import importlib
 import math
 import operator
+import os
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import cache
-from typing import Any, Self, TypeVar, overload
+from typing import Any, NamedTuple, Self, TypeVar, overload
 
 import numpy as np
 from numpy.typing import DTypeLike, NDArray
@@ -952,6 +953,20 @@ def scaled_dot_product_attention(
     return Array._wrap(q._tensor.attention(k._tensor, v._tensor, scale, causal))
 
 
+def rope(x: Array, *, offset: int = 0, traditional: bool = False, base: float = 10000.0) -> Array:
+    """Rotate [batch, ..., tokens, width] heads, pairing halves or adjacent features."""
+    if x.ndim < 3 or not x.shape[-1] or x.shape[-1] % 2:
+        raise ValueError("rope expects [batch, ..., tokens, even positive width]")
+    if isinstance(offset, bool) or not isinstance(traditional, bool) or isinstance(base, bool):
+        raise TypeError("rope expects integer offset, boolean traditional and numeric base")
+    offset = operator.index(offset)
+    if not 0 <= offset < 2**24 or offset + x.shape[-2] > 2**24:
+        raise ValueError("rope positions must be in [0, 2**24) for float32 precision")
+    if not 1 <= base <= float(np.finfo(np.float32).max):
+        raise ValueError("rope base must be a finite float32 value of at least one")
+    return Array._wrap(x._tensor.rope(offset, traditional, base))
+
+
 def rms_norm(x: Array, weight: Array | None = None, *, eps: float = 1e-6) -> Array:
     """Normalize the last axis by sqrt(mean(x²) + eps), then apply optional 1-D weights."""
     return Array._wrap(x._tensor.rms_norm(None if weight is None else weight._tensor, eps))
@@ -1012,8 +1027,34 @@ def save_safetensors(tensors: dict[str, Array]) -> bytes:
     return _native.save_safetensors({key: value._tensor for key, value in tensors.items()})
 
 
-def load_safetensors(data: bytes) -> dict[str, Array]:
-    """Restore named arrays from Safetensors bytes. File metadata is ignored."""
-    if not isinstance(data, bytes):
-        raise TypeError("expected Safetensors bytes")
-    return {key: Array._wrap(t) for key, t in _native.load_safetensors(data).items()}
+class TensorInfo(NamedTuple):
+    """Shape, canonical dtype name and payload size from a checkpoint header."""
+
+    shape: tuple[int, ...]
+    dtype: str
+    nbytes: int
+
+
+def inspect_safetensors(path: str | os.PathLike[str]) -> dict[str, TensorInfo]:
+    """Validate a local header and list tensors in file order without reading their values."""
+    return {
+        name: TensorInfo(tuple(shape), dtype, size)
+        for name, shape, dtype, size in _native.inspect_safetensors(os.fspath(path))
+    }
+
+
+def load_safetensors(
+    data: bytes | str | os.PathLike[str], *, names: Sequence[str] | None = None
+) -> dict[str, Array]:
+    """Load owned arrays from bytes or a local path. Paths allow exact tensor selection."""
+    if isinstance(data, bytes):
+        if names is not None:
+            raise TypeError("tensor selection requires a local path")
+        state = _native.load_safetensors(data)
+    else:
+        if names is not None and (
+            isinstance(names, (str, bytes, bytearray)) or not isinstance(names, Sequence)
+        ):
+            raise TypeError("expected a sequence of tensor names")
+        state = _native.load_safetensors_path(os.fspath(data), names)
+    return {key: Array._wrap(t) for key, t in state.items()}

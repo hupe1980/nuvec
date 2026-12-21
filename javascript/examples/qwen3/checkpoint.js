@@ -27,3 +27,14 @@ export function identify(weights) {
   if (!match) throw Error("Choose model.safetensors from one of the linked snapshots.");
   return match;
 }
+
+// Validate the selection before opening a worker or reading either file.
+export function selectCheckpoint(files) {
+  const selected = Array.from(files);
+  const weights = selected.find(file => file.name === "model.safetensors");
+  const tokenizer = selected.find(file => file.name === "tokenizer.json");
+  if (selected.length !== 2 || !weights || !tokenizer?.size) {
+    throw Error("Select model.safetensors and tokenizer.json together, with no other files.");
+  }
+  return { checkpoint: identify(weights), weights, tokenizer };
+}

@@ -1,4 +1,4 @@
-import { projectionLayout, checkPlan, checkShape, minimum, guard, smallBatch } from "./limits.js";
+import { PlanPool, projectionLayout, checkCache, checkPlan, checkShape, minimum, guard, smallBatch } from "./limits.js";
 const fail = (code) => Object.assign(Error(code), { code });
 const bindings = `@group(0) @binding(0) var<storage,read> x: array<f32>;
 @group(0) @binding(1) var<storage,read> w: array<f32>;
@@ -8,8 +8,7 @@ const bindings = `@group(0) @binding(0) var<storage,read> x: array<f32>;
 @group(0) @binding(5) var<storage,read> residual: array<f32>;
 
 `;
-// Match the two erf regions in nuvec-cpu/src/lib.rs. In the outer
-// region exp(r) is small enough to subtract from one directly.
+// Match the CPU erf regions.
 const geluCode = `
 fn gelu(x:f32)->f32{
   let a=x*0.7071067811865476;
@@ -43,6 +42,7 @@ const smallCode = `
 @group(0) @binding(2) var<storage,read> bias: array<f32>;
 @group(0) @binding(3) var<storage,read_write> y: array<f32>;
 @group(0) @binding(4) var<uniform> shape: vec4u;
+@group(0) @binding(5) var<storage,read> residual: array<f32>;
 var<workgroup> partial: array<f32,64>;
 
 @compute @workgroup_size(8,8)
@@ -60,19 +60,18 @@ fn main(@builtin(workgroup_id) g:vec3u, @builtin(local_invocation_index) lane:u3
     if(part<step){partial[lane]+=partial[lane+step];}
   }
   if(part==0u){
-    let v=partial[lane]+bias[col];
-    y[g.y*shape.z+col]=select(v,max(v,0.0),(shape.w & 2u)!=0u);
+    let i=g.y*shape.z+col;
+    var v=partial[lane]+bias[col];
+    if((shape.w&504u)!=0u){v+=residual[i];}
+    y[i]=select(v,max(v,0.0),(shape.w & 2u)!=0u);
   }
 }
 `;
 
-// Adjacent lanes read consecutive words from the same pair of groups. Codes are low nibble first.
-// Decode uses one row. During prefill four prompt rows share each
-// unpacked weight. Clamp tail loads to the final valid row and mask stores.
+// Low nibble first. Four prefill rows share unpacked weights. Mask tail stores.
 function affineCode(gelu, tiled = false, gated = false) {
   const width = tiled ? 4 : 1;
-  // Split the tiled accumulators equally between gate and up. Rust
-  // guarantees output widths divisible by 16 for both variants.
+  // Rust guarantees 16-wide tiles for both halves.
   const columns = tiled ? (gated ? [0, 1] : [0, 1, 2, 3]) : [0];
   const matrices = gated ? ["w", "up"] : ["w"];
   const emit = fn => matrices.flatMap(m => columns.map(c => fn(m + c, c, m))).join("\n");
@@ -137,10 +136,10 @@ fn main(@builtin(workgroup_id) g:vec3u, @builtin(local_invocation_index) lane:u3
 `;
 }
 
-const denseCode = (gelu) =>
+const denseCode = (gelu, gated = false, rows = 4) =>
   bindings +
   (gelu ? geluCode : "") +
-  `var<workgroup> a: array<f32,256>;
+  `var<workgroup> a: array<f32,${64*rows}>;
 var<workgroup> b: array<f32,256>;
 
 @compute @workgroup_size(8,8)
@@ -148,28 +147,43 @@ fn main(@builtin(workgroup_id) g:vec3u, @builtin(local_invocation_id) t:vec3u,
         @builtin(local_invocation_index) lane:u32) {
   let m=shape.x; let k=shape.y; let n=shape.z;
   let row=g.y*32u; let col=g.x*32u;
-  var acc:array<vec4f,4>;
+  var acc:array<vec4f,${rows}>;
   for(var p=0u;p<k;p+=8u){
     for(var i=lane;i<256u;i+=64u){
       let r=row+i/8u; let c=col+i%32u;
-      a[i]=0; b[i]=0;
-      if(r<m && p+i%8u<k){a[i]=x[r*k+p+i%8u];}
+      b[i]=0;
+      if(i<${64*rows}u){
+        a[i]=0;
+        if(r<m && p+i%8u<k){a[i]=x[r*k+p+i%8u];}
+      }
       if(c<n && p+i/32u<k){let inner=p+i/32u;
-        b[i]=w[select(inner*n+c,c*k+inner,(shape.w & 1u)!=0u)];}
+        ${gated
+          ? "b[i]=w[inner*n+c/2u+(c%2u)*(n/2u)];"
+          : "b[i]=w[select(inner*n+c,c*k+inner,(shape.w & 1u)!=0u)];"} }
     }
     workgroupBarrier();
     for(var j=0u;j<8u;j++){
       let i=j*32u+t.x*4u;
       let v=vec4f(b[i],b[i+1u],b[i+2u],b[i+3u]);
-      for(var l=0u;l<4u;l++){
+      for(var l=0u;l<${rows}u;l++){
         acc[l]+=a[(t.y+l*8u)*8u+j]*v;
       }
     }
     workgroupBarrier();
   }
-  for(var l=0u;l<4u;l++){
+  for(var l=0u;l<${rows}u;l++){
     let r=row+t.y+l*8u;
-    for(var j=0u;j<4u;j++){
+    ${gated ? `// Each adjacent accumulator pair holds one gate and up result.
+    let width=n/2u;
+    for(var j=0u;j<2u;j++){
+      let c=col/2u+t.x*2u+j;
+      if(r<m && c<width){
+        let gate=acc[l][2u*j]+bias[c];
+        let up=acc[l][2u*j+1u]+bias[width+c];
+        let e=exp(-abs(gate));
+        y[r*width+c]=gate*(select(e,1.0,gate>=0.0)/(1.0+e))*up;
+      }
+    }` : `for(var j=0u;j<4u;j++){
       let c=col+t.x*4u+j;
       if(r<m && c<n){var v=acc[l][j]+bias[c];
         ${gelu ? "if((shape.w & 2048u)!=0u){v=gelu(v);}" : ""}
@@ -179,25 +193,50 @@ fn main(@builtin(workgroup_id) g:vec3u, @builtin(local_invocation_id) t:vec3u,
         }
         ${gelu ? "if((shape.w & 1024u)!=0u){v=gelu(v);}" : ""}
         y[r*n+c]=select(v,max(v,0.0),(shape.w & 2u)!=0u);}
-    }
+    }`}
   }
 }
 `;
 const reduceCode = `
-var<workgroup> sums: array<f32, 64>;
-fn reduce(value: f32, lane: u32) -> f32 {
-  sums[lane]=value;
+var<workgroup> partial: array<f32,64>;
+fn reduce(v:f32,lane:u32,maximum:bool)->f32{
+  partial[lane]=v;
   workgroupBarrier();
-  for(var stride=32u;stride>0u;stride>>=1u){
-    if(lane<stride){sums[lane]+=sums[lane+stride];}
+  for(var s=32u;s>0u;s>>=1u){
+    if(lane<s){
+      let a=partial[lane];let b=partial[lane+s];
+      if(maximum){partial[lane]=max(a,b);}else{partial[lane]=a+b;}
+    }
     workgroupBarrier();
   }
-  let total=sums[0];
+  let total=partial[0];
   workgroupBarrier();
   return total;
 }
 `;
-// One workgroup per row. Center before squaring to avoid cancellation.
+const softmaxCode = bindings + reduceCode + `
+@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) g:vec3u, @builtin(local_invocation_index) lane:u32){
+  let n=shape.z;
+  let start=g.x*n;
+  var peak=x[start];
+  for(var j=lane;j<n;j+=64u){peak=max(peak,x[start+j]);}
+  let top=reduce(peak,lane,true);
+  var values:array<f32,16>;
+  var sum=0.0;
+  for(var j=lane;j<n;j+=64u){
+    // Differences below -104 round to zero. Avoid overflowing the subtraction.
+    let logit=x[start+j];
+    var v=0.0;
+    if(logit>=top-104.0){v=exp(logit-top);}
+    values[j/64u]=v;
+    sum+=v;
+  }
+  let total=reduce(sum,lane,false);
+  for(var j=lane;j<n;j+=64u){y[start+j]=values[j/64u]/total;}
+}
+`;
+// Center before squaring to avoid cancellation.
 const normCode = bindings + reduceCode + `
 @compute @workgroup_size(64)
 fn main(@builtin(workgroup_id) g:vec3u, @builtin(local_invocation_index) lane:u32){
@@ -210,14 +249,14 @@ fn main(@builtin(workgroup_id) g:vec3u, @builtin(local_invocation_index) lane:u3
   if(center){
     var sum=0.0;
     for(var j=lane;j<n;j+=64u){sum+=x[start+j]-origin;}
-    mean=reduce(sum,lane)/f32(n);
+    mean=reduce(sum,lane,false)/f32(n);
   }
   var squares=0.0;
   for(var j=lane;j<n;j+=64u){
     let d=(x[start+j]-origin)-mean;
     squares+=d*d;
   }
-  let inv=inverseSqrt(reduce(squares,lane)/f32(n)+bitcast<f32>(shape.y));
+  let inv=inverseSqrt(reduce(squares,lane,false)/f32(n)+bitcast<f32>(shape.y));
   for(var j=lane;j<n;j+=64u){
     let i=start+j;
     var v=((x[i]-origin)-mean)*inv;
@@ -231,7 +270,46 @@ fn main(@builtin(workgroup_id) g:vec3u, @builtin(local_invocation_index) lane:u3
   }
 }
 `;
-// A workgroup owns one query row. Only the final values reach global storage.
+// Each query head rotates its pairs. The first KV heads also rotate a key.
+const rotaryCode = (cached) => `@group(0) @binding(0) var<storage,read_write> x: array<f32>;
+@group(0) @binding(1) var<uniform> params: array<vec4u,3>;
+${cached ? `@group(0) @binding(2) var<storage,read_write> keys:array<f32>;
+@group(0) @binding(3) var<storage,read_write> vals:array<f32>;` : ""}
+fn rotate(a:u32,b:u32,c:f32,s:f32) {
+  let u=x[a]; let v=x[b];
+  x[a]=u*c-v*s;
+  x[b]=u*s+v*c;
+}
+@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) g:vec3u,@builtin(local_invocation_index) lane:u32) {
+  let d=params[0].y;
+  let heads=params[1].y; let kv=params[1].z; let length=params[0].x/heads/params[1].x;
+  let pos=params[2].z; let adjacent=(pos>>31u)!=0u;
+  let token=g.x/heads; let head=g.x%heads;
+  let start=(token*(heads+2u*kv)+head)*d;
+  let offset=${cached ? "params[1].w-length" : "(pos&0x7fffffffu)"};
+  let t=f32(offset+token%length);
+  if(params[2].w!=0u){
+    let exponent=-log2(bitcast<f32>(params[2].w))/f32(d/2u);
+    for(var i=lane;i<d/2u;i+=64u){
+      let angle=t*exp2(f32(i)*exponent);
+      let c=cos(angle); let s=sin(angle);
+      let a=start+select(i,2u*i,adjacent);
+      let b=a+select(d/2u,1u,adjacent);
+      rotate(a,b,c,s);
+      if(head<kv){rotate(a+heads*d,b+heads*d,c,s);}
+    }
+  }
+  ${cached ? `storageBarrier();
+  if(head<kv){
+    let dst=((token/length*kv+head)*(pos&0x7fffffffu)+offset+token%length)*d;
+    for(var i=lane;i<d;i+=64u){
+      keys[dst+i]=x[start+heads*d+i];
+      vals[dst+i]=x[start+(heads+kv)*d+i];
+    }
+  }` : ""}
+}`;
+
 const attentionCode = (vector = false) => `@group(0) @binding(0) var<storage,read> query: array<${vector ? "vec4f" : "f32"}>;
 @group(0) @binding(1) var<storage,read> key: array<${vector ? "vec4f" : "f32"}>;
 @group(0) @binding(2) var<storage,read> value: array<f32>;
@@ -240,21 +318,7 @@ const attentionCode = (vector = false) => `@group(0) @binding(0) var<storage,rea
 @group(0) @binding(5) var<storage,read> residual: array<f32>;
 
 var<workgroup> scores: array<f32,2048>;
-var<workgroup> partial: array<f32,64>;
-fn reduce(v:f32,lane:u32,maximum:bool)->f32{
-  partial[lane]=v;
-  workgroupBarrier();
-  for(var s=32u;s>0u;s>>=1u){
-    if(lane<s){
-      let a=partial[lane];let b=partial[lane+s];
-      partial[lane]=select(a+b,max(a,b),maximum);
-    }
-    workgroupBarrier();
-  }
-  let total=partial[0];
-  workgroupBarrier();
-  return total;
-}
+${reduceCode}
 @compute @workgroup_size(64)
 fn main(@builtin(workgroup_id) g:vec3u,@builtin(local_invocation_index) lane:u32){
   let rows=params[0].x;let d=params[0].y;let dv=params[0].z;let flags=params[0].w;
@@ -265,16 +329,18 @@ fn main(@builtin(workgroup_id) g:vec3u,@builtin(local_invocation_index) lane:u32
   let token=(batch*length+pos)*heads+head;
   // Packed projection stores [batch, token, Q/K/V, head, channel].
   let packed=(mode&16u)!=0u;
-  let stride=select(heads,3u*heads,packed);
-  let kvStride=select(kv,3u*heads,packed);
+  let stride=select(heads,heads+2u*kv,packed);
+  let kvStride=select(kv,heads+2u*kv,packed);
   let kvHead=head/(heads/kv);
   let q=select(g.x,(batch*length+pos)*stride+head,(mode&20u)!=0u)*d;
   let out=select(g.x,token,(mode&8u)!=0u)*dv;
-  let base=(batch*kv+head/(heads/kv))*keys;
+  let pitch=select(keys,params[2].z&0x7fffffffu,(mode&32u)!=0u);
+  let interleaved=(mode&20u)!=0u && (mode&32u)==0u;
+  let base=(batch*kv+kvHead)*pitch;
   let limit=select(keys,max(keys+pos+1u,length)-length,(mode&1u)!=0u);
   var largest=-3.402823466e38f;
   for(var j=lane;j<limit;j+=64u){
-    let row=select(base+j,(batch*keys+j)*kvStride+kvHead+select(0u,1u*heads,packed),(mode&20u)!=0u);
+    let row=select(base+j,(batch*keys+j)*kvStride+kvHead+select(0u,heads,packed),interleaved);
     var dot=0.0;
     ${vector ? `for(var i=0u;i<d/4u;i++){
       let a=query[q/4u+i];
@@ -297,7 +363,7 @@ fn main(@builtin(workgroup_id) g:vec3u,@builtin(local_invocation_index) lane:u32
   for(var i=lane;i<dv;i+=64u){
     var acc=0.0;
     for(var j=0u;j<limit;j++){
-      let row=select(base+j,(batch*keys+j)*kvStride+kvHead+select(0u,2u*heads,packed),(mode&20u)!=0u);
+      let row=select(base+j,(batch*keys+j)*kvStride+kvHead+select(0u,heads+kv,packed),interleaved);
       acc+=scores[j]*value[row*dv+i];
     }
     var v=acc/select(1.0,total,limit>0u);
@@ -324,6 +390,11 @@ async function openGPU(backend, gpu = navigator.gpu, notifyLoss = true) {
   let adapter, device;
   try {
     adapter = await gpu.requestAdapter();
+    // A cold Chromium GPU process can report no adapter on its first request.
+    if (adapter === null) {
+      await new Promise(resolve => setTimeout(resolve, 250));
+      adapter = await gpu.requestAdapter();
+    }
   } catch {
     throw fail("adapter");
   }
@@ -345,26 +416,17 @@ async function openGPU(backend, gpu = navigator.gpu, notifyLoss = true) {
   );
   Object.freeze(limits);
   const info = { limits };
-  let pipeline,
-    reason,
-    current;
-  const buffers = [];
-  function clear(keep) {
-    current = null;
-    info.liveBytes = 0;
-    for (const buffer of buffers) if (!keep?.has(buffer)) buffer.destroy();
-    buffers.length = 0;
-  }
+  let reason;
+  const dense = [];
+  const plans = new PlanPool();
   function retire(code) {
     if (reason) return;
     reason = code;
-    clear();
+    plans.clear();
     device.destroy();
   }
   device.lost.then(() => {
     retire("lost");
-    // Retiring after a request error also resolves device.lost. Its
-    // request-specific reply already carries the original failure.
     if (notifyLoss && (reason === "lost" || reason === "gpu_error"))
       postMessage({ error: reason });
   });
@@ -374,15 +436,7 @@ async function openGPU(backend, gpu = navigator.gpu, notifyLoss = true) {
   }
   try {
     checkShape([1, 1, 1], limits);
-    pipeline = await device.createComputePipelineAsync({
-      layout: "auto",
-      compute: {
-        entryPoint: "main",
-        module: device.createShaderModule({ code: denseCode(false) }),
-      },
-    });
-
-    ready();
+    dense[4] = await compile(denseCode(false));
   } catch (e) {
     retire(e.code === "limits" ? "limits" : "pipeline");
     throw fail(reason);
@@ -403,15 +457,37 @@ async function openGPU(backend, gpu = navigator.gpu, notifyLoss = true) {
       throw fail("pipeline");
     }
   }
-  let normPipeline, attentionPipeline, geluPipeline, smallPipeline, affinePipeline, affineGeluPipeline;
-  async function upload(layers) {
+  let cachePipeline, rotaryPipeline, softmaxPipeline, normPipeline, attentionPipeline, smallPipeline, affinePipeline, affineGeluPipeline;
+  async function upload(layers, cache, slot = 0) {
     ready();
-    const { counts, bytes, output } = checkPlan(layers, limits);
+    const { counts, bytes, output, work } = checkPlan(layers, limits);
+    let cached, cursor, headElements;
+    if (cache) {
+      const [b,h,kv,n,d] = cache.dims;
+      const norm = +(layers[0].eps !== undefined);
+      const qkv = layers[norm], heads = layers[norm + 1], out = layers[norm + 2];
+      const a = heads?.attention;
+      if (out && ((out.flags !== 1 && out.flags !== 9) || out.attention || out.eps !== undefined ||
+          out.shape[0] !== b*n || out.shape[1] !== h*d)) throw fail("shape");
+      const [rms, gate, down] = layers.slice(norm + 3);
+      if (rms && (out.flags !== 9 || rms.flags || rms.eps === undefined ||
+          gate?.flags !== 8192 || down?.flags !== 1 + 8 * (norm + 4) ||
+          down.eps !== undefined || down.attention || down.shape[2] !== out.shape[2] ||
+          [rms, gate, down].some(l => l.shape[0] !== b*n))) throw fail("shape");
+      if (layers.length !== norm + (rms ? 6 : out ? 3 : 2) || a?.[5] !== (out ? 25 : 17) ||
+          layers[0].flags || heads.flags || qkv.flags || qkv.eps !== undefined || qkv.attention ||
+          (norm && layers[0].shape[0] !== b*n) || qkv.shape[0] !== b*n ||
+          a[0] !== b || a[1] !== h || a[2] !== kv || a[3] !== n ||
+          heads.shape[1] !== d || (a[6] & 0x7fffffff)) throw fail("shape");
+      headElements = b*h*n*d;
+      cached = reserve(cache);
+      cachePipeline ??= await compile(rotaryCode(true));
+    }
     const keep = new Set();
     const slots = layers.map((layer, i) => {
       const { weights, bias, eps, attention, packed } = layer;
       const layout = projectionLayout(layer);
-      const old = current?.slots[i];
+      const old = plans.source(slot)?.slots[i];
       function retain(value, buffer, length) {
         if (value !== null) {
           input(value, length);
@@ -422,32 +498,40 @@ async function openGPU(backend, gpu = navigator.gpu, notifyLoss = true) {
         keep.add(buffer);
         return buffer;
       }
-      const matrix = (!attention && eps === undefined) || weights !== undefined
+      const matrix = (!attention && eps === undefined && layer.flags !== 4096) || weights !== undefined
         ? retain(weights, old?.matrix, counts[i][1]) : undefined;
       const offset = bias !== undefined ? retain(bias, old?.offset, counts[i][2]) : undefined;
       if (packed && ((weights && !weights.subarray((weights.length / 10) * 8).every(Number.isFinite)) ||
           (bias && !bias.every(Number.isFinite)))) throw fail("input");
       return { layout, matrix, offset };
     });
-    if (layers[0].packed) {
-      if (!affinePipeline && layers.some(({ flags }) => flags !== 1024))
-        affinePipeline = await compile(affineCode(false));
-      if (!affineGeluPipeline && layers.some(({ flags }) => flags === 1024))
-        affineGeluPipeline = await compile(affineCode(true));
+    const kernels = [];
+    for (const [i, layer] of layers.entries()) {
+      const { shape, flags, eps, packed, attention } = layer;
+      if (attention) {
+        if (!cached && attention.length === 8) rotaryPipeline ??= await compile(rotaryCode(false));
+        kernels[i] = attentionPipeline ??= await compile(attentionCode());
+      } else if (eps !== undefined) kernels[i] = normPipeline ??= await compile(normCode);
+      else if (flags === 4096) kernels[i] = softmaxPipeline ??= await compile(softmaxCode);
+      else if (packed) kernels[i] = flags === 1024
+        ? affineGeluPipeline ??= await compile(affineCode(true))
+        : affinePipeline ??= await compile(affineCode(false));
+      else if (smallBatch(layer, limits)) kernels[i] = smallPipeline ??= await compile(smallCode);
+      else {
+        const gated = flags === 8192, gelu = !!(flags & 3072);
+        // Each strip covers eight rows of the 32-row dispatch tile.
+        const strips = adapter.info.vendor === "apple" && shape[0] <= 8 ? 1 : 4;
+        const key = strips + (gated ? 2 : gelu ? 1 : 0);
+        kernels[i] = dense[key] ??= await compile(denseCode(gelu, gated, strips));
+      }
     }
-    const narrow = layers.map((layer) => smallBatch(layer, limits));
-    if (!smallPipeline && narrow.some(Boolean))
-      smallPipeline = await compile(smallCode);
-    if (!layers[0].packed && !geluPipeline && layers.some((layer) => layer.flags & 3072))
-      geluPipeline = await compile(denseCode(true));
-    if (!attentionPipeline && layers.some((layer) => layer.attention)) {
-      attentionPipeline = await compile(attentionCode());
-    }
-    if (!normPipeline && layers.some((layer) => layer.eps !== undefined)) {
-      normPipeline = await compile(normCode);
-    }
-    clear(keep);
-    buffers.push(...keep);
+    const buffers = [...keep];
+    const plan = {
+      dispose(retain) {
+        for (const b of buffers) if (!retain?.has(b)) b.destroy();
+      },
+    };
+    plans.put(slot, bytes, plan, keep.size && keep);
     try {
       function allocate(size, usage) {
         const buffer = device.createBuffer({ size, usage });
@@ -457,14 +541,11 @@ async function openGPU(backend, gpu = navigator.gpu, notifyLoss = true) {
       const first = allocate(counts[0][0] * 4, U.STORAGE | U.COPY_DST);
       const inputs = [];
       let previous = first;
-      const stages = layers.map(
+      const stages = layers.flatMap(
         ({ shape, weights, bias, flags, eps, attention }, i) => {
+          const softmax = flags === 4096;
           const norm = eps !== undefined;
-          const reduction = layers[i].packed
-            ? (flags === 1024 ? affineGeluPipeline : affinePipeline)
-            : narrow[i] ? smallPipeline : null;
-          const kernel = reduction ?? (attention ? attentionPipeline :
-            norm ? normPipeline : flags & 3072 ? geluPipeline : pipeline);
+          const kernel = kernels[i];
           const [, w, b, y] = counts[i];
           const last = i === layers.length - 1;
           const slot = slots[i];
@@ -484,12 +565,17 @@ async function openGPU(backend, gpu = navigator.gpu, notifyLoss = true) {
           if (bias) device.queue.writeBuffer(offset, 0, bias);
           const words = new Uint32Array(
             attention
-              ? [...shape, flags, ...attention, 0, 0]
+              ? [...shape, flags, ...attention, ...(attention.length === 6 ? [0, 0] : [])]
               : [...shape, flags],
           );
           if (norm) {
             new Float32Array(words.buffer)[1] = eps;
             if (weights) words[3] |= 512;
+          }
+          if (cached && attention) {
+            words[9] |= 32;
+            words[10] |= cache.capacity;
+            cursor = params;
           }
           device.queue.writeBuffer(params, 0, words);
           if (last)
@@ -502,39 +588,133 @@ async function openGPU(backend, gpu = navigator.gpu, notifyLoss = true) {
           // A stage without a skip still needs a valid read-only binding.
           const skip = (flags & 504) >>> 3;
           const residual = skip ? inputs[skip - 1] : previous;
-          const resources = [previous, matrix, offset, result, params];
-          if (!reduction) resources.push(residual);
+          const resources = softmax ? [previous, result, params] : [previous, matrix, offset, result, params];
+          if (cached && attention) {
+            resources[1] = cached.key;
+            resources[2] = cached.value;
+          }
+          if (!layers[i].packed && !softmax && flags !== 8192) resources.push(residual);
           const group = device.createBindGroup({
             layout: kernel.getBindGroupLayout(0),
-            entries: resources.map((buffer, binding) => ({
-              binding,
+            entries: resources.map((buffer, i) => ({
+              binding: softmax ? [0, 3, 4][i] : i,
               resource: { buffer },
             })),
           });
+          const source = previous;
           previous = result;
-          if (reduction)
+          if (attention && (cached || attention.length === 8)) {
+            const rotate = cached ? cachePipeline : rotaryPipeline;
+            const rotation = device.createBindGroup({
+              layout: rotate.getBindGroupLayout(0),
+              entries: (cached ? [source, params, cached.key, cached.value] : [source, params]).map((buffer, binding) => ({ binding, resource: { buffer } })),
+            });
+            return [
+              { group: rotation, kernel: rotate, cols: shape[0], rows: 1 },
+              { group, kernel, cols: shape[0], rows: 1 },
+            ];
+          }
+          if (layers[i].packed || kernel === smallPipeline)
             return { group, kernel, cols: Math.ceil(shape[2] / 4), rows: shape[0] };
           return {
             group,
             kernel,
-            cols: norm || attention ? shape[0] : Math.ceil(shape[2] / 32),
-            rows: norm || attention ? 1 : Math.ceil(shape[0] / 32),
+            cols: softmax || norm || attention ? shape[0] : Math.ceil(shape[2] / 32),
+            rows: softmax || norm || attention ? 1 : Math.ceil(shape[0] / 32),
           };
         },
       );
       const read = allocate(previous.size, U.COPY_DST | U.MAP_READ);
-      info.liveBytes = buffers.reduce((sum, b) => sum + b.size, 0);
-      if (info.liveBytes !== bytes) throw fail("limits");
-      current = { slots, first, stages, output, read, result: previous };
+      if (buffers.reduce((sum, b) => sum + b.size, 0) !== bytes) throw fail("limits");
+      Object.assign(plan, { slots, first, stages, output, read, result: previous, cached, cursor, cache, work, headElements });
     } catch {
       retire("allocation");
       throw fail(reason);
     }
   }
-  async function run(x) {
+  const caches = new Map();
+  let reservedElements = 0, scratch;
+  const storage = U.STORAGE | U.COPY_DST;
+  const buffer = (size, usage = storage) => device.createBuffer({ size, usage });
+  function reserve(cache) {
+    const { reserved } = checkCache(cache, limits);
+    const { slot, capacity, start, dims: [b,h,kv,,d] } = cache;
+    let layer = caches.get(slot);
+    const layout = [capacity, b, h, kv, d].join();
+    if (layer ? layer.layout !== layout || start > layer.length : start !== 0)
+      throw fail("stale");
+    if (!layer && reservedElements + 2 * reserved > 2 ** 24) throw fail("limits");
+    if (!layer) {
+      layer = { layout, key: buffer(reserved * 4), value: buffer(reserved * 4) };
+      caches.set(slot, layer);
+      reservedElements += 2 * reserved;
+    }
+    return layer;
+  }
+  async function attend(cache, [q, k, v]) {
     ready();
-    if (!current) throw fail("stale");
-    const { first, stages, output, read, result: final } = current;
+    const { rows, scale, output } = checkCache(cache, limits);
+    const { capacity, start, dims } = cache;
+    const [b, h, kv, n, d] = dims;
+    input(q, output);
+    input(k, b * kv * n * d);
+    input(v, k.length);
+    const layer = reserve(cache);
+    attentionPipeline ??= await compile(attentionCode());
+    if (scratch?.output !== output) {
+      if (scratch) {
+        for (const buf of [scratch.first, scratch.result, scratch.read, scratch.params])
+          buf.destroy();
+      }
+      const bytes = (output + guard) * 4;
+      const result = buffer(bytes, storage | U.COPY_SRC);
+      device.queue.writeBuffer(result, output * 4, new Uint32Array(guard).fill(0xdeadbeef));
+      scratch = {
+        output, result, first: buffer(output * 4),
+        read: buffer(bytes, U.COPY_DST | U.MAP_READ),
+        params: buffer(48, U.UNIFORM | U.COPY_DST),
+      };
+    }
+    const { first, params, result } = scratch;
+    if (layer.first !== first) {
+      layer.first = first;
+      layer.group = device.createBindGroup({
+        layout: attentionPipeline.getBindGroupLayout(0),
+        entries: [first, layer.key, layer.value, result, params, first].map(
+          (buffer, binding) => ({ binding, resource: { buffer } }),
+        ),
+      });
+    }
+    for (let i = 0; i < b * kv; i++) {
+      const offset = (i * capacity + start) * d * 4;
+      device.queue.writeBuffer(layer.key, offset, k, i * n * d, n * d);
+      device.queue.writeBuffer(layer.value, offset, v, i * n * d, n * d);
+    }
+    device.queue.writeBuffer(params, 0, Uint32Array.of(
+      rows, d, d, 0, b, h, kv, start + n, scale, 33, capacity, 0,
+    ));
+    const stages = [{ group: layer.group, kernel: attentionPipeline, cols: rows, rows: 1 }];
+    const values = await run(q, { ...scratch, stages });
+    layer.length = start + n;
+    return values;
+  }
+  async function project(x, cache, slot) {
+    if (!cache) return run(x, plans.get(slot));
+    const current = plans.get(cache.slot);
+    const layer = reserve(cache);
+    if (current?.cached !== layer || current.cache.dims[3] !== cache.dims[3])
+      throw fail("stale");
+    const end = cache.start + cache.dims[3];
+    if (current.work + 2 * current.headElements * cache.start > 2 ** 30) throw fail("limits");
+    device.queue.writeBuffer(current.cursor, 28, Uint32Array.of(end));
+    const values = await run(x, current);
+    layer.length = end;
+    return values;
+  }
+  async function run(x, plan) {
+    ready();
+    if (!plan) throw fail("stale");
+    const { first, stages, output, read, result: final } = plan;
     input(x, first.size / 4);
     try {
       device.pushErrorScope("validation");
@@ -581,10 +761,9 @@ async function openGPU(backend, gpu = navigator.gpu, notifyLoss = true) {
         flags: 0,
       },
     ]);
-    const result = await run(Float32Array.of(2));
+    const result = await run(Float32Array.of(2), plans.get(0));
     if (result[0] !== 5) throw fail("probe");
-    // The startup probe must never become a caller's reusable plan.
-    clear();
+    plans.clear();
   } catch (error) {
     retire("probe");
     throw error;
@@ -592,7 +771,8 @@ async function openGPU(backend, gpu = navigator.gpu, notifyLoss = true) {
   return {
     info,
     upload,
-    run,
+    attend,
+    run: project,
     device, compile, ready,
     dispose: () => retire("disposed"),
   };
@@ -600,16 +780,21 @@ async function openGPU(backend, gpu = navigator.gpu, notifyLoss = true) {
 
 let session;
 let busy = false;
-self.onmessage = async ({ data: { id, op, layers, x } }) => {
+self.onmessage = async ({ data: { id, op, layers, x, cache, slot } }) => {
   if (busy) return postMessage({ id, error: "busy" });
   busy = true;
   try {
     if (op === "open" && !session) {
       session = await openGPU("webgpu");
-      postMessage({ id, version: 9, limits: session.info.limits });
+      postMessage({ id, version: 19, limits: session.info.limits });
+    } else if (op === "attend") {
+      const values = await session.attend(cache, x);
+      postMessage({ id, values }, [values.buffer]);
     } else if (op === "run") {
-      if (layers !== undefined) await session.upload(layers);
-      const values = await session.run(x);
+      if (!Number.isSafeInteger(slot) || (cache ? slot !== cache.slot || slot <= 0 : slot > 0))
+        throw fail("shape");
+      if (layers !== undefined) await session.upload(layers, cache, slot);
+      const values = await session.run(x, cache, slot);
       postMessage({ id, values }, [values.buffer]);
     } else throw fail("invalid_reply");
   } catch (e) {
@@ -623,239 +808,4 @@ self.onmessage = async ({ data: { id, op, layers, x } }) => {
   }
 };
 
-// The internal decoder shares the packed projection, RMS and attention
-// pipelines above. Only rotation and the two elementwise joins are new.
-// Each lane owns one rotary pair. Keep the RMS reduction order and
-// write keys directly into the current request's cache.
-const headCode = reduceCode + `
-@group(0) @binding(0) var<storage,read> x: array<f32>;
-@group(0) @binding(1) var<storage,read> scale: array<f32>;
-@group(0) @binding(2) var<storage,read_write> y: array<f32>;
-@group(0) @binding(3) var<uniform> shape: vec4u;
-
-@compute @workgroup_size(64)
-fn main(@builtin(workgroup_id) g:vec3u, @builtin(local_invocation_index) lane:u32){
-  let i=g.x*128u+lane;
-  let a=x[i];
-  let b=x[i+64u];
-  let inv=inverseSqrt(reduce(a*a+b*b,lane)/128.0+1e-6);
-  let u=a*inv*scale[lane];
-  let v=b*inv*scale[lane+64u];
-  let angle=f32(shape.y+i/shape.z)*pow(1e6,-f32(lane)/64.0);
-  let c=cos(angle);
-  let s=sin(angle);
-  y[shape.w+i]=u*c-v*s;
-  y[shape.w+i+64u]=v*c+u*s;
-}
-`;
-
-const joinCode = `
-@group(0) @binding(0) var<storage,read> x: array<f32>;
-@group(0) @binding(1) var<storage,read> other: array<f32>;
-@group(0) @binding(2) var<storage,read_write> y: array<f32>;
-
-@compute @workgroup_size(64)
-fn main(@builtin(global_invocation_id) g:vec3u){
-  let i=g.x;
-  y[i]=x[i]+other[i];
-}
-`;
-
-const floatBits = (v) => new Uint32Array(Float32Array.of(v).buffer)[0];
-
-// Internal module entry only. The Wasm module is the packaged planner,
-// never supplied by a message. The fixed graph bounds all buffer products.
-export async function decoder(wasm, weights, layout, model) {
-  if (!Array.isArray(layout) || layout.length !== 3 ||
-      !layout.every(v => Number.isSafeInteger(v) && v > 0 && v <= 2048))
-    throw fail("shape");
-  const ptr = wasm.decoder_block(...layout, 0, 1);
-  if (!ptr) throw fail("shape");
-  const [heads, kv, hidden, ff, tile, context] = new Uint32Array(wasm.memory.buffer, ptr, 6);
-  const width = layout[2];
-  const rowBytes = hidden * 4, cacheBytes = kv * width * 4;
-  const full = typeof weights === "function";
-  if (full && !model) throw fail("shape");
-  const { depth, vocab } = model ?? { depth: 1, vocab: 0 };
-  const steps = [];
-  let size = 0;
-  for (let p = ptr + 24; ; p += 24) {
-    const [op, a, b, out, k, n] = new Uint32Array(wasm.memory.buffer, p, 6);
-    if (!op) break;
-    const count = op === 1 || op === 6 ? k / 64 * n * 10 : op === 2 ? n : op === 3 ? k : 0;
-    steps.push({ op, a, b, out, k, n, offset: size, count });
-    size += op === 6 ? count * 2 : count;
-  }
-  if (!full && (!(weights instanceof Uint32Array) || !(weights.buffer instanceof ArrayBuffer) ||
-      weights.length !== size)) throw fail("weights");
-  const session = await openGPU("webgpu", navigator.gpu, false);
-  const { device, compile, info: { limits } } = session;
-  const U = GPUBufferUsage, queue = device.queue;
-  const slots = [], params = [], layers = [], modelGroups = [];
-  let allocated = 0;
-  let active, position, capacity, busy = false, disposed = false;
-  function buffer(words, usage = U.STORAGE | U.COPY_DST) {
-    const result = device.createBuffer({ size: words * 4, usage });
-    allocated += result.size;
-    return result;
-  }
-  function cancel(handle) {
-    if (!active || active !== handle) return;
-    active = undefined;
-    for (const layer of layers) {
-      layer.slots[1].destroy();
-      layer.slots[2].destroy();
-    }
-    layers.length = 0;
-  }
-  function dispose() {
-    disposed = true;
-    cancel(active);
-    modelGroups.length = 0;
-    session.dispose();
-  }
-  device.lost.then(dispose);
-  try {
-    if (limits.maxComputeWorkgroupSizeX < 64 || limits.maxComputeWorkgroupStorageSize < 8448 ||
-        limits.maxUniformBufferBindingSize < 48 || limits.maxComputeWorkgroupsPerDimension < Math.max(tile * ff / 64, full ? vocab / 4 : 0) ||
-        steps.some(({ count, n }) => Math.max(count, tile * n) * 4 >
-          Math.min(limits.maxStorageBufferBindingSize, limits.maxBufferSize))) throw fail("limits");
-    const [linear, norm, head, join, attention, tiled, gate, tiledGate] = await Promise.all([
-      compile(affineCode(false)), compile(normCode), compile(headCode), compile(joinCode), compile(attentionCode(true)),
-      full && compile(affineCode(false, true)),
-      compile(affineCode(false, false, true)), full && compile(affineCode(false, true, true)),
-    ]);
-    const zeros = buffer(full ? vocab : ff);
-    const read = buffer(full ? 1 : hidden, U.MAP_READ | U.COPY_DST);
-    slots[0] = buffer(tile * hidden, U.STORAGE | U.COPY_DST | U.COPY_SRC);
-    for (const step of steps) {
-      const { op, a, b, out, n, count, offset } = step;
-      if (count && !full) {
-        for (let i = 0; i < (op === 6 ? 2 : 1); i++) {
-          params[b + i] = buffer(count);
-          queue.writeBuffer(params[b + i], 0, weights, offset + i * count, count);
-        }
-      }
-      step.kernel = [null, linear, norm, head, attention, join, gate][op];
-      if (op !== 5) step.uniform = buffer(op === 4 ? 12 : 4, U.UNIFORM | U.COPY_DST);
-      if (out !== 1) slots[out] = buffer(op === 2 ? slots[a].size / 4 : tile * n,
-        U.STORAGE | U.COPY_SRC);
-    }
-    const language = full && await weights({ device, compile, buffer, limits, params, slots,
-      linear, norm, zeros, read, vocab, hidden, tile });
-    session.ready();
-    const residentBytes = allocated;
-    function start(positions = tile) {
-      if (disposed) throw fail("disposed");
-      if (busy || active) throw fail("busy");
-      if (!Number.isInteger(positions) || positions < 1 || positions > (full ? context : tile))
-        throw fail("shape");
-      capacity = positions;
-      for (let i = 0; i < depth; i++) {
-        const io = slots.slice();
-        // The two hidden buffers alternate in the same order on every request.
-        if (i % 2) [io[0], io[18]] = [io[18], io[0]];
-        io[1] = device.createBuffer({ size: capacity * cacheBytes, usage: U.STORAGE });
-        io[2] = device.createBuffer({ size: capacity * cacheBytes, usage: U.STORAGE | U.COPY_DST });
-        modelGroups[i] ??= [];
-        layers.push({ slots: io, groups: modelGroups[i], kvGroups: [], params: params.slice(i * 11, i * 11 + 11) });
-      }
-      position = 0;
-      active = Symbol();
-      return active;
-    }
-    async function append(handle, x, prefill = false) {
-      if (!active || active !== handle) throw fail("stale");
-      if (busy) throw fail("busy");
-      const at = position;
-      const rows = full ? x?.length : x?.length / hidden;
-      if (full) {
-        if (!(x instanceof Uint32Array) || rows > tile || !x.every(id => id < vocab)) throw fail("input");
-      } else input(x, rows * hidden);
-      if ((prefill && !full) || !Number.isInteger(rows) || rows < 1 || rows > tile || at + rows > capacity || !wasm.decoder_block(...layout, at, rows)) throw fail("shape");
-      busy = true;
-      try {
-        const encoder = device.createCommandEncoder();
-        let pass = encoder.beginComputePass();
-        if (full) language.embed(pass, x);
-        else queue.writeBuffer(slots[0], 0, x);
-        for (const layer of layers) {
-          const { slots, params } = layer;
-          for (const step of steps) {
-            const { op, a, b, out, k, n, uniform } = step;
-            const gated = op === 6;
-            const multi = (op === 1 || gated) && tiled && rows >= 32;
-            const kernel = multi ? (gated ? tiledGate : tiled) : step.kernel;
-            const binding = multi ? out + slots.length : out;
-            const src = slots[a], dst = slots[out];
-            let args, shape, cols, groups = 1;
-            if (op === 1 || gated) {
-              args = [src, params[b], gated ? params[b+1] : zeros, dst, uniform];
-              shape = [rows, k, n, 0];
-              cols = n / (multi ? (gated ? 8 : 16) : 4);
-              groups = multi ? Math.ceil(rows / 4) : rows;
-            } else if (op === 2) {
-              args = [src, params[b], zeros, dst, uniform, zeros];
-              cols = rows * src.size / (tile * k * 4);
-              shape = [cols, floatBits(1e-6), n, 512];
-            } else if (op === 4) {
-              pass.end();
-              encoder.copyBufferToBuffer(slots[b], 0, slots[2], at * cacheBytes, rows * cacheBytes);
-              pass = encoder.beginComputePass();
-              args = [src, slots[1], slots[2], dst, uniform, zeros];
-              cols = rows * heads;
-              shape = [cols, width, width, 0, 1, heads, kv, at + rows, floatBits(1 / Math.sqrt(width)), 13, 0, 0];
-            } else if (op === 3) {
-              args = [src, params[b], dst, uniform];
-              cols = rows * n / k;
-              shape = [op, at, n, out === 1 ? at * n : 0];
-            } else {
-              args = [src, slots[b], dst];
-              cols = rows * n / 64;
-            }
-            if (uniform && layer === layers[0]) queue.writeBuffer(uniform, 0, Uint32Array.from(shape));
-            pass.setPipeline(kernel);
-            // Key rotation writes slot 1 and attention reads both KV buffers.
-            // Neither binding may survive cancellation or a capacity change.
-            const table = out === 1 || op === 4 ? layer.kvGroups : layer.groups;
-            table[binding] ??= device.createBindGroup({
-              layout: kernel.getBindGroupLayout(0),
-              entries: args.map((buffer, binding) => ({ binding, resource: { buffer } })),
-            });
-            pass.setBindGroup(0, table[binding]);
-            pass.dispatchWorkgroups(cols, groups);
-          }
-        }
-        if (prefill) {
-          // Ordered writes and dispatches let the next chunk reuse scratch.
-          // Only the final prompt row needs logits or a host synchronization.
-          pass.end();
-          queue.submit([encoder.finish()]);
-          position += rows;
-          return;
-        }
-        if (full) language.select(encoder, pass, rows, layers.at(-1).slots.at(-1));
-        else {
-          pass.end();
-          encoder.copyBufferToBuffer(slots.at(-1), (rows - 1) * rowBytes, read, 0, rowBytes);
-        }
-        queue.submit([encoder.finish()]);
-        await read.mapAsync(GPUMapMode.READ);
-        try {
-          session.ready();
-          if (disposed || handle !== active) throw fail("stale");
-          position += rows;
-          if (full) return new Uint32Array(read.getMappedRange())[0];
-          return new Float32Array(read.getMappedRange()).slice();
-        } finally { read.unmap(); }
-      } catch (error) {
-        cancel(handle);
-        throw error;
-      } finally { busy = false; }
-    }
-    return { start, append, cancel, dispose, residentBytes };
-  } catch (error) {
-    dispose();
-    throw error;
-  }
-}
+export { affineCode, attentionCode, fail, input, normCode, openGPU, reduceCode };

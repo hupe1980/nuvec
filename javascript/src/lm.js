@@ -3,7 +3,7 @@ const messages = {
   context: "Use a nonempty prompt of at most 4096 UTF-8 bytes and a positive integer maxTokens. Keep promptTokens + maxTokens - 1 at or below 512.",
   busy: "Await the pending generation before starting another.",
   disposed: "Load the model again before generating.",
-  cancelled: "Request cancelled. Load the model again to retry.",
+  cancelled: "Request cancelled.",
   timeout: "The worker timed out. Check GPU availability and reload the model.",
   adapter: "Enable hardware WebGPU in a supported browser.",
   unavailable: "Use a secure browser context with WebGPU enabled.",
@@ -21,46 +21,73 @@ export async function loadDecoder({ weights, tokenizer, checkpoint, signal }) {
   if (signal?.aborted) throw failure("cancelled");
   if (!globalThis.isSecureContext || !globalThis.navigator?.gpu) throw failure("unavailable");
   const worker = new Worker(new URL("./lm-worker.js", import.meta.url), { type: "module" });
-  let pending, onChunk, disposed = false;
+  let pending, disposed = false, sequence = 0;
   function dispose(code = "disposed") {
+    if (disposed) return;
     disposed = true;
     worker.terminate();
-    pending?.(false, failure(code));
+    pending?.finish(false, failure(code));
   }
   worker.onerror = worker.onmessageerror = () => dispose("runtime");
   worker.onmessage = ({ data }) => {
-    if (disposed || !pending) return;
-    if (data.chunk !== undefined) {
-      try { onChunk(data.chunk); }
+    const call = pending;
+    if (!call || disposed) return;
+    if (!Number.isSafeInteger(data?.id) || data.id < 1 || data.id > call.id)
+      return dispose("runtime");
+    if (data.id !== call.id) return;
+    // Each reply carries exactly one payload. A mixed reply cannot acknowledge cleanup.
+    if (Object.keys(data).length !== 2) return dispose("runtime");
+    if (data.error !== undefined) {
+      if (data.error !== "context" || call.loading)
+        return dispose(["checkpoint", "adapter", "limits", "unavailable"].includes(data.error) ? data.error : "runtime");
+      if (!call.stopping) call.finish(false, failure("context"));
+    } else if (data.stopped === true && call.stopping) {
+      call.finish(false, failure("cancelled"));
+    } else if (typeof data.chunk === "string" && call.onText) {
+      if (call.stopping) return;
+      try { call.onText(data.chunk); }
       catch (error) {
-        pending?.(false, error);
+        call.finish(false, error);
         dispose();
       }
-      return;
-    }
-    if (data.error && data.error !== "context") dispose(data.error);
-    else if (data.error) pending(false, failure(data.error));
-    else pending(true, data.result);
+    } else if (call.loading ? Number.isSafeInteger(data.result) && data.result > 0
+                            : typeof data.result?.text === "string" && Array.isArray(data.result.tokens) &&
+                              data.result.tokens.length <= call.maxTokens &&
+                              data.result.tokens.every(token => Number.isSafeInteger(token) && token >= 0)) {
+      // A completion already in transit can race the stop message.
+      if (!call.stopping) call.finish(true, data.result);
+    } else dispose("runtime");
   };
   function call(data, signal, onText) {
     if (disposed) throw failure("disposed");
     if (pending) throw failure("busy");
     if (signal !== undefined && !(signal instanceof AbortSignal)) throw TypeError("Expected an AbortSignal.");
     if (signal?.aborted) throw failure("cancelled");
+    // Observe the signal's state even when another listener stops event propagation.
+    const cancellation = signal && AbortSignal.any([signal]);
     return new Promise((resolve, reject) => {
-      const abort = () => dispose("cancelled");
-      const timer = setTimeout(() => dispose("timeout"), 120000);
-      onChunk = onText;
-      pending = (ok, value) => {
-        onChunk = undefined;
+      const id = ++sequence;
+      const loading = !!data.weights;
+      const timeout = () => dispose("timeout");
+      const timer = setTimeout(timeout, 120000);
+      let stopTimer;
+      const abort = () => {
+        if (loading) return dispose("cancelled");
+        pending.stopping = true;
+        stopTimer = setTimeout(timeout, 5000);
+        try { worker.postMessage({ id, stop: true }); } catch { dispose("runtime"); }
+      };
+      function finish(ok, value) {
         pending = undefined;
         clearTimeout(timer);
-        signal?.removeEventListener("abort", abort);
+        clearTimeout(stopTimer);
+        cancellation?.removeEventListener("abort", abort);
         if (ok) resolve(value);
         else reject(value);
-      };
-      signal?.addEventListener("abort", abort, { once: true });
-      try { worker.postMessage(data); } catch { dispose("runtime"); }
+      }
+      pending = { id, loading, maxTokens: data.maxTokens, onText, finish, stopping: false };
+      cancellation?.addEventListener("abort", abort, { once: true });
+      try { worker.postMessage({ ...data, id }); } catch { dispose("runtime"); }
     });
   }
   const residentBytes = await call({ weights, tokenizer, checkpoint: { eos, headerSHA256, tokenizerSHA256, chunksSHA256 } }, signal);
@@ -70,7 +97,9 @@ export async function loadDecoder({ weights, tokenizer, checkpoint, signal }) {
       if (typeof prompt !== "string" || !prompt.length || prompt.length > 4096 ||
           !Number.isInteger(maxTokens) || maxTokens < 1 || maxTokens > 512) throw failure("context");
       if (onText !== undefined && typeof onText !== "function") throw TypeError("Expected an onText callback.");
-      return call({ prompt, maxTokens, stream: !!onText }, signal, onText);
+      const bytes = new TextEncoder().encode(prompt);
+      if (bytes.length > 4096) throw failure("context");
+      return call({ prompt: bytes, maxTokens, stream: !!onText, cancellable: !!signal }, signal, onText);
     },
     dispose: () => dispose(),
   };

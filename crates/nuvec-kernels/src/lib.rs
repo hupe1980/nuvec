@@ -1,6 +1,6 @@
 //! Metal kernel sources and the precompiled `nuvec.metallib`.
 //!
-//! The build script compiles every shader under `src/metal` with Apple's Metal toolchain
+//! With the default `metal` feature on macOS, the build script compiles each shader
 //! and embeds the resulting library. If the toolchain is missing, or precompilation is
 //! disabled with `NUVEC_METALLIB=off`, the sources are embedded instead so they can
 //! be compiled at runtime. [`MODE`] reports which of these happened.
@@ -115,6 +115,7 @@ pub fn metallib() -> Option<&'static [u8]> {
 
 /// `common.h`, the header of nuvec's element types, arithmetic, conversions and strided
 /// indexing, for kernels generated at runtime. Embedded in every mode.
+#[cfg(all(feature = "metal", target_os = "macos"))]
 pub const COMMON_H: &str = include_str!("metal/common.h");
 
 /// The embedded shader sources and headers as `(path relative to src/metal, source)`, if

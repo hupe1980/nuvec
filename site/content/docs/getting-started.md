@@ -8,6 +8,8 @@ group = "Start"
 
 Start with the `nuvec` crate for arrays and gradients. Add layers and language models only when you need them.
 
+[Choose a package and check your workload](@/docs/gpu.md#which-package-should-i-install) before selecting a GPU.
+
 ## Requirements
 
 - A Mac with Apple Silicon (M1 or later) and **macOS 15** or newer for the GPU.
@@ -25,6 +27,8 @@ cargo add nuvec
 cargo add nuvec-nn     # optional: layers and optimizers
 cargo add nuvec-lm     # optional: the LLM runtime
 ```
+
+After the gradient check, [load a four-bit classifier and predict three digits](@/docs/first-prediction.md#rust).
 
 ## Your first computation
 

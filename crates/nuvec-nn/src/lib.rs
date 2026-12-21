@@ -13,8 +13,8 @@
 //! - Layers ([`layers`]): [`Linear`], [`QuantizedLinear`], [`Embedding`],
 //!   [`QuantizedEmbedding`], [`RmsNorm`], [`LayerNorm`], [`Rope`], [`LoraLinear`] and
 //!   [`Dropout`]; activations [`relu`], [`silu`], [`gelu_approx`] and [`gelu_fast_approx`].
-//!   Constructors take no `bool` and return no `Result`: `Linear::new(784, 32)`,
-//!   `Linear::new(32, 10).without_bias()`.
+//!   Initialize with `Linear::new(784, 32)` or load existing arrays with
+//!   [`Linear::from_weights`] and [`QuantizedLinear::from_weights`].
 //! - [`losses::cross_entropy`] and [`optim`]: SGD, Adam, AdamW, Lion and Muon with
 //!   learning-rate schedules, parameter groups ([`optim::MultiOptimizer`]) and gradient
 //!   clipping; the optimizer state is a tree keyed by parameter path.
@@ -75,6 +75,7 @@ use std::path::Path;
 use nuvec::tree::{LeafKind, LoadMode, Visit, VisitMut, Visitor, VisitorMut};
 use nuvec::{Array, Category, Error, Result, ops};
 
+mod attention_cache;
 mod display;
 pub mod layers;
 pub mod losses;
@@ -83,6 +84,7 @@ mod rope_scaling;
 pub mod sharded;
 mod weights;
 
+pub use attention_cache::AttentionCache;
 pub use display::{ModuleDisplay, Summary, SummaryRow};
 pub use layers::{
     AvgPool1d, AvgPool2d, AvgPool3d, Conv1d, Conv2d, Conv3d, ConvTranspose1d, ConvTranspose2d,

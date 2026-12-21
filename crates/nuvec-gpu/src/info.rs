@@ -25,7 +25,7 @@ pub struct DeviceInfo {
 }
 
 /// Generation and class letter of an `applegpu_g<NN><class>` architecture string.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg_attr(not(all(feature = "metal", target_os = "macos")), allow(dead_code))]
 pub(crate) fn parse_architecture(arch: &str) -> (Option<u32>, Option<char>) {
     let Some(rest) = arch.strip_prefix("applegpu_g") else {
         return (None, None);
@@ -95,14 +95,14 @@ impl NaxStatus {
 
 /// The `NUVEC_NAX` override: `auto` (default), `on` or `off`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg_attr(not(all(feature = "metal", target_os = "macos")), allow(dead_code))]
 pub(crate) enum NaxOverride {
     Auto,
     On,
     Off,
 }
 
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg_attr(not(all(feature = "metal", target_os = "macos")), allow(dead_code))]
 impl NaxOverride {
     /// From `NUVEC_NAX` (case-insensitive; anything else is `auto`, with a warning).
     pub(crate) fn from_env() -> Self {
@@ -121,7 +121,7 @@ impl NaxOverride {
     }
 }
 
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg_attr(not(all(feature = "metal", target_os = "macos")), allow(dead_code))]
 /// MLX's NAX eligibility (`is_nax_available`): macOS 26.2 or later and GPU generation 17 or
 /// later (18 or later for the `p` class).
 pub(crate) fn nax_eligible(generation: Option<u32>, class: Option<char>, os: (u32, u32)) -> bool {
@@ -129,7 +129,7 @@ pub(crate) fn nax_eligible(generation: Option<u32>, class: Option<char>, os: (u3
     os >= (26, 2) && generation.is_some_and(|g| g >= min)
 }
 
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg_attr(not(all(feature = "metal", target_os = "macos")), allow(dead_code))]
 /// The NAX decision: the override, the OS (TensorOps need macOS 26.2 even when forced),
 /// the library, then MLX's rule.
 pub(crate) fn nax_status(

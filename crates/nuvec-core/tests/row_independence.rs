@@ -7,7 +7,7 @@
 //! (speculative decoding, FP formats) add modules here.
 
 #![allow(clippy::type_complexity)]
-#![cfg(target_os = "macos")]
+#![cfg(all(feature = "metal", target_os = "macos"))]
 
 mod common;
 

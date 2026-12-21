@@ -81,6 +81,7 @@ fn reference(op: Op, a: f32, b: f32) -> f32 {
         Op::Copy => a,
         Op::Add => a + b,
         Op::Mul => a * b,
+        Op::Div => a / b,
         Op::Maximum => {
             if a.is_nan() || b.is_nan() {
                 f32::NAN
@@ -115,7 +116,15 @@ fn elementwise_matches_the_cpu() {
     let Some(d) = device() else { return };
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
     for dtype in DTYPES {
-        for op in [Op::Add, Op::Mul, Op::Maximum, Op::Exp, Op::Erf, Op::Sigmoid] {
+        for op in [
+            Op::Add,
+            Op::Mul,
+            Op::Div,
+            Op::Maximum,
+            Op::Exp,
+            Op::Erf,
+            Op::Sigmoid,
+        ] {
             for n in [1usize, 255, 1000, (1 << 20) + 3] {
                 let a: Vec<f32> = (0..n).map(|_| round(dtype, rng.next() * 20.0)).collect();
                 let b: Vec<f32> = (0..n).map(|_| round(dtype, rng.next())).collect();
@@ -726,6 +735,12 @@ fn attention_bounds() {
         assert!(kernels::attention(d, &mut out, operands, shape, 1.).is_err());
     }
     let inputs = [&q, &k, &v];
+    for pitch in [0, 1, 3, usize::MAX] {
+        assert!(
+            kernels::pitched_attention(d, &mut out, inputs, [1, 1, 1, 1, 2, 64], pitch, true, 1.)
+                .is_err()
+        );
+    }
     assert!(kernels::attention(d, &mut short, inputs, shape, 1.).is_err());
     for invalid in [(0, 1, 3, 2), (1, 1, 3, 0), (usize::MAX, 2, 3, 2)] {
         assert!(kernels::attention(d, &mut out, inputs, invalid, 1.).is_err());
@@ -806,4 +821,81 @@ fn packed_bounds() {
     assert!(kernels::affine4(d, &mut out, args, DType::F32, [1, 1, 63]).is_err());
     assert!(kernels::affine4(d, &mut out, args, DType::F16, dims).is_err());
     assert!(kernels::convert(d, &mut short, (&param, 0), [DType::BF16, DType::F32], 1).is_err());
+}
+
+#[test]
+fn split_decode_attention() {
+    let Some(d) = device() else { return };
+    let mut rng = Rng(42);
+    for n in [31, 32, 33, 63, 64, 65, 129, 511, 512, 575, 1025] {
+        let heads = 8;
+        let batch = match n {
+            63 => 9,
+            64 => 8,
+            _ => 2,
+        };
+        let kv = if n % 2 == 0 { 1 } else { 2 };
+        let pitch = if n == 65 { n } else { n + 7 };
+        let scale = if n == 129 { 1.0 } else { 0.125 };
+        let q: Vec<_> = (0..batch * heads * 64).map(|_| rng.next()).collect();
+        let mut cache = || {
+            (0..batch * kv * pitch * 64)
+                .map(|i| {
+                    if i / 64 % pitch < n {
+                        rng.next()
+                    } else {
+                        f32::NAN
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+        let k = cache();
+        let v = cache();
+        let [dq, dk, dv] = [&q, &k, &v].map(|x| upload(d, DType::F32, x));
+        let mut out = Buffer::new(d, q.len() * 4).unwrap();
+        kernels::pitched_attention(
+            d,
+            &mut out,
+            [&dq, &dk, &dv],
+            [batch, heads, kv, 1, n, 64],
+            pitch,
+            n % 2 == 0,
+            scale,
+        )
+        .unwrap();
+        d.synchronize().unwrap();
+        let result = download(d, DType::F32, &out);
+        for (row, query) in q.chunks_exact(64).enumerate() {
+            let base = row / (heads / kv) * pitch * 64;
+            let logits: Vec<_> = k[base..base + n * 64]
+                .chunks_exact(64)
+                .map(|key| {
+                    query
+                        .iter()
+                        .zip(key)
+                        .map(|(&x, &y)| f64::from(x) * f64::from(y))
+                        .sum::<f64>()
+                        * f64::from(scale)
+                })
+                .collect();
+            let max = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let mut sum = 0.;
+            let mut acc = [0.; 64];
+            for (score, value) in logits.iter().zip(v[base..].chunks_exact(64)) {
+                let w = (score - max).exp();
+                sum += w;
+                for (a, &x) in acc.iter_mut().zip(value) {
+                    *a += w * f64::from(x);
+                }
+            }
+            for (col, a) in acc.iter().enumerate() {
+                let actual = result[row * 64 + col];
+                let expected = a / sum;
+                assert!(
+                    (f64::from(actual) - expected).abs() < 2e-5,
+                    "{n} keys row {row} col {col}: {actual} vs {expected}"
+                );
+            }
+        }
+    }
 }

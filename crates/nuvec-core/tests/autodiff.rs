@@ -794,7 +794,7 @@ fn deep_chains_do_not_overflow_the_stack() {
     assert_eq!(g(&x).unwrap().item::<f32>().unwrap(), 1.0);
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "metal", target_os = "macos"))]
 #[test]
 fn gradients_on_the_gpu_match_the_cpu() {
     if cfg!(miri) {
@@ -1052,7 +1052,7 @@ fn conjugate_values_batching_and_devices() {
     let batched =
         vmap_flat(|x| Ok(vec![x[0].conjugate()]), &[], &[])(std::slice::from_ref(&z)).unwrap();
     assert_eq!(batched[0].to_vec::<Complex64>().unwrap(), expect);
-    #[cfg(target_os = "macos")]
+    #[cfg(all(feature = "metal", target_os = "macos"))]
     if !cfg!(miri) {
         let gpu = with_stream(Device::gpu(0), || {
             (&z * 1).conjugate().to_vec::<Complex64>()

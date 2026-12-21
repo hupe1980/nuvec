@@ -205,3 +205,91 @@ def test_projected_heads_merge_in_token_order(device):
     np.testing.assert_allclose(
         dx.tolist(), [[[2.972262, 1.111765], [5.030345, 1.035803], [1.922152, 0.847896]]], atol=2e-5
     )
+
+
+def test_inspect_safetensors_without_dtype_conversion(tmp_path):
+    path = tmp_path / "weights.safetensors"
+    header = b'{"a":{"dtype":"BF16","shape":[2],"data_offsets":[0,4]}}'
+    path.write_bytes(len(header).to_bytes(8, "little") + header + bytes(4))
+    info = nv.inspect_safetensors(path)
+    assert info["a"] == nv.TensorInfo((2,), "bfloat16", 4)
+    path.write_bytes(path.read_bytes()[:-1])
+    with pytest.raises(ValueError):
+        nv.inspect_safetensors(path)
+    with pytest.raises(OSError):
+        nv.inspect_safetensors(tmp_path / "missing")
+
+
+def test_owned_safetensors_selection(tmp_path):
+    path = tmp_path / "weights.safetensors"
+    data = nv.save_safetensors({"a": nv.array([2.0]), "a.b": nv.array([3.0])})
+    path.write_bytes(data)
+    assert set(nv.load_safetensors(path)) == {"a", "a.b"}
+    for names in ([], ["a", "a"], ["a", "missing"], [""]):
+        with pytest.raises(ValueError):
+            nv.load_safetensors(path, names=names)
+    for names in ("a", [1], {"a"}):
+        with pytest.raises(TypeError):
+            nv.load_safetensors(path, names=names)
+    with pytest.raises(TypeError):
+        nv.load_safetensors(data, names=["a"])
+    state = nv.load_safetensors(str(path), names=("a.b",))
+    path.unlink()
+    assert list(state) == ["a.b"]
+    assert state["a.b"].tolist() == [3.0]
+
+
+@pytest.mark.parametrize("backend", ["cpu", "metal", "cuda"])
+def test_attention_cache(backend):
+    if not any(r.backend == backend and r.is_ready for r in nv.device_report()):
+        pytest.skip(f"{backend} unavailable")
+    with nv.device(backend):
+        cache = nv.nn.AttentionCache(capacity=4)
+        assert len(cache) == 0 and cache.capacity == 4
+
+        def step(values):
+            t = len(values)
+            q = nv.array(np.zeros((1, 4, t, 64), np.float32))
+            k = nv.array(np.zeros((1, 2, t, 64), np.float32))
+            v = np.broadcast_to(np.array(values, np.float32)[:, None], k.shape).copy()
+            out = cache.attend(q, k, nv.array(v))
+            assert out.device == backend and out.is_evaluated
+            return out.numpy()[0, 0, :, 0]
+
+        np.testing.assert_allclose(step([1, 3]), [1, 2])
+        checkpoint = len(cache)
+        np.testing.assert_allclose(step([5, 7]), [3, 4])
+        with pytest.raises(ValueError, match="capacity"):
+            step([99])
+        assert len(cache) == 4
+        cache.truncate(checkpoint)
+        with pytest.raises(ValueError):
+            cache.truncate(3)
+        np.testing.assert_allclose(step([8, 12]), [4, 6])
+        cache.clear()
+        np.testing.assert_allclose(step([-3]), [-3])
+        np.testing.assert_allclose(step([1]), [-1])
+
+        # Cross the CUDA decode threshold, then overwrite both discarded tokens.
+        cache = nv.nn.AttentionCache(capacity=40)
+        step([0] * 30)
+        step([31])
+        np.testing.assert_allclose(step([33]), [2])
+        cache.truncate(30)
+        np.testing.assert_allclose(step([-31]), [-1])
+        np.testing.assert_allclose(step([-33]), [-2])
+
+
+def test_attention_cache_refuses_invalid_updates():
+    with pytest.raises(ValueError, match="positive"):
+        nv.nn.AttentionCache(0)
+    cache = nv.nn.AttentionCache(3)
+    x = nv.array(np.ones((1, 2, 1, 4), np.float32))
+    cache.attend(x, x, x)
+    with pytest.raises(ValueError):
+        cache.attend(x, x, x[:, :1])
+    with pytest.raises(ValueError):
+        cache.attend(x[:, :1], x[:, :1], x[:, :1])
+    with pytest.raises(ValueError, match="inference"):
+        nv.grad(lambda q: cache.attend(q, x, x).sum())(x)
+    assert len(cache) == 1

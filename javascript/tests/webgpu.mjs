@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { checkPlan, checkShape, smallBatch } from "../src/webgpu/limits.js";
+import { PlanPool, checkCache, checkPlan, checkShape, smallBatch } from "../src/webgpu/limits.js";
+import { packProjection, sameLayers } from "../src/core.js";
 import { createSession } from "../src/webgpu/index.js";
 
 test("worker module initializes before a GPU is requested", async (t) => {
@@ -23,10 +24,10 @@ test("worker rejects concurrent commands throughout startup", async (t) => {
   globalThis.self = {};
   globalThis.isSecureContext = true;
   globalThis.postMessage = (reply) => replies.push(reply);
-  let finish;
+  let finish, requests = 0;
   const adapter = new Promise((resolve) => { finish = resolve; });
   Object.defineProperty(globalThis, "navigator", {
-    configurable: true, value: { gpu: { requestAdapter: () => adapter } },
+    configurable: true, value: { gpu: { requestAdapter: () => { requests++; return adapter; } } },
   });
   await import("../src/webgpu/worker.js?startup");
   const opening = self.onmessage({ data: { id: 0, op: "open" } });
@@ -35,6 +36,22 @@ test("worker rejects concurrent commands throughout startup", async (t) => {
   finish(null);
   await opening;
   assert.deepEqual(replies[1], { id: 0, error: "adapter" });
+  assert.equal(requests, 2);
+
+  const gpu = navigator.gpu;
+  for (const first of [null, { info: { isFallbackAdapter: true } }, new Error("failed")]) {
+    requests = 0;
+    gpu.requestAdapter = async () => {
+      if (++requests === 1) {
+        if (first instanceof Error) throw first;
+        return first;
+      }
+      return { info: { isFallbackAdapter: false }, limits, requestDevice: async () => { throw Error(); } };
+    };
+    await self.onmessage({ data: { id: 0, op: "open" } });
+    assert.equal(requests, first === null ? 2 : 1);
+    assert.deepEqual(replies.at(-1), { id: 0, error: first === null ? "device" : "adapter" });
+  }
 });
 
 const limits = new Proxy({}, { get: () => 2 ** 30 });
@@ -61,7 +78,7 @@ test("loss, cancellation and retired replies cannot cross generations", async (t
     postMessage({ id, op }) {
       if (op === "open")
         queueMicrotask(() =>
-          this.onmessage({ data: { id, version: 9, limits } }),
+          this.onmessage({ data: { id, version: 19, limits } }),
         );
     }
     terminate() {
@@ -87,6 +104,7 @@ test("loss, cancellation and retired replies cannot cross generations", async (t
           { shape: [1, 64, 64], flags: 2, packed: true, weights: new Float32Array(640) },
           { shape: [1, 64, 1], flags: 0, packed: true, weights: new Float32Array(10) },
         ] };
+    if (i % 8 >= 4) request.layers.push({ shape: [1, 1, 1], flags: 4096 });
     const c = new AbortController();
     const p = s.run(request, c.signal);
     await assert.rejects(s.run(request), { code: "busy" });
@@ -139,7 +157,7 @@ test("copy inputs, reuse only matching parameters and reject malformed replies",
     postMessage(request, transfer) {
       this.last = structuredClone(request, { transfer });
       const { id, op } = request;
-      if (op === "open") this.onmessage({ data: { id, version: 9, limits } });
+      if (op === "open") this.onmessage({ data: { id, version: 19, limits } });
     }
     terminate() {
       this.closed = true;
@@ -230,11 +248,11 @@ test("opening owns the slot and failure releases it", async (t) => {
   const opening = open();
   await assert.rejects(open(), { code: "busy" });
   assert.equal(starts, 1);
-  worker.onmessage({ data: { id: 0, version: 8, limits } });
+  worker.onmessage({ data: { id: 0, version: 18, limits } });
   await assert.rejects(opening, { code: "invalid_reply" });
   assert(worker.closed);
   const retry = open();
-  worker.onmessage({ data: { id: 0, version: 9, limits } });
+  worker.onmessage({ data: { id: 0, version: 19, limits } });
   const s = await retry;
   await assert.rejects(open(), { code: "busy" });
   s.dispose();
@@ -402,7 +420,7 @@ test("GELU cannot alias a skip or a second activation", () => {
   const stage = { shape: [1, 1, 1], flags: 1024 };
   checkPlan([stage], limits);
   checkPlan([{ ...stage, flags: 3080 }], limits);
-  for (const flags of [512, 1026, 2048, 2060, 4096])
+  for (const flags of [512, 1026, 2048, 2060, 4097])
     assert.throws(() => checkPlan([{ ...stage, flags }], limits), {
       code: "shape",
     });
@@ -417,6 +435,7 @@ test("narrow transposed products require aligned vectors and a legal grid", () =
   const layer = { shape, flags: 1 };
   const grid = { maxComputeWorkgroupsPerDimension: 768 };
   assert.ok(smallBatch(layer, grid));
+  for (const flags of [9, 17, 33, 41]) assert.ok(smallBatch({ ...layer, flags }, grid));
   assert.ok(smallBatch({ shape: [4, 512, 256], flags: 3 }, grid));
   assert.ok(!smallBatch(layer, { maxComputeWorkgroupsPerDimension: 767 }));
   for (const change of [
@@ -426,7 +445,7 @@ test("narrow transposed products require aligned vectors and a legal grid", () =
     { shape: [1, 256, 3072] },
     { shape: [1, 1024, 128] },
     { flags: 0 },
-    { flags: 9 },
+    { flags: 13 },
     { flags: 1025 },
     { eps: 1e-5 },
     { attention: [1, 1, 1, 1, 0, 0] },
@@ -464,9 +483,9 @@ test("only unchanged components at the same projection slot can be retained", as
   const messages = [];
   globalThis.isSecureContext = true;
   globalThis.Worker = class {
-    postMessage({ id, op, layers, x }, transfer) {
-      const data = op === "open" ? { id, version: 9, limits } : { id, values: new Float32Array(x.length) };
-      messages.push(structuredClone({ layers, x }, { transfer }));
+    postMessage({ id, op, layers, x, cache, slot }, transfer) {
+      const data = op === "open" ? { id, version: 19, limits } : { id, values: new Float32Array(x.length) };
+      messages.push(structuredClone({ layers, x, cache, slot }, { transfer }));
       this.onmessage({ data });
     }
     terminate() {}
@@ -503,12 +522,54 @@ test("only unchanged components at the same projection slot can be retained", as
     assert.equal(swapped[0].bias, undefined);
     assert.ok(swapped.every(layer => layer.weights instanceof Float32Array));
   }
+  const w = new Float32Array(64 * 64);
+  async function gated(gate, up = w) {
+    await session.run({ x: new Float32Array(64), layers: [
+      { shape: [1, 64, 128], flags: 8192, projections: [gate, undefined, up, undefined, 0] },
+    ] });
+    return messages.at(-1);
+  }
+  const first = await gated(w);
+  const second = await gated(w.slice());
+  assert.ok(first.slot < 0 && second.slot < 0 && first.slot !== second.slot);
+  assert.equal((await gated(w)).layers, undefined);
+  assert.ok((await gated(w, w.slice())).layers);
+  assert.ok((await gated(w)).layers);
+  for (let i = 0; i < 32; i++) await gated(w.slice());
+  assert.ok((await gated(w)).layers);
+  const plan = {
+    x: new Float32Array(64),
+    layers: [
+      { shape: [1, 64, 192], flags: 0, projections: [w, undefined, w, undefined, w, undefined, 0] },
+      { shape: [1, 64, 64], flags: 0, attention: [1, 1, 1, 1, 0x3e000000, 17] },
+    ],
+  };
+  const append = (slot, start, inputs = plan) =>
+    session.attend({ slot, start, capacity: 8, dims: [1, 1, 1, 1, 64] }, inputs);
+  await append(1, 0);
+  assert.equal(messages.at(-1).layers[0].weights.length, 64 * 192);
+  assert.equal((await gated(w)).layers, undefined);
+  await append(1, 1);
+  assert.equal(messages.at(-1).layers, undefined);
+  assert.equal(messages.at(-1).cache.start, 1);
+  const other = structuredClone(plan);
+  await append(3, 0, other);
+  assert.equal(messages.at(-1).layers[0].weights.length, 64 * 192);
+  await append(1, 2);
+  assert.equal(messages.at(-1).layers, undefined);
+  await append(3, 1, other);
+  assert.equal(messages.at(-1).layers, undefined);
+  await append(2, 0, other);
+  assert.equal(messages.at(-1).layers[0].weights, null);
+  await session.run(plan);
+  assert.ok(messages.at(-1).layers);
+  assert.equal(messages.at(-1).cache, undefined);
 });
 
 test("decoder rejects malformed layouts and parameters before opening an adapter", async () => {
   globalThis.self = {};
   try {
-    const { decoder } = await import("../src/webgpu/worker.js");
+    const { decoder } = await import("../src/webgpu/decoder.js");
     const planner = { decoder_block: () => 0 };
     for (const layout of [[16, 7, 128], [16, 8, 2 ** 32 + 128], [], null]) {
       await assert.rejects(decoder(planner, null, layout), { code: "shape" });
@@ -548,4 +609,347 @@ test("worker refusals expose only known codes for the current request", async (t
       return true;
     });
   }
+});
+
+test("prefill stops at each chunk boundary and preserves the balanced tail", async t => {
+  globalThis.self = {};
+  const original = Object.getOwnPropertyDescriptor(globalThis, "scheduler");
+  t.after(() => {
+    delete globalThis.self;
+    if (original) Object.defineProperty(globalThis, "scheduler", original);
+    else delete globalThis.scheduler;
+  });
+  const { prefill } = await import("../src/lm-worker.js");
+  let turns = 0;
+  Object.defineProperty(globalThis, "scheduler", { configurable: true, value: {
+    async postTask(resume, options) {
+      assert.equal(options.priority, "background");
+      turns++;
+      resume();
+    },
+  } });
+  const rows = [], tokens = new Uint32Array(210);
+  const model = { async append(handle, ids, intermediate) {
+    assert.equal(handle, 42);
+    assert.equal(intermediate, true);
+    rows.push(ids.length);
+  } };
+  for (const stop of [1, 2, 3]) {
+    turns = rows.length = 0;
+    assert.equal(await prefill(model, 42, tokens, () => turns === stop), null);
+    assert.deepEqual(rows, [65, 65, 48].slice(0, stop));
+  }
+  turns = rows.length = 0;
+  const tail = await prefill(model, 42, tokens);
+  assert.deepEqual(rows, [65, 65, 48]);
+  assert.equal(tail.length, 32);
+  assert.equal(turns, 0);
+  delete globalThis.scheduler;
+  let stopped = false;
+  setTimeout(() => { stopped = true; }, 0);
+  assert.equal(await prefill(model, 42, tokens, () => stopped), null);
+});
+
+test("decoder stop isolates requests and retires an unresponsive worker", async t => {
+  const { loadDecoder } = await import("../src/lm.js");
+  let worker, terminated = 0;
+  const original = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  t.after(() => {
+    if (original) Object.defineProperty(globalThis, "navigator", original);
+    else delete globalThis.navigator;
+    delete globalThis.Worker;
+    delete globalThis.isSecureContext;
+  });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  globalThis.isSecureContext = true;
+  Object.defineProperty(globalThis, "navigator", { value: { gpu: {} }, configurable: true });
+  globalThis.Worker = class {
+    constructor() { worker = this; }
+    postMessage(data) { this.last = data; }
+    reply(data) { this.onmessage({ data: { id: this.last.id, ...data } }); }
+    terminate() { terminated++; }
+  };
+  const hash = "0".repeat(64), weights = new Blob(["test"]);
+  const files = { weights, tokenizer: weights,
+    checkpoint: { eos: 1, headerSHA256: hash, tokenizerSHA256: hash, chunksSHA256: hash } };
+  const open = () => {
+    const loading = loadDecoder(files);
+    worker.reply({ result: 1 });
+    return loading;
+  };
+  const load = new AbortController();
+  const block = event => event.stopImmediatePropagation();
+  load.signal.addEventListener("abort", block);
+  const loading = loadDecoder({ ...files, signal: load.signal });
+  load.abort();
+  t.mock.timers.tick(120000);
+  await assert.rejects(loading, { code: "cancelled" });
+  assert.equal(terminated, 1);
+
+  const model = await open();
+  const before = worker.last;
+  await assert.rejects(model.generate("🙂".repeat(1025)), { code: "context" });
+  assert.equal(worker.last, before);
+  const limit = model.generate("🙂".repeat(1024));
+  assert.equal(worker.last.prompt.byteLength, 4096);
+  assert.equal(worker.last.cancellable, false);
+  worker.reply({ result: { text: "", tokens: [] } });
+  await limit;
+  await assert.rejects(model.generate("a", { signal: AbortSignal.abort() }), { code: "cancelled" });
+  const ac = new AbortController();
+  let text = "";
+  ac.signal.addEventListener("abort", block);
+  const first = model.generate("a", { signal: ac.signal, onText: chunk => { text += chunk; } });
+  const id = worker.last.id;
+  assert.equal(worker.last.cancellable, true);
+  worker.reply({ chunk: "a" });
+  ac.abort();
+  ac.abort();
+  assert.deepEqual(worker.last, { id, stop: true });
+  worker.reply({ chunk: "late" });
+  const result = { text: "ok", tokens: [1] };
+  worker.reply({ result });
+  await assert.rejects(model.generate("b"), { code: "busy" });
+  worker.reply({ stopped: true });
+  await assert.rejects(first, { code: "cancelled" });
+  const next = model.generate("b", { onText: chunk => { text += chunk; } });
+  worker.reply({ id, chunk: "stale" });
+  worker.reply({ id, stopped: true });
+  worker.reply({ result });
+  assert.deepEqual(await next, result);
+  assert.equal(text, "a");
+  assert.equal(terminated, 1);
+
+  const stalled = new AbortController();
+  const pending = model.generate("c", { signal: stalled.signal });
+  stalled.abort();
+  t.mock.timers.tick(5000);
+  await assert.rejects(pending, { code: "timeout" });
+  await assert.rejects(model.generate("d"), { code: "disposed" });
+  model.dispose();
+  assert.equal(terminated, 2);
+  const last = await open();
+  const late = new AbortController();
+  const request = last.generate("deadline", { signal: late.signal });
+  t.mock.timers.tick(119999);
+  late.abort();
+  t.mock.timers.tick(1);
+  await assert.rejects(request, { code: "timeout" });
+  assert.equal(terminated, 3);
+
+  const throwing = await open();
+  const reason = new Error("render failed");
+  const streamed = throwing.generate("callback", { onText() { throw reason; } });
+  worker.reply({ chunk: "x" });
+  await assert.rejects(streamed, error => error === reason);
+  await assert.rejects(throwing.generate("again"), { code: "disposed" });
+
+  const completed = await open();
+  const done = new AbortController();
+  const successful = completed.generate("finished", { signal: done.signal });
+  done.signal.dispatchEvent(new Event("abort"));
+  assert.equal(new TextDecoder().decode(worker.last.prompt), "finished");
+  worker.reply({ result });
+  done.abort();
+  assert.deepEqual(await successful, result);
+  const retry = completed.generate("retry");
+  completed.dispose();
+  await assert.rejects(retry, { code: "disposed" });
+
+  for (const fail of [() => worker.onerror(), () => worker.reply({ id: 999, result }),
+    () => worker.reply({ stopped: true, result }),
+    () => worker.reply({ result: { text: "", tokens: [-1] } }),
+    () => worker.reply({ result: { text: "", tokens: Array(17).fill(1) } }),
+    () => worker.reply({ error: "private details" })]) {
+    const fresh = await open();
+    const broken = fresh.generate("test");
+    fail();
+    await assert.rejects(broken, { code: "runtime" });
+    await assert.rejects(fresh.generate("again"), { code: "disposed" });
+  }
+});
+
+test("the browser example accepts exactly one matching file pair in either order", async () => {
+  const { checkpoints, selectCheckpoint } = await import("../examples/qwen3/checkpoint.js");
+  const tokenizer = { name: "tokenizer.json", size: 1 };
+  for (const checkpoint of checkpoints) {
+    const weights = { name: "model.safetensors", size: checkpoint.bytes };
+    for (const files of [[weights, tokenizer], [tokenizer, weights]]) {
+      assert.deepEqual(selectCheckpoint(files), { weights, tokenizer, checkpoint });
+    }
+    for (const files of [[], [weights], [tokenizer], [weights, weights], [weights, tokenizer, tokenizer],
+      [weights, { ...tokenizer, size: 0 }], [{ ...weights, size: 1 }, tokenizer]]) {
+      assert.throws(() => selectCheckpoint(files), /model\.safetensors/);
+    }
+  }
+});
+
+test("terminal softmax uses no weights and observes row dispatch limits", () => {
+  const end = { shape: [4, 10, 10], flags: 4096 };
+  for (const packed of [undefined, true]) {
+    const layer = { shape: [4, 64, 10], flags: 0, packed };
+    assert.deepEqual(checkPlan([layer, end], limits).counts[1], [40, 0, 0, 72]);
+  }
+  assert.deepEqual(checkPlan([end], limits).counts[0], [40, 0, 0, 72]);
+  for (const bad of [{ shape: [0, 10, 10] }, { shape: [4, 10, 11] },
+    { shape: [1, 1025, 1025] }, { packed: true }, { eps: 1 }, { weights: null },
+    { bias: null }, { flags: 4098 }])
+    assert.throws(() => checkPlan([{ ...end, ...bad }], limits));
+  assert.throws(() => checkPlan([end, end], limits));
+  assert.throws(() => checkPlan([end], new Proxy(limits, {
+    get: (target, key) => key === "maxComputeWorkgroupsPerDimension" ? 3 : target[key],
+  })));
+});
+
+test("packed projection interleaves unequal widths per input channel", () => {
+  const values = (...v) => Float32Array.of(...v);
+  const { weights, bias } = packProjection({
+    shape: [1, 2, 8],
+    projections: [
+      values(1, 2, 3, 4, 9, 10, 11, 12), undefined,
+      values(5, 13, 6, 14), values(2, 3),
+      values(7, 8, 15, 16), undefined,
+      2, // Only the key projection stores output channels first.
+    ],
+  });
+  assert.deepEqual(weights, Float32Array.from({ length: 16 }, (_, i) => i + 1));
+  assert.deepEqual(bias, values(0, 0, 0, 0, 2, 3, 0, 0));
+});
+
+test("projection packing preserves mixed layouts, tile tails and bias gaps", () => {
+  const k = 37;
+  for (const widths of [[63, 63], [64, 64], [129, 65, 65], [257, 32, 32]]) {
+    const n = widths.reduce((a, b) => a + b);
+    for (let mask = 0; mask < 1 << widths.length; mask++) {
+      const expected = new Float32Array(k * n), offsets = new Float32Array(n);
+      const projections = [];
+      let start = 0;
+      for (const [j, width] of widths.entries()) {
+        const matrix = new Float32Array(k * width + 2).subarray(1, -1);
+        for (let row = 0; row < k; row++)
+          for (let c = 0; c < width; c++) {
+            const index = row * n + start + c;
+            matrix[mask & (1 << j) ? c * k + row : row * width + c] =
+              expected[index] = index ? index : -0;
+          }
+        const bias = j === 1 ? undefined : new Float32Array(width).fill(j + 1);
+        if (bias) offsets.set(bias, start);
+        projections.push(matrix, bias);
+        start += width;
+      }
+      projections.push(mask);
+      const before = structuredClone(projections);
+      const packed = packProjection({ shape: [1, k, n], projections });
+      assert.deepEqual(packed.weights, expected);
+      assert.deepEqual(packed.bias, offsets);
+      assert.deepEqual(projections, before);
+    }
+  }
+});
+
+test("projected GQA counts compact key and value rows", () => {
+  const projection = { shape: [10, 16, 512], flags: 0 };
+  const grouped = { shape: [40, 64, 64], flags: 0, attention: [2, 4, 2, 5, 0, 25] };
+  assert.equal(checkPlan([projection, grouped], limits).counts[1][0], 5120);
+  for (const width of [511, 513, 768])
+    assert.throws(() => checkPlan([{ ...projection, shape: [10, 16, width] }, grouped], limits), { code: "shape" });
+  for (const mode of [2, 6, 18, 20])
+    assert.throws(() => checkPlan([projection, { ...grouped, attention: [2, 4, 2, 5, 0, mode] }], limits), { code: "shape" });
+});
+
+test("SwiGLU checks both product halves and exposes only the gated width", () => {
+  const stage = { shape: [3, 5, 70], flags: 8192 };
+  const plan = checkPlan([stage], limits);
+  assert.equal(plan.output, 105);
+  assert.equal(plan.counts[0][1], 350);
+  checkPlan([stage, { shape: [3, 35, 2], flags: 0 }], limits);
+  for (const change of [
+    { shape: [3, 5, 69] }, { flags: 8193 }, { eps: 1e-5 }, { packed: true },
+    { attention: [1, 1, 1, 3, 0, 2] },
+  ]) assert.throws(() => checkPlan([{ ...stage, ...change }], limits), { code: "shape" });
+  assert.throws(() => checkPlan([stage, { shape: [3, 70, 2], flags: 0 }], limits), { code: "shape" });
+});
+
+test("rotary metadata requires packed QKV, exact positions and a finite base", () => {
+  const product = { shape: [10, 16, 512], flags: 0 };
+  const layer = (mode, ...rotation) => ({
+    shape: [40, 64, 64], flags: 0, attention: [2, 4, 2, 5, 0, mode, ...rotation],
+  });
+  const base = 0x461c4000;
+  checkPlan([product, layer(16, 0x80000007, base)], limits);
+  for (const invalid of [layer(16, 0), layer(16, 0, 0x7f800000), layer(16, 0, 0),
+    layer(16, 2**24-4, base), layer(0, 0, base)])
+    assert.throws(() => checkPlan([product, invalid], limits), { code: "shape" });
+});
+
+test("attention cache invalidates when rotation changes or is removed", () => {
+  const block = (...params) => [{
+    shape: [40, 64, 64], flags: 0, attention: [2, 4, 2, 5, 0, 16, ...params],
+  }];
+  const base = 0x461c4000;
+  const previous = block(7, base);
+  assert.ok(sameLayers(previous, block(7, base)));
+  for (const next of [block(), block(8, base), block(7, base + 1), block(0x80000007, base)])
+    assert.equal(sameLayers(previous, next), false);
+});
+
+test("only native cache matching permits token rows to change", () => {
+  const w = new Float32Array(64);
+  const plan = n => [
+    { shape: [n, 1, 192], flags: 0, projections: [w, undefined, w, undefined, w, undefined, 0] },
+    { shape: [n, 64, 64], flags: 0, attention: [1, 1, 1, n, 0, 17, 0, 0x461c4000] },
+  ];
+  const prompt = plan(16);
+  assert.equal(sameLayers(prompt, plan(1)), false);
+  assert.ok(sameLayers(prompt, plan(1), true));
+  for (const change of [
+    p => p[0].projections[2] = w.slice(),
+    p => p[0].projections[6] = 1,
+    p => p[0].shape[1]++,
+    p => p[0].shape[2]++,
+    p => p[0].flags++,
+    p => p[0].eps = 1e-5,
+    ...[0, 1, 2, 4, 5, 6, 7].map(j => p => p[1].attention[j]++),
+  ]) {
+    const next = plan(1);
+    change(next);
+    assert.equal(sameLayers(prompt, next, true), false);
+  }
+});
+
+test("cache bounds cover the reserved pitch and last live token", () => {
+  const request = { slot: 1, start: 2047, capacity: 2048, dims: [2, 4, 2, 1, 64] };
+  const { output, reserved } = checkCache(request, limits);
+  assert.equal(output, 2 * 4 * 64);
+  assert.equal(reserved, 2 * 2 * 2048 * 64);
+  for (const change of [
+    { start: -1 }, { start: 2048 }, { capacity: 2049 },
+    { slot: 0 }, { dims: [2, 3, 2, 1, 64] }, { dims: [2, 4, 2, 1, 8192] },
+  ]) assert.throws(() => checkCache({ ...request, ...change }, limits));
+});
+
+test("plan eviction bounds bytes and slots and transfers ownership once", () => {
+  const pool = new PlanPool();
+  const dropped = [];
+  const put = (id, bytes, keep) => pool.put(id, bytes, {
+    dispose: retained => dropped.push([id, retained]),
+  }, keep);
+  put(0, 2 ** 25);
+  put(1, 2 ** 25);
+  assert.ok(pool.get(0));
+  put(2, 1);
+  assert.equal(pool.get(0), undefined);
+  const retained = new Set([{}]);
+  put(1, 2 ** 26, retained);
+  assert.deepEqual(dropped, [[0, undefined], [1, retained], [2, undefined]]);
+  assert.throws(() => put(2, 2 ** 26 + 1), { code: "limits" });
+  assert.equal(pool.source(1), pool.get(1));
+  pool.clear();
+  for (let i = 0; i < 33; i++) put(i, 1);
+  assert.equal(pool.get(0), undefined);
+  assert.ok(pool.get(1));
+  pool.clear();
+  pool.clear();
+  assert.equal(pool.source(1), undefined);
+  assert.equal(dropped.length, 37);
 });

@@ -2,7 +2,7 @@
 //! cotangents, so common-subexpression elimination cannot merge it with the forward pass.
 //! A separate test binary, so that no other test allocates while peak memory is measured.
 
-#![cfg(target_os = "macos")]
+#![cfg(all(feature = "metal", target_os = "macos"))]
 
 use nuvec_compile::compile_flat;
 use nuvec_core::{

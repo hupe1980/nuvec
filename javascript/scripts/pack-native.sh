@@ -18,7 +18,7 @@ if [[ $backend == cuda ]]; then args+=(--features cuda); fi
 cargo build "${args[@]}"
 cp "javascript/rust/native/target/release/$lib" "$work/package/nuvec.node"
 cp javascript/src/native.js "$work/package/node.js"
-cp javascript/tests/native.mjs "$work/"
+cp javascript/tests/{native,gpu}.mjs "$work/"
 mkdir -p javascript/dist
 out="$PWD/javascript/dist/nuvec-$version-$backend.tgz"
 cd "$work/package"

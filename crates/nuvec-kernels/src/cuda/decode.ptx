@@ -83,10 +83,10 @@
     ret;
 }
 
-// One lane rotates a pair from the two halves of a contiguous head.
-.visible .entry rotate_halves(.param .u64 dst, .param .u64 src, .param .u64 position,
+// One lane rotates a pair in a split or interleaved head.
+.visible .entry rotate_pairs(.param .u64 dst, .param .u64 src, .param .u64 position,
     .param .u32 pairs, .param .u32 half_width, .param .u32 length,
-    .param .f32 exponent, .param .f32 factor)
+    .param .f32 exponent, .param .f32 factor, .param .u32 interleaved)
 {
     .reg .u32 i, t, size, w, len, row, col, pos;
     .reg .u64 x, y, p, off;
@@ -108,8 +108,9 @@
     div.u32 row, i, w;
     rem.u32 col, i, w;
     rem.u32 t, row, len;
-    add.u32 pos, pos, t;
     cvt.rn.f32.s32 angle, pos;
+    cvt.rn.f32.u32 freq, t;
+    add.rn.f32 angle, angle, freq;
     ld.param.f32 scale, [factor];
     mul.rn.f32 angle, angle, scale;
     cvt.rn.f32.u32 freq, col;
@@ -119,7 +120,11 @@
     mul.rn.f32 angle, angle, freq;
     sin.approx.f32 s, angle;
     cos.approx.f32 c, angle;
-    mad.lo.u32 i, row, w, i;
+    ld.param.u32 t, [interleaved];
+    setp.ne.u32 done, t, 0;
+    @done shl.b32 i, i, 1;
+    @!done mad.lo.u32 i, row, w, i;
+    @done mov.u32 w, 1;
     mul.wide.u32 off, i, 4;
     add.u64 x, x, off;
     add.u64 y, y, off;

@@ -24,6 +24,22 @@ pub fn from_primitive(primitive: Primitive, inputs: Vec<Array>) -> Result<Vec<Ar
     Array::from_op(primitive, inputs)
 }
 
+/// Append one operation's handles to a replay buffer without a temporary output vector.
+/// Failed inputs propagate through the same path as [`from_primitive`].
+pub fn append_primitive(
+    primitive: Primitive,
+    inputs: Vec<Array>,
+    outputs: &mut Vec<Array>,
+) -> Result<()> {
+    if inputs.iter().find_map(Array::slot_error).is_some() {
+        outputs.extend(from_primitive(primitive, inputs)?);
+    } else {
+        let trace = crate::transforms::inherited(&inputs);
+        outputs.extend(Array::record_outputs(primitive, inputs, trace)?);
+    }
+    Ok(())
+}
+
 /// The broadcast shape of `a` and `b` (NumPy rules), or `op`'s shape-mismatch error, as
 /// the binary operations compute it.
 pub fn broadcast_shapes(op: &'static str, a: &[usize], b: &[usize]) -> Result<Vec<usize>> {

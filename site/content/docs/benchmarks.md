@@ -29,7 +29,9 @@ Check identical float32 inputs against an independent float64 reference. For the
 | Can the page keep drawing? | Compare frame intervals in a visible tab at idle and under load, then reverse the order. Discard runs interrupted by visibility changes. |
 | How quickly can I cancel? | Time abort through rejection. Measure opening a fresh session separately. |
 
-A batch average hides slow calls. A frame gap alone cannot identify its cause. When comparing GPU implementations, separate weight uploads from reuse and include final readback.
+For cached attention, start the timer before `cache.attend()` and stop after it resolves. The result is already in host memory. Include `await result.eval()` if your application needs a separate flat copy. Timing just that copy misses the GPU work.
+
+In a WebGPU trace, the wait for `mapAsync()` includes unfinished GPU work. Compare a copy of the same size without a compute pass before attributing the full wait to readback.
 
 For Rust on Wasm, build the [standalone CPU kernels](https://github.com/hupe1980/nuvec/tree/main/crates/nuvec-cpu) with `cargo build --release -p nuvec-cpu --target wasm32-unknown-unknown`. Use a runtime with SIMD128. This target excludes native decompositions and the full lazy array API.
 

@@ -156,6 +156,20 @@ impl MappedFile {
         len: usize,
     ) -> Result<Self> {
         let path = path.as_ref();
+        let file =
+            std::fs::File::open(path).map_err(|e| Error::Io(format!("{}: {e}", path.display())))?;
+        Self::read_ranges_from(&file, ranges, len).map_err(|e| match e {
+            Error::Io(msg) => Error::Io(format!("{}: {msg}", path.display())),
+            err => err,
+        })
+    }
+
+    /// Like [`Self::read_ranges`], using the same handle that supplied the header.
+    pub fn read_ranges_from(
+        file: &std::fs::File,
+        ranges: &[(u64, usize, usize)],
+        len: usize,
+    ) -> Result<Self> {
         let mut at = 0;
         for &(source, offset, n) in ranges {
             if source.checked_add(n as u64).is_none() {
@@ -165,26 +179,21 @@ impl MappedFile {
             }
             if offset < at || offset.checked_add(n).is_none_or(|end| end > len) {
                 return Err(Error::InvalidArgument(format!(
-                    "{}: read ranges must be increasing, disjoint and within {len} bytes",
-                    path.display()
+                    "read ranges must be increasing, disjoint and within {len} bytes"
                 )));
             }
             at = offset + n;
         }
-        let io = |e: std::io::Error| Error::Io(format!("{}: {e}", path.display()));
-        let file = std::fs::File::open(path).map_err(io)?;
+        let io = |e: std::io::Error| Error::Io(e.to_string());
         let file_len = file.metadata().map_err(io)?.len();
         if ranges
             .iter()
             .any(|&(source, _, n)| n != 0 && source + n as u64 > file_len)
         {
-            return Err(Error::Io(format!(
-                "{}: source range exceeds the file",
-                path.display()
-            )));
+            return Err(Error::Io("source range exceeds the file".into()));
         }
         let mut buffer = Buffer::try_alloc(len)?;
-        read_parallel(&file, buffer.bytes_mut(), ranges).map_err(io)?;
+        read_parallel(file, buffer.bytes_mut(), ranges).map_err(io)?;
         Ok(Self {
             buffer: Arc::new(buffer),
         })
@@ -476,6 +485,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(reused, [0, 0, bytes[1], 0, 0, 0, 0]);
+        let handle = std::fs::File::open(&path).unwrap();
+        assert!(MappedFile::read_array_at(&handle, u64::MAX, crate::DType::F32, &[1]).is_err());
         assert!(MappedFile::read_ranges(&path, &[(u64::MAX, 0, 1)], 1).is_err());
         assert!(MappedRanges::open(&path, &[(u64::MAX - 1, 8)]).is_err());
         assert!(MappedRanges::open(&path, &[(0, bytes.len() as u64 + 1)]).is_err());

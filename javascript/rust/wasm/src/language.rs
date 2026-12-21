@@ -39,19 +39,20 @@ fn result(data: &mut Vec<u8>, bytes: &[u8]) -> usize {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn tokenize() -> usize {
+pub extern "C" fn tokenize(max_tokens: usize) -> usize {
     STREAM.set(StreamDecoder::default());
     TOKENIZER.with_borrow(|t| {
         DATA.with_borrow_mut(|data| {
             let Some(t) = t else { return 0 };
-            if data.len() > 4096 {
+            if !(1..=512).contains(&max_tokens) || data.len() > 4096 {
                 return 0;
             }
             let Ok(text) = std::str::from_utf8(data) else {
                 return 0;
             };
             let ids = t.encode(text);
-            if !(1..=512).contains(&ids.len()) {
+            // The final output token is returned without another cache append.
+            if ids.is_empty() || ids.len() > 512 - (max_tokens - 1) {
                 return 0;
             }
             result(data, bytemuck::cast_slice(&ids))
@@ -188,7 +189,7 @@ mod tests {
         assert_eq!(reserve_data(16_777_217), 0);
         DATA.set(b"{}".to_vec());
         assert!(!load_tokenizer());
-        assert_eq!(tokenize(), 0);
+        assert_eq!(tokenize(1), 0);
         assert_eq!(decode_token(12095), 0);
         DATA.set(b"truncated".to_vec());
         assert_eq!(decoder_layout(9), 0);
@@ -219,21 +220,142 @@ mod tests {
         DATA.set(std::fs::read(dir.join("tokenizer.json")).unwrap());
         assert!(load_tokenizer());
         DATA.set(b"The capital of France is".to_vec());
-        assert_ne!(tokenize(), 0);
+        assert_ne!(tokenize(1), 0);
         DATA.with_borrow(|buf| assert_eq!(buf.len(), 4 + 5 * 4));
         assert_ne!(decode_token(12095), 0);
         DATA.with_borrow(|buf| assert_eq!(&buf[4..], b" Paris"));
         let ids = TOKENIZER.with_borrow(|t| t.as_ref().unwrap().encode("🦦"));
         assert!(ids.len() > 1);
+        // An interrupted stream must never complete a character in the next request.
+        assert_ne!(decode_token(ids[0]), 0);
+        DATA.with_borrow(|buf| assert_eq!(buf.len(), 4));
+        DATA.set(b"Hello".to_vec());
+        assert_ne!(tokenize(16), 0);
+        assert_ne!(decode_token(12095), 0);
+        DATA.with_borrow(|buf| assert_eq!(&buf[4..], b" Paris"));
         let mut text = String::new();
         for id in ids.into_iter().chain([u32::MAX]) {
             assert_ne!(decode_token(id), 0);
             DATA.with_borrow(|buf| text.push_str(std::str::from_utf8(&buf[4..]).unwrap()));
         }
         assert_eq!(text, "🦦");
+        for max_tokens in [0, 513, usize::MAX] {
+            DATA.set(b"Hello".to_vec());
+            assert_eq!(tokenize(max_tokens), 0);
+        }
+        DATA.set(vec![b'1'; 481]);
+        assert_ne!(tokenize(32), 0);
+        DATA.set(vec![b'1'; 482]);
+        assert_eq!(tokenize(32), 0);
         DATA.set(vec![b'1'; 512]);
-        assert_ne!(tokenize(), 0);
+        assert_ne!(tokenize(1), 0);
         DATA.set(vec![b'1'; 513]);
-        assert_eq!(tokenize(), 0);
+        assert_eq!(tokenize(1), 0);
     }
+}
+
+// Internal grouped-attention block. Each record is [opcode, input slot, parameter or
+// second input, output slot, input width, output width]. Slots 0, 1 and 2
+// are the input, cached keys and cached values. Only the last row leaves GPU.
+const LINEAR: u32 = 1;
+const RMS: u32 = 2;
+const RMS_ROPE: u32 = 3;
+const ATTEND: u32 = 4;
+const ADD: u32 = 5;
+const SWIGLU: u32 = 6;
+// The header describes one block. The checkpoint loader determines depth
+// and vocabulary separately. Both plans use 128-wide rotary heads.
+const fn plan(heads: u32, keys: u32) -> [[u32; 6]; 15] {
+    let hidden = keys * 128;
+    let ff = hidden * 3;
+    let q = heads * 128;
+    let kv = keys * 128;
+    [
+        [heads, keys, hidden, ff, 65, 512],
+        [RMS, 0, 0, 3, hidden, hidden],
+        [LINEAR, 3, 1, 4, hidden, q],
+        [LINEAR, 3, 2, 5, hidden, kv],
+        [LINEAR, 3, 3, 6, hidden, kv],
+        // Scale one 128-wide head and rotate it directly into Q or cached K.
+        [RMS_ROPE, 4, 4, 9, 128, q],
+        [RMS_ROPE, 5, 5, 1, 128, kv],
+        [ATTEND, 9, 6, 10, q, q],
+        [LINEAR, 10, 6, 11, q, hidden],
+        [ADD, 11, 0, 12, hidden, hidden],
+        [RMS, 12, 7, 13, hidden, hidden],
+        // SwiGLU consumes adjacent gate and up parameters, in file order.
+        [SWIGLU, 13, 8, 16, hidden, ff],
+        [LINEAR, 16, 10, 17, ff, hidden],
+        [ADD, 17, 12, 18, hidden, hidden],
+        [0; 6],
+    ]
+}
+static WIDE: [[u32; 6]; 15] = plan(16, 8);
+static SMALL: [[u32; 6]; 15] = plan(4, 2);
+
+#[unsafe(no_mangle)]
+pub extern "C" fn decoder_block(heads: u32, kv: u32, width: u32, start: u32, rows: u32) -> usize {
+    let block = match (heads, kv, width) {
+        (16, 8, 128) => &WIDE,
+        (4, 2, 128) => &SMALL,
+        _ => return 0,
+    };
+    if !(1..=block[0][4]).contains(&rows)
+        || start.checked_add(rows).is_none_or(|end| end > block[0][5])
+    {
+        return 0;
+    }
+    block.as_ptr() as usize
+}
+
+#[test]
+fn decoder_geometry_and_context_are_bounded() {
+    // Bind groups are indexed by output slot. Only key rotation and
+    // attention may reference request-local key and value buffers.
+    for block in [&WIDE, &SMALL] {
+        let mut seen = [false; 19];
+        for &[op, a, b, out, k, n] in block[1..].iter().take_while(|s| s[0] != 0) {
+            assert!(!seen[out as usize]);
+            seen[out as usize] = true;
+            assert!(!matches!(a, 1 | 2));
+            if matches!(op, LINEAR | SWIGLU) {
+                assert_eq!(k % 64, 0);
+                assert_eq!(n % 16, 0);
+            }
+            if op == RMS_ROPE {
+                let heads = if out == 1 { block[0][1] } else { block[0][0] };
+                assert_eq!(k, 128);
+                assert_eq!(n, heads * k);
+                assert!(block[1..].iter().any(|s| s[3] == a && s[5] == n));
+            }
+            if op == SWIGLU {
+                assert_eq!((b, k, n), (8, block[0][2], block[0][3]));
+            }
+            if matches!(op, ATTEND | ADD) {
+                assert!(!matches!(b, 1 | 2));
+            }
+            assert_ne!(out, 2);
+            if out == 1 {
+                assert_eq!(op, RMS_ROPE);
+            }
+        }
+    }
+    for (at, rows) in [
+        (0, 1),
+        (0, 65),
+        (32, 1),
+        (64, 1),
+        (65, 65),
+        (447, 65),
+        (511, 1),
+    ] {
+        assert_ne!(decoder_block(16, 8, 128, at, rows), 0);
+    }
+    for (at, rows) in [(0, 0), (0, 66), (448, 65), (512, 1), (u32::MAX, 1)] {
+        assert_eq!(decoder_block(16, 8, 128, at, rows), 0);
+    }
+    assert_ne!(decoder_block(4, 2, 128, 0, 3), 0);
+    assert_eq!(decoder_block(16, 7, 128, 0, 1), 0);
+    assert_eq!(decoder_block(8, 8, 128, 0, 1), 0);
+    assert_eq!(decoder_block(16, 8, 64, 0, 1), 0);
 }

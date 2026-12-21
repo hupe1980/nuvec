@@ -1,6 +1,5 @@
-import { planning } from "./wasm/planner.js";
 import { read } from "./wasm/assets.js";
-import { decoder } from "./webgpu/worker.js";
+import { decoder } from "./webgpu/decoder.js";
 
 const fail = code => Object.assign(Error(code), { code });
 const digest = data => crypto.subtle.digest("SHA-256", data);
@@ -156,39 +155,55 @@ async function open({ weights, tokenizer, checkpoint }) {
   await verify(json, checkpoint.tokenizerSHA256);
   put(json);
   if (!rust.load_tokenizer()) throw fail("checkpoint");
-  model = await decoder(planning(), async gpu => {
+  model = await decoder(rust, async gpu => {
     await upload(weights, layout.subarray(6), checkpoint.chunksSHA256, gpu);
     return output(gpu);
   }, [heads, keys, width], { depth, vocab });
   return model.residentBytes;
 }
 
-async function generate({ prompt, maxTokens, stream }) {
-  if (typeof prompt !== "string" || !prompt.length || prompt.length > 4096 ||
+// A submitted prefill resolves immediately. Yield a task so queued stop
+// messages can run without waiting for GPU completion or reading logits.
+export async function prefill(model, handle, input, shouldStop) {
+  while (input.length > 65) {
+    // Keep at least 32 rows for the tiled kernel on tails of 15–31.
+    const rows = input.length >= 80 && input.length <= 96 ? input.length - 32 : 65;
+    await model.append(handle, input.subarray(0, rows), true);
+    if (shouldStop) {
+      // scheduler.yield() can prioritize its continuation over a queued Stop.
+      if (globalThis.scheduler?.postTask)
+        await globalThis.scheduler.postTask(() => {}, { priority: "background" });
+      else await new Promise(resolve => setTimeout(resolve, 0));
+      if (shouldStop()) return null;
+    }
+    input = input.subarray(rows);
+  }
+  return input;
+}
+
+async function generate({ prompt, maxTokens, stream, cancellable }) {
+  if (!(prompt instanceof Uint8Array) || !prompt.length || prompt.length > 4096 ||
       !Number.isInteger(maxTokens) || maxTokens < 1 || maxTokens > 512) throw fail("context");
-  put(new TextEncoder().encode(prompt));
-  let input = new Uint32Array(get(rust.tokenize()));
+  put(prompt);
+  let input = new Uint32Array(get(rust.tokenize(maxTokens)));
   const positions = input.length + maxTokens - 1;
-  if (positions > 512) throw fail("context");
   const tokens = [];
   let text = "";
   const utf8 = new TextDecoder("utf-8", { ignoreBOM: true });
   function emit(id) {
     const chunk = utf8.decode(get(rust.decode_token(id)));
     text += chunk;
-    if (stream && chunk) postMessage({ chunk });
+    if (stream && chunk) postMessage({ id: active, chunk });
   }
   const handle = model.start(positions);
   try {
-    while (input.length > 65) {
-      // Leave 32 rows for the tiled kernel when a full chunk would
-      // leave 15–31. Keep the original split for shorter tails.
-      const rows = input.length >= 80 && input.length <= 96 ? input.length - 32 : 65;
-      await model.append(handle, input.subarray(0, rows), true);
-      input = input.subarray(rows);
+    if (input.length > 65) {
+      input = await prefill(model, handle, input, cancellable ? () => stopping : undefined);
+      if (!input) return;
     }
     for (let i = 0; i < maxTokens; i++) {
       const id = await model.append(handle, input);
+      if (stopping) return;
       if (id === eos) break;
       tokens.push(id);
       emit(id);
@@ -199,11 +214,25 @@ async function generate({ prompt, maxTokens, stream }) {
   } finally { model.cancel(handle); }
 }
 
+// Only acknowledge a stop after generate's finally block has dropped the KV cache.
+let active = 0, completed = 0, stopping = false;
 self.onmessage = async ({ data }) => {
+  const { id } = data;
+  if (data.stop) {
+    if (active === id) stopping = true;
+    else if (completed === id) postMessage({ id, stopped: true });
+    return;
+  }
+  if (active || id !== completed + 1) return postMessage({ id, error: "runtime" });
+  active = id;
   try {
     const result = await (model ? generate(data) : open(data));
-    postMessage({ result });
+    postMessage(stopping ? { id, stopped: true } : { id, result });
   } catch (e) {
-    postMessage({ error: typeof e.code === "string" ? e.code : "runtime" });
+    postMessage({ id, error: typeof e.code === "string" ? e.code : "runtime" });
+  } finally {
+    completed = id;
+    active = 0;
+    stopping = false;
   }
 };

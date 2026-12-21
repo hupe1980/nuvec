@@ -80,6 +80,7 @@ metallib-check:
 
 # GPU runtime tests with Metal API validation (skip without a Metal device).
 metal-check:
+    cargo test --locked -p nuvec --no-default-features --test device_report
     MTL_DEBUG_LAYER=1 cargo test -p nuvec-gpu
     NUVEC_METALLIB=off MTL_DEBUG_LAYER=1 cargo test -p nuvec-gpu --test runtime
     # Runtime-compiled kernels give the precompiled results (MLX fixtures, bit-exact fused ops).

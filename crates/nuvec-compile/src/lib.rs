@@ -9,20 +9,17 @@
 //! - equal operations on equal inputs are computed once (common-subexpression
 //!   elimination).
 //!
-//! On the GPU, chains of element-wise operations are then fused into single generated
-//! kernels, compiled as MLX compiles its: scalar constants are literals in the source, and
-//! Metal's default (fast) math functions apply, which only `power` uses (the other
-//! functions are the precise ones, as in MLX). Fused results equal the uncompiled
-//! function's bit for bit, except where `power` is fused: there they can differ in the low
-//! bits, as `mx.compile`'s do. Later calls replay the simplified graph on the new inputs
-//! without running the function again.
+//! Later calls replay the simplified graph without running the function again.
+//! On Metal, eligible element-wise chains fuse into a generated kernel. Scalar
+//! constants become literals. Fused `power` can differ in the low bits because
+//! it uses Metal's fast math. CPU and CUDA replay without this fusion pass.
 //!
 //! ```
 //! use nuvec_compile::compile;
 //! use nuvec_core::{Array, Result, array};
 //!
 //! # fn main() -> Result<()> {
-//! // x * x + 1, as one kernel on the GPU
+//! // x * x + 1, as one kernel on Metal
 //! let f = compile(|x: &Array| x.multiply(x).add(1.0));
 //! assert_eq!(f(&array![1.0, 2.0])?.to_vec::<f32>()?, [2.0, 5.0]);
 //! assert_eq!(f(&array![3.0, 4.0])?.to_vec::<f32>()?, [10.0, 17.0]); // replayed
@@ -257,7 +254,7 @@ impl Options {
 /// Returns `f` compiled: a function with the same results that traces `f` once per input
 /// structure (the [`TreeDef`]: paths, leaf kinds, trainable bits, enum variants, mode flags
 /// and static fields), leaf dtypes and shapes, and default stream, and replays the
-/// simplified, fused graph on later calls.
+/// simplified graph on later calls. Metal also fuses eligible element-wise chains.
 ///
 /// `f` takes a tree (an array, a tuple, a struct) and returns one, directly or as a
 /// `Result`; it may borrow locals (the cache stores tapes, not `f`). Write the closure's
@@ -614,6 +611,8 @@ struct Step {
 /// A simplified graph, replayed on each call.
 #[derive(Debug)]
 struct Tape {
+    /// Prefix sums of output counts after simplification and fusion.
+    offsets: Vec<usize>,
     consts: Vec<Array>,
     steps: Vec<Step>,
     outputs: Vec<Ref>,
@@ -628,7 +627,7 @@ struct Tape {
 const MAX_VIEWS: usize = 64;
 
 impl Tape {
-    /// Traces `f` on placeholders like `inputs`, simplifies the graph and, on the GPU,
+    /// Traces `f` on placeholders like `inputs`, simplifies the graph and, on Metal,
     /// fuses element-wise chains.
     fn trace(
         f: &mut dyn FnMut(&[Array]) -> Result<Vec<Array>>,
@@ -649,6 +648,11 @@ impl Tape {
         if stream.device.kind == DeviceKind::Gpu {
             tape.fuse(inputs);
         }
+        tape.offsets.reserve(tape.steps.len() + 1);
+        tape.offsets.push(0);
+        for (i, step) in tape.steps.iter().enumerate() {
+            tape.offsets.push(tape.offsets[i] + step.outputs.len());
+        }
         Ok(tape)
     }
 
@@ -659,18 +663,19 @@ impl Tape {
     }
 
     fn replay(&self, inputs: &[Array]) -> Result<Vec<Array>> {
-        let mut values: Vec<Vec<Array>> = Vec::with_capacity(self.steps.len());
-        let get = |r: &Ref, values: &[Vec<Array>]| match *r {
+        // Each invocation owns its handles. A step can produce multiple outputs.
+        let mut values = Vec::with_capacity(self.offsets[self.steps.len()]);
+        let get = |r: &Ref, values: &[Array]| match *r {
             Ref::Input(i) => inputs[i].clone(),
             Ref::Const(c) => self.consts[c].clone(),
-            Ref::Step(s, o) => values[s][o].clone(),
+            Ref::Step(s, o) => values[self.offsets[s] + o].clone(),
         };
         for step in &self.steps {
             let mut args: Vec<Array> = step.inputs.iter().map(|r| get(r, &values)).collect();
             if self.shapeless && is_element_wise(&step.primitive) {
                 self.broadcast_operands(step, &mut args)?;
             }
-            values.push(graph::from_primitive(step.primitive.clone(), args)?);
+            graph::append_primitive(step.primitive.clone(), args, &mut values)?;
         }
         Ok(self.outputs.iter().map(|r| get(r, &values)).collect())
     }
@@ -1075,6 +1080,7 @@ impl Builder {
         }
         let outputs = outputs.iter().map(|a| self.refs[&Self::key(a)]).collect();
         Tape {
+            offsets: Vec::new(),
             consts: self.consts,
             steps: self.steps,
             outputs,
@@ -1281,7 +1287,7 @@ mod tests {
     }
 
     #[test]
-    fn fuses_element_wise_chains_on_the_gpu_only() {
+    fn fuses_element_wise_chains_on_metal() {
         set_default_stream(Stream::default_for(Device::cpu()));
         let x = array![1.0, 2.0];
         let w = array![[1.0, 0.0], [0.0, 1.0]];

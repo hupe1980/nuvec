@@ -38,6 +38,38 @@ fn main() -> Result<()> {
 
 `mse_loss` requires equal, nonempty shapes and floating-point values. It averages squared differences over all elements.
 
+## Load packed layers by name
+
+Run the four-bit classifier from the repository root. Choose one device.
+
+```sh
+cargo run -p nuvec-nn --example digits -- cpu
+cargo run -p nuvec-nn --example digits -- metal
+cargo run -p nuvec-nn --features cuda --example digits -- cuda
+```
+
+The example reads the bundled weights and 1,797 labelled digits. Expect **1,701 correct**. It prints the first three predictions, including a two mistaken for an eight. Metal requires Apple Silicon. The CUDA example ran on NVIDIA A40 and L4. See [CUDA setup](@/docs/gpu.md#does-nuvec-support-cuda) for Linux.
+
+To use the [checkpoint](@/docs/first-prediction.md#rust) in your own program with `nuvec-nn` from source, load it once and share its arrays across layers.
+
+```rust,no_run
+use nuvec::{Array, Quant, Result, io::load_safetensors};
+use nuvec_nn::{QuantizedLinear, relu};
+
+fn main() -> Result<()> {
+    let state = load_safetensors("classifier.safetensors")?.tensors;
+    let quant = Quant::affine(64, 4);
+    let hidden = QuantizedLinear::from_state(&state, "hidden", quant)?;
+    let digits = QuantizedLinear::from_state(&state, "digits", quant)?;
+    let x = Array::from_slice(&[0.0f32; 64], [1, 64]);
+    let scores = digits.forward(&relu(&hidden.forward(&x)));
+    println!("{:?}", scores.to_vec::<f32>()?);
+    Ok(())
+}
+```
+
+Use the checkpoint’s group size and bit width. The prefix selects exact keys such as `hidden.weight`. Pass `""` for root keys. Affine `biases` are per-group offsets. The optional `bias` has one value per output. If you already have a `Quantized` value, use `QuantizedLinear::from_weights(packed, bias)`.
+
 ## How do I normalize a sequence?
 
 `LayerNorm::new(features)` centers each token and scales it using the population variance. `RmsNorm::new(features)` uses the mean square without centering. Both normalize the last axis and default to `eps = 1e-5`.
@@ -50,7 +82,34 @@ Use `[batch, heads, length, width]` tensors. Four query heads and two key/value 
 
 Use `nuvec::fast::scaled_dot_product_attention` with `AttentionOptions::causal()` in Rust, `nv.scaled_dot_product_attention(q, k, v, causal=True)` in Python or [JavaScript attention](@/docs/javascript.md#how-do-i-run-causal-attention).
 
-To [split and merge heads](@/docs/javascript.md#how-do-i-split-and-merge-attention-heads), reshape each projection from `[batch, tokens, features]` to `[batch, tokens, heads, width]`, then exchange the middle axes. Undo the exchange before flattening the features. Reshaping alone would mix tokens. For JavaScript self-attention, pass the same input tensor to all three equal-width projections so Nuvec can combine them on GPU. Chain a [GELU feed-forward layer](@/docs/javascript.md#how-do-i-add-a-transformer-feed-forward-layer) before evaluating the block.
+To [split and merge heads](@/docs/javascript.md#how-do-i-split-and-merge-attention-heads), reshape each projection from `[batch, tokens, features]` to `[batch, tokens, heads, width]`, then exchange the middle axes. Undo the exchange before flattening the features. Reshaping alone would mix tokens. For JavaScript self-attention, pass the same input tensor to all three projections. Use equal head widths. The number of key and value heads must divide the query head count. Finish the block with a [GELU layer](@/docs/javascript.md#how-do-i-add-a-transformer-feed-forward-layer) or a [SwiGLU layer](@/docs/javascript.md#how-do-i-use-swiglu) before evaluating it.
+
+## How do I cache attention keys and values?
+
+Create one `AttentionCache` per layer and request. Pass only the projections for new tokens. With zero queries and keys, attention averages the visible values. Here the second token sees both 2 and 6.
+
+```rust
+use nuvec::{Array, DType, Result, ops};
+use nuvec_nn::AttentionCache;
+
+fn main() -> Result<()> {
+    let mut cache = AttentionCache::new(8)?;
+    let q = ops::zeros([1, 4, 1, 64], DType::F32);
+    let k = ops::zeros([1, 2, 1, 64], DType::F32);
+    for value in [2.0_f32, 6.0] {
+        let v = Array::from_slice(&[value; 128], [1, 2, 1, 64]);
+        let y = cache.attend(&q, &k, &v)?;
+        println!("{}", y.to_vec::<f32>()?[0]); // 2, then 4
+    }
+    cache.truncate(1)?;
+    assert_eq!(cache.len(), 1);
+    Ok(())
+}
+```
+
+Inputs are float32 `[batch, heads, new_tokens, width]` on one stream. Rotate new queries and keys at `cache.len()` before calling `attend` when the model uses RoPE. The call evaluates causal attention synchronously with a scale of `1 / sqrt(width)`. It returns only the new rows on the input device.
+
+The first append allocates two buffers totaling `8 × batch × KV heads × capacity × width` bytes. Clearing resets the length and retains the storage. Drop the cache to release its buffers. [Python example](@/docs/python.md#how-do-i-cache-attention-keys-and-values)
 
 ## Modules
 

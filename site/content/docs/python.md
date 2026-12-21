@@ -103,6 +103,16 @@ restored = nv.nn.Linear(**nv.load_safetensors(path.read_bytes()))
 print(restored(x).tolist())  # [[0.5], [2.0]]
 ```
 
+With a source build, pass a local path to inspect the header or read only selected tensors. The dtype is a string, so inspecting bfloat16 needs no NumPy dtype extension.
+
+```python
+info = nv.inspect_safetensors(path)
+print(info["weight"].shape, info["weight"].dtype)  # (1, 1) float32
+weights = nv.load_safetensors(path, names=["weight"])
+```
+
+Use distinct, exact names. Omit `names` to load all tensors. The arrays share one owned buffer containing the selected values and alignment padding. Keeping one array keeps that buffer alive. Keep the file unchanged while reading it. Header validation checks structure and byte ranges. Verify the file's origin separately.
+
 For browser use, keep weights in float32 and use the same names and shapes.
 
 ### How do I combine layers?
@@ -294,29 +304,15 @@ reference = x @ nv.dequantize(packed).T
 np.testing.assert_allclose(y.numpy(), reference.numpy(), atol=1e-4)
 ```
 
+In source builds, `packed.columns` validates the packing and returns the input width without evaluating the weights. For the matrix above it returns 64.
+
 Pass `packed` directly to `nv.validate` or `nv.eval`, including alongside other results. Use `packed.arrays` to access the three components individually. For imported weights, validate a projection to check packing geometry.
 
 Quantization is lossy. Compare against the original floating weights separately to measure the effect on your application. Inspect `packed.nbytes` before evaluation. Like Rust’s `packed.nbytes()?`, this counts the visible bytes of every component, even when two components share storage. It excludes scratch space and allocator overhead. Check the actual workload before deciding whether it fits.
 
 ### How do I restore a packed network?
 
-The [digit classifier](../../adapter/classifier.safetensors) uses two four-bit layers with a ReLU between them. Save the file as `classifier.safetensors`. For a local checkout, it lives in `site/static/adapter/`.
-
-```python
-from pathlib import Path
-import nuvec as nv
-
-with nv.device("cpu"):
-    state = nv.load_safetensors(Path("classifier.safetensors").read_bytes())
-    layer = nv.nn.QuantizedLinear.from_weights
-    model = nv.nn.Sequential(
-        layer(state, "hidden", bits=4, group_size=64),
-        nv.nn.ReLU(),
-        layer(state, "digits", bits=4, group_size=64),
-    )
-    scores = model(nv.ones((1, 64))).numpy()
-    assert scores.shape == (1, 10)
-```
+Use `nv.nn.QuantizedLinear.from_weights` to select packed layers by name. [Classify three real digits](@/docs/first-prediction.md#python) with the same weights used in Rust and JavaScript.
 
 Select `metal` or `cuda` before loading the file to run on a supported GPU. Reuse the model with new rows. Each prefix selects `weight`, `scales`, `biases` and an optional `bias`. The plural field holds the offsets for quantization groups. The singular field adds one value per output. Omit the prefix for a single root layer.
 
@@ -352,11 +348,46 @@ If a checkpoint already contains compatible arrays, use `nv.Quantized(codes, sca
 
 For the [CUDA path](@/docs/gpu.md#can-i-run-a-quantized-decoder-on-cuda), create all components inside the same CUDA scope. The Python product accepts float32 activations and parameters. Packing, restoration and gradients require a supported backend such as CPU or Metal.
 
+## How do I apply rotary positions?
+
+Use `nv.rope` on queries and keys after splitting heads. It rotates the entire even feature width of `[batch, heads, tokens, width]`. Use the checkpoint’s frequency base and pairing. The default pairs the first half with the second. Set `traditional=True` for adjacent pairs.
+
+```python
+import nuvec as nv
+
+def attend(q, k, v, start=0):
+    q = nv.rope(q, offset=start, base=10000)
+    k = nv.rope(k, offset=start, base=10000)
+    return nv.scaled_dot_product_attention(q, k, v, causal=True)
+```
+
+This example attends within one block. For incremental decoding, rotate each new query and key at its absolute position, then append the rotated key and unchanged value to the cache. Attend to the whole cache. After five tokens, the next offset is 5.
+
+Positions must be integers from 0 through 16,777,215 so float32 can distinguish neighboring tokens. Long sequences can still accumulate phase error. The base must be finite, representable in float32 and at least 1.
+
 ## How do I run causal attention?
 
 Use `nv.scaled_dot_product_attention(q, k, v, causal=True)` for a decoder prefix. For three queries and seven keys, the queries see five, six and seven keys respectively. Queries before the first key produce zeros. Multiple consecutive query heads can share one key and value head. The default remains bidirectional. See [CUDA scope](@/docs/gpu.md#can-i-run-a-quantized-decoder-on-cuda) for device limits.
 
 For a projection shaped `[batch, tokens, features]`, use `x.reshape(batch, tokens, heads, -1).transpose(0, 2, 1, 3)`. Merge the attention result with `y.transpose(0, 2, 1, 3).reshape(batch, tokens, -1)`.
+
+## How do I cache attention keys and values?
+
+Use one `nv.nn.AttentionCache` per layer and request. Feed only new float32 queries, keys and values shaped `[batch, heads, tokens, width]`. If the checkpoint uses rotary positions, rotate each new query and key exactly once.
+
+```python
+import nuvec as nv
+
+cache = nv.nn.AttentionCache(capacity=2048)
+
+def step(q, k, v):
+    start = len(cache)
+    return cache.attend(nv.rope(q, offset=start), nv.rope(k, offset=start), v)
+```
+
+The first call fixes the batch size, KV head count, head width and stream. CUDA supports widths 64, 128 and 256. Each call waits for the new causal outputs on the input device. Use ordinary attention for training.
+
+Save `start = len(cache)` before a speculative chunk. To cancel between calls, use `cache.truncate(start)`. A full cache rejects further writes. Use `cache.clear()` to start over with the same allocation. Clearing does not erase memory. A backend failure during execution discards the prefix.
 
 ## How do I run bidirectional attention?
 
@@ -579,6 +610,22 @@ np.testing.assert_allclose(result, [1.5, 5.5, 9.5])
 Imports snapshot host data. A noncontiguous, unaligned or non-native-endian source can require an extra packing step. Avoid mutating an input concurrently with import. Reuse an existing array with `nv.asarray(x)`. Supported NumPy types are bool, signed and unsigned 8/16/32/64-bit integers, float16/32/64 and complex64.
 
 Printing an array shows shape, dtype, device and evaluation state without reading its values. Use `.eval()` to finish work, `.item()` for a single element and `.numpy()` for a writable independent snapshot. NumPy takes ownership of the Rust buffer. Contiguous CUDA exports copy directly into that buffer and wait for completion. Requests for a no-copy NumPy view fail explicitly.
+
+## Can I import a CPU tensor through DLPack?
+
+Use NumPy as a bridge for a trusted CPU producer. NumPy can share the original storage. Nuvec copies the values when constructing the array, so later mutations stay with the producer.
+
+```python
+import numpy as np
+import nuvec as nv
+
+source = np.arange(6, dtype=np.float32)[::2]
+x = nv.array(np.from_dlpack(source))
+source[0] = 99
+assert x.tolist() == [0, 2, 4]
+```
+
+This path requires a dtype supported by both libraries. For GPU tensors, explicitly copy to CPU with the producer first.
 
 ## How do I reuse a NumPy output buffer?
 

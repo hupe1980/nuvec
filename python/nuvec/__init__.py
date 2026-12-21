@@ -20,6 +20,7 @@ from . import linalg as linalg
 from . import lm as lm
 from . import nn as nn
 from ._array import Array as Array
+from ._array import TensorInfo as TensorInfo
 from ._array import arange as arange
 from ._array import argmax as argmax
 from ._array import argmin as argmin
@@ -35,6 +36,7 @@ from ._array import exp as exp
 from ._array import expand_dims as expand_dims
 from ._array import flatnonzero as flatnonzero
 from ._array import guard_host_reads as guard_host_reads
+from ._array import inspect_safetensors as inspect_safetensors
 from ._array import load_safetensors as load_safetensors
 from ._array import log as log
 from ._array import log1p as log1p
@@ -52,6 +54,7 @@ from ._array import ravel as ravel
 from ._array import relu as relu
 from ._array import reshape as reshape
 from ._array import rms_norm as rms_norm
+from ._array import rope as rope
 from ._array import rsqrt as rsqrt
 from ._array import save_safetensors as save_safetensors
 from ._array import scaled_dot_product_attention as scaled_dot_product_attention

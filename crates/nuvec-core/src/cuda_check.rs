@@ -83,7 +83,9 @@ pub(crate) fn profile(arrays: &[Array], order: &[Arc<Node>]) -> Result<CudaProfi
                     | Primitive::GatherAxis { .. }
                     | Primitive::Dequantize { .. }
                     | Primitive::ArgReduce { .. }
-                    | Primitive::Fast(FastOp::Rope { .. }) => Some("experimental_operation"),
+                    | Primitive::Fast(FastOp::Softmax { .. } | FastOp::Rope { .. }) => {
+                        Some("experimental_operation")
+                    }
                     Primitive::Fast(FastOp::Attention { causal, .. })
                         if *causal
                             || inputs[0].dims()[3] != 64
@@ -231,7 +233,6 @@ fn check(node: &Node, op: &Primitive, inputs: &[Array]) -> std::result::Result<(
             return Ok(());
         }
         Primitive::Fast(FastOp::Rope {
-            traditional: false,
             forward: true,
             dims,
             ..
@@ -301,7 +302,9 @@ fn check(node: &Node, op: &Primitive, inputs: &[Array]) -> std::result::Result<(
         ));
     }
     match op {
-        Primitive::Binary(BinaryOp::Add | BinaryOp::Multiply | BinaryOp::Maximum)
+        Primitive::Binary(
+            BinaryOp::Add | BinaryOp::Multiply | BinaryOp::Divide | BinaryOp::Maximum,
+        )
         | Primitive::Unary(UnaryOp::Exp | UnaryOp::Erf | UnaryOp::Sigmoid)
         | Primitive::Fast(FastOp::RmsNorm { .. })
         | Primitive::Copy
@@ -318,6 +321,16 @@ fn check(node: &Node, op: &Primitive, inputs: &[Array]) -> std::result::Result<(
                 return Err(invalid(
                     "unsupported_update",
                     "requires a unit-step interval along one axis",
+                ));
+            }
+        }
+        Primitive::Fast(FastOp::Softmax { .. }) => {
+            if !matches!(inputs[0].dims(), [rows, 1..=1024] if *rows > 0)
+                || !inputs[0].flags().row_contiguous
+            {
+                return Err(invalid(
+                    "unsupported_softmax",
+                    "use a nonempty contiguous float32 matrix with at most 1024 columns",
                 ));
             }
         }

@@ -3,7 +3,7 @@
 //! layouts and dtypes), traces are cached per signature, and transforms compose. Every
 //! test skips when no Metal device is available.
 
-#![cfg(target_os = "macos")]
+#![cfg(all(feature = "metal", target_os = "macos"))]
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 

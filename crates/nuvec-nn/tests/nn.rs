@@ -413,6 +413,91 @@ fn value_and_grad_of_a_model_equals_the_flat_transform_and_training_learns() {
 }
 
 #[test]
+fn load_packed_linear() {
+    let codes = Array::from_slice(&[0x11111111u32; 16], [2, 8]);
+    let packed = nuvec::Quantized::affine(
+        codes.clone(),
+        array![[2.0], [3.0]],
+        array![[-1.0], [1.0]],
+        64,
+        4,
+    );
+    let x = Array::from_slice(&[1.0f32; 64], [1, 64]);
+    let layer = QuantizedLinear::from_weights(packed.clone(), Some(array![1.0, -2.0])).unwrap();
+    assert_eq!(nuvec::graph::id(&codes), nuvec::graph::id(&layer.weight));
+    assert_eq!(values(&layer.forward(&x)), [65.0, 254.0]);
+    let layer = QuantizedLinear::from_weights(packed.clone(), None).unwrap();
+    assert_eq!(values(&layer.forward(&x)), [64.0, 256.0]);
+
+    assert!(QuantizedLinear::from_weights(packed.clone(), Some(array![1.0])).is_err());
+    assert!(
+        QuantizedLinear::from_weights(packed.clone().with_global_scale(array![1.0]), None).is_err()
+    );
+    let mut bad = packed.clone();
+    bad.biases = None;
+    assert!(QuantizedLinear::from_weights(bad, None).is_err());
+    let mut bad = packed;
+    bad.quant = nuvec::Quant::affine(32, 4);
+    assert!(QuantizedLinear::from_weights(bad, None).is_err());
+}
+
+#[test]
+fn packed_linear_from_state() {
+    let codes = Array::from_slice(&[0x11111111u32; 8], [1, 8]);
+    let mut state = BTreeMap::from([
+        ("weight".into(), codes.clone()),
+        ("scales".into(), array![[2.0]]),
+        ("biases".into(), array![[-1.0]]),
+        ("net.0.weight".into(), codes),
+        ("net.0.scales".into(), array![[3.0]]),
+        ("net.0.bias".into(), array![2.0]),
+    ]);
+    let load = |state: &BTreeMap<_, _>, name| {
+        QuantizedLinear::from_state(state, name, nuvec::Quant::affine(64, 4))
+    };
+    // A missing offset must never come from the root or a sibling.
+    let Err(err) = load(&state, "net.0") else {
+        panic!("missing offsets accepted")
+    };
+    assert!(err.to_string().contains("net.0.biases"));
+    let x = Array::from_slice(&[1.0f32; 64], [1, 64]);
+    let root = load(&state, "").unwrap();
+    assert_eq!(values(&root.forward(&x)), [64.0]);
+    state.insert("net.0.biases".into(), array![[1.0]]);
+    let nested = load(&state, "net.0").unwrap();
+    assert_eq!(
+        nuvec::graph::id(&state["net.0.scales"]),
+        nuvec::graph::id(&nested.scales)
+    );
+    assert_eq!(
+        nuvec::graph::id(&state["net.0.weight"]),
+        nuvec::graph::id(&nested.weight)
+    );
+    assert_eq!(values(&nested.forward(&x)), [258.0]);
+    assert!(load(&state, "net").is_err());
+    state.insert("net.0.global_scale".into(), array![1.0]);
+    assert!(load(&state, "net.0").is_err());
+    state.remove("net.0.global_scale");
+    state.insert("net.0.scales".into(), array![[1.0, 2.0]]);
+    assert!(load(&state, "net.0").is_err());
+    assert_eq!(values(&load(&state, "").unwrap().forward(&x)), [64.0]);
+}
+
+#[test]
+fn packed_linear_keeps_mxfp4_lazy() {
+    let q = Array::from_slice(&[1.0f32; 32], [1, 32]).quantize(nuvec::QuantMode::Mxfp4);
+    let mut state = BTreeMap::from([("weight".into(), q.weight), ("scales".into(), q.scales)]);
+    let load =
+        |state: &BTreeMap<_, _>| QuantizedLinear::from_state(state, "", nuvec::QuantMode::Mxfp4);
+    let layer = load(&state).unwrap();
+    assert!(!layer.weight.is_evaluated());
+    assert!(!layer.scales.is_evaluated());
+    assert!(layer.biases.is_none());
+    state.insert("biases".into(), array![[0.0]]);
+    assert!(load(&state).is_err());
+}
+
+#[test]
 fn quantized_linear_equals_mlx() {
     random::seed(0);
     let q = QuantizedLinear::from_linear_with(&Linear::new(64, 3), nuvec::Quant::affine(32, 4));

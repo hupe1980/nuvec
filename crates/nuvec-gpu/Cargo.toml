@@ -17,6 +17,8 @@ categories.workspace = true
 nuvec-kernels.workspace = true
 
 [features]
+default = ["metal"]
+metal = ["nuvec-kernels/metal", "dep:block2", "dep:dispatch2", "dep:objc2", "dep:objc2-metal"]
 # The CUDA runtime (Linux): NVIDIA's cuda-rust, which needs CUDA ≥ 13.0 headers
 # and libclang to build. Without it, or off Linux, `nuvec_gpu::cuda` does not exist.
 cuda = ["nuvec-kernels/cuda", "dep:cuda-core", "dep:cuda-async", "dep:cutile", "dep:half", "dep:nvml-wrapper"]
@@ -32,12 +34,12 @@ half = { workspace = true, optional = true }
 libm = "0.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
-block2.workspace = true
+block2 = { workspace = true, optional = true }
 libc.workspace = true
-dispatch2.workspace = true
-objc2.workspace = true
+dispatch2 = { workspace = true, optional = true }
+objc2 = { workspace = true, optional = true }
 objc2-foundation.workspace = true
-objc2-metal.workspace = true
+objc2-metal = { workspace = true, optional = true }
 
 # Document the Metal API, which only exists on Apple targets.
 [package.metadata.docs.rs]

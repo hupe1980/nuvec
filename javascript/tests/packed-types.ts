@@ -1,4 +1,4 @@
-import { nn } from "nuvec";
+import { withDevice, nn, array, rope, swiglu } from "nuvec";
 
 const format = { bits: 4, groupSize: 64 } as const;
 const bytes = nn.QuantizedLinear.loadMany(new Uint8Array(), format);
@@ -14,8 +14,44 @@ nn.QuantizedLinear.loadMany(new Uint8Array(), { bits: 8, groupSize: 64 });
 
 import { loadDecoder } from "nuvec/lm";
 declare const checkpoint: import("nuvec/lm").Checkpoint;
-const model = await loadDecoder({ checkpoint, weights: new Blob(), tokenizer: new Blob() });
-const completion: string = (await model.generate("Hello", { maxTokens: 1, onText: chunk => chunk.toUpperCase() })).text;
+const controller = new AbortController();
+const model = await loadDecoder({ checkpoint, weights: new Blob(), tokenizer: new Blob(), signal: controller.signal });
+const completion: string = (await model.generate("Hello", { maxTokens: 1, signal: controller.signal, onText: chunk => chunk.toUpperCase() })).text;
 // @ts-expect-error Raw completions require a string.
 await model.generate([12]);
 model.dispose();
+
+const x = array([[1, 2]]);
+swiglu(x, x).eval({ device: "gpu" });
+// @ts-expect-error Both arguments must be tensors.
+swiglu(x, [1, 2]);
+
+rope(array([[[1, 2]]]), { offset: 3, traditional: true, base: 256 }).evalSync();
+// @ts-expect-error Offsets count tokens.
+rope(x, { offset: "3" });
+
+withDevice("gpu", async (device) => {
+  const cache = new nn.AttentionCache(32, device);
+  const x = array(new Float32Array(64), [1, 1, 1, 64]);
+  (await cache.attend(x, x, x)).toList();
+  const input = array([[[1]]]);
+  const z = new nn.RMSNorm().forward(input);
+  const project = () => z.matmul(array(new Float32Array(64), [1, 64]))
+    .reshape([1, 1, 1, 64]).transpose([0, 2, 1, 3]);
+  const output = new nn.Linear(array(new Float32Array(64), [1, 64]));
+  await cache.attend(project(), project(), project(), { output });
+  await cache.attend(project(), project(), project(), { output, residual: input });
+  const layer = new nn.Linear(array([[1]]));
+  const feedForward = { norm: new nn.RMSNorm(), gate: layer, up: layer, down: layer };
+  await cache.attend(project(), project(), project(), { output, residual: input, feedForward });
+  // @ts-expect-error A cached block requires RMSNorm.
+  await cache.attend(project(), project(), project(), { output, residual: input, feedForward: { ...feedForward, norm: new nn.LayerNorm() } });
+  // @ts-expect-error A complete block requires the original residual.
+  await cache.attend(project(), project(), project(), { output, feedForward });
+  // @ts-expect-error A residual requires a projected output.
+  await cache.attend(project(), project(), project(), { residual: input });
+  // @ts-expect-error The output must be a Linear layer.
+  await cache.attend(project(), project(), project(), { output: x });
+  cache.truncate(cache.length - 1);
+  cache.clear();
+});

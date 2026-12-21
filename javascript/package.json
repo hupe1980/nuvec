@@ -52,6 +52,7 @@
     "wasm/execute.js",
     "wasm/index.js",
     "wasm/worker.js",
+    "webgpu/decoder.js",
     "webgpu/index.js",
     "webgpu/limits.js",
     "webgpu/worker.js",

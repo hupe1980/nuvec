@@ -27,9 +27,8 @@ async function rejects(fn, code) {
 }
 
 async function run(startup) {
-  const { decoder } = await import("./package/webgpu/worker.js");
-  const { planning } = await import("./package/wasm/planner.js");
-  const wasm = planning();
+  const { decoder } = await import("./package/webgpu/decoder.js");
+  const wasm = (await WebAssembly.instantiateStreaming(fetch("./package/wasm/language.wasm"))).instance.exports;
   const file = await (await fetch("./block.bin")).arrayBuffer();
   const offset = file.byteLength - 2 * 65 * 4096;
   const weights = new Uint32Array(file, 0, offset / 4);

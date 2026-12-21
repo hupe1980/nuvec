@@ -146,7 +146,10 @@ static DEFAULT: RwLock<Option<Group>> = RwLock::new(None);
 /// once: nuvec has one command stream per GPU, and the work after one rank's collective
 /// waits for it, so another rank's input would never reach its peer (a deadlock until the
 /// timeout). MLX also runs one process per rank.
-#[cfg_attr(not(all(target_os = "macos", not(miri))), allow(dead_code))]
+#[cfg_attr(
+    not(all(feature = "metal", target_os = "macos", not(miri))),
+    allow(dead_code)
+)]
 pub(crate) fn check_gpu_ranks(id: usize) -> Result<()> {
     let entry = registered(id)?;
     let Some(membership) = entry.comm.membership() else {
@@ -504,7 +507,7 @@ pub(crate) fn eval_cpu(
 }
 
 /// What a GPU stream's collective waits for before it reads its input.
-#[cfg(all(target_os = "macos", not(miri)))]
+#[cfg(all(feature = "metal", target_os = "macos", not(miri)))]
 pub(crate) enum Ready {
     /// The input is in place already (or there is none).
     Now,
@@ -515,7 +518,7 @@ pub(crate) enum Ready {
 }
 
 /// The input of a GPU stream's collective.
-#[cfg(all(target_os = "macos", not(miri)))]
+#[cfg(all(feature = "metal", target_os = "macos", not(miri)))]
 pub(crate) enum Input {
     /// None (`Recv`), or already in the output (`Reduce`, `Send`: copied there on the GPU,
     /// or the donated input itself).
@@ -527,7 +530,7 @@ pub(crate) enum Input {
 }
 
 /// A GPU stream's collective, as queued for its group's worker.
-#[cfg(all(target_os = "macos", not(miri)))]
+#[cfg(all(feature = "metal", target_os = "macos", not(miri)))]
 pub(crate) struct GpuJob {
     pub(crate) op: CollectiveOp,
     pub(crate) dtype: DType,
@@ -542,7 +545,7 @@ pub(crate) struct GpuJob {
 /// collective into the output (even if the GPU work failed, so the peers stay paired),
 /// records a failure in the job's status, and then, whatever happened, raises the returned
 /// event to the returned value: GPU work that reads the output waits for it.
-#[cfg(all(target_os = "macos", not(miri)))]
+#[cfg(all(feature = "metal", target_os = "macos", not(miri)))]
 pub(crate) fn submit_gpu(
     group: usize,
     job: GpuJob,
@@ -597,7 +600,7 @@ pub(crate) fn submit_gpu(
 
 /// Runs `f` once the job of `value` of a worker that [`submit_gpu`] returned is done (its
 /// event raised): at once if it is, otherwise on the worker's thread.
-#[cfg(all(target_os = "macos", not(miri)))]
+#[cfg(all(feature = "metal", target_os = "macos", not(miri)))]
 pub(crate) fn after_gpu(
     worker: &(dyn std::any::Any + Send + Sync),
     value: u64,
@@ -610,7 +613,7 @@ pub(crate) fn after_gpu(
 }
 
 /// The event of a worker that [`submit_gpu`] returned.
-#[cfg(all(target_os = "macos", not(miri)))]
+#[cfg(all(feature = "metal", target_os = "macos", not(miri)))]
 pub(crate) fn worker_event(worker: &(dyn std::any::Any + Send + Sync)) -> &nuvec_gpu::Event {
     worker
         .downcast_ref::<worker::Worker>()
@@ -620,7 +623,7 @@ pub(crate) fn worker_event(worker: &(dyn std::any::Any + Send + Sync)) -> &nuvec
 
 /// Runs `f` on the bytes of `staged`, which GPU work wrote before the input signal and no
 /// GPU work writes again.
-#[cfg(all(target_os = "macos", not(miri)))]
+#[cfg(all(feature = "metal", target_os = "macos", not(miri)))]
 #[allow(unsafe_code)]
 fn read_unsynchronized(staged: &Data, f: impl FnOnce(&[u8]) -> Result<()>) -> Result<()> {
     let len = staged.buffer.len();
@@ -638,7 +641,7 @@ fn read_unsynchronized(staged: &Data, f: impl FnOnce(&[u8]) -> Result<()>) -> Re
 }
 
 /// Runs `f` on `out`'s bytes while GPU work that reads them may already be submitted.
-#[cfg(all(target_os = "macos", not(miri)))]
+#[cfg(all(feature = "metal", target_os = "macos", not(miri)))]
 #[allow(unsafe_code)]
 fn write_unsynchronized(out: &Data, f: impl FnOnce(&mut [u8]) -> Result<()>) -> Result<()> {
     let len = out.buffer.len();
@@ -896,7 +899,7 @@ mod tests {
     }
 
     /// A GPU failure before a collective fails its output (the collective itself still runs).
-    #[cfg(all(target_os = "macos", not(miri)))]
+    #[cfg(all(feature = "metal", target_os = "macos", not(miri)))]
     #[test]
     fn a_gpu_failure_before_a_collective_fails_it() {
         if !gpu() {
@@ -913,7 +916,7 @@ mod tests {
     /// Decode's shape commits one command buffer per collective besides the dispatch
     /// policy's (MLX's, which commits a command buffer that made new buffers after 50
     /// dispatches).
-    #[cfg(all(target_os = "macos", not(miri)))]
+    #[cfg(all(feature = "metal", target_os = "macos", not(miri)))]
     #[test]
     fn collectives_commit_one_command_buffer_each() {
         if !gpu() {
@@ -952,7 +955,7 @@ mod tests {
 
     /// A collective slower than Metal's GPU timeout (a peer still in a long prefill, or
     /// starting late) neither fails the GPU work after it nor the GPU work after that.
-    #[cfg(all(target_os = "macos", not(miri)))]
+    #[cfg(all(feature = "metal", target_os = "macos", not(miri)))]
     #[test]
     fn a_collective_slower_than_the_gpu_timeout() {
         if !gpu() {
@@ -1015,7 +1018,7 @@ mod tests {
     }
 
     /// A failed command buffer fails the outputs of every collective after it.
-    #[cfg(all(target_os = "macos", not(miri)))]
+    #[cfg(all(feature = "metal", target_os = "macos", not(miri)))]
     #[test]
     fn a_failed_buffer_fails_the_collectives_after_it() {
         if !gpu() {

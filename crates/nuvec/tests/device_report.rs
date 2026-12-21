@@ -15,6 +15,13 @@ fn diagnostics_do_not_allocate_tensors() {
     if nuvec::DeviceReport::metal().is_ready() {
         validate_shared_graph(Device::gpu(0));
     }
+    if !nuvec::DeviceReport::metal().compiled() {
+        let err = Device::from_backend("metal").unwrap_err().to_string();
+        assert!(err.contains("not_built"), "{err}");
+        if cfg!(target_os = "macos") {
+            assert!(err.contains("'metal'"), "{err}");
+        }
+    }
     let initial = default_stream();
     if cuda.is_ready() || std::env::var("NUVEC_REQUIRE_CUDA").as_deref() == Ok("1") {
         let device = Device::from_backend("cuda").expect("CUDA required for workload checks");
@@ -29,7 +36,10 @@ fn diagnostics_do_not_allocate_tensors() {
             assert!(cpu.selected && cpu.array_support());
             assert_eq!(cpu.status, BackendStatus::Ready);
             assert!(!metal.selected && !cuda.selected);
-            assert_eq!(metal.compiled(), cfg!(all(target_os = "macos", not(miri))));
+            assert_eq!(
+                metal.compiled(),
+                cfg!(all(feature = "metal", target_os = "macos", not(miri)))
+            );
         }
     });
     if std::env::var("NUVEC_NAX").as_deref() == Ok("off") {

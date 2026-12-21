@@ -525,3 +525,21 @@ fn compile_mut_inside_a_transform_runs_directly() {
         "runs `f` each time, never caching tracer tapes"
     );
 }
+
+#[test]
+fn replay_preserves_fanout_and_earlier_outputs_across_failures() {
+    on_cpu();
+    let f = compile_flat(|xs: &[Array]| {
+        let a = xs[0].add(1.);
+        let b = a.multiply(&a);
+        Ok(vec![a.clone(), b.add(&a), a])
+    });
+    let first = f(&[array![1.0, 2.0]]).unwrap();
+    let bad = array![1.0, 2.0].matmul(&array![1.0]);
+    assert!(f(&[bad]).unwrap().iter().all(Array::is_failed));
+    let next = f(&[array![3.0, 4.0]]).unwrap();
+    assert_eq!(next[1].to_vec::<f32>().unwrap(), [20., 30.]);
+    assert_eq!(first[0].to_vec::<f32>().unwrap(), [2., 3.]);
+    assert_eq!(first[1].to_vec::<f32>().unwrap(), [6., 12.]);
+    assert_eq!(bits(&first[0]), bits(&first[2]));
+}

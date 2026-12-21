@@ -5,7 +5,7 @@
 //! within a tolerance (TensorOps accumulate in their own order; float32 runs at relaxed
 //! precision, as MLX's TF32 default).
 
-#![cfg(target_os = "macos")]
+#![cfg(all(feature = "metal", target_os = "macos"))]
 
 mod common;
 

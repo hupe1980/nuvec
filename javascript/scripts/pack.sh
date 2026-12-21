@@ -8,7 +8,7 @@ for dir in javascript{,/src,/src/webgpu,/src/wasm,/rust,/rust/wasm,/rust/wasm/sr
 done
 for file in LICENSE-APACHE LICENSE-MIT THIRD_PARTY_NOTICES javascript/{README.md,package.json} \
   javascript/src/{core.js,node.js,index.js,lazy.js,host.js,index.d.ts,lm.js,lm.d.ts,lm-worker.js} \
-  javascript/src/webgpu/{index.js,worker.js,limits.js} \
+  javascript/src/webgpu/{decoder.js,index.js,worker.js,limits.js} \
   javascript/src/wasm/{index.js,execute.js,worker.js,assets.js,planner.js} \
   javascript/rust/{dense.rs,wasm/Cargo.toml,wasm/Cargo.lock,wasm/src/lib.rs,wasm/src/cpu.rs,wasm/src/planner.rs,wasm/src/language.rs} \
   javascript/scripts/build-wasm.sh javascript/tests/{portable.mjs,packed-types.ts}; do
@@ -45,7 +45,7 @@ assert.deepEqual(pkg.exports, {
   ".": { types: "./index.d.ts", node:"./node.js", default: "./index.js" },
 });
 for (const entry of [pkg.exports["."],pkg.exports["./lazy"]]) assert.deepEqual(Object.keys(entry), ["types","node","default"], "Node must precede default");
-assert.deepEqual(pkg.files, ["core.js","node.js","index.js","lazy.js","host.js","wasm/cpu.wasm", "index.d.ts", "wasm/execute.js", "wasm/index.js", "wasm/worker.js", "webgpu/index.js", "webgpu/limits.js", "webgpu/worker.js", "LICENSE-MIT", "LICENSE-APACHE", "THIRD_PARTY_NOTICES","lm.js","lm.d.ts","lm-worker.js","wasm/language.wasm","wasm/assets.js","wasm/planner.js"]);
+assert.deepEqual(pkg.files, ["core.js","node.js","index.js","lazy.js","host.js","wasm/cpu.wasm", "index.d.ts", "wasm/execute.js", "wasm/index.js", "wasm/worker.js", "webgpu/decoder.js", "webgpu/index.js", "webgpu/limits.js", "webgpu/worker.js", "LICENSE-MIT", "LICENSE-APACHE", "THIRD_PARTY_NOTICES","lm.js","lm.d.ts","lm-worker.js","wasm/language.wasm","wasm/assets.js","wasm/planner.js"]);
 assert.equal(pkg.repository.url, "git+https://github.com/hupe1980/nuvec.git");
 JS
 
@@ -55,7 +55,7 @@ mkdir "$work/package" "$work/consumer"
 cp LICENSE-APACHE LICENSE-MIT THIRD_PARTY_NOTICES javascript/{README.md,package.json} javascript/src/{core.js,node.js,index.js,lazy.js,host.js,index.d.ts,lm.js,lm.d.ts,lm-worker.js} "$work/package/"
 bash javascript/scripts/build-wasm.sh
 mkdir "$work/package/wasm" "$work/package/webgpu"
-cp javascript/src/webgpu/{index.js,worker.js,limits.js} "$work/package/webgpu/"
+cp javascript/src/webgpu/{decoder.js,index.js,worker.js,limits.js} "$work/package/webgpu/"
 cp javascript/src/wasm/{index.js,execute.js,worker.js,assets.js,planner.js} "$work/package/wasm/"
 node --input-type=module - "$work/package" <<'JS'
 import assert from "node:assert/strict";
@@ -83,9 +83,9 @@ function binary(name,exports,limit){
   assert(gzipSync(bytes).length<=limit,name+" exceeds gzip budget");
   return bytes;
 }
-const planner=binary("planner",["memory","decoder_block","reserve_steps","lower_dense","reserve_header","inspect_header"],45000);
+const planner=binary("planner",["memory","reserve_steps","lower_dense","reserve_header","inspect_header"],45000);
 replace("wasm/planner.js","NUVEC_PLANNER_BYTES",planner.toString("hex"));
-const language=binary("language",["memory","load_tokenizer","decoder_layout","reserve_data","tokenize","decode_token"],180000);
+const language=binary("language",["memory","decoder_block","load_tokenizer","decoder_layout","reserve_data","tokenize","decode_token"],180000);
 write("wasm/language.wasm",language);
 replace("lm-worker.js","LANGUAGE_ID",JSON.stringify([language.length,createHash("sha256").update(language).digest("hex")]));
 const cpu=binary("nuvec_wasm",["memory","push","push_attention","push_layout","reserve","run","affine"],350000);
@@ -140,6 +140,7 @@ package/wasm/index.js
 package/wasm/language.wasm
 package/wasm/planner.js
 package/wasm/worker.js
+package/webgpu/decoder.js
 package/webgpu/index.js
 package/webgpu/limits.js
 package/webgpu/worker.js

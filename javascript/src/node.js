@@ -15,5 +15,7 @@ export const {
   nn,
   loadSafetensors,
   saveSafetensors,
+  rope,
   scaledDotProductAttention,
+  swiglu,
 } = createAPI(openGPU, host);

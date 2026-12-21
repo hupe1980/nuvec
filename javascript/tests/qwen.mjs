@@ -80,14 +80,20 @@ export async function trial() {
     const composed = await model.generate("café", { maxTokens: 3 });
     const decomposed = await model.generate("cafe\u0301", { maxTokens: 3 });
     if (String(composed.tokens) !== String(decomposed.tokens)) throw Error("NFC");
-    const controller = new AbortController();
-    let received = 0;
-    const pending = model.generate("Hello", {
-      signal: controller.signal,
-      onText() { received++; controller.abort(); },
-    });
-    await rejects(() => pending, "cancelled");
-    await rejects(() => model.generate("a"), "disposed");
+    for (let cycle = 0; cycle < 20; cycle++) {
+      const controller = new AbortController();
+      controller.signal.addEventListener("abort", event => event.stopImmediatePropagation());
+      let received = 0;
+      const pending = model.generate(cycle === 0 ? "1".repeat(480) : "Hello", {
+        signal: controller.signal,
+        onText() { received++; controller.abort(); },
+      });
+      if (cycle % 2 === 0) controller.abort();
+      await rejects(() => pending, "cancelled");
+      const retry = await model.generate("The capital of France is", { maxTokens: 1 });
+      if (received !== cycle % 2 || String(retry.tokens) !== "12095")
+        throw Error("cancelled generation leaked into retry");
+    }
     const rejected = await loadDecoder(files);
     try {
       const stop = new Error("stop");
@@ -98,7 +104,6 @@ export async function trial() {
     } finally { rejected.dispose(); }
     const damaged = await corrupt(weights);
     await rejects(() => loadDecoder({ checkpoint, weights: damaged, tokenizer }), "checkpoint");
-    if (received !== 1) throw Error("late response");
     return { load, samples, lengths, resident: model.residentBytes };
   } finally { model.dispose(); }
 }

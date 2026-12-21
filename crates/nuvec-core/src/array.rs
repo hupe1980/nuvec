@@ -76,19 +76,22 @@ pub(crate) struct Output {
 pub(crate) struct InFlight {
     state: Mutex<InFlightState>,
     /// Readers keep this dependency even when taking over the storage.
-    #[cfg(all(target_os = "macos", not(miri)))]
+    #[cfg(all(feature = "metal", target_os = "macos", not(miri)))]
     chunk: OnceLock<crate::gpu::ChunkStatus>,
 }
 
 /// Set by a failed collective before signalling its GPU event.
-#[cfg(all(target_os = "macos", not(miri)))]
+#[cfg(all(feature = "metal", target_os = "macos", not(miri)))]
 pub(crate) type CollectiveStatus = Arc<OnceLock<Error>>;
 
 #[derive(Default)]
 pub(crate) enum InFlightState {
     #[default]
     Unset,
-    #[cfg_attr(not(all(target_os = "macos", not(miri))), allow(dead_code))]
+    #[cfg_attr(
+        not(all(feature = "metal", target_os = "macos", not(miri))),
+        allow(dead_code)
+    )]
     Set(Data),
     /// Taken over by a consumer that writes into it in place; never published.
     Donated,
@@ -102,20 +105,23 @@ impl InFlight {
     }
 
     /// Exposes `data` produced by the chunk whose completion status is `chunk`.
-    #[cfg(all(target_os = "macos", not(miri)))]
+    #[cfg(all(feature = "metal", target_os = "macos", not(miri)))]
     pub(crate) fn set_from(&self, data: Data, chunk: &crate::gpu::ChunkStatus) {
         let _ = self.chunk.set(chunk.clone());
         self.set(data);
     }
 
     /// The completion status of the chunk producing the in-flight data, if known.
-    #[cfg(all(target_os = "macos", not(miri)))]
+    #[cfg(all(feature = "metal", target_os = "macos", not(miri)))]
     pub(crate) fn chunk(&self) -> Option<crate::gpu::ChunkStatus> {
         self.chunk.get().cloned()
     }
 
     /// Exposes `data` (once; only GPU work has in-flight data).
-    #[cfg_attr(not(all(target_os = "macos", not(miri))), allow(dead_code))]
+    #[cfg_attr(
+        not(all(feature = "metal", target_os = "macos", not(miri))),
+        allow(dead_code)
+    )]
     pub(crate) fn set(&self, data: Data) {
         let mut state = self.lock();
         if matches!(*state, InFlightState::Unset) {
@@ -581,6 +587,14 @@ impl Array {
         inputs: Vec<Array>,
         trace: Option<TraceId>,
     ) -> Result<Vec<Array>> {
+        Ok(Self::record_outputs(primitive, inputs, trace)?.collect())
+    }
+
+    pub(crate) fn record_outputs(
+        primitive: Primitive,
+        inputs: Vec<Array>,
+        trace: Option<TraceId>,
+    ) -> Result<impl ExactSizeIterator<Item = Array>> {
         let outputs = primitive
             .output_specs(&inputs)?
             .into_iter()
@@ -595,9 +609,7 @@ impl Array {
             evaluated: AtomicBool::new(false),
             failed: false,
         });
-        Ok((0..count)
-            .map(|output| Self::handle(node.clone(), output))
-            .collect())
+        Ok((0..count).map(move |output| Self::handle(node.clone(), output)))
     }
 
     fn from_node(node: Node) -> Self {

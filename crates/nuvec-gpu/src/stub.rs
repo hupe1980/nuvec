@@ -1,4 +1,4 @@
-//! Non-macOS targets have no Metal: discovery always reports "no device".
+//! Builds without Metal: discovery always reports "no device".
 
 use crate::{DeviceInfo, MemoryStats};
 

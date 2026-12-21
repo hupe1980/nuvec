@@ -1,8 +1,7 @@
 //! Layers, as in MLX's `mlx.nn` (and mlx-lm's LoRA layer). Initialisation draws from this
 //! thread's key sequence in MLX's order, so the same seed gives MLX's values.
 //!
-//! Constructors take no `bool` and return no `Result`: they build lazy arrays, and an
-//! invalid size gives failed parameters whose error surfaces at the first boundary. Every
+//! Initializers build lazy arrays. Loading with `from_weights` checks shapes immediately. Every
 //! `forward` returns an [`Array`] and is `#[track_caller]`: an invalid input gives a failed
 //! array whose error (`check()`, `eval()`, …) reports the line that called `forward`.
 
@@ -137,6 +136,86 @@ pub struct QuantizedLinear {
 }
 
 impl QuantizedLinear {
+    /// Select a packed layer from a Safetensors tensor map without copying its data.
+    ///
+    /// Use an empty prefix for root keys or a dotted path such as `layers.0`.
+    /// The checkpoint supplies `weight`, `scales`, affine `biases` and optional
+    /// output `bias`. Pass the quantization settings used when packing the weights.
+    pub fn from_state(
+        state: &std::collections::BTreeMap<String, Array>,
+        prefix: &str,
+        quant: impl Into<Quant>,
+    ) -> nuvec::Result<Self> {
+        let quant = quant.into();
+        let key = |field: &str| {
+            if prefix.is_empty() {
+                field.to_owned()
+            } else {
+                format!("{prefix}.{field}")
+            }
+        };
+        let required = |field| {
+            let name = key(field);
+            state.get(&name).cloned().ok_or_else(|| {
+                nuvec::Error::InvalidArgument(format!("QuantizedLinear: missing tensor `{name}`"))
+            })
+        };
+        let optional = |field| state.get(&key(field)).cloned();
+        let weight = required("weight")?;
+        let scales = required("scales")?;
+        let biases = match quant.mode {
+            QuantMode::Affine => Some(required("biases")?),
+            _ => optional("biases"),
+        };
+        let mut packed = Quantized::new(weight, scales, biases, quant);
+        packed.global_scale = optional("global_scale");
+        Self::from_weights(packed, optional("bias"))
+    }
+
+    /// Load packed rows and an optional output bias without drawing or repacking weights.
+    /// Affine group offsets belong to `packed`. The separate bias has shape `[outputs]`.
+    pub fn from_weights(packed: Quantized, bias: Option<Array>) -> nuvec::Result<Self> {
+        packed.columns()?;
+        let bias = bias.map(Array::check).transpose()?;
+        let w = &packed.weight;
+        if w.ndim() != 2 || w.size() == 0 {
+            return Err(nuvec::Error::InvalidArgument(
+                "QuantizedLinear expects a nonempty packed matrix".into(),
+            ));
+        }
+        if packed.global_scale.is_some() {
+            return Err(nuvec::Error::InvalidArgument(
+                "QuantizedLinear does not support a global scale".into(),
+            ));
+        }
+        if packed.scales.device() != w.device()
+            || packed
+                .biases
+                .iter()
+                .chain(&bias)
+                .any(|a| a.device() != w.device())
+        {
+            return Err(nuvec::Error::InvalidArgument(
+                "QuantizedLinear expects all weights on the same device".into(),
+            ));
+        }
+        if bias.as_ref().is_some_and(|b| {
+            b.shape() != [w.shape()[0]]
+                || !matches!(b.dtype(), DType::F16 | DType::BF16 | DType::F32)
+        }) {
+            return Err(nuvec::Error::InvalidArgument(
+                "QuantizedLinear expects one floating-point bias per output".into(),
+            ));
+        }
+        Ok(Self {
+            weight: packed.weight,
+            scales: packed.scales,
+            biases: packed.biases,
+            bias: bias.map(Param::new),
+            quant: packed.quant,
+        })
+    }
+
     /// Quantizes `linear`'s weight with MLX's defaults (affine, groups of 64 values, 4
     /// bits); the bias is kept.
     #[track_caller]

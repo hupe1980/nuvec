@@ -320,7 +320,7 @@ fn mlx_edge_cases_and_errors() {
     );
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "metal", target_os = "macos"))]
 #[test]
 fn vmap_on_the_gpu_matches_the_cpu() {
     if cfg!(miri) {

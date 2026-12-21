@@ -261,7 +261,11 @@ pub(crate) fn logsumexp(a: &Array, axes: &[isize], keepdims: bool) -> Result<Arr
 /// and rounded once.
 pub(crate) fn softmax(a: &Array, axes: &[isize], precise: bool) -> Result<Array> {
     let a = astype(a, at_least_float(a.dtype()))?;
-    if last_axis_only(&a, axes) && rows_on_gpu(&a) {
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    let cuda = crate::default_stream().device.kind == crate::DeviceKind::Cuda;
+    #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+    let cuda = false;
+    if last_axis_only(&a, axes) && (cuda || rows_on_gpu(&a)) {
         let op = crate::fast::imp::FastOp::Softmax { precise };
         return single(Primitive::Fast(op), vec![a]);
     }

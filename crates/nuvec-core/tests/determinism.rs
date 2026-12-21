@@ -12,7 +12,7 @@
 //! repeated indices (float atomics) and `put_along_axis` with repeated indices (the last
 //! write wins in no fixed order).
 
-#![cfg(target_os = "macos")]
+#![cfg(all(feature = "metal", target_os = "macos"))]
 
 mod common;
 

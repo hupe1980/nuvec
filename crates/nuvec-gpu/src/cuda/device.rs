@@ -19,6 +19,7 @@ pub(crate) enum Program {
     Elementwise(Op, DType, Option<usize>),
     CopyRows(usize),
     RowSum(DType),
+    Softmax(u32),
     RmsNorm,
 }
 
@@ -219,6 +220,7 @@ impl Device {
             Program::Elementwise(op, dtype, dims) => generated(ptx::elementwise(op, dtype, dims)),
             Program::CopyRows(dims) => generated(ptx::copy_rows(dims)),
             Program::RowSum(dtype) => generated(ptx::row_sum(dtype)),
+            Program::Softmax(items) => generated(ptx::softmax(items)),
             Program::RmsNorm => generated(ptx::rms_norm()),
         }?;
         let f = Arc::new(function);

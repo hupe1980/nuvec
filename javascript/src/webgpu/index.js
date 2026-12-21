@@ -1,5 +1,5 @@
 import { sameLayers, packProjection } from "../core.js";
-import { checkPlan, projectionLayout } from "./limits.js";
+import { PlanPool, checkCache, checkPlan, projectionLayout } from "./limits.js";
 
 const remedies = {
   backend: "Request gpu in a browser with WebGPU enabled.",
@@ -75,15 +75,15 @@ export async function createSession({ backend, signal } = {}) {
   }
   let sequence = 0,
     pending,
-    reason,
-    current;
+    reason;
+  const plans = new PlanPool();
   // threatspec: verifies 272-webgpu-session/SR-002
   function close(code) {
     if (reason) return;
     reason = code;
     active = false;
     worker.terminate();
-    current = undefined;
+    plans.clear();
     pending?.reject(failure(code));
     pending = undefined;
   }
@@ -135,7 +135,7 @@ export async function createSession({ backend, signal } = {}) {
     const reply = await send(
       { op: "open" },
       [],
-      (data) => data.version === 9 && !!data.limits,
+      (data) => data.version === 19 && !!data.limits,
       signal,
     );
     limits = reply.limits;
@@ -146,7 +146,19 @@ export async function createSession({ backend, signal } = {}) {
   }
   return Object.freeze({
     backend,
-    async run({ layers, x }, signal) {
+    async attend(cache, inputs, signal) {
+      ready();
+      const { output } = checkCache(cache, limits);
+      if (inputs.layers) return this.run(inputs, signal, false, cache);
+      const x = inputs.map(data => data.slice());
+      const { values } = await send(
+        { op: "attend", cache, x }, x.map(data => data.buffer),
+        data => data.values instanceof Float32Array && data.values.length === output,
+        signal,
+      );
+      return values;
+    },
+    async run({ layers, x }, signal, _once, cache) {
       ready();
       if (signal?.aborted) throw failure("cancelled");
       let plan;
@@ -157,10 +169,20 @@ export async function createSession({ backend, signal } = {}) {
       }
       const input = snapshot(x, plan.counts[0][0]);
       const transfer = [input.buffer];
-      const upload = sameLayers(current, layers)
+      const slot = cache?.slot ?? plans.layerSlot(layers);
+      const current = plans.source(slot);
+      const upload = sameLayers(plans.get(slot), layers)
         ? undefined
         : layers.map((layer, i) => {
-            if (layer.qkv) {
+            const old = current?.[i];
+            if (layer.projections) {
+              const p = layer.projections;
+              // A new cursor or chunk length does not change the packed matrix.
+              if (p.length === old?.projections?.length &&
+                  layer.shape[1] === old.shape[1] && layer.shape[2] === old.shape[2] &&
+                  p.every((v, j) => v === old.projections[j]))
+                return { shape: layer.shape, flags: layer.flags, weights: null,
+                  bias: p[1] || p[3] || p[5] ? null : undefined };
               const packed = packProjection(layer);
               transfer.push(packed.weights.buffer);
               if (packed.bias) transfer.push(packed.bias.buffer);
@@ -168,7 +190,6 @@ export async function createSession({ backend, signal } = {}) {
             }
             const { shape, weights, bias, flags, eps, attention, packed } = layer;
             const [, w, b] = plan.counts[i];
-            const old = current?.[i];
             const layout = projectionLayout(layer);
             const reuse = old && layout && layout === projectionLayout(old);
             // null retains the acknowledged slot. undefined removes the component.
@@ -183,14 +204,15 @@ export async function createSession({ backend, signal } = {}) {
             return { shape, flags, eps, attention, packed, weights: wc, bias: bc };
           });
       const { values } = await send(
-        { op: "run", layers: upload, x: input },
+        { op: "run", slot, layers: upload, x: input, cache },
         transfer,
         (data) =>
           data.values instanceof Float32Array &&
           data.values.length === plan.output,
         signal,
       );
-      if (upload) current = layers;
+      if (upload) plans.put(slot, plan.bytes, layers,
+        upload.some(l => l.weights === null || l.bias === null));
       return values;
     },
     dispose: () => close("disposed"),

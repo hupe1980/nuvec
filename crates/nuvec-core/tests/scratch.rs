@@ -4,7 +4,7 @@
 //! allocates while it measures. (Attention's scratch is checked against its plan in
 //! `tests/attention_plan.rs`.)
 
-#![cfg(target_os = "macos")]
+#![cfg(all(feature = "metal", target_os = "macos"))]
 
 mod common;
 

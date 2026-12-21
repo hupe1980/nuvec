@@ -1,7 +1,7 @@
 //! The safetensors format: an 8-byte little-endian header size, a JSON header mapping
 //! tensor names to their dtype, shape and byte range, then the tensors' bytes.
 //!
-//! Loading maps the file without a copy (see [`MappedFile`]): every tensor is a view of the
+//! The default loader maps the file without a copy (see [`MappedFile`]): every tensor is a view of the
 //! mapped bytes, read from disk (or the page cache) when first used. Files whose tensors are
 //! not aligned to their element sizes (MLX writes headers without padding) are not mapped:
 //! their tensors are read once, with parallel positioned reads, into one buffer per file
@@ -109,7 +109,8 @@ impl Header {
     /// one. (MLX's tensors are separate allocations; at the file's own offsets, a
     /// quantized product ran up to 4% slower, depending on where its weights fell relative
     /// to its scales.)
-    fn plan(&self, keep: &dyn Fn(&str) -> bool) -> ReadPlan {
+    fn plan(&self, keep: &dyn Fn(&str) -> bool) -> Result<ReadPlan> {
+        let overflow = || invalid("aligned tensor storage overflows");
         let mut plan = ReadPlan::default();
         // The file end of the current range, if any.
         let mut file_end = None;
@@ -124,15 +125,18 @@ impl Header {
                 last.2 += n;
                 plan.len
             } else {
-                let offset = plan.len.next_multiple_of(TENSOR_ALIGN);
+                let offset = plan
+                    .len
+                    .checked_next_multiple_of(TENSOR_ALIGN)
+                    .ok_or_else(overflow)?;
                 plan.ranges.push((at, offset, n));
                 offset
             };
             plan.tensors.push((index, offset));
-            plan.len = offset + n;
+            plan.len = offset.checked_add(n).ok_or_else(overflow)?;
             file_end = Some(at + n as u64);
         }
-        plan
+        Ok(plan)
     }
 }
 
@@ -289,11 +293,16 @@ fn parse_layout(json_bytes: &[u8], start: usize) -> Result<(Header, usize)> {
 /// Reads and validates a file's header with ordinary reads (nothing is mapped), returning
 /// it and the file's length.
 fn read_header(path: &Path) -> Result<(Header, usize)> {
+    open_header(path).map(|(_, header, len)| (header, len))
+}
+
+fn open_header(path: &Path) -> Result<(std::fs::File, Header, usize)> {
     let io = |e: std::io::Error| Error::Io(format!("{}: {e}", path.display()));
     let mut file = std::fs::File::open(path).map_err(io)?;
     let file_len = usize::try_from(file.metadata().map_err(io)?.len())
         .map_err(|_| Error::Io(format!("{}: too large", path.display())))?;
-    header_from(&mut file, path, file_len)
+    let (header, len) = header_from(&mut file, path, file_len)?;
+    Ok((file, header, len))
 }
 
 fn header_from(
@@ -346,8 +355,8 @@ pub struct Footprint {
 impl Footprint {
     /// The footprint of one file of `file_len` bytes with this header, loading the tensors
     /// `keep` accepts.
-    fn of(header: &Header, file_len: usize, keep: &dyn Fn(&str) -> bool) -> Self {
-        if header.aligned() {
+    fn of(header: &Header, file_len: usize, keep: &dyn Fn(&str) -> bool) -> Result<Self> {
+        Ok(if header.aligned() {
             let page = nuvec_core::MappedRanges::page_size() as u64;
             let mapping = header.runs(file_len, page, keep).iter().map(|r| r.1).sum();
             Footprint {
@@ -356,13 +365,13 @@ impl Footprint {
                 transient: mapping,
             }
         } else {
-            let copied = nuvec_core::MappedFile::copy_size(header.plan(keep).len as u64);
+            let copied = nuvec_core::MappedFile::copy_size(header.plan(keep)?.len as u64);
             Footprint {
                 mapped: 0,
                 copied,
                 transient: copied,
             }
-        }
+        })
     }
 }
 
@@ -429,7 +438,7 @@ pub fn safetensors_footprint_filtered(
     let mut total = Footprint::default();
     for file in &files {
         let (header, len) = read_header(file)?;
-        let one = Footprint::of(&header, len, &keep);
+        let one = Footprint::of(&header, len, &keep)?;
         total.mapped += one.mapped;
         total.copied += one.copied;
     }
@@ -554,7 +563,7 @@ pub fn safetensors_layout(
     keep: impl Fn(&str) -> bool,
 ) -> Result<(Vec<TensorInfo>, Footprint)> {
     let (header, len) = read_header(path.as_ref())?;
-    let footprint = Footprint::of(&header, len, &|name| !name.starts_with(PAD) && keep(name));
+    let footprint = Footprint::of(&header, len, &|name| !name.starts_with(PAD) && keep(name))?;
     Ok((tensor_info(header), footprint))
 }
 
@@ -571,6 +580,63 @@ pub fn safetensors_layout(
 /// naming the file, with nothing mapped or allocated.
 pub fn load_safetensors(path: impl AsRef<Path>) -> Result<SafeTensors> {
     load_safetensors_filtered(path, |_| true)
+}
+
+/// Read all or selected tensors into shared owned storage from one open file.
+///
+/// Names are exact, unique and nonempty. The full header and selection are
+/// validated before reading any payload. Unselected tensors are never read.
+/// Keep the file stable during the call. Use [`load_safetensors_checked`] to
+/// authenticate a complete snapshot.
+pub fn load_safetensors_owned(
+    path: impl AsRef<Path>,
+    names: Option<&[&str]>,
+) -> Result<SafeTensors> {
+    let path = path.as_ref();
+    let (file, header, _) = open_header(path)?;
+    read_owned(&file, header, names).map_err(|e| named(path, e))
+}
+
+fn read_owned(
+    file: &std::fs::File,
+    mut header: Header,
+    names: Option<&[&str]>,
+) -> Result<SafeTensors> {
+    let mut wanted = BTreeSet::new();
+    if let Some(names) = names {
+        if names.is_empty() {
+            return Err(invalid("expected at least one tensor name"));
+        }
+        for &name in names {
+            if name.is_empty() || !wanted.insert(name) {
+                return Err(invalid(format!("empty or repeated tensor name `{name}`")));
+            }
+        }
+    }
+    header.ranges.retain(|(_, _, name, _, _)| {
+        !name.starts_with(PAD) && (names.is_none() || wanted.remove(name.as_str()))
+    });
+    if let Some(name) = wanted.first() {
+        return Err(invalid(format!("missing tensor `{name}`")));
+    }
+    let plan = header.plan(&|_| true)?;
+    let need = MappedFile::copy_size(plan.len as u64);
+    if let Some(room) = MappedFile::headroom()
+        && need > room
+    {
+        return Err(Error::Io(format!(
+            "loading needs {need} bytes, {room} available"
+        )));
+    }
+    let data = MappedFile::read_ranges_from(file, &plan.ranges, plan.len)?;
+    let mut tensors = BTreeMap::new();
+    for ((_, _, name, dtype, shape), (_, offset)) in header.ranges.into_iter().zip(plan.tensors) {
+        tensors.insert(name, data.array(offset, dtype, &shape)?);
+    }
+    Ok(SafeTensors {
+        tensors,
+        metadata: header.metadata,
+    })
 }
 
 /// Verify and load a single owned snapshot of a checkpoint.
@@ -652,9 +718,9 @@ pub fn load_safetensors_filtered(
 ) -> Result<SafeTensors> {
     let keep = |name: &str| !name.starts_with(PAD) && keep(name);
     let path = path.as_ref();
-    let (header, len) = read_header(path)?;
+    let (file, header, len) = open_header(path)?;
     let aligned = header.aligned();
-    let plan = (!aligned).then(|| header.plan(&keep));
+    let plan = (!aligned).then(|| header.plan(&keep)).transpose()?;
     let page = nuvec_core::MappedRanges::page_size() as u64;
     let runs = header.runs(len, page, &keep);
     let need = match &plan {
@@ -684,7 +750,9 @@ pub fn load_safetensors_filtered(
     match plan {
         // Read (not mapped): a mapping besides the copy would hold the checkpoint twice.
         Some(plan) => {
-            let data = MappedFile::read_ranges(path, &plan.ranges, plan.len).map_err(oom)?;
+            let data = MappedFile::read_ranges_from(&file, &plan.ranges, plan.len)
+                .map_err(|e| named(path, e))
+                .map_err(oom)?;
             let mut ranges: Vec<_> = header.ranges.into_iter().map(Some).collect();
             for (index, offset) in plan.tensors {
                 let (_, _, name, dtype, shape) = ranges[index].take().expect("kept once");
@@ -1149,6 +1217,36 @@ mod tests {
     }
 
     #[test]
+    fn owned_reads_keep_the_handle_and_skip_excluded_ranges() {
+        let path = std::env::temp_dir().join(format!("nuvec-owned-{}", std::process::id()));
+        let bytes = super::encode_safetensors(
+            &[
+                ("a", &nuvec_core::array![1.0]),
+                ("b", &nuvec_core::array![2.0]),
+            ],
+            &[],
+        )
+        .unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        let (file, header, _) = super::open_header(&path).unwrap();
+        // An unavailable second payload must not be touched when selecting the first.
+        std::fs::write(&path, &bytes[..bytes.len() - 4]).unwrap();
+        let state = super::read_owned(&file, header, Some(&["a"])).unwrap();
+        assert_eq!(state.tensors["a"].item::<f32>().unwrap(), 1.0);
+        std::fs::write(&path, &bytes).unwrap();
+        let (file, header, _) = super::open_header(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, b"replacement").unwrap();
+        let state = super::read_owned(&file, header, None).unwrap();
+        assert_eq!(state.tensors["b"].item::<f32>().unwrap(), 2.0);
+        std::fs::write(&path, &bytes).unwrap();
+        let (file, header, _) = super::open_header(&path).unwrap();
+        std::fs::write(&path, &bytes[..bytes.len() - 4]).unwrap();
+        assert!(super::read_owned(&file, header, None).is_err());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn header_access_stops_before_payload() {
         let header = br#"{"x":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#;
         let mut file = (header.len() as u64).to_le_bytes().to_vec();
@@ -1181,7 +1279,7 @@ mod tests {
             "d":{"dtype":"U32","shape":[1],"data_offsets":[568,572]}}"#;
         let start = 8 + json.len();
         let header = parse_header(json, start, start + 572).unwrap();
-        let plan = header.plan(&|name| name != "skip");
+        let plan = header.plan(&|name| name != "skip").unwrap();
         let offsets: Vec<usize> = plan.tensors.iter().map(|&(_, at)| at).collect();
         assert_eq!(offsets, [0, 512, 768, 1024]);
         assert!(offsets.iter().all(|o| o.is_multiple_of(TENSOR_ALIGN)));

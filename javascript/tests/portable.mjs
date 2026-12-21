@@ -22,6 +22,13 @@ const lazyInput = browser.array([
   [1, 2],
   [3, 4],
 ]);
+// A resident read must work without fetch, a worker, or CPU initialization.
+const ownedRead = await lazyInput.eval();
+ownedRead.fill(0);
+assert.deepEqual(await lazyInput.eval({ device: "cpu" }), Float32Array.of(1, 2, 3, 4));
+await assert.rejects(lazyInput.eval({ signal: AbortSignal.abort() }), { name: "AbortError" });
+await assert.rejects(lazyInput.eval({ device: "gpu" }), /matmul/);
+await assert.rejects(lazyInput.eval({ device: "unknown" }), /Choose/);
 const prediction = lazyInput.matmul([[2], [1]]).add([1]);
 const lazyFile = browser.saveSafetensors(new Map([["x", lazyInput]]));
 assert.deepEqual(browser.loadSafetensors(lazyFile).get("x").toList(), [
@@ -95,6 +102,12 @@ await assert.rejects(prediction.eval({ device: "gpu" }), {
   code: "unavailable",
 });
 assert.throws(() => prediction.evalSync(), /nv.ready/);
+for (const logits of [lazyInput, prediction]) {
+  await assert.rejects(logits.softmax().eval({ device: "gpu" }), { code: "unavailable" });
+}
+for (const logits of [browser.array([1]), browser.array(new Float32Array(1025), [1, 1025])]) {
+  await assert.rejects(logits.softmax().eval({ device: "gpu" }), { code: "unsupported_graph" });
+}
 await assert.rejects(browser.ready(), { code: "asset_origin" });
 assert.deepEqual(Object.keys(nv), [
   "array",
@@ -102,8 +115,10 @@ assert.deepEqual(Object.keys(nv), [
   "loadSafetensors",
   "nn",
   "ready",
+  "rope",
   "saveSafetensors",
   "scaledDotProductAttention",
+  "swiglu",
   "valueAndGrad",
   "withDevice",
 ]);
@@ -314,6 +329,17 @@ await assert.rejects(y.eval({ device: "cpu", signal: AbortSignal.abort() }), {
 });
 await assert.rejects(y.eval({ device: "gpu" }), /native Node archive/);
 assert.deepEqual(await y.eval(), Float32Array.of(5, 11));
+// A consumer sharing the signal cannot hide a real abort from an active worker.
+for (const scoped of [false, true]) {
+  const controller = new AbortController();
+  const { signal } = controller;
+  signal.addEventListener("abort", event => event.stopImmediatePropagation());
+  await nv.withDevice("cpu", async device => {
+    const pending = y.eval({ device, signal: scoped ? undefined : signal });
+    controller.abort();
+    await assert.rejects(pending, { code: "cancelled" });
+  }, { signal: scoped ? signal : undefined });
+}
 let stale;
 await nv.withDevice("cpu", async (device) => {
   stale = device;
@@ -1309,8 +1335,24 @@ for (const options of [{}, { causal: true, scale: 0.5 }]) {
   const expected = 3 - 208 * (0.841344746 - 0.158655254);
   for (const v of await mlp.forward(input).eval())
     assert.ok(Math.abs(v - expected) < 1e-3);
+  const batch = nv.array(new Float32Array(128).fill(1, 0, 64), [2, 64]);
+  const probabilities = hidden.forward(batch).softmax();
+  for (const values of [probabilities.evalSync(), await probabilities.eval()]) {
+    const low = 1 / (32 * (1 + Math.exp(2)));
+    for (let i = 0; i < 128; i++) {
+      const expected = i >= 64 ? 1 / 64 : i < 32 ? low : 1 / 32 - low;
+      assert.ok(Math.abs(values[i] - expected) < 1e-6);
+    }
+  }
+  const extreme = hidden.forward(nv.array(new Float32Array(64).fill(1000))).softmax();
+  assert.deepEqual(extreme.toList(), [...Array(32).fill(0), ...Array(32).fill(1 / 32)]);
+  assert.throws(() => probabilities.softmax().evalSync(), /separately/);
+  const classifier = new nv.nn.Sequential(model, new nv.nn.Softmax());
+  assert.deepEqual(classifier.forward(batch).toList(), [[1], [1]]);
+  assert.deepEqual(Array.from(await mlp.forward(batch).softmax().eval()), [1, 1]);
   const deep = new nv.nn.Sequential(...Array(33).fill(hidden));
   assert.throws(() => deep.forward(input).evalSync(), /limit/);
+  assert.throws(() => deep.forward(input).softmax().evalSync(), /limit/);
   assert.throws(() => layer.forward(input.relu()), /materialized/);
   assert.throws(() => layer.forward(nv.array([1])), /64 features/);
   for (const config of [{}, { ...format, bits: 8 }, { ...format, groupSize: 32 }])
@@ -1323,4 +1365,43 @@ for (const options of [{}, { causal: true, scale: 0.5 }]) {
     fixture({ __metadata__: { format: "mlx", bits: "8" } }),
     fixture({}, Infinity), fixture({}, NaN), fixture().subarray(0, -4)
   ]) assert.throws(() => new nv.nn.QuantizedLinear(invalid, format), RangeError);
+}
+
+{
+  const g = nv.array([-2, 0, 3]), u = nv.array([2, -3, 4]);
+  const y = nv.swiglu(g, u);
+  const dg = nv.grad(x => nv.swiglu(x, u).sum())(g).evalSync();
+  const du = nv.grad(x => nv.swiglu(g, x).sum())(u).evalSync();
+  const asyncValues = await y.eval();
+  for (const [i, v] of y.evalSync().entries()) {
+    const a = g.evalSync()[i], b = u.evalSync()[i], s = 1 / (1 + Math.exp(-a));
+    assert.ok(Math.abs(v - a * s * b) < 2e-6);
+    assert.equal(asyncValues[i], v);
+    assert.ok(Math.abs(dg[i] - b * s * (1 + a * (1 - s))) < 2e-6);
+    assert.ok(Math.abs(du[i] - a * s) < 2e-6);
+  }
+  assert.throws(() => nv.swiglu(g, u.reshape([1, 3])), RangeError);
+  assert.throws(() => nv.swiglu(g, 1), TypeError);
+}
+
+for (const traditional of [false, true]) {
+  const x = nv.array([[[1, 2, 3, 4], [5, 6, 7, 8]]]);
+  const opts = { offset: 7, traditional, base: 16 };
+  const full = nv.rope(x, opts).evalSync();
+  for (let t = 0; t < 2; t++) {
+    const row = x.evalSync().slice(t * 4, t * 4 + 4);
+    const step = nv.rope(nv.array(row, [1, 1, 4]), { ...opts, offset: 7 + t });
+    assert.deepEqual(step.evalSync(), full.slice(t * 4, t * 4 + 4));
+    for (let i = 0; i < 2; i++) {
+      const [a, b] = traditional ? [2 * i, 2 * i + 1] : [i, i + 2];
+      const angle = (7 + t) / 4 ** i;
+      const c = Math.cos(angle), s = Math.sin(angle);
+      assert.ok(Math.abs(full[4*t+a] - (row[a]*c-row[b]*s)) < 2e-6);
+      assert.ok(Math.abs(full[4*t+b] - (row[a]*s+row[b]*c)) < 2e-6);
+    }
+  }
+  const grad = nv.grad(z => { const y = nv.rope(z, opts); return y.multiply(y).sum(); })(x);
+  grad.evalSync().forEach((v, i) => assert.ok(Math.abs(v - 2 * (i + 1)) < 4e-6));
+  for (const bad of [{ base: NaN }, { base: 1e40 }, { offset: -1 }, { offset: 2**24-1 }, { traditional: 1 }])
+    assert.throws(() => nv.rope(x, bad), RangeError);
 }

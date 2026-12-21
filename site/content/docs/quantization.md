@@ -8,6 +8,8 @@ group = "GPU"
 
 Nuvec supports affine packing and the floating-point formats MXFP4, MXFP8 and NVFP4. Check the encoding, group size and backend before loading a model. For a Python inference example, [restore two packed layers](@/docs/python.md#how-do-i-restore-a-packed-network).
 
+For Rust inference, [load packed layers by name](@/docs/neural-networks.md#load-packed-layers-by-name). In source builds, `packed.columns()?` checks the layout and returns the logical input width without evaluating the weights.
+
 ## Affine
 
 Weights are split into groups of `group_size` values along each row (32, 64 or 128). Each group stores a scale and a bias, and each value becomes an integer code of `bits` bits (1, 2, 3, 4, 5, 6 or 8), packed into `uint32` words:

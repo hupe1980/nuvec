@@ -1,6 +1,6 @@
 //! The Metal runtime end to end. Every test skips when no Metal device is available.
 
-#![cfg(target_os = "macos")]
+#![cfg(all(feature = "metal", target_os = "macos"))]
 
 use nuvec_gpu::{Arg, Buffer, Device, GpuError};
 
