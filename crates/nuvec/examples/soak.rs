@@ -78,7 +78,8 @@ fn soak(run: Duration, fixture: bool, model_id: &str) -> nuvec::Result<()> {
     // MLX's): requests of varying lengths leave buffers of sizes no later request reuses.
     nuvec::memory::set_cache_limit(1 << 30);
     let (model, prompt) = if fixture {
-        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/qwen3_f32");
+        let dir =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../nuvec-lm/tests/fixtures/qwen3_f32");
         (
             load_model(&dir)?,
             (0..300u32).map(|i| i % 50 + 1).collect::<Vec<_>>(),

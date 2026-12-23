@@ -382,7 +382,7 @@ mod tests {
     fn raw_generation_matches_saved_reference_and_preserves_whitespace() {
         // The independent mlx-lm reference logits for input [3] select token 27
         // on the base, and token 77 on the adapter with dropout disabled.
-        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../nuvec-lm/tests/fixtures");
         let checkpoint = fixtures.join("qwen3_f32");
         let saved = fixtures.join("adapters_qwen3");
         let dir = std::env::temp_dir().join(format!("nuvec-generate-test-{}", std::process::id()));

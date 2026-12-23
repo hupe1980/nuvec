@@ -32,7 +32,7 @@ fn invalid_vectors_and_recovery() {
 fn tiny_rank_preserves_duplicate_order() -> Result<()> {
     nuvec::with_stream(Device::cpu(), || {
         let model = nuvec::lm::load_model(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/qwen3_f32"),
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../nuvec-lm/tests/fixtures/qwen3_f32"),
         )?;
         let ids = vec![7, 12, 23];
         let scores = rank(&model, &[ids.clone(), ids.clone(), ids])?;
@@ -50,7 +50,8 @@ fn reference() -> Result<()> {
     let name = env::var("NUVEC_EMBED_DEVICE").unwrap_or("cpu".into());
     let device = Device::from_backend(&name)?;
     nuvec::set_default_stream(nuvec::Stream::default_for(device));
-    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/embedding");
+    let fixtures =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../nuvec-lm/tests/fixtures/embedding");
     let lines = std::fs::read_to_string(fixtures.join("pairs.tsv")).unwrap();
     let (queries, mut docs): (Vec<_>, Vec<_>) = lines
         .lines()

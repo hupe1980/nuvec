@@ -25,7 +25,7 @@ fn main() -> nuvec::Result<()> {
     };
     let steps: usize = value("--steps").map_or(10_000, |v| v.parse().expect("a number"));
     let dir = value("--model").map_or_else(
-        || PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/qwen3_f32"),
+        || PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../nuvec-lm/tests/fixtures/qwen3_f32"),
         PathBuf::from,
     );
     std::thread::spawn(move || decode(&dir, steps))
