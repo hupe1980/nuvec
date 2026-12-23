@@ -235,8 +235,9 @@ fn common_mistakes_name_cause_and_action() {
         .find(|r| r.backend == "cuda")
         .and_then(|r| r.action().map(str::to_owned))
         .unwrap_or_default();
-    if !cfg!(feature = "cuda") {
-        cases.push(("cuda not built", cuda));
+    // Outside the snapshot: it depends on the build's features and platform.
+    if !cfg!(all(feature = "cuda", target_os = "linux")) {
+        assert!(cuda.starts_with("This build lacks CUDA."), "{cuda}");
     }
     let _ = fs::remove_dir_all(&cache);
     for p in fs::read_dir(&base).unwrap().flatten() {

@@ -22,4 +22,3 @@ shape mismatch: [matmul] Shapes (2,3) and (4,5) are incompatible.
 reshape size: [reshape] Cannot reshape array of size 6 into shape (4,2).
 invalid axis: [sum] Invalid axis 5 for array with 2 dimensions.
 dtype not supported: [bitwise_and] Not supported for float32.
-cuda not built: This build lacks CUDA. Use Metal if ready or CPU.

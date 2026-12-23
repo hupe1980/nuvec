@@ -53,6 +53,14 @@ struct Case {
 
 /// The characterisation grid: one query and more than eight, over the head sizes with and
 /// without kernels, key counts on both sides of the vector and tiled thresholds.
+/// Tests that allocate on the device in this process run one at a time: peak memory is
+/// per device, so a concurrent test would count toward another's measured scratch.
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    static GPU: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    GPU.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 fn grid() -> Vec<Case> {
     let mut cases = Vec::new();
     let heads = [(16, 2), (8, 8), (32, 8)];
@@ -489,6 +497,7 @@ fn child_print_plans() {
 
 #[test]
 fn plans_are_pure() {
+    let _gpu = serial();
     if common::require_gpu().is_none() {
         return;
     }
@@ -624,6 +633,7 @@ fn plans_name_the_kernels_that_run() {
 
 #[test]
 fn blocked_sink_plan_counts_overlapping_queries() {
+    let _gpu = serial();
     if common::require_gpu().is_none() {
         return;
     }
@@ -656,6 +666,7 @@ fn blocked_sink_plan_counts_overlapping_queries() {
 
 #[test]
 fn scratch_is_within_the_plan() {
+    let _gpu = serial();
     if common::require_gpu().is_none() {
         return;
     }
@@ -709,6 +720,7 @@ fn scratch_is_within_the_plan() {
 
 #[test]
 fn invalid_options_are_rejected_by_plan_and_op() {
+    let _gpu = serial();
     let q = ops::zeros([1, 4, 16, 64], DType::F16);
     let k = ops::zeros([1, 2, 32, 64], DType::F16);
     let (qs, ks) = ([1, 4, 16, 64], [1, 2, 32, 64]);
@@ -744,6 +756,7 @@ fn invalid_options_are_rejected_by_plan_and_op() {
 
 #[test]
 fn a_cap_below_one_row_runs_tiled_or_fails_naming_the_minimum() {
+    let _gpu = serial();
     if common::require_gpu().is_none() {
         return;
     }
@@ -801,6 +814,7 @@ fn a_cap_below_one_row_runs_tiled_or_fails_naming_the_minimum() {
 #[test]
 #[ignore = "benchmark tier: a long-prefill chunk schedule up to 262,144 keys"]
 fn long_prefill_schedule_plans_hold_the_budget() {
+    let _gpu = serial();
     if common::require_gpu().is_none() {
         return;
     }
@@ -842,6 +856,7 @@ fn long_prefill_schedule_plans_hold_the_budget() {
 /// scratch is within the plan's.
 #[test]
 fn head_512_prefill_runs_in_blocks() {
+    let _gpu = serial();
     if common::require_gpu().is_none() {
         return;
     }
