@@ -1,6 +1,6 @@
 //! Train on CPU and export two affine four-bit projections for the browser.
 use nuvec::{Array, Result, eval, random, value_and_grad};
-use nuvec_nn::{
+use nuvec::nn::{
     Linear, Module, QuantizedLinear,
     losses::{Reduction, cross_entropy},
     optim::{Adam, Optimizer},

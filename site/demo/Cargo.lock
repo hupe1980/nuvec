@@ -327,6 +327,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2b14b339eb76d07f052cdbad76ca7c1310e56173a138095d3bf42a23c06ef5d8"
 
 [[package]]
+name = "equivalent"
+version = "1.0.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
+
+[[package]]
 name = "faer"
 version = "0.24.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -526,6 +532,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "hashbrown"
+version = "0.17.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
+
+[[package]]
 name = "heck"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -544,6 +556,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6c49c37c09c17a53d937dfbb742eb3a961d65a994e6bcdcf37e7399d0cc8ab5e"
 dependencies = [
  "digest",
+]
+
+[[package]]
+name = "indexmap"
+version = "2.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "79f7d9f3c5adb32b20c91a75e49ba642d67cf8a0c3df7432e685f2bfefa14b78"
+dependencies = [
+ "equivalent",
+ "hashbrown",
 ]
 
 [[package]]
@@ -617,6 +639,24 @@ name = "memchr"
 version = "2.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
+
+[[package]]
+name = "minijinja"
+version = "3.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "509eeb2603a84eccabb4d75f6ec8ba23b46bbf441aaeb863d6b83a5887fd51e4"
+dependencies = [
+ "indexmap",
+]
+
+[[package]]
+name = "minijinja-contrib"
+version = "3.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "64b62a39daf92d02b89f7888ab57f08d15d22dab862e5c95353253f91e9344f0"
+dependencies = [
+ "minijinja",
+]
 
 [[package]]
 name = "nano-gemm"
@@ -729,16 +769,18 @@ dependencies = [
 
 [[package]]
 name = "nuvec"
-version = "0.26.0"
+version = "0.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "abe9d0f56f1ed4d619477c47a1a9ad47a43c86acf71f749e0af5a1e6167c5df4"
+checksum = "a12aa18eed1c518bd97485c6f6ba51c253708794edbc711ebc0d0ca3557b6988"
 dependencies = [
  "nuvec-compile",
  "nuvec-core",
  "nuvec-distributed",
  "nuvec-gpu",
  "nuvec-io",
+ "nuvec-lm",
  "nuvec-macros",
+ "nuvec-nn",
 ]
 
 [[package]]
@@ -746,36 +788,36 @@ name = "nuvec-adapter-demo"
 version = "0.1.0"
 dependencies = [
  "nuvec",
- "nuvec-nn",
 ]
 
 [[package]]
 name = "nuvec-compile"
-version = "0.26.0"
+version = "0.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "960d93a3ed9232d1775aacf5bc9b822d2c2c5a609331dc36410423b6fa514fdc"
+checksum = "c1ac96197cb4b95e2a15a3a0e894979bc476f6994f9f0c55d95b7b6709eb5a28"
 dependencies = [
  "nuvec-core",
 ]
 
 [[package]]
 name = "nuvec-core"
-version = "0.26.0"
+version = "0.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3fe84faaa7306c040fba59e4008ad83687391f3cd490e0a413ebefb90319709b"
+checksum = "9d49aa91d00f2aa6fe42af87ab0551fba038dd00e4d406124fa3432c15716862"
 dependencies = [
  "bytemuck",
  "half",
  "nuvec-cpu",
  "nuvec-gpu",
+ "nuvec-macros",
  "smallvec",
 ]
 
 [[package]]
 name = "nuvec-cpu"
-version = "0.26.0"
+version = "0.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "97c169b791170f6a271cd29ba4ab4107cd3f1d6c421bfd2c883c5f202d994b34"
+checksum = "c874287f1a10d162bf1045a516f67d39a137aa5f2c983956da1358707520d054"
 dependencies = [
  "faer",
  "gemm",
@@ -785,9 +827,9 @@ dependencies = [
 
 [[package]]
 name = "nuvec-distributed"
-version = "0.26.0"
+version = "0.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "91554a5fa324be8ce8fb1d5b0c21c52bb5dc0fb6dac022804f1bd199fc8d15cd"
+checksum = "6382e577cfbe906450f4d4e28883e6b6d850eff38fdf5adbd5473ba2bcf764e4"
 dependencies = [
  "chacha20poly1305",
  "half",
@@ -799,9 +841,9 @@ dependencies = [
 
 [[package]]
 name = "nuvec-gpu"
-version = "0.26.0"
+version = "0.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f2d75f2edacbd300d06e715bb0dfd25e1ff47228dcfdb3b79610a3477344bbb4"
+checksum = "1e85db9c89b95b89df4f6607d6560232adda00b551c8ab4f7735cb988c173beb"
 dependencies = [
  "block2",
  "dispatch2",
@@ -814,24 +856,42 @@ dependencies = [
 
 [[package]]
 name = "nuvec-io"
-version = "0.26.0"
+version = "0.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e716cfada4cf9d316b3c07b1a41c369793e1dc211c70b53860d753ac9100c1ba"
+checksum = "337d4d8055099afbe6c16b81cf120a1bc7f4ce6f5dd3ddb6b80a06356393d680"
 dependencies = [
  "nuvec-core",
 ]
 
 [[package]]
 name = "nuvec-kernels"
-version = "0.26.0"
+version = "0.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d7d702a2097b833b095ac6344b54bba13b1ab3fb4df33b871a6c1237fdf22d92"
+checksum = "1c82b2542945875f7b58f06673cd3deb295578b18f2a71c712834e9815ac49ff"
+
+[[package]]
+name = "nuvec-lm"
+version = "0.27.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8391d2107fb3ac02c0776bd621b496c9d126bf5c781f5503e4fedb41ea1d5dbc"
+dependencies = [
+ "minijinja",
+ "minijinja-contrib",
+ "nuvec-compile",
+ "nuvec-core",
+ "nuvec-io",
+ "nuvec-nn",
+ "sha1",
+ "sha2",
+ "unicode-general-category",
+ "unicode-normalization",
+]
 
 [[package]]
 name = "nuvec-macros"
-version = "0.26.0"
+version = "0.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "02f47465f1aa093b6439329013272d7b22ba046223b7288f2f9a033de217d210"
+checksum = "fad35c4a4b9d12a2244ea79885f21d50b2b9cc122f689b08e3584059992b226e"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -840,11 +900,13 @@ dependencies = [
 
 [[package]]
 name = "nuvec-nn"
-version = "0.26.0"
+version = "0.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "014a2d0baa9f1d2df2e18fc000b7cb298fe37a70ac4cb131a1dc19b72ca0b586"
+checksum = "02f33dedb2faae35936e15becd588a9bcab5199b2d1e08a6418b5149bc697cf7"
 dependencies = [
- "nuvec",
+ "nuvec-compile",
+ "nuvec-core",
+ "nuvec-io",
 ]
 
 [[package]]
@@ -1075,6 +1137,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1bc711410fbe7399f390ca1c3b60ad0f53f80e95c5eb935e52268a0e2cd49acc"
 
 [[package]]
+name = "sha1"
+version = "0.10.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a978451301f4db1d02937a4ab3ccce137717b81826e79b7d49ffe3244a13c3b8"
+dependencies = [
+ "cfg-if",
+ "cpufeatures",
+ "digest",
+]
+
+[[package]]
 name = "sha2"
 version = "0.10.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1196,6 +1269,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "tinyvec"
+version = "1.13.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
+
+[[package]]
 name = "tracing"
 version = "0.1.45"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1250,10 +1329,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 
 [[package]]
+name = "unicode-general-category"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0b993bddc193ae5bd0d623b49ec06ac3e9312875fdae725a975c51db1cc1677f"
+
+[[package]]
 name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
+
+[[package]]
+name = "unicode-normalization"
+version = "0.1.26"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "75cd3fb03d5288b3ba9a1ee103ac7e9cbb59f0b03d64f8ddfcc04dd42758a85d"
+dependencies = [
+ "tinyvec",
+]
 
 [[package]]
 name = "universal-hash"

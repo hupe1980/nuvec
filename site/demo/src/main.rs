@@ -1,5 +1,5 @@
 use nuvec::{Array, Device, DeviceReport, Result, eval, random, value_and_grad, with_stream};
-use nuvec_nn::{
+use nuvec::nn::{
     Linear, LoraLinear, Module,
     losses::{Reduction, cross_entropy},
     optim::{Adam, Optimizer},

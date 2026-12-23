@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["nuvec==0.26.0", "numpy"]
+# dependencies = ["nuvec==0.27.0", "numpy"]
 # ///
 import argparse
 import hashlib
@@ -18,10 +18,19 @@ x = rows[:, :64].astype(np.float32) / 16
 labels = rows[:, 64]
 
 
+def load(name):
+    return nv.load(str(assets / f"{name}.safetensors"))
+
+
+def stream(device):
+    return nv.stream(nv.cpu if device == "cpu" else nv.gpu)
+
+
 def scores_for(name):
-    data = (assets / f"{name}.safetensors").read_bytes()
-    layer = nv.nn.Linear(**nv.load_safetensors(data))
-    scores = np.asarray(layer(nv.array(x)).tolist())
+    state = load(name)
+    layer = nv.nn.Linear(*state["weight"].shape[::-1])
+    layer.load_weights(list(state.items()))
+    scores = np.array(layer(nv.array(x)))
     assert scores.shape == (1797, 10) and np.isfinite(scores).all()
     return scores
 
@@ -29,13 +38,12 @@ def scores_for(name):
 def packed_scores():
     # Unpack the low nibble first and compare against dense NumPy products.
     def project(name, inputs):
-        data = (assets / f"{name}.safetensors").read_bytes()
-        state = nv.load_safetensors(data)
-        words = state["weight"].numpy()
+        state = {k: np.array(v) for k, v in load(name).items()}
+        words = state["weight"]
         shifts = np.arange(0, 32, 4, dtype=np.uint32)
         codes = ((words[..., None] >> shifts) & 15).reshape(-1, 64)
-        weights = codes.astype(np.float32) * state["scales"].numpy() + state["biases"].numpy()
-        return inputs @ weights.T + state["bias"].numpy()
+        weights = codes.astype(np.float32) * state["scales"] + state["biases"]
+        return inputs @ weights.T + state["bias"]
 
     return project("digits", np.maximum(project("hidden", x), 0))
 
@@ -44,9 +52,9 @@ def verify_classifier():
     """Check the combined export before serving its integrity hash."""
     data = (assets / "classifier.safetensors").read_bytes()
     assert len(data) == 3864
-    state = nv.load_safetensors(data)
+    state = load("classifier")
     for name, outputs in (("hidden", 64), ("digits", 10)):
-        layer = nv.load_safetensors((assets / f"{name}.safetensors").read_bytes())
+        layer = load(name)
         for key, width, dtype in (
             ("weight", (8,), np.uint32),
             ("scales", (1,), np.float32),
@@ -54,10 +62,10 @@ def verify_classifier():
             ("bias", (), np.float32),
         ):
             field = f"{name}.{key}"
-            values = state.pop(field).numpy()
+            values = np.array(state.pop(field))
             assert values.shape == (outputs, *width) and values.dtype == dtype, field
             assert np.isfinite(values).all(), field
-            np.testing.assert_array_equal(values, layer[key].numpy(), err_msg=field)
+            np.testing.assert_array_equal(values, np.array(layer[key]), err_msg=field)
     assert not state, "unexpected classifier fields"
 
 
@@ -66,16 +74,13 @@ def check_packed(device):
     reference = packed_scores()
     expected = reference.argmax(1)
     assert (expected == labels).sum() == 1701
-    with nv.device(device):
+    with stream(device):
         model = classifier_model()
         for size in (1, 8, len(x), 1):
             inputs = nv.array(x[:size])
-            before = nv.cuda_stats()
-            with nv.guard_host_reads():
-                result = model(inputs)
-                assert result.device == device
-            scores = result.numpy()
-            if device == "cuda":
+            before = nv.cuda_stats() if device == "cuda" else None
+            scores = np.array(model(inputs))
+            if before is not None:
                 assert nv.cuda_stats().kernel_launches > before.kernel_launches
             np.testing.assert_allclose(scores, reference[:size], rtol=0, atol=2e-5)
             np.testing.assert_array_equal(scores.argmax(1), expected[:size])
@@ -93,12 +98,14 @@ def macro_f1(values):
 
 
 def classifier_model():
-    state = nv.load_safetensors((assets / "classifier.safetensors").read_bytes())
+    def layer(outputs):
+        return nv.nn.QuantizedLinear(64, outputs, group_size=64, bits=4)
 
-    def layer(name):
-        return nv.nn.QuantizedLinear.from_weights(state, name, bits=4, group_size=64)
-
-    return nv.nn.Sequential(layer("hidden"), nv.nn.ReLU(), layer("digits"))
+    model = nv.nn.Sequential(layer(64), nv.nn.ReLU(), layer(10))
+    names = {"hidden": "layers.0", "digits": "layers.2"}
+    weights = [(names[k.split(".")[0]] + k[k.index("."):], v) for k, v in load("classifier").items()]
+    model.load_weights(weights)
+    return model
 
 
 def observation(scores, reference):
@@ -134,11 +141,11 @@ def native_worker(route, batch):
     import subprocess
     from time import perf_counter_ns
 
-    if not any(r.backend == route and r.is_ready for r in nv.device_report()):
+    if not any(r.backend == route and r.status == "ready" for r in nv.device_report()):
         print('{"missing":true}', flush=True)
         return
     reference = packed_scores()[:batch]
-    with nv.device(route):
+    with stream(route):
         inputs = nv.array(x[:batch])
         start = perf_counter_ns()
         model = classifier_model()
@@ -146,19 +153,14 @@ def native_worker(route, batch):
 
         def predict():
             start = perf_counter_ns()
-            result = model(inputs)
-            scores = result.numpy()
-            elapsed = perf_counter_ns() - start
-            if result.device != route:
-                raise ValueError("unexpected backend")
-            return elapsed, scores
+            scores = np.array(model(inputs))
+            return perf_counter_ns() - start, scores
 
         def peak():
             return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * (
                 1 if sys.platform == "darwin" else 1024
             )
 
-        # Trace separately so guards and readback checks never enter timing.
         build = hashlib.sha256()
         for path in sorted(Path(nv.__file__).parent.iterdir()):
             if path.suffix in (".so", ".py", ".pyd"):
@@ -180,9 +182,7 @@ def native_worker(route, batch):
             "runtime": platform.python_version(),
         }
         serve(meta, reference, predict, peak)
-        with nv.guard_host_reads():
-            result = model(inputs)
-        observation(result.numpy(), reference)
+        observation(np.array(model(inputs)), reference)
         print(json.dumps(meta), flush=True)
 
 

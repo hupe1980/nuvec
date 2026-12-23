@@ -256,7 +256,7 @@ Use the [benchmark archive](../../benchmarks/index.json) to find measured builds
 Install `uv` and cache the Qwen3-8B-4bit and Qwen3-30B-A3B-4bit checkpoints from `mlx-community`. Use an Apple Silicon Mac on AC power in normal power mode. Pause builds before measuring. The quick tier adds Qwen3.5 and gpt-oss.
 
 ```sh
-baseline=v0.26.0  # the last published release
+baseline=v0.27.0  # the last published release
 just bench-parity --tier smoke --baseline "$baseline" --out target/smoke.json
 just bench-validate --require-smoke "$baseline" target/smoke.json
 just bench-parity --tier quick --baseline "$baseline" --out target/quick.json

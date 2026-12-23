@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["playwright>=1.50,<2", "nuvec==0.26.0", "numpy"]
+# dependencies = ["playwright>=1.50,<2", "nuvec==0.27.0", "numpy"]
 # ///
 """Exercise the built Pages tree with local Chrome and Playwright Firefox."""
 import base64
