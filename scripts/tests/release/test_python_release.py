@@ -386,11 +386,11 @@ class Inventory(unittest.TestCase):
     def test_job_order(self):
         cargo = self.job("crates")
         self.assertIn("    if: needs.check.outputs.prerelease == 'false'\n", cargo)
-        self.assertIn("needs: [check, api, qualified, distributions, manifest]\n", cargo)
+        self.assertIn("needs: [check, api, distributions, manifest]\n", cargo)
         self.assertIn("rust-lang/crates-io-auth-action@", cargo)
         self.assertNotIn("secrets.", FLOW)
         github = self.job("github-release")
-        for job in ("check", "api", "qualified", "distributions", "manifest"):
+        for job in ("check", "api", "distributions", "manifest"):
             self.assertIn(f"needs.{job}.result == 'success'", github)
         for job in ("crates", "pypi", "npm"):
             self.assertIn(f"needs.{job}.result", github)

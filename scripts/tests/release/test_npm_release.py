@@ -249,7 +249,7 @@ class NpmRelease(unittest.TestCase):
         self.assertIn("--ignore-scripts --provenance", publish)
         # crates.io (which npm follows) needs every release gate.
         crates = self.job(workflow, "crates")
-        self.assertIn("needs: [check, api, qualified, distributions, manifest]\n", crates)
+        self.assertIn("needs: [check, api, distributions, manifest]\n", crates)
         self.assertIn("    if: needs.check.outputs.prerelease == 'false'\n", crates)
 
     def test_trust_boundary(self):
@@ -262,7 +262,7 @@ class NpmRelease(unittest.TestCase):
             ("name: Check the archive against the package job", "name: Skip"),
             ("EXPECTED: ${{ needs.npm-package.outputs.digest }}", "EXPECTED: ''"),
             ("needs: [check, npm-package, crates]", "needs: [check, npm-package]"),
-            ("needs: [check, api, qualified, distributions, manifest]", "needs: [check, api, distributions]"),
+            ("needs: [check, api, distributions, manifest]", "needs: [check, api, distributions]"),
             ("environment: npm", "environment: staging"),
             ("needs.npm-package.outputs.artifact", "inputs.artifact"),
             ("--ignore-scripts --provenance", "--ignore-scripts"),

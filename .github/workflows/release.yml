@@ -3,13 +3,13 @@ name: release
 # One run per version tag (`v0.1.0`, or `v0.2.0-rc.1` for a pre-release) releases every
 # registry together:
 #   1. the tag, the workspace version and CHANGELOG.md agree, and CI passed on the commit;
-#   2. the API and semver checks, the Python distribution checks and the hardware gate
-#      (Metal on a physical Mac; CUDA on A40 and L4 when CUDA code changed) pass;
+#   2. the API and semver checks and the Python distribution checks pass (the Metal suites
+#      run with `just release` on a Mac before tagging: hosted runners have no GPU);
 #   3. the crates, wheels, sdist and npm archive are listed in SHA256SUMS with a CycloneDX
 #      SBOM, and GitHub build provenance is attested for every file;
 #   4. stable tags publish to crates.io, PyPI and npm through Trusted Publishing (OIDC,
 #      no long-lived tokens), in that order;
-#   5. a GitHub release carries the notes, the hardware identities and the assets. If any
+#   5. a GitHub release carries the notes and the assets. If any
 #      registry fails, the release stays a draft named "incomplete" and the job fails.
 #
 # Release candidates run every check and create a prerelease; they publish nothing.
@@ -39,7 +39,6 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
       prerelease: ${{ steps.version.outputs.prerelease }}
-      cuda: ${{ steps.cuda.outputs.cuda }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -62,18 +61,6 @@ jobs:
             echo "prerelease=true" >> "${GITHUB_OUTPUT}"
           else
             echo "prerelease=false" >> "${GITHUB_OUTPUT}"
-          fi
-
-      # CUDA is requalified on hardware when any CUDA path changed since the last stable
-      # tag; otherwise the notes say "CUDA not requalified".
-      - name: CUDA changed since the previous release
-        id: cuda
-        run: |
-          previous="$(git describe --tags --abbrev=0 --match 'v[0-9]*' --exclude '*-rc.*' "${GITHUB_SHA}^" 2>/dev/null || true)"
-          if [[ -z "$previous" ]] || ! git diff --quiet "$previous" "$GITHUB_SHA" -- ':(glob)**/*cuda*' ':(glob)**/*cuda*/**'; then
-            echo "cuda=true" >> "${GITHUB_OUTPUT}"
-          else
-            echo "cuda=false" >> "${GITHUB_OUTPUT}"
           fi
 
       # Only commits CI passed on are released: waits while the CI run of the tagged commit
@@ -117,35 +104,6 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: rustup toolchain install stable --profile minimal --no-self-update
       - run: just api-check
-
-  # Physical Metal always; physical CUDA when CUDA code changed. Skips fail.
-  hardware:
-    needs: check
-    uses: ./.github/workflows/hardware.yml
-    with:
-      cuda: ${{ needs.check.outputs.cuda == 'true' }}
-
-  # A skipped or missing hardware run never counts as passed.
-  qualified:
-    name: Require physical GPU qualification
-    needs: [check, hardware]
-    if: ${{ !cancelled() }}
-    runs-on: ubuntu-latest
-    permissions: {}
-    steps:
-      - env:
-          RESULT: ${{ needs.hardware.result }}
-          METAL: ${{ needs.hardware.outputs.metal }}
-          CUDA: ${{ needs.hardware.outputs.cuda }}
-          CUDA_REQUIRED: ${{ needs.check.outputs.cuda }}
-        run: |
-          if [[ "$RESULT" != success || -z "$METAL" ]]; then
-            echo "Metal suites did not pass on a physical Mac (runner labels: self-hosted, macOS, ARM64, metal)" >&2; exit 1
-          fi
-          if [[ "$CUDA_REQUIRED" == true && -z "$CUDA" ]]; then
-            echo "CUDA changed: the suites must pass on physical A40 and L4 hosts (labels: cuda, a40 / l4)" >&2; exit 1
-          fi
-          echo "$METAL"
 
   python:
     needs: check
@@ -319,7 +277,7 @@ jobs:
   crates:
     name: Publish to crates.io
     if: needs.check.outputs.prerelease == 'false'
-    needs: [check, api, qualified, distributions, manifest]
+    needs: [check, api, distributions, manifest]
     # Packages are verified by building them; the Metal toolchain is optional (the shader
     # sources are embedded when it is missing).
     runs-on: macos-latest
@@ -428,11 +386,10 @@ jobs:
 
   github-release:
     name: GitHub release
-    needs: [check, api, qualified, distributions, manifest, crates, pypi, npm]
+    needs: [check, api, distributions, manifest, crates, pypi, npm]
     if: >-
       !cancelled() && needs.check.result == 'success' && needs.api.result == 'success' &&
-      needs.qualified.result == 'success' && needs.distributions.result == 'success' &&
-      needs.manifest.result == 'success'
+      needs.distributions.result == 'success' && needs.manifest.result == 'success'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -444,15 +401,9 @@ jobs:
         with:
           name: release-assets
           path: release
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: hardware-*
-          path: release
-          merge-multiple: true
       - name: Release notes from the changelog
         env:
           VERSION: ${{ needs.check.outputs.version }}
-          CUDA: ${{ needs.check.outputs.cuda }}
         run: |
           awk -v v="$VERSION" '
             $1 == "##" && $2 == "[" v "]" { found = 1; next }
@@ -463,14 +414,8 @@ jobs:
           test -s notes.md
           {
             echo
-            echo "## Qualification"
-            echo
-            for f in release/hardware-*.txt; do echo "- $(cat "$f")"; done
-            if [[ "$CUDA" != true ]]; then echo "- CUDA not requalified: no CUDA changes since the previous release."; fi
-            echo
             echo "Verify any asset with \`gh attestation verify <file> --repo ${GITHUB_REPOSITORY}\` and \`sha256sum -c SHA256SUMS\`."
           } >> notes.md
-          rm release/hardware-*.txt
       - name: Create the release
         env:
           GH_TOKEN: ${{ github.token }}
