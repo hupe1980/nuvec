@@ -18,8 +18,8 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use nuvec::fast::AttentionOptions;
-use nuvec::io::json::{self, Json};
 use nuvec::{Array, DType, Error, Param, Quant, Quantized, Result, ops};
+use nuvec_io::json::{self, Json};
 use nuvec_nn::{Linear, QuantizedLinear, RmsNorm, Rope, RopeScaling};
 
 use crate::model::{Model, Projection};
@@ -88,7 +88,7 @@ impl Lazy {
         let Some(path) = self.index.remove(name) else {
             return Ok(None);
         };
-        let mut tensors = nuvec::io::load_safetensors_filtered(&path, |n| n == name)?.tensors;
+        let mut tensors = nuvec_io::load_safetensors_filtered(&path, |n| n == name)?.tensors;
         let tensor = tensors.remove(name).ok_or_else(|| {
             Error::InvalidArgument(format!(
                 "DFlash drafter: indexed tensor `{name}` missing from {}",
@@ -547,7 +547,7 @@ impl DFlashDrafter {
         files.sort();
         let mut index = BTreeMap::new();
         for f in &files {
-            for t in nuvec::io::safetensors_tensors(f)? {
+            for t in nuvec_io::safetensors_tensors(f)? {
                 index.insert(t.name, f.clone());
             }
         }

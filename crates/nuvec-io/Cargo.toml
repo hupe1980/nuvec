@@ -1,6 +1,6 @@
 [package]
 name = "nuvec-io"
-description = "safetensors, npy and IDX I/O for nuvec: load and save any tree of arrays"
+description = "safetensors, GGUF, npy and IDX I/O for nuvec: load and save any tree of arrays"
 exclude.workspace = true
 version.workspace = true
 edition.workspace = true
@@ -9,9 +9,10 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 homepage.workspace = true
+documentation = "https://docs.rs/nuvec-io"
 readme.workspace = true
-keywords.workspace = true
-categories.workspace = true
+keywords = ["mlx", "safetensors", "gguf", "npy", "tensor"]
+categories = ["science", "encoding", "parser-implementations"]
 
 [features]
 default = ["metal"]

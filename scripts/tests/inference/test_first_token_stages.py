@@ -22,7 +22,6 @@ class FirstTokenStagesTests(unittest.TestCase):
             self.assertEqual(sum(pair[0]["engine"] == engine for pair in self.record["trials"]), 3)
 
     def test_rejects_mixed_or_modified_record(self):
-        # threatspec: verifies 137-first-token-stages/SR-001
         mutations = (
             lambda r: r["workload"]["first_token_prompt_ids"].pop(),
             lambda r: r["builds"]["candidate"].update(native_sha256=r["builds"]["baseline"]["native_sha256"]),

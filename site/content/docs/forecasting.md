@@ -1,12 +1,12 @@
 +++
 title = "Regression and forecasting"
-description = "Fit a least squares model, check its numerical rank and generate Chronos-2 quantile forecasts."
+description = "How to fit least squares regressions with rank checks and row weights, and run Chronos-2 quantile forecasts with nuvec in Rust or Python."
 weight = 85
 [extra]
 group = "Libraries"
 +++
 
-Use least squares when you have a design matrix and want to inspect which coefficients the data identify. The independent Chronos-2 example predicts a distribution from masked history and known future weather.
+Use `linalg::lstsq` (or `linalg::weighted_lstsq`) to fit a linear model and see which coefficients the data identify. For time series, the Chronos-2 example predicts 21 quantiles from masked history and known future covariates on CPU, Metal or CUDA.
 
 ## Fit a regression
 
@@ -38,7 +38,7 @@ fn main() -> Result<()> {
 | `[m, n]` and `[m]` | `[n]` | `[1]` |
 | `[m, n]` and `[m, k]` | `[n, k]` | `[k]` |
 
-Use `Array::from_slice` to preserve f64 values. The `array!` macro creates f32 arrays from floating literals. Both inputs must be finite f64 arrays with `m >= n > 0` and at least one response. This is an eager CPU call. Read its `Result` directly, outside differentiation, batching and compilation transforms. Use the `accelerate` feature on Apple targets or the portable Rust implementation elsewhere.
+Use `Array::from_slice` to preserve f64 values. The `array!` macro creates f32 arrays from floating literals. Both inputs must be finite f64 arrays with `m >= n > 0` and at least one response. This is an eager CPU call. Read its `Result` directly, outside differentiation, batching and compilation transforms. On Apple targets the `nuvec` crate solves with Accelerate's LAPACK (default feature `accelerate`); elsewhere, or with the feature off, it uses the portable Rust solver.
 
 ### Choose a rank policy
 
@@ -61,8 +61,8 @@ Pass a finite float64 vector of length `m` to `linalg::weighted_lstsq(&a, &b, &w
 ### Measure a tall fit
 
 ```sh
-uv run scripts/forecasting/bench_lstsq.py --accelerate
-uv run scripts/forecasting/bench_lstsq.py
+uv run scripts/forecasting/bench_lstsq.py --accelerate   # Accelerate
+uv run scripts/forecasting/bench_lstsq.py                # portable solver
 ```
 
 The benchmark uses 34,888 quarter hours starting at 2025-01-01 00:00 UTC and ending at 2025-12-30 10:00 UTC, exclusive. The 285 columns comprise 168 weekday-hour indicators, three temperature powers for each hour, a constant and three temperature powers for each month after January, and a linear trend. For zero-based interval i, temperature is (8 sin(0.117 i) + cos(0.031 i)) / 10 and the response is 20 + sin(0.07 i).
@@ -71,23 +71,23 @@ The solver applies QR reflectors to the responses and factors only the small tri
 
 ## Forecast with Chronos-2
 
-For CPU projections on Apple Silicon with Accelerate, keep the input contiguous. Both `x @ w` with contiguous `[K, N]` weights and `x @ w.T` with contiguous `[N, K]` weights can use Accelerate directly. Choose the orientation that matches your checkpoint. This applies to float32 products with more than 16 rows and both K and N at least 128. Smaller row counts keep their existing reduction order. Compare floating forecasts within tolerance when changing kernels.
+The fixed example runs all 12 encoder blocks and predicts 21 quantiles. Use Rust or the Python wheel on CPU or Metal; CUDA needs a locally built CUDA wheel.
 
-The fixed example runs all 12 encoder blocks and predicts 21 quantiles. Use Rust for CPU or Metal, or the standard Python wheel for CPU or Metal. CUDA requires a private wheel.
+On the CPU, float32 projections with more than 16 rows and K and N of at least 128 use Accelerate's BLAS for contiguous `x @ w` (`[K, N]` weights) and `x @ w.T` (`[N, K]` weights) alike, so keep the checkpoint's orientation.
 
 From a checkout, run the comparison with [uv](https://docs.astral.sh/uv/). The first run downloads the official [amazon/chronos-2 checkpoint](https://huggingface.co/amazon/chronos-2/tree/29ec3766d36d6f73f0696f85560a422f50e8498c) and Python reference dependencies. The Rust example itself reads local safetensors weights and uses no Python.
 
 ```sh
-uv run scripts/forecasting/chronos2.py --accelerate --output .qualification/forecast
+uv run scripts/forecasting/chronos2.py --output .qualification/forecast
 uv run --offline scripts/forecasting/chronos2.py --check .qualification/forecast
 ```
 
 With `--output`, keep `report.json` alongside the nine raw arrays for a two-device run. It records the release and delivery times, 21 levels, checkpoint and file hashes, FP32 errors, control maxima, warmed timings and peak RSS. The second command rechecks each file, group isolation, response to weather, per-level errors and throughput arithmetic. It uses no model weights. Timings and peak memory remain observations from the original machine. To verify with only NumPy installed, run `python3.12 scripts/forecasting/chronos2.py --check .qualification/forecast`.
 
-On Apple targets, `--accelerate` enables CPU BLAS for dense linear projections. Omit it to measure the portable CPU path. Choose a new output directory to keep the raw arrays, or omit `--output` to use temporary files. Use `--devices cpu` on a machine without Metal. To run just the Rust model with a local copy of the pinned weights, choose a fresh output filename.
+The Rust example builds the `nuvec` crate with its default features, so on Apple targets its CPU run uses Accelerate. Choose a new output directory to keep the raw arrays, or omit `--output` to use temporary files. Use `--devices cpu` on a machine without Metal. To run just the Rust model with a local copy of the pinned weights, choose a fresh output filename.
 
 ```sh
-cargo run --release -p nuvec-nn --example chronos2 -- model.safetensors metal predictions.npy
+cargo run --release -p nuvec --example chronos2 -- model.safetensors metal predictions.npy
 ```
 
 ### How do I check a Python wheel?
@@ -99,7 +99,7 @@ uv run scripts/forecasting/chronos2.py --wheel-python .venv/bin/python --devices
 uv run --offline scripts/forecasting/chronos2.py --check .qualification/wheel-forecast
 ```
 
-On Apple Silicon, use `--devices cpu metal`. The wheel determines the build features. Reserve `--accelerate` for Rust builds. A CUDA run writes `wheel-cuda.npy`, two control arrays and `wheel-cuda.stats.json`. The counters bracket the timed requests after warmup. Keep the process records and CUDA stats with the raw files. Schema 2 binds each worker’s raw files, timing boundary, binary digest and hardware to its own run ID. The checker recomputes launch and allocation deltas. Use one visible GPU and ensure `nvidia-smi` is available.
+On Apple Silicon, use `--devices cpu metal`. The wheel determines the build features. A CUDA run writes `wheel-cuda.npy`, two control arrays and `wheel-cuda.stats.json`. The counters bracket the timed requests after warmup. Keep the process records and CUDA stats with the raw files. Schema 2 binds each worker’s raw files, timing boundary, binary digest and hardware to its own run ID. The checker recomputes launch and allocation deltas. Use one visible GPU and ensure `nvidia-smi` is available.
 
 ```sh
 python scripts/forecasting/chronos2.py --check .qualification/wheel-forecast --require-evidence
@@ -126,7 +126,7 @@ import nuvec as nv
 from chronos_forecast import example_batch, forecast, load
 
 batch = example_batch()
-with nv.device("cpu"), nv.guard_host_reads():
+with nv.stream(nv.cpu):
     model = load(nv, Path("model.safetensors"))
     result = forecast(model, batch, levels=(0.95, 0.50, 0.05))
 
@@ -149,7 +149,7 @@ Only target history may contain NaNs. Each 16-step history patch needs an observ
 
 ### Which intervals and quantiles are checked?
 
-The [Rust example](https://github.com/hupe1980/nuvec/blob/main/crates/nuvec-nn/examples/chronos2.rs) and wheel use one fixed FP32 workload. Each of two independent groups contains one target and its temperature series. The last 672 history intervals end at the December 30 cutoff. Six consecutive target samples are masked inside a patch. The synthetic weather path uses the unscaled temperature (10 × t) and is assumed known at release. The second target adds one radian to the phase of the sine wave. No future target is visible.
+The [Rust example](https://github.com/hupe1980/nuvec/blob/main/crates/nuvec/examples/chronos2.rs) and wheel use one fixed FP32 workload. Each of two independent groups contains one target and its temperature series. The last 672 history intervals end at the December 30 cutoff. Six consecutive target samples are masked inside a patch. The synthetic weather path uses the unscaled temperature (10 × t) and is assumed known at release. The second target adds one radian to the phase of the sine wave. No future target is visible.
 
 Predict the entire 152-step horizon before selecting delivery. The first 56 intervals bridge the gap to midnight. The last 96 cover December 31. The raw shape is `[2, 1, 21, 152]` in group, target, level and time order.
 
@@ -165,7 +165,7 @@ The checker compares all 6,384 raw values with the [official pipeline](https://g
 
 ## Reference run
 
-These are observations from December 15, 2026 on an Apple M4 Pro running macOS 27.2.1 and Rust 1.99 release builds on a shared host. Concurrent builds caused substantial timing variation. Use the commands above to measure your own machine. Each peak is the process high-water resident size in decimal MB. It includes setup and mapped pages and cannot isolate Metal memory.
+Measured on December 15, 2026 on an Apple M4 Pro (macOS 27.2.1, Rust 1.99 release builds, shared host, so timings vary). Use the commands above to measure your own machine. Each peak is the process high-water resident size in decimal MB. It includes setup and mapped pages and cannot isolate Metal memory.
 
 ### Tall regression
 
@@ -181,7 +181,7 @@ These are observations from December 15, 2026 on an Apple M4 Pro running macOS 2
 | Trend replaced by a duplicate column, portable | 284 | 211.96 | 266.45 |
 | Constant temperature of 0.4, portable | 180 | 199.79 | 265.55 |
 
-These measurements include input packing and coefficient readback. The Accelerate full-rank solve ranged from 105.51 to 108.05 ms. The portable solver uses pivoted QR and bidiagonal SVD to preserve rank information. An earlier run under heavy contention reversed the portable timing order. Recheck on your own workload.
+These measurements include input packing and coefficient readback. The Accelerate full-rank solve ranged from 105.51 to 108.05 ms. The portable solver uses pivoted QR and bidiagonal SVD to preserve rank information.
 
 The original fit has squared residual sum 17431.0560162. With constant weather the temperature terms collapse into the 168 indicators and 11 month offsets. The trend supplies the remaining independent column.
 
@@ -195,28 +195,4 @@ The run used `chronos-forecasting` 2.3.2 and PyTorch 2.15.0 on CPU with four Tor
 | nuvec CPU with Accelerate | 137.88 | 14.50 | 525.86 |
 | nuvec Metal | 17.54 | 114.05 | 288.01 |
 
-The largest absolute difference from the official CPU output was 3.815e-6 for the baseline and below 1e-5 across the two perturbations. The maxima below include the gap. Mean absolute errors (MAE) cover delivery only.
-
-| Quantile | CPU max | CPU delivery MAE | Metal max | Metal delivery MAE |
-|---:|---:|---:|---:|---:|
-| 0.01 | 3.815e-06 | 8.742e-07 | 3.815e-06 | 7.947e-07 |
-| 0.05 | 3.815e-06 | 8.643e-07 | 3.815e-06 | 8.047e-07 |
-| 0.10 | 3.815e-06 | 8.841e-07 | 3.815e-06 | 8.146e-07 |
-| 0.15 | 3.815e-06 | 7.848e-07 | 3.815e-06 | 8.047e-07 |
-| 0.20 | 3.815e-06 | 7.848e-07 | 3.815e-06 | 8.444e-07 |
-| 0.25 | 3.815e-06 | 7.550e-07 | 3.815e-06 | 7.649e-07 |
-| 0.30 | 3.815e-06 | 7.451e-07 | 3.815e-06 | 6.855e-07 |
-| 0.35 | 3.815e-06 | 8.543e-07 | 3.815e-06 | 7.749e-07 |
-| 0.40 | 3.815e-06 | 7.451e-07 | 3.815e-06 | 7.451e-07 |
-| 0.45 | 3.815e-06 | 6.457e-07 | 3.815e-06 | 6.755e-07 |
-| 0.50 | 3.815e-06 | 6.954e-07 | 3.815e-06 | 6.457e-07 |
-| 0.55 | 3.815e-06 | 7.053e-07 | 3.815e-06 | 7.649e-07 |
-| 0.60 | 3.815e-06 | 8.047e-07 | 3.815e-06 | 7.451e-07 |
-| 0.65 | 3.815e-06 | 6.755e-07 | 3.815e-06 | 7.153e-07 |
-| 0.70 | 3.815e-06 | 7.649e-07 | 3.815e-06 | 7.749e-07 |
-| 0.75 | 3.815e-06 | 8.841e-07 | 3.815e-06 | 8.345e-07 |
-| 0.80 | 3.815e-06 | 8.742e-07 | 3.815e-06 | 9.040e-07 |
-| 0.85 | 1.907e-06 | 9.139e-07 | 1.907e-06 | 8.146e-07 |
-| 0.90 | 3.815e-06 | 7.351e-07 | 3.815e-06 | 7.649e-07 |
-| 0.95 | 3.815e-06 | 6.755e-07 | 3.815e-06 | 7.947e-07 |
-| 0.99 | 3.815e-06 | 7.947e-07 | 3.815e-06 | 8.047e-07 |
+The largest absolute difference from the official CPU output was 3.815e-6 on both CPU and Metal for the baseline and below 1e-5 across the two perturbations. Mean absolute errors over the delivery window ranged from 6.5e-7 to 9.1e-7 per quantile on CPU and from 6.5e-7 to 9.0e-7 on Metal.

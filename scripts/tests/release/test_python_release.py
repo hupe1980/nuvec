@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tarfile
@@ -24,7 +25,6 @@ FLOW = (ROOT / ".github/workflows/release.yml").read_text()
 NAME = "nuvec-0.18.0"
 CONFIG = (ROOT / "python/pyproject.toml").read_bytes()
 REQUIREMENTS = """Requires-Python: >=3.11
-Requires-Dist: numpy>=1.26
 Requires-Dist: ml-dtypes>=0.5 ; extra == 'bf16'
 Provides-Extra: bf16
 """
@@ -203,7 +203,7 @@ class Inventory(unittest.TestCase):
             "",
             REQUIREMENTS.replace(" ; extra == 'bf16'", ""),
             REQUIREMENTS.replace(">=3.11", ">=3.10"),
-            REQUIREMENTS.replace("numpy>=1.26", "numpy"),
+            REQUIREMENTS.replace("ml-dtypes>=0.5", "ml-dtypes"),
             REQUIREMENTS.replace(
                 "ml-dtypes>=0.5", "ml-dtypes @ https://example.invalid/x"
             ),
@@ -372,25 +372,38 @@ class Inventory(unittest.TestCase):
                         self.assertEqual(result.returncode, 0, result.stderr)
                         self.assertEqual(
                             output.read_text(),
-                            f"version={tag[1:]}\nprerelease={expected}\n",
+                            f"version=1.2.3\nprerelease={expected}\n",
                         )
                     else:
                         self.assertNotEqual(result.returncode, 0)
                         self.assertEqual(output.read_text(), "")
 
-    def test_job_order(self):
-        cargo = FLOW.split("\n  publish:\n")[1].split("\n  pypi:\n")[0]
-        self.assertIn("    if: needs.check.outputs.prerelease == 'false'\n", cargo)
-        github = FLOW.split("\n  github-release:\n")[1]
-        for job in ("check", "api", "distributions", "publish", "pypi"):
-            self.assertIn(f"needs.{job}.result == 'success'", github)
+    @staticmethod
+    def job(name):
+        body = FLOW.split(f"\n  {name}:\n", 1)[1]
+        return re.split(r"\n  [a-z][a-z-]*:\n", body, maxsplit=1)[0]
 
-        gate = FLOW.split("\n  distributions:\n")[1].split("\n  publish:\n")[0]
+    def test_job_order(self):
+        cargo = self.job("crates")
+        self.assertIn("    if: needs.check.outputs.prerelease == 'false'\n", cargo)
+        self.assertIn("needs: [check, api, qualified, distributions, manifest]\n", cargo)
+        self.assertIn("rust-lang/crates-io-auth-action@", cargo)
+        self.assertNotIn("secrets.", FLOW)
+        github = self.job("github-release")
+        for job in ("check", "api", "qualified", "distributions", "manifest"):
+            self.assertIn(f"needs.{job}.result == 'success'", github)
+        for job in ("crates", "pypi", "npm"):
+            self.assertIn(f"needs.{job}.result", github)
+        self.assertIn("--draft", github)
+
+        gate = self.job("distributions")
         self.assertNotIn("write", gate)
         self.assertIn("needs.check.outputs.prerelease", gate)
-        self.assertIn("needs: [check, api, python, distributions]", FLOW)
-        publisher = FLOW.split("\n  pypi:\n")[1].split("\n  github-release:\n")[0]
+        publisher = self.job("pypi")
+        self.assertIn("needs: [check, python, crates]\n", publisher)
         self.assertIn("prerelease == 'false'", publisher)
+        self.assertIn("environment:\n      name: pypi\n", publisher)
+        self.assertIn("permissions:\n      id-token: write\n    steps:", publisher)
         self.assertIn("artifact-ids:", publisher)
         self.assertNotIn("actions/checkout", publisher)
         self.assertLess(
@@ -413,7 +426,7 @@ class Inventory(unittest.TestCase):
         self.assertEqual((FLOW + workflow).count("scripts/python_release.py --tag"), 1)
 
     def test_approval(self):
-        gate = FLOW.split("\n  distributions:\n")[1].split("\n  publish:\n")[0]
+        gate = self.job("distributions")
         code = textwrap.dedent(gate.split("run: |")[-1])
         for rc, artifact, digest, ok in (
             ("false", "123", "a" * 64, True),

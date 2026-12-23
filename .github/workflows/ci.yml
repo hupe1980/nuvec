@@ -138,7 +138,7 @@ jobs:
       - run: just metal-check
 
   hygiene:
-    name: Hygiene (layering, paths, API, notices, docs.rs, docs claims)
+    name: Hygiene (layering, paths, API, notices, docs.rs, docs claims, doc snippets)
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -151,6 +151,7 @@ jobs:
           tool: just,ripgrep
       - run: just layering internal-paths api-hygiene no-hand-visits notices docs-claims
       - run: just docs-rs
+      - run: just doc-snippets
       - run: just msrv
 
   portable:
@@ -182,7 +183,7 @@ jobs:
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
       - name: Resume MNIST on synthetic CPU inputs
         run: |
-          cargo build --locked -p nuvec-nn --example mnist
+          cargo build --locked -p nuvec --example mnist
           MNIST_BIN=target/debug/examples/mnist just test-scripts test_mnist.py
       - name: Check Wasm kernels and graph planning
         run: |
@@ -196,6 +197,7 @@ jobs:
       - name: Test npm archive offline
         run: |
           python3 scripts/checks/version.py
+          python3 scripts/checks/oracle_pins.py
           python3 -m unittest scripts.tests.release.test_npm_release
           NUVEC_TSC="$RUNNER_TEMP/nuvec-types/node_modules/.bin/tsc" bash javascript/scripts/check-pack.sh
       - name: Test device checks and benchmarks offline

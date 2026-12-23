@@ -1,12 +1,12 @@
 +++
-title = "Benchmarks"
-description = "Time lazy Rust arrays on CPU, Metal and CUDA. Measure projection latency, memory use and model throughput. Compare nuvec with MLX on the same Mac."
+title = "Benchmarks: how to measure nuvec against MLX"
+description = "How to time lazy arrays, projections, compiled steps and language model throughput in nuvec and compare them with MLX on the same machine."
 weight = 120
 [extra]
 group = "Project"
 +++
 
-For tall regression and raw quantile forecasts see [Regression and forecasting](@/docs/forecasting.md).
+Time a fresh result that you wait for, run each engine in its own process and alternate the order. Compare nuvec with MLX on the same machine, not with earlier nuvec builds alone. The recipes below cover single arrays, CPU and GPU projections, compiled steps and whole language models. For regression and forecasting workloads, see [Regression and forecasting](@/docs/forecasting.md).
 
 ## How do I measure a completed prediction?
 
@@ -45,24 +45,30 @@ Evaluate the inputs once. Build a fresh result inside each timed iteration and s
 use nuvec::prelude::*;
 use std::time::Instant;
 
-# fn main() -> nuvec::Result<()> {
-let x = array![[1.0, 2.0], [3.0, 4.0]];
-x.eval()?;
-for _ in 0..3 {
-    let start = Instant::now();
-    let y = x.matmul(&x);
-    y.eval()?;
-    let elapsed = start.elapsed();
-    assert_eq!(y.to_vec::<f32>()?, [7.0, 10.0, 15.0, 22.0]);
-    println!("{elapsed:?}");
+fn main() -> nuvec::Result<()> {
+    let x = array![[1.0, 2.0], [3.0, 4.0]];
+    x.eval()?;
+    for _ in 0..3 {
+        let start = Instant::now();
+        let y = x.matmul(&x);
+        y.eval()?;
+        let elapsed = start.elapsed();
+        assert_eq!(y.to_vec::<f32>()?, [7.0, 10.0, 15.0, 22.0]);
+        println!("{elapsed:?}");
+    }
+    Ok(())
 }
-# Ok(())
-# }
 ```
 
 This includes graph construction and execution. Move the host read inside the timer to measure time until the values are usable on the CPU. For multiple outputs, wait for the whole result with `nuvec::eval(&outputs)?`.
 
 Report the first call separately from warm runs. When profiling individual stages, compare the total against a run with only the final wait. Intermediate waits can change GPU scheduling.
+
+## Does compilation make an Adam step faster?
+
+From a checkout on Apple Silicon, run `just bench-compile --adam 16777216 float32 compiled`. Replace `compiled` with `eager` for the same inputs without compilation. To save all three sizes and both precisions, run `just bench-compile --adam > samples.txt`.
+
+Read **completed** for the latency of one update including all three outputs. **Build** measures graph construction. **Burst** averages a sequence of updates with a final wait. First use includes compilation. Each paired ratio divides Nuvec time by MLX time. Below 1 means Nuvec took less time. Check both starting orders before drawing conclusions.
 
 ## How much time does a packed CPU projection spend inside the worker pool?
 
@@ -188,17 +194,6 @@ python scripts/forecasting/chronos_profile.py results
 
 Host intervals include time waiting for the GPU. Device intervals count overlapping activity once. Read each breakdown separately in nanoseconds. Projection covers matrix products across the whole model. Pointwise includes RMS normalization and the operations composing rotations. The diagnostic batch includes profiler overhead. A recommendation identifies one experiment to test with profiling disabled.
 
-### How much does projection tiling change forecast latency?
-
-For the [fixed two-target forecast](@/docs/forecasting.md#how-do-i-check-a-python-wheel), the control uses general bounds checks for 212 × 768 by 768 × 768. The trial used vectorized four-row groups for these products. Each time is the median of five process means, with alternating order, one warmup and 15 batches per process including preparation and export.
-
-| GPU | Driver | Control ms | Trial ms | Reduction | Max RSS bytes, control / trial | Max absolute error |
-|---|---|---:|---:|---:|---:|---:|
-| NVIDIA A40 | 595.112.13 | 24.835 | 24.817 | +0.07% | 707,837,952 / 707,670,016 | 1.91e-06 |
-| NVIDIA L4 | 595.112.07 | 22.555 | 20.828 | +7.66% | 707,211,264 / 706,985,984 | 1.91e-06 |
-
-Both FP32 paths produced identical arrays. Errors compare all three cases with the official CPU pipeline. Peak managed CUDA memory was 489,091,096 bytes with no new system allocations after warmup. RSS includes the Python process. The trial missed the 5% threshold on the A40. The control remains the default on both GPUs.
-
 ## Gated projections
 
 With the Python wheel installed, run each shape in a fresh process. Choose `cpu`, `metal` or `cuda` according to [device availability](@/docs/python.md#how-do-i-select-a-device).
@@ -228,7 +223,7 @@ The verifier checks the recorded wheel identity, counts, order, errors and timin
 On Apple Silicon, set `MODEL_DIR` to a local model directory and run the Rust benchmark from a checkout.
 
 ```sh
-cargo run --release --locked -p nuvec-lm --example bench -- \
+cargo run --release --locked -p nuvec --example bench -- \
   --model "$MODEL_DIR" --text "Hello" --repeats 1 --runs 3 \
   --max-tokens 64 --ignore-eos --emit-ids
 ```
@@ -240,7 +235,7 @@ Each JSON line reports the same process load time (`model_ready_s`) and a per-re
 On Apple Silicon, use a local Qwen3 checkpoint and one line of 2 to 2,049 comma-separated token IDs (32 KiB maximum). Both commands warm up on that prompt and report one JSON row per measured run. Model loading is outside the timer.
 
 ```sh
-cargo run --release -p nuvec-lm --example ttft_parts -- --model "$MODEL" --ids-file "$IDS" --runs 3
+cargo run --release -p nuvec --example ttft_parts -- --model "$MODEL" --ids-file "$IDS" --runs 3
 uv run scripts/benchmarks/ttft_parts.py "$MODEL" --ids-file "$IDS" --runs 3
 ```
 
@@ -256,24 +251,27 @@ Read the two timings as microseconds per product with one or eight products per 
 
 ## Run a comparison
 
+Use the [benchmark archive](../../benchmarks/index.json) to find measured builds. Check the commit in `environment.nuvec.commit` against the release tag. A local build can carry the previous package version. A smoke run covers two models. A [tagged release comparison](https://github.com/hupe1980/nuvec/blob/main/RELEASING.md#reference-measurements) pairs the four-model quick run with a separate numerical replay.
+
 Install `uv` and cache the Qwen3-8B-4bit and Qwen3-30B-A3B-4bit checkpoints from `mlx-community`. Use an Apple Silicon Mac on AC power in normal power mode. Pause builds before measuring. The quick tier adds Qwen3.5 and gpt-oss.
 
 ```sh
-just bench-parity --tier smoke --baseline v0.21.0 --out target/smoke.json
-just bench-validate --require-smoke v0.21.0 target/smoke.json
-just bench-parity --tier quick --out target/quick.json
-just bench-validate target/quick.json
+baseline=v0.26.0  # the last published release
+just bench-parity --tier smoke --baseline "$baseline" --out target/smoke.json
+just bench-validate --require-smoke "$baseline" target/smoke.json
+just bench-parity --tier quick --baseline "$baseline" --out target/quick.json
+just bench-validate --require-quick "$baseline" target/quick.json
 ```
 
-Use the same baseline tag for both commands. The two smoke passes swap which Rust build runs first. The runner samples power and compiler activity before and after each worker. If a probe interrupts the run, restore normal conditions and repeat the first command with `--resume`. Incomplete rounds run again.
+Choose a baseline tag distinct from the revision under test. Keep it fixed across collection and validation. The two smoke passes swap which Rust build runs first. The runner samples power and compiler activity before and after each worker. If a probe interrupts the run, restore normal conditions and repeat the first command with `--resume`. Incomplete rounds run again.
 
 The table shows median values side by side. The release ratio compares the best samples from each build. The offline check verifies the eight smoke comparisons, including every engine in a repeated section. Exit status 1 means incomplete or inconsistent evidence. Status 4 means a confirmed regression.
 
-The runner uses identical prompt token IDs for every engine. Warm-load comparisons run all six orders of nuvec, the previous release and MLX. Decode measures output tokens per second after prefill. Time to first token includes prefill. Warm load starts with cached files and ends at the first generated token. Each record identifies the model, builds, hardware and samples. [Benchmark archive](/nuvec/benchmarks/index.json)
+The runner uses identical prompt token IDs for every engine. Warm-load comparisons run all six orders of nuvec, the previous release and MLX. Decode measures output tokens per second after prefill. Time to first token includes prefill. Warm load starts with cached files and ends at the first generated token. Each record identifies the model, builds, hardware and samples.
 
 ## Replay Qwen3 long decode
 
-For paired diagnostics, check `compilers` alongside the speed ratios. The v2 collector samples compiler presence at worker boundaries. An affected session makes the comparison inconclusive. The JSON retains both complete medians. Legacy reports have no recorded compiler observations. Use a quiet machine on AC throughout.
+For paired diagnostics, check `compilers` alongside the speed ratios. The collector samples compiler activity at worker boundaries. An affected session makes the comparison inconclusive. Use a quiet machine on AC power throughout.
 
 A completed Qwen3-30B-A3B-4bit comparison with matching 160-repeat prompts saves the measured Rust executables and a copy of the record under `.qualification/paired-decode/`. The printed `local replay` path survives `cargo clean`. Keep that directory private. It contains executable code and no model weights.
 
@@ -292,19 +290,19 @@ just bench-parity --paired-decode "$record" "$attempt"
 just bench-validate --paired "$record" "$attempt/paired.json"
 ```
 
-After cleaning the build directory, use the saved `local replay` path as `record`. The two sessions compare warm decode throughput with MLX. Each uses six pairs. Both median speed ratios must reach 0.98 for a stable result. An older record with only the probe source hash requires a new measurement.
+After cleaning the build directory, use the saved `local replay` path as `record`. The two sessions compare warm decode throughput with MLX. Each uses six pairs. Both median speed ratios must reach 0.98 for a stable result.
 
 ## Replay Qwen hybrid decode
 
-The benchmark and replay recipes use CPython 3.13 for the pinned MLX stack. The offline checker uses the standard library.
+The benchmark and replay recipes use CPython 3.13 for the pinned MLX stack. The offline checker uses only the standard library. Set `tag` and `baseline` to two release tags.
 
 Use this focused check to investigate a long-prompt slowdown on the same M4 Pro that produced the quick report. Keep both tagged builds in the benchmark cache. Keep the power source unchanged from the quick report, with low power mode and profiling off. Use AC power for attribution. Battery runs are labeled `battery diagnostic` and always skip profiling. The collector checks the power source before and after each decode. The commands require a local Qwen3.5-9B-4bit snapshot at revision `8b2b98c00a6b4d291155e4890773ca8f769aee53`. Use a fresh output path for each run.
 
 ```sh
 mkdir -p .qualification
-just bench-parity --tier quick --nuvec-ref v0.17.0 --baseline v0.16.0 --out .qualification/quick-017.json
-just hybrid-decode collect .qualification/quick-017.json --out .qualification/hybrid.json
-just hybrid-decode check .qualification/hybrid.json --quick .qualification/quick-017.json
+just bench-parity --tier quick --nuvec-ref "$tag" --baseline "$baseline" --out .qualification/quick.json
+just hybrid-decode collect .qualification/quick.json --out .qualification/hybrid.json
+just hybrid-decode check .qualification/hybrid.json --quick .qualification/quick.json
 ```
 
 Collection checks the cached executables, tokenizer probes, local model files and prompt IDs before measuring. A complete quick report with a regression can still be investigated. The offline check uses Python without importing MLX or starting workers. Supply the original trusted quick report. A failed collection preserves completed observations. Repeat with a new filename.
@@ -321,7 +319,16 @@ MLX-relative throughput uses median samples. For release comparisons, the runner
 
 ## Attention gradients
 
-FP32 score reconstruction improves half-precision gradients and changes backward latency. On a 20-core M4 Pro, unrestricted FP16 attention and gradients at 2,048 tokens took 56.32 ms with the corrected arithmetic versus 47.53 ms on v0.16.0. The workload used four rows, 16 query heads, eight KV heads and a head dimension of 64. [Timing and allocation samples](/nuvec/experiments/attention-release-review-ac-m4-pro.json)
+Half-precision attention backward reconstructs scores in FP32. Median of six runs of attention and its gradients on a 20-core M4 Pro, four rows, 16 query heads, eight KV heads, head dimension 64, 2,048 tokens, against MLX 0.32.5:
+
+| Mask | dtype | nuvec ms | MLX ms |
+|---|---|---:|---:|
+| None | float16 | 56.32 | 51.64 |
+| None | bfloat16 | 53.14 | 51.63 |
+| Causal | float16 | 35.24 | 35.94 |
+| Causal | bfloat16 | 33.75 | 35.97 |
+
+[Timing and allocation samples](../../experiments/attention-release-review-ac-m4-pro.json)
 
 ## Other workloads
 

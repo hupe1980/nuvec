@@ -100,7 +100,6 @@ class ConfirmDecodeTests(unittest.TestCase):
         self.assertFalse(mixed["reproduced_miss"])
 
     def test_unmatched_work_never_produces_a_verdict(self):
-        # 130-confirm-decode/SR-001
         quick, template = example()
         for change in (
             lambda d: d["prompt_ids"]["tag"][0].reverse(),

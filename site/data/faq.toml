@@ -1,0 +1,47 @@
+[[questions]]
+question = "How do I install nuvec?"
+answer = "Run `cargo add nuvec` for Rust, `python -m pip install nuvec` for Python or `npm install nuvec` for JavaScript."
+
+[[questions]]
+question = "Can I run a Rust-trained model in the browser?"
+answer = "Yes. Recreate the supported layers in JavaScript and load the trained Safetensors weights. The handwriting demo uses the same weights on Wasm and WebGPU."
+anchor = "#adapter"
+link = "Try the classifier"
+
+[[questions]]
+question = "Is nuvec a binding to MLX?"
+answer = "No. Nuvec implements lazy arrays and transforms in Rust and compiles its own Metal kernels, including ports from MLX. The Python package follows `mlx.core`'s names, signatures and errors."
+
+[[questions]]
+question = "How do I chat with a local model from the terminal?"
+answer = "Install with `cargo install nuvec` or `pip install nuvec`, then run `nuvec run mlx-community/Qwen3-0.6B-4bit`. Models download into the Hugging Face cache shared with mlx-lm."
+page = "llm.md"
+anchor = "#command-line"
+link = "See all commands"
+
+[[questions]]
+question = "How fast is nuvec compared to MLX?"
+answer = "Throughput depends on the model, prompt length and batch size. The benchmark archive includes matched runs on Apple Silicon."
+page = "benchmarks.md"
+link = "benchmarks"
+
+[[questions]]
+question = "How do I reuse attention keys and values?"
+answer = "Create one attention cache per layer. Process the prompt once, then append only new tokens. Rust, Python and JavaScript support cached attention."
+page = "neural-networks.md"
+anchor = "#how-do-i-cache-attention-keys-and-values"
+link = "See cache examples"
+
+[[questions]]
+question = "Can I check a graph before running it?"
+answer = "Yes. Use `Scheduled::validate()` in Rust or `nv.validate()` in Python to check recorded errors and pending CUDA constraints before execution."
+page = "python.md"
+anchor = "#how-can-i-check-a-graph-without-running-it"
+link = "See an example"
+
+[[questions]]
+question = "Which hardware does nuvec support?"
+answer = "Rust and Python run on CPU and on Apple Silicon with Metal on macOS 15+. Linux x86-64 CUDA builds support selected operations and four-bit Qwen3 inference. Browsers use Wasm on CPU and WebGPU for inference."
+page = "gpu.md"
+anchor = "#does-nuvec-support-cuda"
+link = "Check CUDA requirements"

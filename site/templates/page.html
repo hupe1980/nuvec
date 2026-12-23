@@ -24,6 +24,21 @@
         { "@type": "ListItem", "position": 3, "name": {{ page.title | json_encode | safe }}, "item": "{{ page.permalink }}" }
       ]
     }
+    {%- if page.relative_path == "docs/faq.md" %},
+    {
+      "@type": "FAQPage",
+      "mainEntity": [
+        {%- set answers = page.content | split(pat="</h2>") %}
+        {%- for h in page.toc %}
+        {
+          "@type": "Question",
+          "name": {{ h.title | json_encode | safe }},
+          "acceptedAnswer": { "@type": "Answer", "text": {{ answers[loop.index] | split(pat="<h2") | first | striptags | trim | json_encode | safe }} }
+        }{% if not loop.last %},{% endif %}
+        {%- endfor %}
+      ]
+    }
+    {%- endif %}
   ]
 }
 </script>
@@ -47,6 +62,14 @@
       </nav>
     </details>
   </aside>
+  {%- if page.toc and page.toc | length > 1 %}
+  <nav class="toc" aria-label="On this page">
+    <details>
+      <summary>On this page</summary>
+      <ul>{% for h in page.toc %}<li><a href="{{ h.permalink | safe }}">{{ h.title }}</a></li>{% endfor %}</ul>
+    </details>
+  </nav>
+  {%- endif %}
   <article class="prose">
     <p class="breadcrumbs"><a href="{{ get_url(path='@/docs/_index.md') }}">Docs</a> / {{ page.title }}</p>
     <h1>{{ page.title }}</h1>
@@ -56,14 +79,8 @@
       {%- if page.lower %}<a class="prev" href="{{ page.lower.permalink }}"><small>Previous</small>{{ page.lower.title }}</a>{% else %}<span></span>{% endif %}
       {%- if page.higher %}<a class="next" href="{{ page.higher.permalink }}"><small>Next</small>{{ page.higher.title }}</a>{% endif %}
     </nav>
-    <p class="edit"><a href="{{ config.extra.repo }}/edit/main/site/content/{{ page.relative_path }}" rel="noopener">✏️ Edit this page on GitHub</a></p>
+    <p class="edit"><a href="{{ config.extra.repo }}/edit/main/site/content/{{ page.relative_path }}" rel="noopener">Edit this page on GitHub</a></p>
   </article>
-  {%- if page.toc and page.toc | length > 1 %}
-  <nav class="toc" aria-label="On this page">
-    <p>On this page</p>
-    <ul>{% for h in page.toc %}<li><a href="{{ h.permalink | safe }}">{{ h.title }}</a></li>{% endfor %}</ul>
-  </nav>
-  {%- endif %}
 </div>
 {% endblock content %}
 

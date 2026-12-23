@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["mlx==0.32.5", "numpy==2.5.4"]
+# dependencies = ["mlx==0.33.0", "numpy==2.5.4"]
 # ///
 """Generate the CPU view fixtures, or diagnose one full-layout element-wise case.
 
@@ -18,6 +18,8 @@ from pathlib import Path
 import elementwise_fixtures as corpus
 import mlx.core as mx
 
+MLX = "0.33.0"  # oracle: mlx
+
 
 def layouts():
     # Store the backing operands and slice geometry so the Rust check replays the same view.
@@ -33,7 +35,7 @@ def layouts():
 
 
 def generate():
-    lines = ["# MLX CPU 0.32.5: dtype op layout size start step left-bits right-bits expected-bits"]
+    lines = [f"# MLX CPU {MLX}: dtype op layout size start step left-bits right-bits expected-bits"]
     for dtype in ("float16", "bfloat16"):
         dt = getattr(mx, dtype)
         # Include negative zero, underflow, saturating inputs, infinities and NaNs.
@@ -79,8 +81,8 @@ def main():
     mode.add_argument("--out", type=Path)
     mode.add_argument("--witness", nargs=2, metavar=("DTYPE", "OP"))
     args = parser.parse_args()
-    if mx.__version__ != "0.32.5":
-        parser.error(f"expected MLX 0.32.5, found {mx.__version__}")
+    if mx.__version__ != MLX:
+        parser.error(f"expected MLX {MLX}, found {mx.__version__}")
     mx.set_default_device(mx.cpu)
     if args.witness:
         dtype, op = args.witness

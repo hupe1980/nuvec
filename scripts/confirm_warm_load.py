@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["mlx==0.32.5", "mlx-lm==0.32.2", "jsonschema==4.23.0"]
+# dependencies = ["mlx==0.33.0", "mlx-lm==0.32.2", "jsonschema==4.23.0"]
 # ///
 """Replay a quick record's warm load, balancing three engines over all six orders."""
 

@@ -699,8 +699,8 @@ async function openGPU(backend, gpu = navigator.gpu, notifyLoss = true) {
     return values;
   }
   async function project(x, cache, slot) {
-    if (!cache) return run(x, plans.get(slot));
-    const current = plans.get(cache.slot);
+    if (!cache) return run(x, plans.use(slot));
+    const current = plans.use(cache.slot);
     const layer = reserve(cache);
     if (current?.cached !== layer || current.cache.dims[3] !== cache.dims[3])
       throw fail("stale");

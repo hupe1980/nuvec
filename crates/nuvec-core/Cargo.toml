@@ -9,13 +9,15 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 homepage.workspace = true
+documentation = "https://docs.rs/nuvec-core"
 readme.workspace = true
-keywords.workspace = true
+keywords = ["mlx", "autodiff", "tensor", "ndarray", "lazy-evaluation"]
 categories.workspace = true
 
 [dependencies]
 nuvec-cpu.workspace = true
 nuvec-gpu.workspace = true
+nuvec-macros.workspace = true
 bytemuck.workspace = true
 half.workspace = true
 smallvec.workspace = true
@@ -31,8 +33,6 @@ accelerate = ["nuvec-cpu/accelerate"]
 [dev-dependencies]
 # Correlate the completion test with the benchmark without logging the device UUID.
 sha2 = { version = "0.11", default-features = false }
-# `#[derive(Tree)]` in the tree module's doc examples (`#[tree(crate = "nuvec_core")]`).
-nuvec-macros.workspace = true
 
 # Document the Metal API, which only exists on Apple targets.
 [package.metadata.docs.rs]

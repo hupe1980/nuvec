@@ -6,7 +6,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use nuvec::io::json::{self, Json};
+use nuvec_io::json::{self, Json};
 use nuvec_lm::chat::{self, ChatTemplate, RenderOptions};
 use nuvec_lm::tuner::{self, DataOptions, Dataset};
 use nuvec_lm::{Tokenizer, TokenizerConfig};

@@ -1,11 +1,11 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["mlx==0.32.5", "numpy==2.5.4"]
+# dependencies = ["mlx==0.33.0", "numpy==2.5.4"]
 # ///
 """Trains MLX's MNIST example and nuvec's port on the same machine and compares them.
 
 Downloads MNIST into `target/mnist` (once), runs the MLX example model (MLP 784-32-32-10,
-ReLU, SGD lr 0.1, batch 256) and nuvec's port (`cargo run --release -p nuvec-nn --example
+ReLU, SGD lr 0.1, batch 256) and nuvec's port (`cargo run --release -p nuvec --example
 mnist`), each uncompiled and compiled. Prints test accuracy after the last
 epoch and the median epoch time (epochs after the first).
 
@@ -87,7 +87,7 @@ def train_mlx(compiled: bool, epochs: int, asynchronous: bool = False) -> tuple[
 def train_nuvec(epochs: int, asynchronous: bool = False,
                 compiled: bool = False) -> tuple[float, float]:
     out = subprocess.run(
-        ["cargo", "run", "-q", "--release", "-p", "nuvec-nn", "--example", "mnist", "--",
+        ["cargo", "run", "-q", "--release", "-p", "nuvec", "--example", "mnist", "--",
          str(DATA), "--epochs", str(epochs)] + (["--async"] if asynchronous else [])
         + (["--compile"] if compiled else []),
         cwd=ROOT, check=True, stdout=subprocess.PIPE, text=True).stdout

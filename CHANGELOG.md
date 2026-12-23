@@ -6,6 +6,79 @@ All notable changes to nuvec are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `nuvec` command line (`cargo install nuvec` or the Python wheel): `run` (chat), `generate`, `pull`, `inspect`, `bench` (`mlx_lm.benchmark`'s flags and output), `lora` and `doctor`, each with `--json`.
+- Hugging Face Hub downloads (`nuvec_lm::hub`, `LocalModel::from_hub`) into the cache shared with `huggingface_hub` and mlx-lm: parallel resumable ranges, SHA-256 or git blob checks, disk-space checks, offline use and a pluggable transport.
+- `nuvec_lm::footprint` reports a model's peak memory (weights, KV cache, recurrent state, prefill scratch) for a context length before loading it.
+- mlx-lm's logits processors and XTC sampling: `GenerateOptions::penalties` and `Sampler::xtc_*`, in plain, speculative and batched generation.
+- `TextGeneration::prompt_tps` and `generation_tps`, `Generation::into_owned`, and input token counts in Rust, Python and browser completions; browser completions tell end of sequence from the output limit.
+- `nuvec_lm` re-exports `nuvec`, so one dependency is enough.
+- Python `nuvec.lm` with mlx-lm's `load` (Hub ids), `generate`, `stream_generate`, `make_sampler` and `make_logits_processors`; the tokenizer has `encode`, `decode` and `apply_chat_template`.
+- GGUF load and save as MLX's (`io::load_gguf`, `save_gguf`, Python `nv.load` and `nv.save_gguf`): `Q4_0`, `Q4_1` and `Q8_0` load affine-quantized, `BF16`, `Q2_K`, `Q4_K` and `Q6_K` as float16.
+- MLX 0.33 operations: `ops::arange_as` (Python `arange(..., dtype=)` rounds once to the dtype), `signbit`, `diff_with`, `scatter_along_axis` with product, max and min, `At::subtract`, `multiply`, `divide`, `maximum` and `minimum`, and derivatives through `linalg::lu` and `lu_factor`.
+- `fast::gated_delta_update` (Rust and Python) and `fast::gated_delta_at`, as MLX's: per-key-dimension gates, a step mask, a default zero state and every step's state.
+- `linalg::svd`, `eigh`, `eigvalsh`, `eig` and `eigvals` take complex64; `det` and `slogdet` take integers, float16 and bfloat16.
+- Rust `nuvec_nn` layers from `mlx.nn` 0.33 with MLX's initialisation and weight names: `GroupNorm`, `BatchNorm`, `InstanceNorm`, `MultiHeadAttention`, `Transformer` (encoder, decoder), `Upsample`, `Bilinear`, `Identity`, `Dropout2d`, `Dropout3d`, `SinusoidalPositionalEncoding`, `Alibi`, `Rnn`, `Gru` and `Lstm`.
+- Rust `nuvec_nn::losses`: 12 more MLX losses, and `cross_entropy` with probability targets, class weights, a class axis and label smoothing (`cross_entropy_with`).
+- Rust `nuvec_nn::optim`: `RmsProp`, `Adagrad`, `AdaDelta` and `Adamax`; `Linear::from_state` loads a dense layer by name from a tensor map.
+- Python training as MLX: `nuvec.nn`, `nuvec.optimizers` and `nuvec.utils` ported from MLX 0.33; models, weight files and compiled training steps match MLX step by step (no distributed layers).
+- Python `nuvec.random` (MLX's key semantics), `nuvec.fast` and `nuvec.linalg` (all 28 functions of `mlx.core.linalg`).
+- Python `custom_function` (`vjp`, `jvp` and `vmap` rules) and `checkpoint`, which replays the same random draws in the backward pass.
+- Python boolean-mask assignment `x[mask] = v`.
+- Python `nuvec.fast.metal_kernel` and `nuvec.metal` (device info, GPU capture, memory controls, per-kernel `profile_report`); Rust `MetalKernel::math_mode`, `KernelConfig::verbose` and `DeviceInfo::max_buffer_length`.
+- Python type stubs and `just python-parity`, which compares names, signatures and call overhead with MLX.
+- npm `doctor()` reports the runtime and the CPU and GPU backends with a status and next action.
+- Native Node.js returns class probabilities directly from Metal or CUDA with `softmax()` or `nn.Softmax`.
+
+### Changed
+
+- **Breaking:** one crate for Rust users: `nuvec` re-exports `nn`, `optimizers` and `lm` (feature `lm`, on by default) and installs the `nuvec` command; examples run with `cargo run -p nuvec --example …`.
+- **Breaking:** Python is `mlx.core`'s API: a native `nuvec.array`, MLX's dtypes, names, signatures, defaults, type promotion and errors; `stream` and `set_default_device` replace `nv.device`, and `quantize` returns a tuple.
+- **Breaking:** Python `nuvec.nn` is MLX's: layers take MLX's constructors (`nn.Linear(in, out)`) and load weights with `load_weights`.
+- **Breaking:** `nn::losses::mse_loss` takes MLX's `reduction` and returns an array like every loss.
+- **Breaking:** `ops::outer` takes 1-D arrays only, as MLX 0.33.
+- **Breaking:** `Sampler` is `Clone`, no longer `Copy`.
+- Results follow MLX 0.33.0: half-type Hadamard transforms round once, Metal attention keeps half-precision partial sums as block means, and NVFP4 global scales apply to float32 sums.
+- `save_safetensors` writes MLX 0.33's bytes (tensors ordered by element size, then name; header padded to 8 bytes).
+- `nuvec` enables `accelerate` by default: CPU float32 products match MLX's (4.5× faster at 1024; Apple targets only).
+- Python calls run natively: `a + b` is 1.7× faster, `a[1:3]` 5× and `array([...])` 10×, within 1.3× of MLX across 24 common calls; `import nuvec` takes about 20 ms and NumPy is optional.
+- Errors read as MLX's (`[matmul] Shapes (2,3) and (4,5) are incompatible.`) followed by the caller's location.
+- Loading and generation errors name the next step: `nuvec pull` for an uncached id, the files a model directory holds, the supported families, or the malformed JSON file.
+- Attention cache and browser context errors report requested and available tokens in Rust, Python and JavaScript, with recovery steps in JavaScript.
+- CPU float32 `exp` uses MLX 0.33's polynomial and range reduction (about 3× faster).
+- CPU `max` and `min` reductions are 6.7× faster over 1M elements, and transposed element-wise operations 4× faster (0.61× MLX's time).
+- GPU products of 9–32 rows use MLX 0.33's 32 × 32 tiles.
+- Gradients of transposed matrix operands (`x @ W.T`) are contiguous, halving the share of optimizer updates in an MNIST MLP step (8.9% of GPU time instead of 17.6%).
+- Metal command buffers track each buffer once: a 10,000-op GPU chain takes 1.8 µs per op instead of 2.5 (MLX 1.6–1.8 µs).
+- Large `arange` ranges fill on the stream's device: 1M values on the GPU take 112 µs instead of 165 (0.87× MLX).
+- Attention with a broadcast mask skips one pass over the scores forward and backward; compiled multi-output Metal operations speed up large Adam updates.
+- Browser Qwen3 aligns long prompts to four-row GPU tiles, skips unused final-layer work, and overlaps file reads, verification and GPU uploads while loading.
+- Native Node sends GPU graphs to Rust in one typed array, and WebGPU and native Node keep frequently used attention and SwiGLU plans resident.
+- WebGPU reports an output bounds failure separately from an incompatible worker.
+- Rust and Python packed layer loaders reject empty components in dotted prefixes.
+- Releases publish crates through Trusted Publishing and attach `SHA256SUMS`, a CycloneDX SBOM and build provenance.
+
+### Removed
+
+- **Breaking:** Python helpers outside MLX's API: `relu`, `swiglu`, `masked_select`, `Quantized`, `guard_host_reads`, `numpy(out=)`, `nv.device`, `Linear.from_weights` and `QuantizedLinear.from_weights`.
+- **Breaking:** the `nuvec-lm` and `nuvec-nn` examples; they live in `nuvec`, and `lora` is the `nuvec lora` command.
+
+### Fixed
+
+- Python `Device` compares equal to its `DeviceType` as in MLX, so `default_device() == gpu` holds and `nn.losses.cross_entropy` uses the fused GPU kernel (3.5× faster loss).
+- `linalg::solve` and `solve_triangular` treat only a 1-D right-hand side as a vector, as MLX and NumPy 2.
+- Out-of-range axes in `moveaxis`, `swapaxes`, `diagonal`, `trace`, `vecdot`, `diff`, `unflatten`, `unstack` and the norms raise `InvalidAxis` (Python `IndexError`).
+- Python `x.at[...].multiply`, `divide`, `maximum` and `minimum` accumulate repeated indices, as MLX.
+- Python `tensordot` accepts `axes` as a list of two lists.
+- Python `compile` accepts `inputs`/`outputs` state whose structure changes on the first step.
+- CPU float16 and bfloat16 affine quantized products round once, as MLX's CPU (up to half the outputs differed).
+- `clip_grad_norm` computes bfloat16 norms in float32, as MLX 0.33.
+- Fused Metal kernels process the last partial group beyond the 32-bit index range.
+- The `Batcher` no longer holds back end-of-sequence one token too long under `min_tokens`.
+- Chat templates no longer panic on `{%}`, reject `tojson` indents above 64, and bound rendering time.
+- Release builds on macOS 27 no longer fail with `E0463` in proc-macro dependencies.
+
 ## [0.26.0] - 2026-12-21
 
 ### Added

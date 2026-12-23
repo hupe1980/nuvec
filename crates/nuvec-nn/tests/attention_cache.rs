@@ -56,7 +56,11 @@ fn check(device: Device) -> Result<()> {
             assert_eq!(cache.len(), 7);
             assert!(cache.truncate(8).is_err());
             cache.truncate(2)?;
-            assert!(cache.attend(&q, &k, &v).is_err());
+            let err = cache.attend(&q, &k, &v).unwrap_err().to_string();
+            assert!(
+                err.contains("7 requested") && err.contains("5 available"),
+                "{err}"
+            );
             assert_eq!(cache.len(), 2);
         }
         Ok(())

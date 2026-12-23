@@ -195,6 +195,7 @@ fn mlx_lm_gated_delta_kernel_runs_unchanged() {
             ("Hv".into(), TemplateArg::Int(hv as i64)),
         ],
         init_value: None,
+        verbose: false,
     };
     let inputs = [
         q.clone(),
@@ -271,4 +272,30 @@ fn invalid_calls_are_rejected() {
         Err(Error::UnsupportedDevice(_))
     ));
     set_default_stream(Stream::default_for(Device::gpu(0)));
+}
+
+#[test]
+fn math_mode_reaches_the_compiler() {
+    if !gpu() {
+        return;
+    }
+    // Safe math keeps `x != x` true for NaN; relaxed and fast math assume there is no NaN
+    // and fold it to false (as MLX's kernels with the same compile option).
+    let check = |mode| {
+        let k = MetalKernel::new(
+            "nan_check",
+            &["inp"],
+            &["out"],
+            "uint i = thread_position_in_grid.x;\nout[i] = inp[i] != inp[i] ? 1.0f : 0.0f;",
+        )
+        .math_mode(mode);
+        let x = array![f32::NAN, 1.0];
+        k.call(&[x], &[(&[2], DType::F32)], &launch(2))
+            .remove(0)
+            .to_vec::<f32>()
+            .unwrap()
+    };
+    assert_eq!(check(fast::MathMode::Safe), [1.0, 0.0]);
+    assert_eq!(check(fast::MathMode::Relaxed), [0.0, 0.0]);
+    assert_eq!(check(fast::MathMode::Fast), [0.0, 0.0]);
 }

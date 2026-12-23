@@ -29,14 +29,14 @@
     NUVEC_FP(mode, qmv_fast, iname, T, gs, b, "_batch1_pr1_r4", true, true, false, 4)     \
     NUVEC_FP(mode, qmv, iname, T, gs, b, "_batch0", false)                                \
     NUVEC_FP(mode, qmv, iname, T, gs, b, "_batch1", true)                                 \
-    NUVEC_FP(mode, qmv_wide, iname, T, gs, b, "_nv2_batch0", 2, 16, false)                \
-    NUVEC_FP(mode, qmv_wide, iname, T, gs, b, "_nv2_batch1", 2, 16, true)                 \
-    NUVEC_FP(mode, qmv_wide, iname, T, gs, b, "_nv3_batch0", 3, 16, false)                \
-    NUVEC_FP(mode, qmv_wide, iname, T, gs, b, "_nv3_batch1", 3, 16, true)                 \
-    NUVEC_FP(mode, qmv_wide, iname, T, gs, b, "_nv4_batch0", 4, 16, false)                \
-    NUVEC_FP(mode, qmv_wide, iname, T, gs, b, "_nv4_batch1", 4, 16, true)                 \
-    NUVEC_FP(mode, qmv_wide, iname, T, gs, b, "_nv5_batch0", 5, 16, false)                \
-    NUVEC_FP(mode, qmv_wide, iname, T, gs, b, "_nv5_batch1", 5, 16, true)                 \
+    NUVEC_FP(mode, qmv_wide, iname, T, gs, b, "_nv2_batch0", false, 2, 16, false)         \
+    NUVEC_FP(mode, qmv_wide, iname, T, gs, b, "_nv2_batch1", false, 2, 16, true)          \
+    NUVEC_FP(mode, qmv_wide, iname, T, gs, b, "_nv3_batch0", false, 3, 16, false)         \
+    NUVEC_FP(mode, qmv_wide, iname, T, gs, b, "_nv3_batch1", false, 3, 16, true)          \
+    NUVEC_FP(mode, qmv_wide, iname, T, gs, b, "_nv4_batch0", false, 4, 16, false)         \
+    NUVEC_FP(mode, qmv_wide, iname, T, gs, b, "_nv4_batch1", false, 4, 16, true)          \
+    NUVEC_FP(mode, qmv_wide, iname, T, gs, b, "_nv5_batch0", false, 5, 16, false)         \
+    NUVEC_FP(mode, qmv_wide, iname, T, gs, b, "_nv5_batch1", false, 5, 16, true)          \
     NUVEC_FP(mode, qvm, iname, T, gs, b, "_batch0", false)                                \
     NUVEC_FP(mode, qvm, iname, T, gs, b, "_batch1", true)                                 \
     NUVEC_FP(mode, qvm_split_k, iname, T, gs, b, "_spk8", 8)                              \
@@ -78,6 +78,14 @@
     NUVEC_FP(nvfp4, qmv_fast, iname, T, 16, 4, "_batch1_pr0_r4_hgs", true, false, true, 4) \
     NUVEC_FP(nvfp4, qmv_fast, iname, T, 16, 4, "_batch1_pr1_r4_hgs", true, true, true, 4) \
     NUVEC_FP(nvfp4, qmv, iname, T, 16, 4, "_batch0_hgs", false, false, true)              \
+    NUVEC_FP(nvfp4, qmv_wide, iname, T, 16, 4, "_nv2_batch0_hgs", true, 2, 16, false)     \
+    NUVEC_FP(nvfp4, qmv_wide, iname, T, 16, 4, "_nv2_batch1_hgs", true, 2, 16, true)      \
+    NUVEC_FP(nvfp4, qmv_wide, iname, T, 16, 4, "_nv3_batch0_hgs", true, 3, 16, false)     \
+    NUVEC_FP(nvfp4, qmv_wide, iname, T, 16, 4, "_nv3_batch1_hgs", true, 3, 16, true)      \
+    NUVEC_FP(nvfp4, qmv_wide, iname, T, 16, 4, "_nv4_batch0_hgs", true, 4, 16, false)     \
+    NUVEC_FP(nvfp4, qmv_wide, iname, T, 16, 4, "_nv4_batch1_hgs", true, 4, 16, true)      \
+    NUVEC_FP(nvfp4, qmv_wide, iname, T, 16, 4, "_nv5_batch0_hgs", true, 5, 16, false)     \
+    NUVEC_FP(nvfp4, qmv_wide, iname, T, 16, 4, "_nv5_batch1_hgs", true, 5, 16, true)      \
     NUVEC_FP(nvfp4, qmv, iname, T, 16, 4, "_batch1_hgs", true, false, true)               \
     NUVEC_FP(nvfp4, qmm_t, iname, T, 16, 4, "_al0_batch0_hgs", false, false, true)        \
     NUVEC_FP(nvfp4, qmm_t, iname, T, 16, 4, "_al1_batch0_hgs", true, false, true)         \

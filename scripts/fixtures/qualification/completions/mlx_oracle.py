@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.13"
-# dependencies = ["mlx==0.32.5", "mlx-lm==0.32.2", "transformers==5.26.0", "tokenizers==0.23.3"]
+# dependencies = ["mlx==0.32.5", "mlx-lm==0.32.2", "transformers==5.26.0", "tokenizers==0.23.3"]  # recorded
 # ///
 """Independently replay the six paired Nuvec completion tasks through mlx-lm."""
 

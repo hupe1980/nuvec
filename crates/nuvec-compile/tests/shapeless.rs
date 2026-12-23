@@ -173,7 +173,7 @@ fn broadcasting_follows_the_shapes_of_each_call() {
         assert!(f(&xs).unwrap()[0].eval().is_err());
         // (On the GPU the error names the fused kernel the operations became.)
         let err = compiled(&xs).unwrap_err().to_string();
-        assert!(err.contains("shape mismatch"), "{err}");
+        assert!(err.contains("are incompatible"), "{err}");
     }
 }
 

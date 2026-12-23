@@ -107,7 +107,7 @@ def build(dest, engine):
     require(native == stages.NATIVE[engine], "frozen source identity differs")
     overlay(tree)
     subprocess.run(
-        ["cargo", "build", "--release", "--locked", "-j", "2", "-p", "nuvec-lm", "--example", PROBE],
+        ["cargo", "build", "--release", "--locked", "-j", "2", "-p", "nuvec", "--example", PROBE],
         cwd=tree,
         env={**os.environ, "CARGO_TARGET_DIR": str(tree / "target")},
         check=True,

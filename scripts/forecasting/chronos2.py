@@ -311,7 +311,7 @@ def run(args, out):
     model = checkpoint()
     features = ["--features", "accelerate"] if args.accelerate else []
     if not args.wheel_python:
-        binary = build("nuvec-nn", "--example", "chronos2", *features)
+        binary = build("nuvec", "--example", "chronos2", *features)
     print(
         f"amazon/chronos-2 {REVISION} FP32, 2 series/batch, 1 warm-up + {args.iterations} timed batches",
         flush=True,

@@ -5,4 +5,4 @@ sort_by = "weight"
 template = "section.html"
 +++
 
-Nuvec records array operations in a graph and runs them when you request a result. Choose a language to install the library and compute your first gradient.
+Install Nuvec, compute a gradient and run a model on your device.

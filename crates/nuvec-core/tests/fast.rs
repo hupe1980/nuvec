@@ -2786,7 +2786,9 @@ fn attention_fallback_matches_a_direct_formula() {
     );
 }
 
-/// The gated delta rule computed directly in float64: `(y, state)` as flat vectors.
+/// The gated delta rule computed directly in float64: `(y, state)` as flat vectors. `g`
+/// has one gate per head, or (`g.len()` is `Dk` times larger) per head and key dimension;
+/// a step whose `mask` entry is false keeps the state and outputs zeros.
 #[allow(clippy::too_many_arguments)]
 fn gated_delta_reference(
     (b, t, hk, hv, dk, dv): (usize, usize, usize, usize, usize, usize),
@@ -2796,7 +2798,9 @@ fn gated_delta_reference(
     g: &[f64],
     beta: &[f64],
     state: &[f64],
+    mask: Option<&[bool]>,
 ) -> (Vec<f64>, Vec<f64>) {
+    let vector = g.len() == b * t * hv * dk;
     let mut s = state.to_vec();
     let mut y = vec![0.0; b * t * hv * dv];
     for bi in 0..b {
@@ -2804,11 +2808,15 @@ fn gated_delta_reference(
             let kh = h / (hv / hk);
             let st = &mut s[(bi * hv + h) * dv * dk..(bi * hv + h + 1) * dv * dk];
             for ti in 0..t {
+                if mask.is_some_and(|m| !m[bi * t + ti]) {
+                    continue;
+                }
                 let qk = |a: &[f64], c: usize| a[((bi * t + ti) * hk + kh) * dk + c];
                 let gb = (bi * t + ti) * hv + h;
+                let gate = |c: usize| if vector { g[gb * dk + c] } else { g[gb] };
                 for r in 0..dv {
                     let row = &mut st[r * dk..(r + 1) * dk];
-                    row.iter_mut().for_each(|x| *x *= g[gb]);
+                    row.iter_mut().enumerate().for_each(|(c, x)| *x *= gate(c));
                     let mem: f64 = (0..dk).map(|c| row[c] * qk(k, c)).sum();
                     let delta = (v[((bi * t + ti) * hv + h) * dv + r] - mem) * beta[gb];
                     (0..dk).for_each(|c| row[c] += qk(k, c) * delta);
@@ -2832,8 +2840,9 @@ fn gated_delta_fallback_matches_a_direct_formula() {
     let state = random(&mut rng, &[b, hv, dv, dk], DType::F64);
     let (y, s) = fast::gated_delta(&q, &k, &v, &g, &beta, &state);
     let all = [&q, &k, &v, &g, &beta, &state].map(values);
-    let (wy, ws) =
-        gated_delta_reference(dims, &all[0], &all[1], &all[2], &all[3], &all[4], &all[5]);
+    let (wy, ws) = gated_delta_reference(
+        dims, &all[0], &all[1], &all[2], &all[3], &all[4], &all[5], None,
+    );
     for (i, (a, w)) in values(&y).iter().zip(&wy).enumerate() {
         assert!((a - w).abs() < 1e-12, "y[{i}]: {a} vs {w}");
     }
@@ -2912,6 +2921,205 @@ fn gated_delta_fallback_matches_a_direct_formula() {
         .0
         .check()
         .is_err()
+    );
+}
+
+/// `gated_delta_update` (MLX's `fast.gated_delta_update`): vector gates and masks against
+/// the direct formula with gradients, the returned states, and MLX's dtypes.
+#[test]
+fn gated_delta_update_matches_a_direct_formula() {
+    let mut rng = Rng::new(0x69);
+    let dims @ (b, t, hk, hv, dk, dv) = (2, 5, 1, 2, 3, 2);
+    let q = random(&mut rng, &[b, t, hk, dk], DType::F64);
+    // Unit keys keep the recurrence stable.
+    let k = random(&mut rng, &[b, t, hk, dk], DType::F64);
+    let k = k.divide(k.multiply(&k).sum_keepdims(-1).sqrt());
+    let v = random(&mut rng, &[b, t, hv, dv], DType::F64);
+    let gs = random(&mut rng, &[b, t, hv], DType::F64).add(0.75);
+    let gv = random(&mut rng, &[b, t, hv, dk], DType::F64).add(0.75);
+    let beta = random(&mut rng, &[b, t, hv], DType::F64).add(0.5);
+    let state = random(&mut rng, &[b, hv, dv, dk], DType::F64);
+    let bits = [
+        true, false, true, true, false, false, true, true, true, false,
+    ];
+    let mask = Array::from_slice(&bits, [b, t]);
+    // Vector gates in float64 throughout: the formula and its derivatives, tightly.
+    let inputs = [&q, &k, &v, &gv, &beta, &state].map(Array::clone);
+    let (y, s) = fast::gated_delta(&q, &k, &v, &gv, &beta, &state);
+    let all = inputs.each_ref().map(values);
+    let (wy, ws) = gated_delta_reference(
+        dims, &all[0], &all[1], &all[2], &all[3], &all[4], &all[5], None,
+    );
+    for (a, w) in values(&y)
+        .iter()
+        .chain(&values(&s))
+        .zip(wy.iter().chain(&ws))
+    {
+        assert!((a - w).abs() < 1e-12, "vector gates: {a} vs {w}");
+    }
+    let loss = |xs: &[Array]| -> Array {
+        let (y, s) = fast::gated_delta(&xs[0], &xs[1], &xs[2], &xs[3], &xs[4], &xs[5]);
+        y.multiply(&y).sum(..).add(s.sum(..))
+    };
+    let f = |xs: &[Array]| Ok(vec![loss(xs)]);
+    let (_, grads) = vjp_flat(f, &inputs, &[Array::from(1.0f64)]).unwrap();
+    for (i, grad) in grads.iter().enumerate() {
+        let (gvals, base) = (values(grad), values(&inputs[i]));
+        for j in 0..base.len() {
+            let shifted = |d: f64| {
+                let mut xs = inputs.to_vec();
+                let mut p = base.clone();
+                p[j] += d;
+                xs[i] = Array::from_slice(&p, inputs[i].shape());
+                loss(&xs).item::<f64>().unwrap()
+            };
+            let numeric = (shifted(1e-6) - shifted(-1e-6)) / 2e-6;
+            let close = (gvals[j] - numeric).abs() < 1e-5 * numeric.abs().max(1.0);
+            assert!(
+                close,
+                "vector gates input {i}[{j}]: {} vs {numeric}",
+                gvals[j]
+            );
+        }
+    }
+    for (g, masked) in [(&gs, true), (&gv, false), (&gv, true)] {
+        let name = format!("vector {} masked {masked}", g.ndim() == 4);
+        let mut options = fast::GatedDeltaOptions::default().state(&state);
+        if masked {
+            options = options.mask(&mask);
+        }
+        let (y, s) = fast::gated_delta_update(&q, &k, &v, g, &beta, &options);
+        // Gates, write strengths and the state in float32, as MLX: the decay rounds.
+        let (g32, beta32) = (g.astype(DType::F32), beta.astype(DType::F32));
+        let all = [&q, &k, &v, &g32, &beta32, &state].map(values);
+        let m = masked.then_some(&bits[..]);
+        let (wy, ws) = gated_delta_reference(
+            dims, &all[0], &all[1], &all[2], &all[3], &all[4], &all[5], m,
+        );
+        // Float32 states, as MLX.
+        assert_eq!((y.dtype(), s.dtype()), (DType::F64, DType::F32), "{name}");
+        for (i, (a, w)) in values(&y).iter().zip(&wy).enumerate() {
+            assert!(
+                (a - w).abs() < 1e-5 * w.abs().max(1.0),
+                "{name} y[{i}]: {a} vs {w}"
+            );
+            if masked && !bits[i / (hv * dv)] {
+                assert_eq!(a.to_bits(), 0, "{name} masked y[{i}]");
+            }
+        }
+        for (i, (a, w)) in values(&s).iter().zip(&ws).enumerate() {
+            assert!(
+                (a - w).abs() < 1e-5 * w.abs().max(1.0),
+                "{name} state[{i}]: {a} vs {w}"
+            );
+        }
+        // Every step's state, `[T, B, ...]`, and the states at `c` and `T`, on float32
+        // inputs (whose recurrence runs in float32 throughout): bit for bit.
+        let [q, k, v, g] = [&q, &k, &v, g].map(|x| x.astype(DType::F32));
+        let run = |options: &fast::GatedDeltaOptions<'_>| {
+            fast::gated_delta_update(&q, &k, &v, &g, &beta, options)
+        };
+        let (y, s) = run(&options);
+        let (ye, se) = run(&options.every_state());
+        assert_eq!(se.shape(), [t, b, hv, dv, dk].map(|d| d as i32), "{name}");
+        assert_close(&format!("{name} every y"), &ye, &y, 0.0);
+        assert_close(&format!("{name} every last"), &se.i(t as i32 - 1), &s, 0.0);
+        for c in 1..t {
+            let (ya, sa) = run(&options.state_at(c));
+            assert_close(&format!("{name} at {c} y"), &ya, &y, 0.0);
+            assert_close(
+                &format!("{name} at {c}"),
+                &sa.i(0),
+                &se.i(c as i32 - 1),
+                0.0,
+            );
+            assert_close(&format!("{name} at {c} last"), &sa.i(1), &s, 0.0);
+        }
+        // Gradients of every input against central differences (float64 except the
+        // float32 state the options make).
+        let [q, k, v, g] = [&q, &k, &v, &g].map(|x| x.astype(DType::F64));
+        let inputs = [q, k, v, g, beta.clone(), state.clone()];
+        let loss = |xs: &[Array]| -> Array {
+            let mut options = fast::GatedDeltaOptions::default().state(&xs[5]);
+            if masked {
+                options = options.mask(&mask);
+            }
+            let (y, s) = fast::gated_delta_update(&xs[0], &xs[1], &xs[2], &xs[3], &xs[4], &options);
+            y.multiply(&y).sum(..).add(s.astype(DType::F64).sum(..))
+        };
+        let f = |xs: &[Array]| Ok(vec![loss(xs)]);
+        let (_, grads) = vjp_flat(f, &inputs, &[Array::from(1.0f64)]).unwrap();
+        let h = 1e-3;
+        for (i, grad) in grads.iter().enumerate() {
+            let gvals = values(grad);
+            let base = values(&inputs[i]);
+            for j in [0, base.len() / 2, base.len() - 1] {
+                let shifted = |d: f64| {
+                    let mut xs = inputs.to_vec();
+                    let mut p = base.clone();
+                    p[j] += d;
+                    xs[i] = Array::from_slice(&p, inputs[i].shape());
+                    loss(&xs).item::<f64>().unwrap()
+                };
+                let numeric = (shifted(h) - shifted(-h)) / (2.0 * h);
+                assert!(
+                    (gvals[j] - numeric).abs() < 1e-3 * numeric.abs().max(1.0),
+                    "{name} input {i}[{j}]: {} vs {numeric}",
+                    gvals[j]
+                );
+            }
+        }
+    }
+    // MLX's dtypes: q, k and v in their promoted floating dtype, a zero state by default.
+    let (q16, k16) = (q.astype(DType::BF16), k.astype(DType::BF16));
+    let options = fast::GatedDeltaOptions::default();
+    let (y, s) = fast::gated_delta_update(&q16, &k16, &v, &gs, &beta, &options);
+    assert_eq!((y.dtype(), s.dtype()), (DType::BF16, DType::F32));
+    let zero = ops::zeros([b, hv, dv, dk], DType::F32);
+    let (y0, s0) = fast::gated_delta(
+        &q16,
+        &k16,
+        &v.astype(DType::BF16),
+        &gs.astype(DType::F32),
+        &beta.astype(DType::F32),
+        &zero,
+    );
+    assert_close("zero state y", &y, &y0, 0.0);
+    assert_close("zero state", &s, &s0, 0.0);
+    let (y, _) = fast::gated_delta_update(&q16, &k, &v, &gs, &beta, &options);
+    assert_eq!(y.dtype(), DType::F64);
+    // Errors: a mask of the wrong shape, `state_at` outside `(0, T)`, gates of another
+    // width.
+    let bad = Array::from_slice(&[true; 5], [5]);
+    let err = |options: &fast::GatedDeltaOptions<'_>, g: &Array| {
+        fast::gated_delta_update(&q, &k, &v, g, &beta, options)
+            .0
+            .check()
+            .is_err()
+    };
+    assert!(err(&options.mask(&bad), &gs));
+    assert!(err(&options.state_at(0), &gs));
+    assert!(err(&options.state_at(t), &gs));
+    assert!(err(
+        &options,
+        &random(&mut rng, &[b, t, hv, dk + 1], DType::F64)
+    ));
+    // No steps: no outputs, no states.
+    let none = |x: &Array| x.i((.., 0..0));
+    let (y, s) = fast::gated_delta_update(
+        &none(&q),
+        &none(&k),
+        &none(&v),
+        &none(&gv),
+        &none(&beta),
+        &options.every_state(),
+    );
+    assert_eq!(
+        (y.shape(), s.shape()),
+        (
+            &[b as i32, 0, hv as i32, dv as i32][..],
+            &[0, b as i32, hv as i32, dv as i32, dk as i32][..]
+        )
     );
 }
 
@@ -3194,6 +3402,120 @@ mod gated_delta_gpu {
                 tolerance(DType::BF16),
             );
             assert_close(&format!("{name} pool cpu"), &gpu[1], &cpu[1], 2e-4);
+        }
+    }
+
+    /// Vector gates (`[B, T, Hv, Dk]`) and masks on the GPU: the kernel (also for every
+    /// step's state and for slots) against the CPU's fallback, with gradients.
+    #[test]
+    fn gated_delta_vector_gates_and_masks_match_the_cpu() {
+        if cfg!(miri) || on(Device::gpu(0), || (Array::from(1.0f32) * 2.0).eval()).is_err() {
+            return;
+        }
+        let mut rng = Rng::new(0x6a);
+        for &(b, t, hk, hv, dk, dv) in &[(1, 9, 2, 4, 128, 64), (2, 3, 1, 2, 64, 48)] {
+            for dtype in [DType::F32, DType::BF16] {
+                let q = random(&mut rng, &[b, t, hk, dk], dtype);
+                let k = unit(&random(&mut rng, &[b, t, hk, dk], DType::F32), dtype);
+                let v = random(&mut rng, &[b, t, hv, dv], dtype);
+                let g = random(&mut rng, &[b, t, hv, dk], DType::F32).add(0.75);
+                let beta = random(&mut rng, &[b, t, hv], DType::F32).add(0.5);
+                let state = random(&mut rng, &[b, hv, dv, dk], DType::F32);
+                let bits: Vec<bool> = (0..b * t).map(|i| i % 3 != 1).collect();
+                let mask = Array::from_slice(&bits, [b, t]);
+                let name = format!("{dtype} {:?}", (b, t, hk, hv, dk, dv));
+                let tol = if dtype == DType::F32 {
+                    2e-4
+                } else {
+                    tolerance(dtype)
+                };
+                let run = || fast::gated_delta(&q, &k, &v, &g, &beta, &state);
+                let fused = on(Device::gpu(0), || {
+                    matches!(
+                        graph::primitive(&run().0),
+                        Some(graph::Primitive::Fast(fast::FastOp::GatedDelta { .. }))
+                    )
+                });
+                assert!(fused, "{name}: vector gates should use the kernel");
+                let ((gy, gs), (cy, cs)) = (on(Device::gpu(0), run), on(Device::cpu(), run));
+                assert_close(&format!("{name} y"), &gy, &cy, tol);
+                assert_close(&format!("{name} state"), &gs, &cs, 2e-4);
+                // Every step's state equals the plain kernel's bit for bit.
+                on(Device::gpu(0), || {
+                    let (sy, ss) = fast::gated_delta_steps(&q, &k, &v, &g, &beta, &state);
+                    assert_close(&format!("{name} steps y"), &sy, &gy, 0.0);
+                    let last = ss.i((.., t as i32 - 1..t as i32)).squeeze(1);
+                    assert_close(&format!("{name} steps last"), &last, &gs, 0.0);
+                    let slots = Array::from_slice(&(0..b as i32).rev().collect::<Vec<_>>(), [b]);
+                    let pool = state.take(&slots, 0);
+                    let (py, pp) = fast::gated_delta_slots(&q, &k, &v, &g, &beta, &pool, &slots);
+                    assert_close(&format!("{name} slots y"), &py, &gy, 0.0);
+                    assert_close(&format!("{name} slots"), &pp.take(&slots, 0), &gs, 0.0);
+                });
+                // A mask: zero outputs and kept states on the masked steps.
+                let masked = || {
+                    let options = fast::GatedDeltaOptions::default().state(&state).mask(&mask);
+                    fast::gated_delta_update(&q, &k, &v, &g, &beta, &options)
+                };
+                let ((gy, gs), (cy, cs)) = (on(Device::gpu(0), masked), on(Device::cpu(), masked));
+                assert_close(&format!("{name} masked y"), &gy, &cy, tol);
+                assert_close(&format!("{name} masked state"), &gs, &cs, 2e-4);
+                let keep = |x: &Array| {
+                    let at: Vec<i32> = (0..t as i32).filter(|&i| bits[i as usize]).collect();
+                    x.take(&Array::from_slice(&at, [at.len()]), 1)
+                };
+                if b == 1 {
+                    // The kept steps alone give the same results.
+                    let (ky, ks) = on(Device::gpu(0), || {
+                        fast::gated_delta(
+                            &keep(&q),
+                            &keep(&k),
+                            &keep(&v),
+                            &keep(&g),
+                            &keep(&beta),
+                            &state,
+                        )
+                    });
+                    assert_close(&format!("{name} kept y"), &keep(&gy), &ky, 0.0);
+                    assert_close(&format!("{name} kept state"), &gs, &ks, 0.0);
+                }
+                for (i, y) in values(&gy).chunks(hv * dv).enumerate() {
+                    if !bits[i] {
+                        assert!(
+                            y.iter().all(|&x| x.to_bits() == 0),
+                            "{name} masked step {i}"
+                        );
+                    }
+                }
+            }
+        }
+        // Gradients through the fused forward with vector gates and a mask match the CPU.
+        let (b, t, hk, hv, dk, dv) = (1, 4, 1, 2, 32, 8);
+        let xs = vec![
+            random(&mut rng, &[b, t, hk, dk], DType::F32),
+            unit(&random(&mut rng, &[b, t, hk, dk], DType::F32), DType::F32),
+            random(&mut rng, &[b, t, hv, dv], DType::F32),
+            random(&mut rng, &[b, t, hv, dk], DType::F32).add(0.75),
+            random(&mut rng, &[b, t, hv], DType::F32).add(0.5),
+            random(&mut rng, &[b, hv, dv, dk], DType::F32),
+        ];
+        let mask = Array::from_slice(&[true, false, true, true], [b, t]);
+        let cot = [
+            random(&mut rng, &[b, t, hv, dv], DType::F32),
+            random(&mut rng, &[b, hv, dv, dk], DType::F32),
+        ];
+        let grads = || {
+            let f = |xs: &[Array]| {
+                let options = fast::GatedDeltaOptions::default().state(&xs[5]).mask(&mask);
+                let (y, s) =
+                    fast::gated_delta_update(&xs[0], &xs[1], &xs[2], &xs[3], &xs[4], &options);
+                Ok(vec![y, s])
+            };
+            vjp_flat(f, &xs, &cot).unwrap().1
+        };
+        let (gpu, cpu) = (on(Device::gpu(0), grads), on(Device::cpu(), grads));
+        for (i, (a, c)) in gpu.iter().zip(&cpu).enumerate() {
+            assert_close(&format!("vector gates vjp #{i}"), a, c, 1e-4);
         }
     }
 

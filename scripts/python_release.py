@@ -73,9 +73,9 @@ def identity(data, version):
 
     requirements = headers.get_all("Requires-Dist", [])
     require(
-        len(requirements) == 2
+        len(requirements) == 1
         and all(isinstance(r, str) and len(r) <= 256 for r in requirements),
-        "expected two short runtime requirements",
+        "expected one short requirement (the bf16 extra)",
     )
     try:
         actual = {Requirement(r) for r in requirements}
@@ -83,8 +83,8 @@ def identity(data, version):
         raise ValueError("invalid runtime requirement") from None
     require(
         actual
-        == {Requirement("numpy>=1.26"), Requirement("ml-dtypes>=0.5; extra == 'bf16'")},
-        "expected NumPy and optional ml-dtypes for bf16",
+        == {Requirement("ml-dtypes>=0.5; extra == 'bf16'")},
+        "expected no base requirement and optional ml-dtypes for bf16",
     )
 
 

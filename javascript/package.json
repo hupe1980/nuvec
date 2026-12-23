@@ -3,6 +3,7 @@
   "version": "0.26.0",
   "description": "Lazy arrays, autodiff and neural networks for JavaScript and TypeScript. Run Wasm SIMD on CPU and stream four-bit Qwen3 with browser WebGPU.",
   "keywords": [
+    "mlx",
     "machine-learning",
     "neural-networks",
     "tensors",
@@ -24,6 +25,7 @@
     "directory": "javascript"
   },
   "homepage": "https://hupe1980.github.io/nuvec",
+  "bugs": "https://github.com/hupe1980/nuvec/issues",
   "type": "module",
   "exports": {
     ".": {

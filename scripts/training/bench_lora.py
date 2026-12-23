@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["mlx==0.32.5", "mlx-lm==0.32.2"]
+# dependencies = ["mlx==0.33.0", "mlx-lm==0.32.2"]
 # ///
 """LoRA training, nuvec-lm against `mlx_lm.lora`: the same synthetic dataset (200 rows of
 `--words` words, about 500 tokens by default; `text` rows, or with `--data-format chat` a
@@ -155,7 +155,7 @@ def main():
     p.add_argument("--json", action="store_true", help="print the full machine-readable --select result")
     p.add_argument("--replay", type=Path, metavar="REPORT", help="repeat only the selected Nuvec recipe on this Mac")
     p.add_argument("--lengths", default="512,2048", help="distinct token lengths for the capacity matrix")
-    p.add_argument("--binary", type=Path, help="use a prebuilt Nuvec lora example for collection or replay")
+    p.add_argument("--binary", type=Path, help="use a prebuilt nuvec binary for collection or replay")
     p.add_argument("--corpus", type=Path, help="calibrate or replay four consecutive token windows from a local UTF-8 excerpt")
     p.add_argument("--num-layers", type=int, help="trailing blocks to adapt in a capacity run (default 16; replay uses the recorded count)")
     a = p.parse_args()
@@ -195,7 +195,7 @@ def main():
         p.error("use positive --rounds and --steps-per-report, with --iters larger than one report interval")
     snap = snapshot(a.model)
     if "nuvec" in engines:
-        subprocess.run(["cargo", "build", "-q", "--release", "-p", "nuvec-lm", "--example", "lora"],
+        subprocess.run(["cargo", "build", "-q", "--release", "-p", "nuvec", "--bin", "nuvec"],
                        cwd=ROOT, check=True)
     common = ["--iters", str(a.iters), "--batch-size", "4", "--steps-per-report", str(a.steps_per_report),
               "--steps-per-eval", "1000", "--val-batches", "1", "--seed", "0", "--train",
@@ -211,7 +211,7 @@ def main():
                     cmd = [sys.executable, "-c", MLX_RUNNER, "--model", str(snap),
                            "--data", tmp, "--adapter-path", str(adapters), *common]
                 else:
-                    cmd = [str(ROOT / "target/release/examples/lora"), "--model", str(snap),
+                    cmd = [str(ROOT / "target/release/nuvec"), "lora", "--model", str(snap),
                            "--data", tmp, "--adapter-path", str(adapters), *common]
                 out = subprocess.run(cmd, capture_output=True, text=True)
                 if out.returncode:

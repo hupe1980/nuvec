@@ -34,9 +34,9 @@ mod options;
 
 pub use options::{AnyOptimizer, build_optimizer, build_schedule, read_config};
 
-use nuvec::data::Shuffle;
-use nuvec::io::json::{self, Json};
 use nuvec::{Array, DType, Error, Result, Tree, ops};
+use nuvec_io::data::Shuffle;
+use nuvec_io::json::{self, Json};
 use nuvec_nn::Module;
 use nuvec_nn::optim::Optimizer;
 
@@ -763,12 +763,12 @@ where
         Ok((loss, ntoks, grads, sum))
     };
     // Sums the gradients into `prev` (no update).
-    let accumulate = nuvec::compile_mut(|(m, _): &mut (Model, O), (b, prev): &Input| {
+    let accumulate = nuvec_compile::compile_mut(|(m, _): &mut (Model, O), (b, prev): &Input| {
         let (loss, ntoks, _, sum) = value_and_grad(m, b, prev)?;
         Ok::<_, Error>((loss, ntoks, sum))
     });
     // Adds `prev`, averages over the `k` batches and updates.
-    let update = nuvec::compile_mut(|(m, o): &mut (Model, O), (b, prev): &Input| {
+    let update = nuvec_compile::compile_mut(|(m, o): &mut (Model, O), (b, prev): &Input| {
         let (loss, ntoks, grads, sum) = value_and_grad(m, b, prev)?;
         let grads = match k {
             1 => grads,
@@ -1155,7 +1155,7 @@ mod tests {
         for (a, b) in g2.iter().zip(&grads) {
             close(a, b, 1e-5, "checkpointed gradient");
         }
-        let step = nuvec::compile(|m: &Model| {
+        let step = nuvec_compile::compile(|m: &Model| {
             let ((loss, _), _) =
                 nuvec::value_and_grad(|m: &Model| default_loss(m, &tokens, &lengths))(m)?;
             Ok::<_, Error>(loss)

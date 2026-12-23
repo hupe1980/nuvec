@@ -1,34 +1,25 @@
 name: release
 
-# Publishes a release when a version tag is pushed (`v0.1.0`, or `v0.2.0-rc.1` for a
-# pre-release):
-#   1. the tag, the workspace version and CHANGELOG.md must agree;
-#   2. the tagged commit must have passed CI;
-#   3. the API, semver and stable distribution checks pass;
-#   4. for stable tags, every publishable crate is published to crates.io, in dependency order;
-#   5. stable tags publish the tested Python artifacts via PyPI Trusted Publishing;
-#   6. a GitHub release is created with the changelog's notes.
+# One run per version tag (`v0.1.0`, or `v0.2.0-rc.1` for a pre-release) releases every
+# registry together:
+#   1. the tag, the workspace version and CHANGELOG.md agree, and CI passed on the commit;
+#   2. the API and semver checks, the Python distribution checks and the hardware gate
+#      (Metal on a physical Mac; CUDA on A40 and L4 when CUDA code changed) pass;
+#   3. the crates, wheels, sdist and npm archive are listed in SHA256SUMS with a CycloneDX
+#      SBOM, and GitHub build provenance is attested for every file;
+#   4. stable tags publish to crates.io, PyPI and npm through Trusted Publishing (OIDC,
+#      no long-lived tokens), in that order;
+#   5. a GitHub release carries the notes, the hardware identities and the assets. If any
+#      registry fails, the release stays a draft named "incomplete" and the job fails.
 #
-# Needs the repository secret CARGO_REGISTRY_TOKEN (a crates.io token with publish rights).
+# Release candidates run every check and create a prerelease; they publish nothing.
 
 on:
-  workflow_dispatch:
-    inputs:
-      npm_version:
-        description: Shared version from Cargo.toml
-        required: true
-        type: string
-      npm_publish_sha256:
-        description: Leave blank to verify only. Supply the reviewed archive SHA-256 to publish.
-        required: false
-        type: string
-        default: ""
   push:
     tags: ["v*"]
 
 permissions:
-  contents: write
-  actions: read
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
@@ -38,112 +29,22 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  npm-package:
-    name: Test npm archive
-    if: github.repository == 'hupe1980/nuvec' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      contents: read
-    outputs:
-      artifact: ${{ steps.upload.outputs.artifact-id }}
-      digest: ${{ steps.pack.outputs.digest }}
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: "26.15.0"
-          package-manager-cache: false
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
-        with:
-          toolchain: "1.97.0"
-          targets: wasm32-unknown-unknown
-      - id: pack
-        env:
-          VERSION: ${{ inputs.npm_version }}
-        run: |
-          python3 scripts/checks/version.py
-          mkdir dist
-          npm install --prefix "$RUNNER_TEMP/nuvec-types" --ignore-scripts --no-audit --no-fund typescript@7.0.2
-          NUVEC_TSC="$RUNNER_TEMP/nuvec-types/node_modules/.bin/tsc" bash javascript/scripts/pack.sh "$VERSION" dist
-          echo "digest=$(shasum -a 256 "dist/nuvec-$VERSION.tgz" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
-      - id: upload
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: npm-package
-          path: dist/*.tgz
-          if-no-files-found: error
-
-  npm-verify:
-    name: Verify npm handoff
-    needs: npm-package
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      contents: read
-    steps:
-      - &download-npm
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          artifact-ids: ${{ needs.npm-package.outputs.artifact }}
-          merge-multiple: true
-          path: approved
-      - &verify-npm
-        name: Check archive against the package job
-        env:
-          VERSION: ${{ inputs.npm_version }}
-          EXPECTED: ${{ needs.npm-package.outputs.digest }}
-          ARTIFACT: ${{ needs.npm-package.outputs.artifact }}
-          APPROVED: ${{ inputs.npm_publish_sha256 }}
-        run: |
-          archive="approved/nuvec-$VERSION.tgz"
-          actual=$(shasum -a 256 "$archive" | cut -d' ' -f1)
-          if [[ ! "$EXPECTED" =~ ^[a-f0-9]{64}$ || "$actual" != "$EXPECTED" ]]; then
-            echo "Missing or mismatched npm archive digest" >&2
-            exit 1
-          fi
-          if [[ -n "$APPROVED" && "$actual" != "$APPROVED" ]]; then
-            echo "Archive differs from the reviewed npm rehearsal" >&2
-            exit 1
-          fi
-          echo "Verified nuvec@$VERSION artifact $ARTIFACT SHA-256 $actual" | tee -a "$GITHUB_STEP_SUMMARY"
-
-  npm:
-    name: Publish reviewed npm release
-    needs: [npm-package, npm-verify]
-    if: inputs.npm_publish_sha256 != ''
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    environment: npm
-    permissions:
-      id-token: write
-      contents: read
-    steps:
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: "26.15.0"
-          package-manager-cache: false
-      - *download-npm
-      - *verify-npm
-      - name: Publish with npm trusted publishing
-        env:
-          VERSION: ${{ inputs.npm_version }}
-        run: |
-          npm publish "./approved/nuvec-$VERSION.tgz" --tag latest --access public \
-            --registry=https://registry.npmjs.org/ --ignore-scripts --provenance
-
   check:
-    if: github.event_name == 'push'
     name: Check tag, version and CI
     runs-on: ubuntu-latest
     timeout-minutes: 100
+    permissions:
+      contents: read
+      actions: read
     outputs:
       version: ${{ steps.version.outputs.version }}
       prerelease: ${{ steps.version.outputs.prerelease }}
+      cuda: ${{ steps.cuda.outputs.cuda }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
 
       - name: Tag, workspace version and changelog agree
         id: version
@@ -156,11 +57,23 @@ jobs:
           if ! awk -v v="[$version]" '$1=="##" && $2==v {n++} END {exit n!=1}' CHANGELOG.md; then
             echo "CHANGELOG.md needs exactly one section for ${version}" >&2; exit 1
           fi
-          echo "version=${tag}" >> "${GITHUB_OUTPUT}"
+          echo "version=${version}" >> "${GITHUB_OUTPUT}"
           if [[ "${tag}" == *-rc.* ]]; then
             echo "prerelease=true" >> "${GITHUB_OUTPUT}"
           else
             echo "prerelease=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+      # CUDA is requalified on hardware when any CUDA path changed since the last stable
+      # tag; otherwise the notes say "CUDA not requalified".
+      - name: CUDA changed since the previous release
+        id: cuda
+        run: |
+          previous="$(git describe --tags --abbrev=0 --match 'v[0-9]*' --exclude '*-rc.*' "${GITHUB_SHA}^" 2>/dev/null || true)"
+          if [[ -z "$previous" ]] || ! git diff --quiet "$previous" "$GITHUB_SHA" -- ':(glob)**/*cuda*' ':(glob)**/*cuda*/**'; then
+            echo "cuda=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "cuda=false" >> "${GITHUB_OUTPUT}"
           fi
 
       # Only commits CI passed on are released: waits while the CI run of the tagged commit
@@ -185,14 +98,16 @@ jobs:
           echo "no successful CI run on ${GITHUB_SHA} after 90 minutes; push the commit to main first" >&2
           exit 1
 
-  # The pinned public surface (tests/api_surface.rs) and a semver check of the facade and
-  # nuvec-lm against their last published versions.
+  # The pinned public surface (tests/api_surface.rs) and a semver check of `nuvec` against
+  # its last published version.
   api:
     name: API surface and semver
     needs: check
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: "1.97.0" # = rust-toolchain.toml
@@ -203,16 +118,43 @@ jobs:
       - run: rustup toolchain install stable --profile minimal --no-self-update
       - run: just api-check
 
+  # Physical Metal always; physical CUDA when CUDA code changed. Skips fail.
+  hardware:
+    needs: check
+    uses: ./.github/workflows/hardware.yml
+    with:
+      cuda: ${{ needs.check.outputs.cuda == 'true' }}
+
+  # A skipped or missing hardware run never counts as passed.
+  qualified:
+    name: Require physical GPU qualification
+    needs: [check, hardware]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - env:
+          RESULT: ${{ needs.hardware.result }}
+          METAL: ${{ needs.hardware.outputs.metal }}
+          CUDA: ${{ needs.hardware.outputs.cuda }}
+          CUDA_REQUIRED: ${{ needs.check.outputs.cuda }}
+        run: |
+          if [[ "$RESULT" != success || -z "$METAL" ]]; then
+            echo "Metal suites did not pass on a physical Mac (runner labels: self-hosted, macOS, ARM64, metal)" >&2; exit 1
+          fi
+          if [[ "$CUDA_REQUIRED" == true && -z "$CUDA" ]]; then
+            echo "CUDA changed: the suites must pass on physical A40 and L4 hosts (labels: cuda, a40 / l4)" >&2; exit 1
+          fi
+          echo "$METAL"
+
   python:
     needs: check
     uses: ./.github/workflows/python.yml
     with:
       release_tag: ${{ github.ref_name }}
-    permissions:
-      contents: read
 
   distributions:
-    name: Require distribution checks before Cargo publication
+    name: Require distribution checks before publication
     needs: [check, python]
     runs-on: ubuntu-latest
     permissions: {}
@@ -228,29 +170,181 @@ jobs:
             exit 1
           fi
 
-  publish:
+  npm-package:
+    name: Build and test the npm archive
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+      digest: ${{ steps.pack.outputs.digest }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "26.15.0"
+          package-manager-cache: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: "1.97.0"
+          targets: wasm32-unknown-unknown
+      - id: pack
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          mkdir dist
+          npm install --prefix "$RUNNER_TEMP/nuvec-types" --ignore-scripts --no-audit --no-fund typescript@7.0.2
+          NUVEC_TSC="$RUNNER_TEMP/nuvec-types/node_modules/.bin/tsc" bash javascript/scripts/pack.sh "$VERSION" dist
+          echo "digest=$(shasum -a 256 "dist/nuvec-$VERSION.tgz" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: npm-package
+          path: dist/*.tgz
+          if-no-files-found: error
+
+  # Prebuilt `nuvec` binaries, as `cargo binstall nuvec` expects them
+  # (crates/nuvec/Cargo.toml, package.metadata.binstall).
+  cli-archives:
+    name: Build the nuvec command (${{ matrix.target }})
+    needs: check
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-latest, target: aarch64-apple-darwin }
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: "1.97.0" # = rust-toolchain.toml
+      - name: Precompile Metal shaders
+        if: runner.os == 'macOS'
+        run: |
+          xcrun metal --version || xcodebuild -downloadComponent MetalToolchain
+          echo "NUVEC_REQUIRE_METALLIB=1" >> "$GITHUB_ENV"
+      # The dependency list is embedded in the binary (`cargo audit bin`, Syft read it).
+      - uses: taiki-e/install-action@a4d3f3f761dcd95cce1b72cb61cb6d1963438177 # v2.87.30
+        with:
+          tool: cargo-auditable
+      - name: Build, smoke-test and pack
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          cargo auditable build --release --locked -p nuvec --target "$TARGET"
+          bin="target/$TARGET/release/nuvec"
+          "$bin" --version
+          "$bin" doctor --json
+          mkdir -p dist
+          tar -czf "dist/nuvec-$TARGET.tar.gz" -C "target/$TARGET/release" nuvec
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cli-${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  # SHA256SUMS over every published file, one CycloneDX SBOM, and build provenance for
+  # all of them (`gh attestation verify <file> --repo hupe1980/nuvec`).
+  manifest:
+    name: Digest manifest, SBOM and provenance
+    needs: [check, python, distributions, npm-package, cli-archives]
+    if: ${{ !cancelled() && needs.distributions.result == 'success' && needs.npm-package.result == 'success' && needs.cli-archives.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: "1.97.0" # = rust-toolchain.toml
+      # One CycloneDX SBOM from the source tree's Cargo, Python and npm lockfiles.
+      - uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          path: .
+          format: cyclonedx-json
+          output-file: nuvec-${{ needs.check.outputs.version }}.cdx.json
+          upload-artifact: false
+          upload-release-assets: false
+      # The packages `cargo publish` uploads (crates.io's `cksum` is their SHA-256).
+      - name: Package the crates
+        run: |
+          cargo package --workspace --exclude nuvec-python --locked --no-verify
+          mkdir -p assets
+          cp target/package/*.crate assets/
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.npm-package.outputs.artifact }}
+          path: assets
+          merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: cli-*
+          path: assets
+          merge-multiple: true
+      - if: needs.check.outputs.prerelease == 'false'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.python.outputs.artifact }}
+          path: approved
+          merge-multiple: true
+      - name: Digest manifest
+        run: |
+          if [[ -d approved/dist ]]; then cp approved/dist/* assets/; fi
+          mv nuvec-*.cdx.json assets/
+          (cd assets && sha256sum -- * > ../SHA256SUMS)
+          mv SHA256SUMS assets/
+          cat assets/SHA256SUMS >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: assets/*
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-assets
+          path: assets/
+          if-no-files-found: error
+
+  crates:
     name: Publish to crates.io
     if: needs.check.outputs.prerelease == 'false'
-    needs: [check, api, python, distributions]
+    needs: [check, api, qualified, distributions, manifest]
     # Packages are verified by building them; the Metal toolchain is optional (the shader
     # sources are embedded when it is missing).
     runs-on: macos-latest
     environment: crates-io
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: "1.97.0" # = rust-toolchain.toml
-          components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+        id: auth
       - name: Publish the workspace in dependency order
         env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
         run: cargo publish --workspace --locked
 
   pypi:
-    name: Publish Python distributions
-    needs: [check, python, publish, distributions]
+    name: Publish to PyPI
+    needs: [check, python, crates]
     if: needs.check.outputs.prerelease == 'false'
     runs-on: ubuntu-latest
     environment:
@@ -290,36 +384,121 @@ jobs:
                   if hashlib.file_digest(stream, "sha256").hexdigest() != info["sha256"]:
                       raise SystemExit(f"Restore the approved bytes: {name}")
           PYTHON
+      # Uploads PEP 740 attestations by default.
       - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
           packages-dir: approved/dist
 
+  npm:
+    name: Publish to npm
+    needs: [check, npm-package, crates]
+    if: needs.check.outputs.prerelease == 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "26.15.0"
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.npm-package.outputs.artifact }}
+          merge-multiple: true
+          path: approved
+      - name: Check the archive against the package job
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+          EXPECTED: ${{ needs.npm-package.outputs.digest }}
+        run: |
+          actual="$(shasum -a 256 "approved/nuvec-$VERSION.tgz" | cut -d' ' -f1)"
+          if [[ ! "$EXPECTED" =~ ^[a-f0-9]{64}$ || "$actual" != "$EXPECTED" ]]; then
+            echo "The npm archive differs from the one the package job tested" >&2; exit 1
+          fi
+          echo "Verified nuvec@$VERSION SHA-256 $actual" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Publish the tested archive with provenance
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          npm publish "./approved/nuvec-$VERSION.tgz" --tag latest --access public \
+            --registry=https://registry.npmjs.org/ --ignore-scripts --provenance
+
   github-release:
     name: GitHub release
-    needs: [check, api, distributions, publish, pypi]
+    needs: [check, api, qualified, distributions, manifest, crates, pypi, npm]
     if: >-
       !cancelled() && needs.check.result == 'success' && needs.api.result == 'success' &&
-      needs.distributions.result == 'success' &&
-      (needs.check.outputs.prerelease == 'true' ||
-       (needs.publish.result == 'success' && needs.pypi.result == 'success'))
+      needs.qualified.result == 'success' && needs.distributions.result == 'success' &&
+      needs.manifest.result == 'success'
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-assets
+          path: release
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: hardware-*
+          path: release
+          merge-multiple: true
       - name: Release notes from the changelog
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+          CUDA: ${{ needs.check.outputs.cuda }}
         run: |
-          version="${GITHUB_REF_NAME#v}"
-          awk -v v="${version%%-rc.*}" '
+          awk -v v="$VERSION" '
             $1 == "##" && $2 == "[" v "]" { found = 1; next }
             found && /^## \[/ { exit }
             found && /^\[[0-9]/ { exit }
             found { print }
           ' CHANGELOG.md > notes.md
           test -s notes.md
+          {
+            echo
+            echo "## Qualification"
+            echo
+            for f in release/hardware-*.txt; do echo "- $(cat "$f")"; done
+            if [[ "$CUDA" != true ]]; then echo "- CUDA not requalified: no CUDA changes since the previous release."; fi
+            echo
+            echo "Verify any asset with \`gh attestation verify <file> --repo ${GITHUB_REPOSITORY}\` and \`sha256sum -c SHA256SUMS\`."
+          } >> notes.md
+          rm release/hardware-*.txt
       - name: Create the release
         env:
           GH_TOKEN: ${{ github.token }}
+          PRERELEASE: ${{ needs.check.outputs.prerelease }}
+          CRATES: ${{ needs.crates.result }}
+          PYPI: ${{ needs.pypi.result }}
+          NPM: ${{ needs.npm.result }}
         run: |
           flags=()
-          if [[ "${{ needs.check.outputs.prerelease }}" == "true" ]]; then flags+=(--prerelease); fi
-          gh release create "${GITHUB_REF_NAME}" --verify-tag \
-            --title "nuvec ${GITHUB_REF_NAME#v}" --notes-file notes.md "${flags[@]}"
+          failed=()
+          if [[ "$PRERELEASE" == true ]]; then
+            flags+=(--prerelease)
+          else
+            [[ "$CRATES" == success ]] || failed+=("crates.io (job crates: $CRATES)")
+            [[ "$PYPI" == success ]] || failed+=("PyPI (job pypi: $PYPI)")
+            [[ "$NPM" == success ]] || failed+=("npm (job npm: $NPM)")
+          fi
+          title="nuvec ${GITHUB_REF_NAME#v}"
+          if (( ${#failed[@]} )); then
+            # Never public while a registry lacks this version.
+            flags+=(--draft)
+            title+=" (incomplete)"
+            { printf '> [!WARNING]\n> Incomplete release. Not published to: %s.\n\n' "$(IFS=,; echo "${failed[*]}")"; cat notes.md; } > notes.tmp
+            mv notes.tmp notes.md
+          fi
+          gh release create "${GITHUB_REF_NAME}" --verify-tag --title "$title" \
+            --notes-file notes.md "${flags[@]}" release/*
+          if (( ${#failed[@]} )); then
+            printf 'Not published to: %s\n' "${failed[@]}" >&2
+            exit 1
+          fi

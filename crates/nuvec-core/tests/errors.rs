@@ -85,7 +85,11 @@ fn every_op_family_reports_the_callers_location() {
     case!(x.softmax(9), "softmax", OpErrorKind::InvalidAxis { .. });
     case!(c.max(..), "max", OpErrorKind::UnsupportedDType(_));
     // Shape ops.
-    case!(x.reshape([4, 2]), "reshape", OpErrorKind::InvalidShape(_));
+    case!(
+        x.reshape([4, 2]),
+        "reshape",
+        OpErrorKind::ReshapeSize { .. }
+    );
     case!(
         x.broadcast_to([3, 3]),
         "broadcast_to",
@@ -319,7 +323,7 @@ fn display_names_the_op_and_the_location() {
     assert_eq!(
         e.to_string(),
         format!(
-            "matmul at {}:{line}:26: shape mismatch, [2, 3] vs [4, 5]",
+            "[matmul] Shapes (2,3) and (4,5) are incompatible. (at {}:{line}:26)",
             file!()
         )
     );
@@ -435,4 +439,17 @@ mod fast {
     pub(crate) fn softmax_like(x: &nuvec_core::Array) -> nuvec_core::Array {
         x.softmax(-1)
     }
+}
+
+#[test]
+fn reshape_errors_read_as_mlx() {
+    let e = ops::arange(0, 2000, 1)
+        .reshape([7, -1])
+        .check()
+        .unwrap_err();
+    assert!(
+        e.to_string()
+            .starts_with("[reshape] Cannot reshape array of size 2000 into shape (7,-1). (at "),
+        "{e}"
+    );
 }

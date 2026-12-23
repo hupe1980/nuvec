@@ -1,6 +1,6 @@
 [package]
 name = "nuvec"
-description = "Lazy arrays and automatic differentiation for Rust on CPU, Apple Metal and CUDA"
+description = "MLX in pure Rust: lazy arrays, automatic differentiation, neural networks and language models on Apple Metal, CUDA and CPU, plus the `nuvec` command"
 exclude.workspace = true
 version.workspace = true
 edition.workspace = true
@@ -9,9 +9,15 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 homepage.workspace = true
+documentation = "https://docs.rs/nuvec"
 readme.workspace = true
 keywords.workspace = true
-categories.workspace = true
+categories = ["science", "mathematics", "command-line-utilities"]
+
+[[bin]]
+name = "nuvec"
+path = "src/main.rs"
+required-features = ["lm"]
 
 [dependencies]
 nuvec-core.workspace = true
@@ -19,28 +25,50 @@ nuvec-compile.workspace = true
 nuvec-gpu.workspace = true
 nuvec-io.workspace = true
 nuvec-macros.workspace = true
+nuvec-nn.workspace = true
+nuvec-lm = { workspace = true, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 nuvec-distributed.workspace = true
 
 [features]
-default = ["metal"]
-metal = ["nuvec-core/metal", "nuvec-compile/metal", "nuvec-io/metal", "nuvec-distributed/metal"]
+default = ["metal", "accelerate", "lm"]
+metal = [
+    "nuvec-core/metal",
+    "nuvec-compile/metal",
+    "nuvec-io/metal",
+    "nuvec-distributed/metal",
+    "nuvec-nn/metal",
+    "nuvec-lm?/metal",
+]
 # Explicit NVIDIA array execution (Linux only).
-cuda = ["nuvec-core/cuda"]
-# Apple's LAPACK and dense f32 linear projections. Pure Rust on other targets.
-accelerate = ["nuvec-core/accelerate"]
+cuda = ["nuvec-core/cuda", "nuvec-lm?/cuda"]
+# Apple's BLAS and LAPACK for CPU products and linear algebra (MLX's CPU uses them too).
+# Pure Rust on other targets and with this feature off.
+accelerate = ["nuvec-core/accelerate", "nuvec-lm?/accelerate"]
 # The experimental JACCL backend of `distributed` (RDMA over Thunderbolt 5).
 jaccl = ["nuvec-distributed/jaccl"]
+# Language models (`nuvec::lm`) and the `nuvec` command.
+lm = ["dep:nuvec-lm", "nuvec-lm/chat"]
+# Mixture-of-experts routing diagnostics (`lm::model::record_routes`); adds a check to every
+# expert-routed forward pass.
+diagnostics = ["lm", "nuvec-lm/diagnostics"]
+
+[[example]]
+name = "route_overlap"
+required-features = ["diagnostics"]
 
 [dev-dependencies]
 trybuild.workspace = true
-# Compile the checked checkpoint example in the IO guide.
-sha2 = { version = "0.11", default-features = false }
-# `tests/api_surface.rs` pins the surfaces of nuvec-nn and nuvec-lm reached through the
-# facade. Path-only (no version), so the published package has no dependency cycle.
-nuvec-lm = { path = "../nuvec-lm", default-features = false, features = ["chat"] }
-nuvec-nn = { path = "../nuvec-nn", default-features = false }
+# The checked checkpoint example in the IO guide; digests and process statistics in the
+# examples.
+sha2.workspace = true
+libc.workspace = true
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/nuvec-{ target }.tar.gz"
+bin-dir = "nuvec{ binary-ext }"
+pkg-fmt = "tgz"
 
 # Document the Metal API, which only exists on Apple targets.
 [package.metadata.docs.rs]

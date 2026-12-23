@@ -1,7 +1,11 @@
 export interface Decoder {
   /** GPU buffer bytes excluding the request-local KV cache. */
   readonly residentBytes: number;
-  /** Raw greedy completion. After abort, await rejection with code "cancelled" before reusing the model. Timeout requires reload. */
+  /**
+   * Start a greedy completion with a fresh history. Reuse the model after
+   * cancellation rejects with "cancelled". Reload after a timeout.
+   * Token overflow reports "context", promptTokens, maxPromptTokens and maxTokens.
+   */
   generate(prompt: string, options?: {
     maxTokens?: number;
     /** Stop between prompt chunks or generated tokens. Submitted GPU work can finish. */
@@ -10,7 +14,12 @@ export interface Decoder {
     onText?: (chunk: string) => void;
   }): Promise<{
     text: string;
+    /** Generated IDs, excluding the end-of-sequence token. */
     tokens: number[];
+    /** Number of IDs encoded from the prompt. */
+    promptTokens: number;
+    /** "length" means generation used the entire output budget. */
+    finishReason: "length" | "eos";
   }>;
   dispose(): void;
 }

@@ -102,6 +102,97 @@ fn replay() -> Result<()> {
     Ok(())
 }
 
+/// One fixed shape per process. The driver alternates completed samples with MLX.
+/// Wait for stdin outside the timer so process and pipe costs stay out of latency.
+fn matched_adam(n: usize, dtype: DType, compiled: bool) -> Result<()> {
+    assert!(SIZES.contains(&n));
+    let input = |i: usize, j: usize| (1 + i * j % 127) as f64 / 128.;
+    let array = |j, reverse| {
+        let data = (0..n)
+            .map(|i| input(if reverse { n - 1 - i } else { i }, j) as f32)
+            .collect::<Vec<_>>();
+        Array::from_slice(&data, [n]).astype(dtype)
+    };
+    let xs = (1..=4).map(|j| array(j, false)).collect::<Vec<_>>();
+    nuvec_core::eval(&xs)?;
+    let cached = compile_flat(adam);
+    let run = |args: &[Array]| if compiled { cached(args) } else { adam(args) };
+    let start = Instant::now();
+    let first = run(&xs)?;
+    nuvec_core::eval(&first)?;
+    let cold = start.elapsed();
+    let mut next = first.clone();
+    next.push(array(4, true));
+    let second = run(&next)?;
+    // Both input sequences repeat every 127 elements. Check all lanes in
+    // reverse output order, keeping the previous state alive across calls.
+    let tol = if dtype == DType::F32 { 1e-5 } else { 5e-3 };
+    let mut expected = (0..127)
+        .map(|i| [input(i, 1), input(i, 2), input(i, 3)])
+        .collect::<Vec<_>>();
+    for (step, outputs) in [&first, &second].into_iter().enumerate() {
+        for (i, [p, m, v]) in expected.iter_mut().enumerate() {
+            let g = input(if step == 0 { i } else { n - 1 - i }, 4);
+            *m = 0.9 * *m + 0.1 * g;
+            *v = 0.999 * *v + 0.001 * g * g;
+            *p -= 1e-3 * *m / (v.sqrt() + 1e-8);
+        }
+        assert_eq!(outputs.len(), 3);
+        for (j, out) in outputs.iter().enumerate().rev() {
+            assert_eq!(out.dtype(), dtype);
+            let actual = out.astype(DType::F32).to_vec::<f32>()?;
+            assert_eq!(actual.len(), n);
+            for (i, x) in actual.into_iter().enumerate() {
+                let y = expected[i % 127][j];
+                assert!(
+                    (x as f64 - y).abs() <= tol * (1. + y.abs()),
+                    "step {step} output {j} at {i}: {x} vs {y}"
+                );
+            }
+        }
+    }
+    drop((next, first, second));
+    if nuvec_gpu::profile::enabled() {
+        let device = nuvec_gpu::Device::shared().expect("Metal required");
+        let resident = device.memory().active;
+        nuvec_gpu::profile::reset();
+        device.reset_peak();
+        let y = run(&xs)?;
+        nuvec_core::eval(&y)?;
+        let stats = device.memory();
+        eprintln!(
+            "resident={resident} live={} peak={} kernels={:?}",
+            stats.active,
+            stats.peak,
+            nuvec_gpu::profile::report()
+        );
+        return Ok(());
+    }
+    println!("{}", cold.as_secs_f64() * 1e6);
+    for line in std::io::stdin().lines() {
+        let mode = line.expect("benchmark command");
+        let reps = match mode.as_str() {
+            "burst" => (100_000_000 / n).clamp(20, 4000),
+            "completed" | "build" => 1,
+            _ => panic!("unknown sample mode"),
+        };
+        let start = Instant::now();
+        for _ in 1..reps {
+            async_eval(&run(&xs)?)?;
+        }
+        let y = run(&xs)?;
+        let build = start.elapsed();
+        nuvec_core::eval(&y)?;
+        let elapsed = if mode == "build" {
+            build
+        } else {
+            start.elapsed()
+        };
+        println!("{}", elapsed.as_secs_f64() * 1e6 / reps as f64);
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     // `cargo test --all-targets` runs bench binaries too: measure only under `cargo bench`.
     if !std::env::args().any(|a| a == "--bench") {
@@ -111,6 +202,23 @@ fn main() -> Result<()> {
         return replay();
     }
     set_default_stream(Stream::default_for(Device::gpu(0)));
+    let mut args = std::env::args().skip_while(|a| a != "--adam").skip(1);
+    if let Some(size) = args.next() {
+        let dtype = match args.next().as_deref() {
+            Some("float32") => DType::F32,
+            Some("float16") => DType::F16,
+            _ => panic!("expected float32 or float16"),
+        };
+        return matched_adam(
+            size.parse().expect("element count"),
+            dtype,
+            match args.next().as_deref() {
+                Some("compiled") => true,
+                Some("eager") => false,
+                _ => panic!("expected eager or compiled"),
+            },
+        );
+    }
     for (dtype, label) in [(DType::F32, "float32"), (DType::F16, "float16")] {
         for &(name, arity, f) in CASES {
             let compiled = compile_flat(f);

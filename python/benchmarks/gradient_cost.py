@@ -76,17 +76,14 @@ def trial(arm, device, n):
     if not reference and device == "metal":
         from nuvec import _native
 
-        allocator = _native.metal_allocator
+        allocator = _native._metal_allocator
     initial = allocator()[0] if allocator else 0
     times = []
     for i in range(COUNT):
         start = now()
         if single:
             r = fn(x)
-            if api == "method":
-                r.eval()
-            else:
-                nv.eval(r)
+            nv.eval(r)
         else:
             r = fn(x, y)
             if api == "whole":
@@ -97,7 +94,7 @@ def trial(arm, device, n):
         if i in (0, COUNT - 1):
             leaves = [r] if single else [r[0], *r[1]]
             start = now()
-            values = [np.asarray(a) if reference else a.numpy() for a in leaves]
+            values = [np.asarray(a) for a in leaves]
             export = now() - start
             check(values, n, single)
             del leaves, values
@@ -206,9 +203,9 @@ if __name__ == "__main__":
         arm = CONTRASTS[args.contrast][args.position == "B"]
         scope = nullcontext()
         if not arm.startswith("mlx"):
-            import nuvec
+            from nuvec._device import _use
 
-            scope = nuvec.device(args.device)
+            scope = _use(args.device)
         host = [platform.platform(), platform.python_version(), platform.machine()]
         if sys.platform == "darwin":
             host += [

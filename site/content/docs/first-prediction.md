@@ -1,9 +1,9 @@
 +++
-title = "Your first prediction"
+title = "Classify handwritten digits"
 description = "Run a four-bit digit classifier in Rust, Python or JavaScript. Load one Safetensors model, normalize pixels and check predictions against known scores."
 weight = 13
 [extra]
-group = "Start"
+group = "Core"
 +++
 
 Use one small model to classify three handwritten digits on CPU. Choose [Rust](#rust), [Python](#python) or [JavaScript](#javascript). All three should print **0, 1, 8**.
@@ -23,7 +23,8 @@ The classifier applies two four-bit projections with a ReLU between them. The te
 In a [Rust project](@/docs/getting-started.md), run `cargo add nuvec`, save this as `src/main.rs` and run `cargo run`.
 
 ```rust
-use nuvec::{Array, Device, Quantized, io::load_safetensors, with_stream};
+use nuvec::{Array, Device, Quant, io::load_safetensors, with_stream};
+use nuvec::nn::{QuantizedLinear, relu};
 use std::error::Error;
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -32,17 +33,9 @@ fn main() -> Result<(), Box<dyn Error>> {
 
 fn predict() -> Result<(), Box<dyn Error>> {
     let state = load_safetensors("classifier.safetensors")?.tensors;
-    let layer = |name: &str| -> Result<_, String> {
-        let field = |key| {
-            let path = format!("{name}.{key}");
-            state.get(&path).cloned().ok_or_else(|| format!("Missing {path}"))
-        };
-        let q = Quantized::affine(field("weight")?, field("scales")?, field("biases")?, 64, 4);
-        let bias = field("bias")?;
-        Ok(move |x: &Array| x.quantized_matmul(&q, true).add(&bias))
-    };
-    let hidden = layer("hidden")?;
-    let digits = layer("digits")?;
+    let quant = Quant::affine(64, 4);
+    let hidden = QuantizedLinear::from_state(&state, "hidden", quant)?;
+    let digits = QuantizedLinear::from_state(&state, "digits", quant)?;
     let rows = std::fs::read("test.bin")?;
     for index in 0..3 {
         let row = rows.get(65 * index..65 * (index + 1)).ok_or("Short record")?;
@@ -51,9 +44,9 @@ fn predict() -> Result<(), Box<dyn Error>> {
             return Err("Pixel outside 0..16".into());
         }
         let x = Array::from_slice(&pixels.map(|v| f32::from(v) / 16.0), [1, 64]);
-        let scores = digits(&hidden(&x).maximum(0.0)).to_vec::<f32>()?;
-        let class = (0..10).max_by(|&a, &b| scores[a].total_cmp(&scores[b])).unwrap();
-        println!("{class} {scores:?}");
+        let scores = digits.forward(&relu(&hidden.forward(&x)));
+        let class = scores.argmax(1).item::<u32>()?;
+        println!("{class} {:?}", scores.to_vec::<f32>()?);
     }
     Ok(())
 }
@@ -67,15 +60,22 @@ Install with `python -m pip install nuvec`. Save this as `predict.py` and run `p
 from pathlib import Path
 import numpy as np
 import nuvec as nv
+import nuvec.nn as nn
 
-with nv.device("cpu"):
-    state = nv.load_safetensors(Path("classifier.safetensors").read_bytes())
-    layer = nv.nn.QuantizedLinear.from_weights
-    model = nv.nn.Sequential(
-        layer(state, "hidden", bits=4, group_size=64),
-        nv.nn.ReLU(),
-        layer(state, "digits", bits=4, group_size=64),
-    )
+
+class Classifier(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.hidden = nn.QuantizedLinear(64, 64, group_size=64, bits=4)
+        self.digits = nn.QuantizedLinear(64, 10, group_size=64, bits=4)
+
+    def __call__(self, x):
+        return self.digits(nn.relu(self.hidden(x)))
+
+
+with nv.stream(nv.cpu):
+    model = Classifier()
+    model.load_weights("classifier.safetensors")
     rows = Path("test.bin").read_bytes()
     for i in range(3):
         row = rows[i * 65:(i + 1) * 65]
@@ -83,7 +83,7 @@ with nv.device("cpu"):
             raise ValueError("Expected 64 pixels in 0..16 and one label")
         pixels = np.frombuffer(row, dtype=np.uint8, count=64)
         x = nv.array(pixels.astype(np.float32).reshape(1, 64) / 16)
-        scores = model(x).numpy()[0]
+        scores = np.array(model(x))[0]
         print(int(scores.argmax()), scores.tolist())
 ```
 

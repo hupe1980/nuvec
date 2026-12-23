@@ -116,7 +116,7 @@ fn misuse_shape_mismatch() {
             rhs: vec![3]
         })
     );
-    assert!(err.to_string().contains("[2]") && err.to_string().contains("[3]"));
+    assert!(err.to_string().contains("Shapes (2) and (3)"), "{err}");
 }
 
 #[test]

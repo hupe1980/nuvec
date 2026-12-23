@@ -1,6 +1,7 @@
 //! Command encoding with minimal barriers, and submission.
 
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::ptr::NonNull;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
@@ -97,10 +98,11 @@ pub struct CommandBuffer {
     reads: Vec<usize>,
     writes: Vec<usize>,
     barriers: usize,
-    /// In-flight guards of the buffers used, and the buffers themselves (kept alive).
+    /// One in-flight guard per buffer used, whether this command buffer writes it, and the
+    /// buffers themselves (kept alive).
     guards: Vec<(Arc<Guard>, bool)>,
-    /// Per buffer (by id): its uses in this command buffer, all and the writing ones.
-    uses: HashMap<usize, (usize, usize)>,
+    /// Per buffer (by id): its index in `guards`.
+    uses: HashMap<usize, usize, BuildHasherDefault<IdHasher>>,
     retained: Vec<Retained<ProtocolObject<dyn MTLBuffer>>>,
     /// An event wait ended the last encoder: the next one waits for this buffer's fences.
     after_wait: bool,
@@ -128,7 +130,7 @@ impl Device {
             writes: Vec::new(),
             barriers: 0,
             guards: Vec::new(),
-            uses: HashMap::new(),
+            uses: HashMap::default(),
             retained: Vec::new(),
             after_wait: false,
             kernels: Vec::new(),
@@ -317,21 +319,25 @@ impl CommandBuffer {
             self.reads.clear();
             self.writes.clear();
         }
-        let encoder = self.encoder()?.clone();
+        self.encoder()?;
+        let encoder = self.encoder.as_ref().expect("created above");
         if let Some(own) = &self.own {
-            let own = Retained::as_ptr(own) as usize;
+            let own = Retained::as_ptr(own);
             for (buffer, _, write) in args.iter().filter_map(Arg::buffer) {
-                for fence in buffer.pending_fences(write) {
-                    let key = Retained::as_ptr(&fence) as usize;
-                    let seen = self
-                        .waited
-                        .iter()
-                        .any(|f| Retained::as_ptr(f) as usize == key);
-                    if key != own && !seen {
-                        encoder.waitForFence(&fence);
-                        self.waited.push(fence);
-                    }
+                // A buffer this command buffer already uses this way waited at its first use:
+                // other command buffers cannot add a pending use meanwhile (`check`).
+                let known = self.uses.get(&buffer.id());
+                if known.is_some_and(|&i| !write || self.guards[i].1) {
+                    continue;
                 }
+                let waited = &mut self.waited;
+                buffer.pending_fences(write, |fence| {
+                    let key = Retained::as_ptr(fence);
+                    if key != own && !waited.iter().any(|f| Retained::as_ptr(f) == key) {
+                        encoder.waitForFence(fence);
+                        waited.push(fence.clone());
+                    }
+                });
             }
         }
         encoder.setComputePipelineState(pipeline.raw());
@@ -366,15 +372,24 @@ impl CommandBuffer {
                 &mut self.reads
             })
             .push(buffer.id());
-            let uses = self.uses.entry(buffer.id()).or_default();
-            uses.0 += 1;
-            uses.1 += usize::from(write);
-            let guard = buffer.guard();
-            guard.acquire(write);
-            self.guards.push((guard, write));
-            self.retained.extend(buffer.retained());
+            match self.uses.get(&buffer.id()) {
+                Some(&i) => {
+                    let (guard, written) = &mut self.guards[i];
+                    if write && !*written {
+                        guard.acquire_write();
+                        *written = true;
+                    }
+                }
+                None => {
+                    let guard = buffer.guard();
+                    guard.acquire(write);
+                    self.uses.insert(buffer.id(), self.guards.len());
+                    self.guards.push((guard, write));
+                    self.retained.extend(buffer.retained());
+                }
+            }
         }
-        dispatch(&encoder);
+        dispatch(encoder);
         Ok(())
     }
 
@@ -390,7 +405,10 @@ impl CommandBuffer {
                 return Err(GpuError::BufferInUse);
             }
             let (uses, writes) = buffer.unsubmitted();
-            let (own_uses, own_writes) = self.uses.get(&buffer.id()).copied().unwrap_or_default();
+            let (own_uses, own_writes) = self
+                .uses
+                .get(&buffer.id())
+                .map_or((0, 0), |&i| (1, usize::from(self.guards[i].1)));
             if writes > own_writes || (write && uses > own_uses) {
                 return Err(GpuError::BufferInUse);
             }
@@ -594,6 +612,27 @@ impl Drop for CommandBuffer {
             }
             self.retained.clear();
         });
+    }
+}
+
+/// Hashes buffer ids (addresses) without SipHash's cost; they are not attacker-chosen.
+#[derive(Default)]
+struct IdHasher(u64);
+
+impl Hasher for IdHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_usize(usize::from(b) ^ self.0.rotate_left(8) as usize);
+        }
+    }
+
+    fn write_usize(&mut self, n: usize) {
+        let x = (n as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        self.0 = x ^ (x >> 29);
     }
 }
 

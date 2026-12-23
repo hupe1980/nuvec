@@ -1,12 +1,12 @@
 +++
-title = "Distributed"
-description = "Run a Rust program across processes or Macs. Configure a TCP ring, exchange arrays and split linear layers for tensor parallelism."
+title = "Distributed computing"
+description = "How to run a nuvec program across processes or Macs with MLX's TCP ring or JACCL backend, use collectives, shard linear layers and secure the group."
 weight = 115
 [extra]
 group = "Libraries"
 +++
 
-`nuvec::distributed` is MLX's `mx.distributed`: a group of processes, each with a rank, runs the same program, and collective operations combine their arrays. The collectives are ordinary lazy operations: they run when their result is evaluated, and they compose with `grad`, `vmap` and `compile`.
+With `nuvec::distributed`, each process runs the same program and has a unique number called its rank. Collective operations combine arrays across ranks. Like other lazy operations, they run when you evaluate the result and work with `grad`, `vmap` and `compile`.
 
 ## Launching a group
 
@@ -21,18 +21,18 @@ The ring reads `MLX_HOSTFILE`, a JSON list with one entry per rank of `"host:por
 Each address is one TCP connection to that rank's ring neighbour; list several per rank to spread large transfers over more connections. Without the environment, `init(false)` returns the group of this process alone, where every collective is the identity, so the same code runs on one machine unchanged.
 
 ```rust
-use nuvec::prelude::*;
 use nuvec::distributed;
+use nuvec::prelude::*;
 
-# fn main() -> Result<()> {
-let group = distributed::init(false)?;
-let x = array![1.0, 2.0, 3.0];
-let total = distributed::all_sum(&x, None); // the element-wise sum over every rank
-let all = distributed::all_gather(&x, None); // every rank's x, in rank order
-assert_eq!(total.shape(), [3]);
-assert_eq!(all.shape(), [3 * group.size() as i32]);
-# Ok(())
-# }
+fn main() -> Result<()> {
+    let group = distributed::init(false)?;
+    let x = array![1.0, 2.0, 3.0];
+    let total = distributed::all_sum(&x, None); // the element-wise sum over every rank
+    let all = distributed::all_gather(&x, None); // every rank's x, in rank order
+    assert_eq!(total.shape(), [3]);
+    assert_eq!(all.shape(), [3 * group.size() as i32]);
+    Ok(())
+}
 ```
 
 ## Collectives
@@ -53,23 +53,23 @@ As in MLX, the gradient of `all_sum` passes the cotangent through (each rank's l
 
 ## Tensor-parallel layers
 
-`nuvec_nn::sharded` splits a linear layer across a group as `mlx.nn` does: `AllToShardedLinear` keeps each rank's slice of the output features, and `ShardedToAllLinear` each rank's slice of the input features, summing the partial products with one `all_sum`. A pair of them splits an MLP (or attention's projections by heads) with one collective per pair. Both convert full-precision and quantized layers, and an uneven split is an error naming the layer. nuvec-lm shards whole models this way ([tensor parallelism](@/docs/llm.md#tensor-parallelism)).
+`nuvec::nn::sharded` splits a linear layer across a group as `mlx.nn` does: `AllToShardedLinear` keeps each rank's slice of the output features, and `ShardedToAllLinear` each rank's slice of the input features, summing the partial products with one `all_sum`. A pair of them splits an MLP (or attention's projections by heads) with one collective per pair. Both convert full-precision and quantized layers, and an uneven split is an error naming the layer. `nuvec::lm` shards whole models this way ([tensor parallelism](@/docs/llm.md#tensor-parallelism)).
 
 ```rust
 use nuvec::distributed::Group;
 use nuvec::{array, random};
-use nuvec_nn::Linear;
-use nuvec_nn::sharded::{AllToShardedLinear, ShardedToAllLinear};
+use nuvec::nn::Linear;
+use nuvec::nn::sharded::{AllToShardedLinear, ShardedToAllLinear};
 
-# fn main() -> nuvec::Result<()> {
-random::seed(0);
-let group = Group::single();
-let up = AllToShardedLinear::from_linear(&Linear::new(4, 16), &group)?;
-let down = ShardedToAllLinear::from_linear(&Linear::new(16, 4), &group)?;
-let y = down.forward(&up.forward(&array![[1.0, 2.0, 3.0, 4.0]]));
-assert_eq!(y.shape(), [1, 4]);
-# Ok(())
-# }
+fn main() -> nuvec::Result<()> {
+    random::seed(0);
+    let group = Group::single();
+    let up = AllToShardedLinear::from_linear(&Linear::new(4, 16), &group)?;
+    let down = ShardedToAllLinear::from_linear(&Linear::new(16, 4), &group)?;
+    let y = down.forward(&up.forward(&array![[1.0, 2.0, 3.0, 4.0]]));
+    assert_eq!(y.shape(), [1, 4]);
+    Ok(())
+}
 ```
 
 ## JACCL: RDMA over Thunderbolt 5 (experimental)

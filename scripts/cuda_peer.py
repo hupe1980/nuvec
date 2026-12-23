@@ -8,6 +8,8 @@ import re
 import sys
 import time
 
+MLX = "0.33.0"  # oracle: mlx
+
 
 def identity():
     """Fingerprint installed MLX extension and backend bytes before importing MLX."""
@@ -18,8 +20,8 @@ def identity():
             (f for f in dist.files or [] if ".so" in f.name),
             key=str,
         )
-        if dist.version != "0.33.0" or not files:
-            raise ValueError(f"expected {package} 0.33.0 Linux libraries")
+        if dist.version != MLX or not files:
+            raise ValueError(f"expected {package} {MLX} Linux libraries")
         for file in files:
             with file.locate().open("rb") as stream:
                 digest.update(
@@ -106,8 +108,8 @@ def main():
         raise SystemExit("MLX library digest or precision mismatch")
     import mlx.core as mx
 
-    if mx.__version__ != "0.33.0" or not mx.cuda.is_available():
-        raise SystemExit("MLX CUDA 0.33.0 required")
+    if mx.__version__ != MLX or not mx.cuda.is_available():
+        raise SystemExit(f"MLX CUDA {MLX} required")
     mx.set_default_device(mx.gpu)
     info = mx.device_info()
     if info.get("device_name") != "NVIDIA " + cell.split("/")[1]:

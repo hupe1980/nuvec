@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["mlx==0.32.5", "mlx-lm==0.32.2", "safetensors==0.8.0", "numpy==2.5.5"]
+# dependencies = ["mlx==0.32.5", "mlx-lm==0.32.2", "safetensors==0.8.0", "numpy==2.5.5"]  # recorded
 # ///
 """Measure the 30B adapter on three reserved Rust files, or verify its report offline."""
 
@@ -328,17 +328,17 @@ def collect(args):
     )
     if args.binary is None:
         subprocess.run(
-            ["cargo", "build", "--locked", "--release", "-p", "nuvec-lm", "--example", "lora"],
+            ["cargo", "build", "--locked", "--release", "-p", "nuvec", "--bin", "nuvec"],
             cwd=ROOT,
             check=True,
         )
-        args.binary = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")) / "release/examples/lora"
+        args.binary = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")) / "release/nuvec"
     evaluator = args.binary.resolve()
     trainer = (args.trainer or args.binary).resolve()
     for path in (trainer, evaluator):
         require(
             path.is_file() and os.access(path, os.X_OK),
-            f"build the release lora example or supply its path: {path}",
+            f"build the release nuvec binary or supply its path: {path}",
         )
     # Stage a bundle on its destination volume so publication can link complete files.
     with tempfile.TemporaryDirectory(dir=destination.parent if args.bundle else None) as temp:
@@ -359,6 +359,7 @@ def collect(args):
         updates = outputs(
             [
                 trainer,
+                "lora",
                 "--model",
                 model,
                 "--train",
@@ -427,6 +428,7 @@ def collect(args):
                         obs = outputs(
                             [
                                 evaluator,
+                                "lora",
                                 "--model",
                                 model,
                                 "--test",
@@ -489,7 +491,7 @@ def main():
     run.add_argument(
         "--binary",
         type=Path,
-        help="use an existing release evaluation worker (otherwise built automatically)",
+        help="use an existing release nuvec binary as the evaluation worker (otherwise built automatically)",
     )
     run.add_argument("--trainer", type=Path, help="frozen training worker (defaults to --binary)")
     run.add_argument("--initial", type=Path, help="reuse an exact copy of the archived initialization")

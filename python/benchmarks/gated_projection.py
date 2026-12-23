@@ -10,6 +10,7 @@ from time import perf_counter_ns
 import numpy as np
 
 import nuvec as nv
+from nuvec._device import _use
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("device", choices=["cpu", "metal", "cuda"])
@@ -24,29 +25,36 @@ for weight in host[1:]:
     weight /= np.sqrt(weight.shape[0])
 
 
+def ready(a: nv.array) -> nv.array:
+    nv.eval(a)
+    return a
+
+
+def swiglu(a: nv.array, b: nv.array) -> nv.array:
+    return a * nv.sigmoid(a) * b
+
+
 def rss_bytes() -> int:
     peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     return peak if sys.platform == "darwin" else peak * 1024
 
 
 def split() -> None:
-    gate, up, down = [nv.array(a).eval() for a in host[1:]]
-    resident = nv.array(host[0]).eval() if args.mode == "resident" else None
+    gate, up, down = [ready(nv.array(a)) for a in host[1:]]
+    resident = ready(nv.array(host[0])) if args.mode == "resident" else None
     samples = []
     for i in range(19):
         start = perf_counter_ns()
         if resident is None:
-            x = nv.array(host[0]).eval()
+            x = ready(nv.array(host[0]))
             placed = perf_counter_ns()
         else:
             x = resident
             placed = start
-        y = (nv.swiglu(x @ gate, x @ up) @ down).eval()
+        y = ready(swiglu(x @ gate, x @ up) @ down)
         done = perf_counter_ns()
-        actual = y.numpy()
+        actual = np.asarray(y)
         end = perf_counter_ns()
-        if y.device != args.device:
-            raise RuntimeError(f"unexpected device {y.device}")
         del x, y
         if i == 0:
             initial_rss = rss_bytes()
@@ -90,17 +98,15 @@ def split() -> None:
         raise SystemExit(1)
 
 
-with nv.device(args.device):
+with _use(args.device):
     if args.mode:
         split()
         raise SystemExit(0)
-    x, gate, up, down = [nv.array(a).eval() for a in host]
+    x, gate, up, down = [ready(nv.array(a)) for a in host]
 
     def project() -> np.ndarray:
-        y = nv.swiglu(x @ gate, x @ up) @ down
-        if y.device != args.device:
-            raise RuntimeError(f"unexpected device {y.device}")
-        return y.numpy()
+        y = swiglu(x @ gate, x @ up) @ down
+        return np.asarray(y)
 
     for _ in range(3):
         project()

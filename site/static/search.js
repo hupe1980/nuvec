@@ -1,9 +1,11 @@
 // Docs search: loads Zola's elasticlunr index on first use and lists the top matches.
 // Press "/" to focus the field, Escape to clear it.
 (function () {
-  const topics = document.querySelector(".sidebar .topics");
-  if (topics) {
-    const wide = matchMedia("(min-width: 861px)");
+  // Keep navigation accessible without JavaScript and compact on small screens.
+  for (const [selector, width] of [[".sidebar .topics", 861], [".toc details", 1201]]) {
+    const topics = document.querySelector(selector);
+    if (!topics) continue;
+    const wide = matchMedia(`(min-width: ${width}px)`);
     const sync = () => { topics.open = wide.matches; };
     sync();
     wide.addEventListener("change", sync);
@@ -13,12 +15,12 @@
   const list = document.getElementById("search-results");
   if (!input || !list) return;
 
-  const base = document.querySelector('link[rel="icon"]').href.replace(/favicon\.svg.*$/, "");
+  const base = new URL(".", document.currentScript.src);
   let index = null;
   let loading = null;
 
   function load() {
-    loading = loading || fetch(base + "search_index.en.json")
+    loading = loading || fetch(new URL("search_index.en.json", base))
       .then((r) => {
         if (!r.ok) throw new Error("Index unavailable");
         return r.json();
@@ -62,6 +64,7 @@
     }
   });
   input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.isComposing && !list.hidden) list.querySelector("a")?.click();
     if (e.key === "Escape") { input.value = ""; render(""); input.blur(); }
   });
   document.addEventListener("keydown", (e) => {

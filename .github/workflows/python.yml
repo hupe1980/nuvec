@@ -63,7 +63,7 @@ jobs:
           args: --release --locked -m python/Cargo.toml --out dist -i python${{ matrix.python }}
       - name: Test installed wheel
         run: |
-          python -m pip install --only-binary=:all: dist/*.whl pytest
+          python -m pip install --only-binary=:all: dist/*.whl pytest numpy
           python -c 'import nuvec as nv; assert nv.device_report()[2].status == "not_built"'
           python -m pytest -q python/tests
       - name: Test optional BF16 interop
@@ -71,13 +71,33 @@ jobs:
         run: |
           wheel=(dist/*.whl)
           python -m pip install --only-binary=:all: "${wheel[0]}[bf16]"
-          python -c 'import nuvec as nv; print(nv.bfloat16)'
-          python -m pytest -q python/tests/test_bfloat16.py
+          python -m pytest -q python/tests/test_array.py::test_bfloat16_to_numpy
+      - name: Compare the API and results with MLX
+        if: runner.os == 'macOS' && matrix.python == '3.11'
+        run: |
+          python -m pip install --only-binary=:all: mlx==0.33.0
+          python scripts/checks/python_surface.py
+          python -m pytest -q python/tests/test_ops.py python/tests/test_random.py python/tests/test_port_corpus.py
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: python-wheel-${{ matrix.os }}-${{ matrix.python }}
           path: dist/*.whl
           if-no-files-found: error
+
+  stubs:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: "1.97.0"
+      - name: Regenerate the type stubs and require no diff
+        run: |
+          cd python && uvx --from 'maturin>=1.16,<2' maturin generate-stubs -o target-stubs
+          diff -ru nuvec/_native target-stubs/nuvec/_native
 
   sdist:
     runs-on: ubuntu-latest

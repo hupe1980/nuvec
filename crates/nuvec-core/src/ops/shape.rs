@@ -12,19 +12,16 @@ fn invalid(name: &str, message: impl std::fmt::Display) -> Error {
 }
 
 /// `axis` (negative from the end) as an index into `ndim` dimensions.
-fn axis_of(name: &str, axis: i32, ndim: usize) -> Result<usize> {
+fn axis_of(name: &'static str, axis: i32, ndim: usize) -> Result<usize> {
     let n = ndim as i32;
     let a = if axis < 0 { axis + n } else { axis };
     if a < 0 || a >= n.max(0) {
-        return Err(invalid(
-            name,
-            format!("axis {axis} is out of range for {ndim} dimensions"),
-        ));
+        return Err(Error::invalid_axis(name, axis.into(), ndim));
     }
     Ok(a as usize)
 }
 
-fn axes_of(name: &str, axes: Option<&[i32]>, ndim: usize) -> Result<Vec<usize>> {
+fn axes_of(name: &'static str, axes: Option<&[i32]>, ndim: usize) -> Result<Vec<usize>> {
     match axes {
         None => Ok((0..ndim).collect()),
         Some(list) => list.iter().map(|&a| axis_of(name, a, ndim)).collect(),
@@ -716,10 +713,13 @@ pub fn inner(a: &Array, b: &Array) -> Array {
     tensordot(a, b, &[-1], &[-1])
 }
 
-/// The outer product of the flattened arrays.
+/// The outer product of two 1-D arrays (MLX's `outer`); other ranks fail.
 #[track_caller]
 pub fn outer(a: &Array, b: &Array) -> Array {
     sticky("outer", &[a, b], || {
+        if a.ndim() != 1 || b.ndim() != 1 {
+            return Err(Error::InvalidArgument("Inputs must be 1-D arrays.".into()));
+        }
         imp::multiply(
             &imp::reshape(a, &[a.size() as isize, 1])?,
             &imp::reshape(b, &[1, b.size() as isize])?,
@@ -1184,24 +1184,62 @@ fn repeated(t: &[char]) -> Option<(usize, usize)> {
 /// The `n`-th discrete difference along `axis` (`a[1:] − a[:-1]`, `n` times).
 #[track_caller]
 pub fn diff(a: &Array, n: i32, axis: i32) -> Array {
-    sticky("diff", &[a], || {
-        if n < 0 {
-            return Err(invalid("diff", "a negative order"));
+    sticky("diff", &[a], || diff_of(a, n, axis))
+}
+
+/// [`diff`] of `a` with `prepend` and `append` joined to it along `axis` first (MLX's
+/// `diff(a, n, axis, prepend=, append=)`): they match `a`'s shape except along `axis`, and
+/// the dtypes promote as in [`concatenate`](crate::ops::concatenate).
+///
+/// ```
+/// use nuvec_core::{array, ops};
+///
+/// let d = ops::diff_with(&array![1, 4, 9], 1, -1, Some(&array![0]), Some(&array![16]));
+/// assert_eq!(d.to_vec::<i32>().unwrap(), [1, 3, 5, 7]);
+/// ```
+#[track_caller]
+pub fn diff_with(
+    a: &Array,
+    n: i32,
+    axis: i32,
+    prepend: Option<&Array>,
+    append: Option<&Array>,
+) -> Array {
+    let mut ins: Vec<&Array> = vec![a];
+    ins.extend(prepend);
+    ins.extend(append);
+    sticky("diff", &ins, || {
+        if prepend.is_none() && append.is_none() {
+            return diff_of(a, n, axis);
         }
-        let d = axis_of("diff", axis, a.ndim())?;
-        let mut x = a.clone();
-        for _ in 0..n {
-            let len = x.dims()[d] as isize;
-            if len == 0 {
-                break;
-            }
-            x = imp::subtract(
-                &slice_axis(&x, d, 1, len, 1)?,
-                &slice_axis(&x, d, 0, len - 1, 1)?,
-            )?;
-        }
-        Ok(x)
+        let parts: Vec<Array> = prepend
+            .into_iter()
+            .chain([a])
+            .chain(append)
+            .cloned()
+            .collect();
+        let joined = crate::indexing::concatenate(&parts, axis as isize)?;
+        diff_of(&joined, n, axis)
     })
+}
+
+fn diff_of(a: &Array, n: i32, axis: i32) -> Result<Array> {
+    if n < 0 {
+        return Err(invalid("diff", "a negative order"));
+    }
+    let d = axis_of("diff", axis, a.ndim())?;
+    let mut x = a.clone();
+    for _ in 0..n {
+        let len = x.dims()[d] as isize;
+        if len == 0 {
+            break;
+        }
+        x = imp::subtract(
+            &slice_axis(&x, d, 1, len, 1)?,
+            &slice_axis(&x, d, 0, len - 1, 1)?,
+        )?;
+    }
+    Ok(x)
 }
 
 /// The median over `axes` (all axes for `None`): the middle element, or the mean of the

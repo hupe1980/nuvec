@@ -776,14 +776,27 @@ pub(crate) fn arange(start: f64, stop: f64, step: f64, dtype: DType) -> Result<A
         }
         real.max(0.0) as usize
     };
-    // `i * step` would be NaN for i = 0 and an infinite step.
-    filled(&[len], dtype, |i| {
-        Canon::Float(if i == 0 {
-            start
-        } else {
-            start + i as f64 * step
-        })
-    })
+    let bytes = shape::checked_nbytes(&[len], dtype.size())?;
+    // CUDA streams run a narrow set of kernels without CPU fallback: filled at once there.
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    let cuda = crate::default_stream().device.kind == crate::DeviceKind::Cuda;
+    #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+    let cuda = false;
+    if bytes < LAZY_FILL_BYTES || cuda {
+        return Array::from_buffer(
+            crate::kernels::arange(start, step, len, dtype)?,
+            dtype,
+            &[len],
+        );
+    }
+    // From `LAZY_FILL_BYTES`, filled when evaluated, on the stream's device (MLX's `Arange`).
+    let primitive = Primitive::Arange {
+        start: start.to_bits(),
+        step: step.to_bits(),
+        len,
+        dtype,
+    };
+    Ok(Array::from_op(primitive, Vec::new())?.remove(0))
 }
 
 /// An array whose element `i` (row-major) is `value(i)` converted to `dtype`.

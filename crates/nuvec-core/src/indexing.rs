@@ -90,7 +90,8 @@ pub(crate) fn take(a: &Array, indices: &Array, axis: Option<isize>) -> Result<Ar
     reshape(&out, &shape)
 }
 
-fn scatter(
+/// A copy of `a` with `values` combined by `reduce` at `indices` along `axis`.
+pub(crate) fn scatter(
     a: &Array,
     indices: &Array,
     values: &Array,

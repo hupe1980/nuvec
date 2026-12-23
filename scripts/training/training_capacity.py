@@ -302,7 +302,7 @@ def trial(cell, snap, batch_file, adapter, binary, layers, number):
     record["number"] = number
     with tempfile.TemporaryDirectory() as output:
         if engine == "nuvec":
-            cmd = [binary, "--model", snap, "--token-batch", batch_file, "--resume-adapter-file",
+            cmd = [binary, "lora", "--model", snap, "--token-batch", batch_file, "--resume-adapter-file",
                    adapter, "--adapter-path", output, "--train", "--batch-size", "4", "--iters",
                    str(UPDATES), "--num-layers", str(layers), "--max-seq-length", str(cell["length"]),
                    "--steps-per-report", "1"]
@@ -446,12 +446,12 @@ def collect(args, snapshot, replay=None):
         raise ValueError("the supplied model differs from the saved checkpoint; use --model PATH for the original snapshot")
     binary = args.binary
     if binary is None:
-        subprocess.run(["cargo", "build", "--release", "-p", "nuvec-lm", "--example", "lora"],
+        subprocess.run(["cargo", "build", "--release", "-p", "nuvec", "--bin", "nuvec"],
                        cwd=ROOT, check=True)
         target = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target"))
-        binary = target / "release/examples/lora"
+        binary = target / "release/nuvec"
     if not binary.is_file() or not os.access(binary, os.X_OK):
-        raise ValueError(f"expected an executable Nuvec lora example at {binary}")
+        raise ValueError(f"expected an executable nuvec binary at {binary}")
     git = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     with tempfile.TemporaryDirectory() as temp:
         work = Path(temp)

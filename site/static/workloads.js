@@ -15,7 +15,6 @@
       if (["matmul", "packed", "bf16"].includes(work)) {
         key = device === "cuda" ? "cuda" : `${work}-${device}`;
       }
-      if (work === "speech") key = "speech";
     }
     command = "";
     for (const answer of answers) {

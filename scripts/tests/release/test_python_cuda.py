@@ -161,12 +161,12 @@ esac
 case "$*" in
     "-m nuvec --check cuda --json")
         if [ "${CUDA_VISIBLE_DEVICES-visible}" = "" ]; then exit 1; fi ;;
-    *test_installed_bfloat16_check*)
+    "-m nuvec --check cpu --workload bf16 --json"|*test_bfloat16_to_numpy*)
         test "${CUDA_VISIBLE_DEVICES-visible}" = ""
         echo hidden >> "$TMPDIR/../steps" ;;
     *".whl[bf16]") echo extra >> "$TMPDIR/../steps" ;;
-    *test_bfloat16_projection*)
-        test "$NUVEC_REQUIRE_GPU" = 1
+    "-m nuvec --check cuda --workload bf16 --json")
+        test -n "${CUDA_VISIBLE_DEVICES-visible}"
         echo projection >> "$TMPDIR/../steps" ;;
 esac
 """

@@ -334,9 +334,6 @@ struct QuantizedBlockLoader {
   threadgroup T* dst;
   const device uint8_t* src;
   const device uint8_t* scales;
-  // nvfp4 tensor scale, folded into the group scale as fp_dequantize does.
-  // Kept in float: it is ~1e-5, so in fp16 small scales lose most bits.
-  float inv_scale_enc = 1.0f;
 
   QuantizedBlockLoader(
       const device uint8_t* src_,
@@ -361,9 +358,7 @@ struct QuantizedBlockLoader {
         scales(
             scales_ + bi * src_ld / group_size +
             (bj * pack_factor) / group_size) {
-    if constexpr (has_global_scale) {
-      inv_scale_enc = *global_scale / (F8E4M3_MAX * F4E2M1_MAX);
-    }
+    (void)global_scale;
   }
 
   void load_unsafe() const thread {
@@ -371,8 +366,7 @@ struct QuantizedBlockLoader {
       return;
     }
 
-    float scale =
-        float(dequantize_scale<T, group_size>(*scales)) * inv_scale_enc;
+    float scale = float(dequantize_scale<T, group_size>(*scales));
     for (int i = 0; i < n_reads; i++) {
       dequantize<T, bits>(
           src[i * bytes_per_pack], scale, dst + i * pack_factor);
@@ -391,8 +385,7 @@ struct QuantizedBlockLoader {
       return;
     }
 
-    float scale =
-        float(dequantize_scale<T, group_size>(*scales)) * inv_scale_enc;
+    float scale = float(dequantize_scale<T, group_size>(*scales));
     for (int i = 0; i < n_reads; i++) {
       dequantize<T, bits>(
           src[i * bytes_per_pack], scale, dst + i * pack_factor);
@@ -729,10 +722,17 @@ METAL_FUNC void fp_qmv_impl(
 // [2, vector_limit) band between qmv (M==1) and qmm. Each thread owns one
 // output row that k_lanes lanes reduce over K; the vecs_per_tg vectors are
 // streamed so each weight group is dequantized once and reused across them.
-template <typename T, int group_size, int bits, int vecs_per_tg, int k_lanes>
+template <
+    typename T,
+    int group_size,
+    int bits,
+    bool has_global_scale,
+    int vecs_per_tg,
+    int k_lanes>
 METAL_FUNC void fp_qmv_wide_impl(
     const device uint32_t* w,
     const device uint8_t* scales,
+    const device float* global_scale,
     const device T* x,
     device T* y,
     const constant int& in_vec_size,
@@ -835,10 +835,20 @@ METAL_FUNC void fp_qmv_wide_impl(
     }
   }
 
+  float inv_scale_enc = 1.0f;
+  if constexpr (has_global_scale) {
+    inv_scale_enc = *global_scale / (F8E4M3_MAX * F4E2M1_MAX);
+  }
+
   if (k_lane == 0 && out_row < out_vec_size) {
     for (int v = 0; v < vecs_per_tg; v++) {
       if (vec0 + v < M) {
-        y[(vec0 + v) * out_vec_size + out_row] = static_cast<T>(result[v]);
+        if constexpr (has_global_scale) {
+          y[(vec0 + v) * out_vec_size + out_row] =
+              static_cast<T>(result[v] * inv_scale_enc);
+        } else {
+          y[(vec0 + v) * out_vec_size + out_row] = static_cast<T>(result[v]);
+        }
       }
     }
   }
@@ -1012,8 +1022,7 @@ METAL_FUNC void fp_qmm_t_impl(
       1,
       WM * WN * SIMD_SIZE,
       group_size,
-      bits,
-      has_global_scale>;
+      bits>;
 
   // Set the block
   const int K_w = K * bytes_per_pack / pack_factor;
@@ -1032,7 +1041,7 @@ METAL_FUNC void fp_qmm_t_impl(
   const short num_els = min(BM, M - y_row);
   const short num_outs = min(BN, N - y_col);
   loader_x_t loader_x(x, K, Xs, simd_gid, simd_lid);
-  loader_w_t loader_w(wl, scales, K, Ws, simd_gid, simd_lid, global_scale);
+  loader_w_t loader_w(wl, scales, K, Ws, simd_gid, simd_lid);
   mma_t mma_op(simd_gid, simd_lid);
 
   constexpr bool partial_k = group_size % BK != 0;
@@ -1103,6 +1112,14 @@ METAL_FUNC void fp_qmm_t_impl(
     }
   }
 
+  // nvfp4 tensor scale in the float32 accumulator epilogue (MLX 0.33, mlx#5066).
+  if constexpr (has_global_scale) {
+    const float inv_scale_enc = *global_scale / (F8E4M3_MAX * F4E2M1_MAX);
+    for (short i = 0; i < decltype(mma_op.Ctile)::kElemsPerTile; i++) {
+      mma_op.Ctile.elems()[i] *= inv_scale_enc;
+    }
+  }
+
   // Store results to device memory
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (num_els < BM || num_outs < BN) {
@@ -1161,8 +1178,7 @@ METAL_FUNC void fp_qmm_n_impl(
       0,
       WM * WN * SIMD_SIZE,
       group_size,
-      bits,
-      has_global_scale>;
+      bits>;
 
   auto wl = (const device uint8_t*)w;
 
@@ -1177,7 +1193,7 @@ METAL_FUNC void fp_qmm_n_impl(
   // Make the x loader and mma operation
   const short num_els = min(BM, M - y_row);
   loader_x_t loader_x(x, K, Xs, simd_gid, simd_lid);
-  loader_w_t loader_w(wl, scales, N, Ws, simd_gid, simd_lid, global_scale);
+  loader_w_t loader_w(wl, scales, N, Ws, simd_gid, simd_lid);
   mma_t mma_op(simd_gid, simd_lid);
 
   constexpr bool partial_n = group_size % BN != 0;
@@ -1268,6 +1284,14 @@ METAL_FUNC void fp_qmm_n_impl(
         loader_x.next();
         loader_w.next();
       }
+    }
+  }
+
+  // nvfp4 tensor scale in the float32 accumulator epilogue (MLX 0.33, mlx#5066).
+  if constexpr (has_global_scale) {
+    const float inv_scale_enc = *global_scale / (F8E4M3_MAX * F4E2M1_MAX);
+    for (short i = 0; i < decltype(mma_op.Ctile)::kElemsPerTile; i++) {
+      mma_op.Ctile.elems()[i] *= inv_scale_enc;
     }
   }
 
@@ -1531,12 +1555,14 @@ template <
     typename T,
     int group_size,
     int bits,
+    bool has_global_scale,
     int vecs_per_tg,
     int k_lanes,
     bool batched>
 [[kernel]] void fp_qmv_wide(
     const device uint32_t* w,
     const device uint8_t* scales,
+    const device float* global_scale,
     const device T* x,
     device T* y,
     const constant int& in_vec_size,
@@ -1568,8 +1594,18 @@ template <
         s_strides,
         tid);
   }
-  fp_qmv_wide_impl<T, group_size, bits, vecs_per_tg, k_lanes>(
-      w, scales, x, y, in_vec_size, out_vec_size, M, tid, simd_gid, simd_lid);
+  fp_qmv_wide_impl<T, group_size, bits, has_global_scale, vecs_per_tg, k_lanes>(
+      w,
+      scales,
+      global_scale,
+      x,
+      y,
+      in_vec_size,
+      out_vec_size,
+      M,
+      tid,
+      simd_gid,
+      simd_lid);
 }
 
 template <
@@ -2278,8 +2314,7 @@ template <
       transpose,
       WM * WN * SIMD_SIZE,
       group_size,
-      bits,
-      has_global_scale>;
+      bits>;
 
   threadgroup T Xs[BM * BK_padded];
   threadgroup T Ws[transpose ? BN * BK_padded : BK * BN_padded];
@@ -2330,8 +2365,7 @@ template <
       transpose ? K : N,
       Ws,
       simd_group_id,
-      simd_lane_id,
-      global_scale + group);
+      simd_lane_id);
 
   // Tile aligned so check outside of the hot loop
   if (tgp_bm == BM && (mlx::steel::align_N || tgp_bn == BN)) {
@@ -2340,7 +2374,6 @@ template <
       threadgroup_barrier(mem_flags::mem_threadgroup);
       gemm_loop_finalize(Xs, Ws, mma_op, loader_x, loader_w, tile_x, tile_w);
     }
-    mma_op.store_result(y, N);
   }
 
   // Tile partially aligned check rows
@@ -2351,7 +2384,6 @@ template <
       threadgroup_barrier(mem_flags::mem_threadgroup);
       gemm_loop_finalize(Xs, Ws, mma_op, loader_x, loader_w, tile_x, tile_w);
     }
-    mma_op.store_result_safe(y, N, short2(BN, tgp_bm));
   }
 
   // Tile partially aligned check cols
@@ -2362,7 +2394,6 @@ template <
       threadgroup_barrier(mem_flags::mem_threadgroup);
       gemm_loop_finalize(Xs, Ws, mma_op, loader_x, loader_w, tile_x, tile_w);
     }
-    mma_op.store_result_safe(y, N, short2(tgp_bn, BM));
   }
 
   // Nothing aligned so check both rows and cols
@@ -2373,7 +2404,21 @@ template <
       threadgroup_barrier(mem_flags::mem_threadgroup);
       gemm_loop_finalize(Xs, Ws, mma_op, loader_x, loader_w, tile_x, tile_w);
     }
-    mma_op.store_result_safe(y, N, short2(tgp_bn, tgp_bm));
+  }
+
+  // nvfp4 tensor scale in the float32 accumulator epilogue (MLX 0.33, mlx#5066).
+  if constexpr (has_global_scale) {
+    const float inv_scale_enc = global_scale[group] / (F8E4M3_MAX * F4E2M1_MAX);
+    for (short i = 0; i < decltype(mma_op.Ctile)::kElemsPerTile; i++) {
+      mma_op.Ctile.elems()[i] *= inv_scale_enc;
+    }
+  }
+
+  if (tgp_bm == BM && (mlx::steel::align_N || tgp_bn == BN)) {
+    mma_op.store_result(y, N);
+  } else {
+    mma_op.store_result_safe(
+        y, N, short2((mlx::steel::align_N || tgp_bn == BN) ? BN : tgp_bn, tgp_bm));
   }
 }
 

@@ -9,8 +9,9 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 homepage.workspace = true
+documentation = "https://docs.rs/nuvec-cpu"
 readme.workspace = true
-keywords.workspace = true
+keywords = ["mlx", "cpu", "simd", "blas", "accelerate"]
 categories.workspace = true
 
 [dependencies]

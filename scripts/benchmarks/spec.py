@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["mlx==0.32.5", "mlx-lm==0.32.2"]
+# dependencies = ["mlx==0.33.0", "mlx-lm==0.32.2"]
 # ///
 """Speculative decoding: nuvec-lm vs mlx-lm on the same machine, the committed natural
 prompt, 256 greedy tokens, one model process at a time.
@@ -55,7 +55,7 @@ def nuvec(model: str, extra: list[str]) -> float:
 
 
 def main() -> None:
-    subprocess.run(["cargo", "build", "-q", "--release", "-p", "nuvec-lm", "--example", "bench"],
+    subprocess.run(["cargo", "build", "-q", "--release", "-p", "nuvec", "--example", "bench"],
                    cwd=ROOT, check=True)
     print("| model | mlx-lm plain | mlx-lm draft model | nuvec plain | nuvec MTP | nuvec lookup |")
     print("|---|---:|---:|---:|---:|---:|")

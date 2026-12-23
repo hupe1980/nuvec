@@ -17,23 +17,36 @@ function put(bytes) {
 function get(address) {
   if (!address) throw fail("context");
   const memory = rust.memory.buffer;
-  const length = new DataView(memory).getUint32(address, true);
+  const length = new DataView(memory).getInt32(address, true);
+  if (length < 0) throw Object.assign(fail("context"), { overflow: -length });
   return memory.slice(address + 4, address + 4 + length);
 }
 
 // Rust has checked every tensor and returned file-ordered upload ranges.
 // Authenticate the concatenated SHA-256 digests of 16 MiB chunks before
 // allowing the first inference. The tokenizer and header are pinned separately.
-async function upload(file, ranges, expected, { device, buffer, params, limits }) {
+export async function upload(file, ranges, expected, { device, buffer, params, limits }) {
   const chunk = 16 << 20;
   const hashes = new Uint8Array(32 * Math.ceil(file.size / chunk));
   const max = Math.min(limits.maxBufferSize, limits.maxStorageBufferBindingSize);
   if (ranges.some((v, i) => i % 6 === 1 && v * 4 > max)) throw fail("limits");
+  const readChunk = base => file.slice(base, base + chunk).arrayBuffer();
+  let bytes = await readChunk(0);
   let i = 0;
   for (let base = 0; base < file.size; base += chunk) {
-    const bytes = await file.slice(base, base + chunk).arrayBuffer();
-    hashes.set(new Uint8Array(await digest(bytes)), base / chunk * 32);
     const end = base + bytes.byteLength;
+    // Join all three jobs before the next write, including the final queue drain.
+    const [hash, next] = await Promise.all([
+      digest(bytes),
+      end < file.size ? readChunk(end) : undefined,
+      write(bytes, base, end),
+    ]);
+    hashes.set(new Uint8Array(hash), base / chunk * 32);
+    bytes = next;
+  }
+  await verify(hashes, expected);
+
+  async function write(bytes, base, end) {
     while (i < ranges.length && ranges[i+2] < end) {
       const [id, words, offset, length, dest, unit] = ranges.subarray(i, i+6);
       const start = Math.max(offset, base);
@@ -52,7 +65,6 @@ async function upload(file, ranges, expected, { device, buffer, params, limits }
     }
     await device.queue.onSubmittedWorkDone();
   }
-  await verify(hashes, expected);
 }
 
 const gather = (width, vocab) => `
@@ -166,8 +178,10 @@ async function open({ weights, tokenizer, checkpoint }) {
 // messages can run without waiting for GPU completion or reading logits.
 export async function prefill(model, handle, input, shouldStop) {
   while (input.length > 65) {
-    // Keep at least 32 rows for the tiled kernel on tails of 15–31.
-    const rows = input.length >= 80 && input.length <= 96 ? input.length - 32 : 65;
+    // Four-row tiles waste three rows at 65. Align without adding a submission.
+    const n = input.length;
+    const rows = n > 96 ? (n <= Math.ceil(n / 65) * 64 ? 64 : 65)
+      : n >= 80 ? n - 32 : 65;
     await model.append(handle, input.subarray(0, rows), true);
     if (shouldStop) {
       // scheduler.yield() can prioritize its continuation over a queued Stop.
@@ -186,7 +200,8 @@ async function generate({ prompt, maxTokens, stream, cancellable }) {
       !Number.isInteger(maxTokens) || maxTokens < 1 || maxTokens > 512) throw fail("context");
   put(prompt);
   let input = new Uint32Array(get(rust.tokenize(maxTokens)));
-  const positions = input.length + maxTokens - 1;
+  const promptTokens = input.length;
+  const positions = promptTokens + maxTokens - 1;
   const tokens = [];
   let text = "";
   const utf8 = new TextDecoder("utf-8", { ignoreBOM: true });
@@ -210,7 +225,7 @@ async function generate({ prompt, maxTokens, stream, cancellable }) {
       input = Uint32Array.of(id);
     }
     emit(0xffffffff);
-    return { text, tokens };
+    return { text, tokens, promptTokens, finishReason: tokens.length === maxTokens ? "length" : "eos" };
   } finally { model.cancel(handle); }
 }
 
@@ -229,7 +244,8 @@ self.onmessage = async ({ data }) => {
     const result = await (model ? generate(data) : open(data));
     postMessage(stopping ? { id, stopped: true } : { id, result });
   } catch (e) {
-    postMessage({ id, error: typeof e.code === "string" ? e.code : "runtime" });
+    if (e.code === "context" && Number.isInteger(e.overflow)) postMessage({ id, overflow: e.overflow });
+    else postMessage({ id, error: typeof e.code === "string" ? e.code : "runtime" });
   } finally {
     completed = id;
     active = 0;

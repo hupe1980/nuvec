@@ -1,4 +1,4 @@
-//! safetensors and npy against files written by MLX 0.32.5 and NumPy
+//! safetensors and npy against files written by MLX 0.33.0 and NumPy
 //! (`scripts/fixtures/io_fixtures.py`), and round trips through nuvec's writers.
 
 use std::path::PathBuf;
@@ -52,6 +52,43 @@ fn loads_mlx_safetensors() {
     // Loaded tensors take part in computation like any array.
     let doubled = (&t["f32"] * 2.0).sum_all();
     assert_eq!(doubled, 2.0 * ramp(12, 0.125).iter().sum::<f64>());
+}
+
+/// The writer gives MLX 0.33's bytes for the same tensors and metadata: data by descending
+/// element size then name, sorted header keys, the header padded to 8 bytes.
+#[test]
+fn writes_mlx_safetensors_bytes() {
+    let ints = |n: i32| ops::arange(0, n, 1);
+    let tensors = [
+        (
+            "bool",
+            ops::equal(ops::remainder(ints(6), 2), 0).reshape([2, 3]),
+        ),
+        ("u8", ints(5).astype(DType::U8)),
+        ("u32", ints(4).astype(DType::U32)),
+        ("i16", (ints(6) - 3).astype(DType::I16)),
+        ("i64", (ints(6) - 3).astype(DType::I64)),
+        (
+            "f16",
+            (ints(8).astype(DType::F32) * 0.25).astype(DType::F16),
+        ),
+        (
+            "bf16",
+            (ints(8).astype(DType::F32) * 0.5).astype(DType::BF16),
+        ),
+        ("f32", (ints(12).astype(DType::F32) * 0.125).reshape([3, 4])),
+        ("scalar", Array::from(2.5f32)),
+        ("empty", ops::zeros([0, 3], DType::F32)),
+    ];
+    let refs: Vec<(&str, &Array)> = tensors.iter().map(|(n, a)| (*n, a)).collect();
+    let bytes =
+        nuvec_io::encode_safetensors(&refs, &[("format", "mlx"), ("note", "ü \"q\"")]).unwrap();
+    assert_eq!(bytes, std::fs::read(fixture("mlx.safetensors")).unwrap());
+    let single = [("x", ops::ones([2], DType::F32))];
+    let refs: Vec<(&str, &Array)> = single.iter().map(|(n, a)| (*n, a)).collect();
+    let bytes = nuvec_io::encode_safetensors(&refs, &[]).unwrap();
+    let header = br#"{"__metadata__":null,"x":{"data_offsets":[0,8],"dtype":"F32","shape":[2]}}"#;
+    assert_eq!(&bytes[8..8 + header.len()], header);
 }
 
 trait SumAll {
@@ -268,7 +305,7 @@ fn reads_null_metadata_and_copies_misaligned_tensors() {
 
 #[test]
 fn unpadded_headers_are_copied_once() {
-    // An unpadded header (as MLX writes) leaves the whole data section misaligned: it is
+    // An unpadded header (as MLX before 0.33 writes) leaves the whole data section misaligned: it is
     // copied once, and every tensor reads its values from the copy.
     let h = b"{ \"w\":{\"dtype\":\"U32\",\"shape\":[2],\"data_offsets\":[0,8]},\"s\":{\"dtype\":\"BF16\",\"shape\":[2],\"data_offsets\":[8,12]},\"x\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[12,16]}}";
     assert_ne!(

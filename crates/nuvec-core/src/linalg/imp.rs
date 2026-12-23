@@ -41,6 +41,14 @@ fn invalid(name: &str, m: impl std::fmt::Display) -> Error {
 }
 
 impl LinalgOp {
+    /// Whether the operation takes complex64 inputs.
+    fn complex(&self) -> bool {
+        matches!(
+            self,
+            Self::Svd { .. } | Self::Eigh { .. } | Self::Eig { .. }
+        )
+    }
+
     pub(crate) fn name(&self) -> &'static str {
         match self {
             Self::Qr => "linalg::qr",
@@ -65,12 +73,21 @@ impl LinalgOp {
         let name = self.name();
         let a = &inputs[0];
         let d = a.dtype();
-        if !matches!(d, DType::F32 | DType::F64) {
+        // Complex64 for the SVD and the eigendecompositions, as MLX's.
+        let complex = self.complex();
+        if !(matches!(d, DType::F32 | DType::F64) || complex && d == DType::Complex64) {
+            let types = if complex {
+                "float32, float64 or complex64"
+            } else {
+                "float32 or float64"
+            };
             return Err(invalid(
                 name,
-                format!("arrays must have type float32 or float64, not {}", d.name()),
+                format!("arrays must have type {types}, not {}", d.name()),
             ));
         }
+        // Singular values and Hermitian eigenvalues are real.
+        let real = if d == DType::Complex64 { DType::F32 } else { d };
         if a.ndim() < 2 {
             return Err(invalid(name, "arrays must have at least 2 dimensions"));
         }
@@ -90,13 +107,15 @@ impl LinalgOp {
             Self::Svd { uv: true } => {
                 vec![
                     (d, with(&[rows, rows])),
-                    (d, with(&[k])),
+                    (real, with(&[k])),
                     (d, with(&[cols, cols])),
                 ]
             }
-            Self::Svd { uv: false } => vec![(d, with(&[k]))],
-            Self::Eigh { vectors: true, .. } => vec![(d, with(&[rows])), (d, with(&[rows, rows]))],
-            Self::Eigh { vectors: false, .. } => vec![(d, with(&[rows]))],
+            Self::Svd { uv: false } => vec![(real, with(&[k]))],
+            Self::Eigh { vectors: true, .. } => {
+                vec![(real, with(&[rows])), (d, with(&[rows, rows]))]
+            }
+            Self::Eigh { vectors: false, .. } => vec![(real, with(&[rows]))],
             Self::Eig { vectors } => {
                 let c = DType::Complex64;
                 let mut v = vec![(c, with(&[rows]))];
@@ -147,8 +166,88 @@ impl LinalgOp {
     pub(crate) fn eval_cpu(&self, operands: &[Operand<'_>]) -> Result<Vec<Data>> {
         match operands[0].0.dtype {
             DType::F32 => self.run::<f32>(operands),
+            DType::Complex64 => self.run_complex(operands),
             _ => self.run::<f64>(operands),
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    /// The SVD and eigendecompositions of complex64 matrices (interleaved `re, im`).
+    fn run_complex(&self, operands: &[Operand<'_>]) -> Result<Vec<Data>> {
+        let name = self.name();
+        let meta = operands[0].0;
+        let a = contiguous(meta, operands[0].1)?;
+        let a = a.typed::<f32>();
+        let nd = meta.shape.len();
+        let (m, n) = (meta.shape[nd - 2], meta.shape[nd - 1]);
+        let batch: usize = meta.shape[..nd - 2].iter().product();
+        let k = m.min(n);
+        let alloc = |count: usize| Buffer::try_alloc(count * size_of::<f32>());
+        let fail = |e: String| invalid(name, e);
+        let mat = |i: usize| &a[2 * i * m * n..2 * (i + 1) * m * n];
+        let outs = match *self {
+            Self::Svd { uv } => {
+                let mut s = alloc(batch * k)?;
+                let mut u = if uv {
+                    Some(alloc(2 * batch * m * m)?)
+                } else {
+                    None
+                };
+                let mut vt = if uv {
+                    Some(alloc(2 * batch * n * n)?)
+                } else {
+                    None
+                };
+                for i in 0..batch {
+                    let vectors = u.as_mut().zip(vt.as_mut()).map(|(u, vt)| {
+                        (
+                            &mut u.typed_mut::<f32>()[2 * i * m * m..2 * (i + 1) * m * m],
+                            &mut vt.typed_mut::<f32>()[2 * i * n * n..2 * (i + 1) * n * n],
+                        )
+                    });
+                    let si = &mut s.typed_mut::<f32>()[i * k..(i + 1) * k];
+                    nuvec_cpu::linalg::svd_complex(mat(i), m, n, vectors, si).map_err(fail)?;
+                }
+                match (u, vt) {
+                    (Some(u), Some(vt)) => vec![u, s, vt],
+                    _ => vec![s],
+                }
+            }
+            Self::Eigh { upper, vectors } => {
+                let mut w = alloc(batch * n)?;
+                let mut v = if vectors {
+                    Some(alloc(2 * batch * n * n)?)
+                } else {
+                    None
+                };
+                for i in 0..batch {
+                    let vi = v
+                        .as_mut()
+                        .map(|v| &mut v.typed_mut::<f32>()[2 * i * n * n..2 * (i + 1) * n * n]);
+                    let wi = &mut w.typed_mut::<f32>()[i * n..(i + 1) * n];
+                    nuvec_cpu::linalg::eigh_complex(mat(i), n, upper, wi, vi).map_err(fail)?;
+                }
+                std::iter::once(w).chain(v).collect()
+            }
+            Self::Eig { vectors } => {
+                let mut w = alloc(2 * batch * n)?;
+                let mut v = if vectors {
+                    Some(alloc(2 * batch * n * n)?)
+                } else {
+                    None
+                };
+                for i in 0..batch {
+                    let vi = v
+                        .as_mut()
+                        .map(|v| &mut v.typed_mut::<f32>()[2 * i * n * n..2 * (i + 1) * n * n]);
+                    let wi = &mut w.typed_mut::<f32>()[2 * i * n..2 * (i + 1) * n];
+                    nuvec_cpu::linalg::eig_complex(mat(i), n, wi, vi).map_err(fail)?;
+                }
+                std::iter::once(w).chain(v).collect()
+            }
+            _ => unreachable!("{name} takes real inputs"),
+        };
+        Ok(outs.into_iter().map(Data::new).collect())
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -375,6 +474,9 @@ impl LinalgOp {
     ) -> Result<Vec<Option<Array>>> {
         let name = self.name();
         let a = &inputs[0];
+        if a.dtype() == DType::Complex64 {
+            return Err(invalid(name, "no derivative for complex inputs"));
+        }
         let g = cotangents;
         let mt = |x: &Array| ops::swapaxes(x, -1, -2);
         let mm = |x: &Array, y: &Array| ops::matmul(x, y);
@@ -493,7 +595,24 @@ impl LinalgOp {
                     n,
                 )?
             }
-            Self::Eig { .. } | Self::LuFactor => {
+            Self::LuFactor => {
+                // MLX 0.33's rule (as JAX's and PyTorch's) for the packed `LU` of `P A`:
+                // with Φ = tril(Lᵀ tril(Ḡ, -1), -1) + triu(triu(Ḡ) Uᵀ), Ā = P⁻¹ L⁻ᵀ Φ U⁻ᵀ.
+                let lu = &outputs[0];
+                let n = lu.dims()[lu.ndim() - 1] as i32;
+                let l = ops::tril(lu, -1).add(ops::eye(n, None, 0, lu.dtype()));
+                let u = ops::triu(lu, 0);
+                let phi_l = mm(&mt(&l), &ops::tril(&g[0], -1));
+                let phi_u = mm(&ops::triu(&g[0], 0), &mt(&u));
+                let phi = ops::tril(&phi_l, -1).add(ops::triu(&phi_u, 0));
+                let l_inv = record(Self::TriInverse { upper: false }, vec![r(l)?])?.remove(0);
+                let u_inv = record(Self::TriInverse { upper: true }, vec![r(u)?])?.remove(0);
+                let grad = mm(&mm(&mt(&l_inv), &phi), &mt(&u_inv));
+                // Row `rows[k]` of `A` is row `k` of `P A`.
+                let at = ops::argsort(&outputs[1], -1).expand_dims(-1);
+                r(ops::take_along_axis(&grad, &at, -2))?
+            }
+            Self::Eig { .. } => {
                 return Err(invalid(name, "no derivative (as in MLX)"));
             }
         };

@@ -4,7 +4,7 @@
       <p class="eyebrow">Python · Standard wheel</p>
       <h2 class="section-title" id="workload-title">What can I run?</h2>
       <p>Pick a workload and device. Each check verifies one operation. Run it locally after <a href="{{ get_url(path='@/docs/python.md') }}">installing nuvec</a>.</p>
-      <p>Metal requires Apple Silicon and macOS 15+.</p>
+      <p>The macOS wheel includes precompiled Metal shaders for Apple Silicon on macOS 15+.</p>
       <p><a href="{{ get_url(path='@/docs/gpu.md') }}#which-package-should-i-install">Compare packages and tested operations</a></p>
       <div class="choices" hidden>
         <fieldset>
@@ -12,7 +12,6 @@
           <label><input type="radio" name="work" value="matmul" checked> Matrix product</label>
           <label><input type="radio" name="work" value="packed"> Packed weights</label>
           <label><input type="radio" name="work" value="bf16"> bfloat16</label>
-          <label><input type="radio" name="work" value="speech"> Whisper</label>
         </fieldset>
         <fieldset>
           <legend>Device</legend>
@@ -63,10 +62,6 @@
         <div data-answer="cuda">
           <h3>CUDA requires a separate build</h3>
           <p>Choose CPU to run this check with the standard wheel. For NVIDIA on Linux, see <a href="{{ get_url(path='@/docs/python.md') }}#how-do-i-run-python-on-cuda">CUDA builds</a>.</p>
-        </div>
-        <div data-answer="speech">
-          <h3>Whisper · No built-in transcription</h3>
-          <p>The Python wheel has no speech command on CPU, Metal or CUDA. Use a dedicated transcription tool for audio.</p>
         </div>
         <p data-answer="unknown" hidden>Choose a listed workload and device.</p>
       </div>

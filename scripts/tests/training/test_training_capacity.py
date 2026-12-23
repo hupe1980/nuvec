@@ -336,7 +336,7 @@ class CapacityTests(unittest.TestCase):
         self.assertEqual(no_fit.count("worst-trial peak"), 2)
 
     def test_selected_loss_uses_the_same_setting(self):
-        # 135-capacity-verdict/SR-001. A passing short control survives all three cases.
+        # A passing short control survives all three cases.
         source = EXPERIMENTS / "training-capacity-m4-pro.json"
         report = json.loads(source.read_bytes())
         chosen = report["selection"]["nuvec"]

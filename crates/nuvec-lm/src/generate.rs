@@ -5,12 +5,13 @@
 //! `wired_limit`). Generation ends at the model's end-of-sequence tokens, as mlx-lm's
 //! `stream_generate` (they are not yielded).
 
+use std::borrow::Cow;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use nuvec::{Array, DeviceKind, Result, async_eval, default_stream, eval};
 
 use crate::model::{KvCache, KvQuant, Model};
-use crate::sample::Sampler;
+use crate::sample::{Penalties, Sampler};
 use crate::stop::{Stop, StopState, Stopped};
 
 /// How tokens are chosen and where generation ends.
@@ -20,6 +21,9 @@ pub struct GenerateOptions {
     pub max_tokens: usize,
     /// How each token is chosen (greedy by default).
     pub sampler: Sampler,
+    /// Logit bias and repetition, presence and frequency penalties (mlx-lm's logits
+    /// processors); none by default. Speculative and batched generation reject them.
+    pub penalties: Penalties,
     /// Prompt tokens per prefill step (mlx-lm's 2048).
     pub prefill_step: usize,
     /// Sampling keys from this seed (one per token), so that the same seed gives the same
@@ -72,6 +76,7 @@ impl Default for GenerateOptions {
         Self {
             max_tokens: 256,
             sampler: Sampler::default(),
+            penalties: Penalties::default(),
             prefill_step: 2048,
             seed: None,
             stop: Stop::default(),
@@ -88,6 +93,7 @@ impl GenerateOptions {
     /// most `max_tokens`.
     pub fn validate(&self) -> Result<()> {
         self.sampler.validate()?;
+        self.penalties.validate()?;
         if let Some(q) = self.kv_quant {
             q.validate()?;
         }
@@ -167,7 +173,7 @@ pub(crate) fn judge(
 /// The tokens generated after a prompt, one per `next` (an iterator).
 #[derive(Debug)]
 pub struct Generation<'a> {
-    model: &'a Model,
+    model: Cow<'a, Model>,
     cache: Vec<KvCache>,
     options: GenerateOptions,
     /// The next token, submitted but maybe not computed yet.
@@ -177,6 +183,8 @@ pub struct Generation<'a> {
     keys: Keys,
     stops: StopState,
     finished: Option<FinishReason>,
+    /// The last tokens the penalties look back over, `[n]`, when there are penalties.
+    history: Option<Array>,
 }
 
 /// mlx-lm's `wired_limit`: while it lives, the GPU keeps memory (the model's weights
@@ -305,8 +313,13 @@ pub fn generate<'a>(
     let mut cache = model.new_cache_for(&options)?;
     let (rest, last) = prompt.split_at(prompt.len() - 1);
     prefill(model, &mut cache, rest, options.prefill_step)?;
+    let history = (!options.penalties.is_empty()).then(|| {
+        let tail = &rest[rest.len().saturating_sub(options.penalties.window())..];
+        Array::from_slice(tail, [tail.len() as i32])
+    });
     let mut g = Generation {
-        model,
+        history,
+        model: Cow::Borrowed(model),
         cache,
         next: None,
         produced: 0,
@@ -373,10 +386,42 @@ pub(crate) fn prefill_rows(
 }
 
 impl Generation<'_> {
+    /// This generation holding its own handle to the model (a cheap clone: the weights
+    /// are shared), so it can outlive the borrow, for example inside a binding's object.
+    pub fn into_owned(mut self) -> Generation<'static> {
+        use std::mem::take;
+        // `self` is dropped with an inactive limit and no step, so its drop does nothing.
+        Generation {
+            model: Cow::Owned(Model::clone(&self.model)),
+            cache: take(&mut self.cache),
+            options: take(&mut self.options),
+            next: self.next.take(),
+            produced: self.produced,
+            wired: std::mem::replace(&mut self.wired, WiredLimit { active: false }),
+            keys: std::mem::replace(&mut self.keys, Keys(None)),
+            stops: take(&mut self.stops),
+            finished: self.finished.take(),
+            history: self.history.take(),
+        }
+    }
+
     /// The token following `input` (`[L]` ids), not evaluated.
     fn step(&mut self, input: &Array) -> Result<Array> {
         let logits = self.model.forward(&input.reshape([1, -1]), &mut self.cache);
         let last = logits.i((.., -1..)).reshape([1, -1]);
+        let last = match &self.history {
+            Some(history) => {
+                // The input joins the history before the processors run, as in mlx-lm.
+                let joined = nuvec::ops::concatenate(&[history.clone(), input.reshape([-1])], 0);
+                let len = joined.shape()[0];
+                let keep = (self.options.penalties.window() as i32).min(len);
+                let history = joined.i(len - keep..);
+                let last = self.options.penalties.apply(&history, &last)?;
+                self.history = Some(history);
+                last
+            }
+            None => last,
+        };
         let eos = &self.model.config.eos_token_ids;
         let last = self.options.mask(last, eos, self.produced + 1);
         let sampler = &self.options.sampler;

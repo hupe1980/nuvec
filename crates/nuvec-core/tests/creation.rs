@@ -221,6 +221,50 @@ fn constant_creations_in_every_dtype_shape_and_device() {
     }
 }
 
+/// `arange` gives the same bits on every device and below or above the lazy-fill size:
+/// each value is `start + i·step` in float64, rounded once to the dtype (the GPU takes the
+/// ranges it computes exactly, the CPU the rest).
+#[test]
+fn arange_is_device_independent() {
+    let cases: &[(f64, f64, f64, DType)] = &[
+        (0.0, 1e5, 1.0, DType::F32),
+        (-3.0, 5e4, 0.25, DType::F32),
+        (1.0, -2e4, -0.5, DType::F32),
+        (0.0, 3e4, 0.1, DType::F32),    // inexact step: CPU
+        (0.0, 2e7, 1.0, DType::F32),    // past 2^24: CPU
+        (-2.0, 4e4, 0.125, DType::F16), // rounds to half spacing
+        (0.0, 1e5, 3.0, DType::BF16),
+        (0.0, 1e5, 1.0, DType::I32),
+        (-5e4, 5e4, 1.0, DType::I16),
+        (0.0, 2e5, 1.0, DType::U8), // out of range: CPU
+        (1e12, 1e12 + 1e5, 1.0, DType::I64),
+        (0.0, 1e5, 1.0, DType::U32),
+        (0.0, 3e4, 0.5, DType::I32), // fractional step: CPU
+        (5.0, 1.0, 1.0, DType::F32), // empty
+        (0.0, 7.0, 1.0, DType::F16), // below the lazy size
+    ];
+    let mut want = Vec::new();
+    for device in devices() {
+        with_stream(Stream::default_for(device), || {
+            for (k, &(start, stop, step, dtype)) in cases.iter().enumerate() {
+                let a = ops::arange_as(start, stop, step, dtype);
+                assert_eq!(a.dtype(), dtype);
+                let bits = a.view(DType::U8).to_vec::<u8>().unwrap();
+                if device == Device::cpu() {
+                    let n = ((stop - start) / step).ceil().max(0.0) as usize;
+                    assert_eq!(a.shape(), [n as i32], "{start}..{stop} by {step}");
+                    want.push(bits);
+                } else {
+                    assert!(
+                        bits == want[k],
+                        "{start}..{stop} by {step} as {dtype} on {device:?}"
+                    );
+                }
+            }
+        });
+    }
+}
+
 /// Creations under `vmap`, `grad`, `jvp` and `checkpoint` give the eager results, and a
 /// gradient through a creation is zero; a created array updated in place keeps the rest.
 #[test]

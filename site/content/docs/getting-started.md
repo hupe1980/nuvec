@@ -1,20 +1,21 @@
 +++
 title = "Getting started with Rust"
-description = "Create a Rust project, evaluate a lazy array, compute a gradient and generate text on CPU or Apple Metal."
+description = "How to install the nuvec crate, evaluate a lazy array, compute a gradient, pick a device and generate text in Rust on CPU or Apple Metal."
 weight = 10
 [extra]
 group = "Start"
+install = "cargo add nuvec"
 +++
 
-Start with the `nuvec` crate for arrays and gradients. Add layers and language models only when you need them.
+Run `cargo add nuvec`: one crate gives you MLX-style lazy arrays, transforms, layers, optimizers and local language models. The first example runs on CPU without a GPU toolchain.
 
 [Choose a package and check your workload](@/docs/gpu.md#which-package-should-i-install) before selecting a GPU.
 
 ## Requirements
 
-- A Mac with Apple Silicon (M1 or later) and **macOS 15** or newer for the GPU.
 - Rust **1.97** or newer ([rustup](https://rustup.rs)).
-- Optional: Apple's Metal toolchain (`xcodebuild -downloadComponent MetalToolchain`). It precompiles shaders during the build. Without it, the first GPU operation compiles the embedded shaders.
+- For Metal, use Apple Silicon with **macOS 15** or newer.
+- Optionally install Apple’s Metal toolchain (`xcodebuild -downloadComponent MetalToolchain`). It precompiles shaders during the build. Without it, the first GPU operation compiles the embedded shaders.
 
 Linux uses the CPU by default. Enable the [CUDA feature](@/docs/gpu.md#does-nuvec-support-cuda) for supported NVIDIA operations.
 
@@ -24,11 +25,9 @@ Linux uses the CPU by default. Enable the [CUDA feature](@/docs/gpu.md#does-nuve
 cargo new first-array
 cd first-array
 cargo add nuvec
-cargo add nuvec-nn     # optional: layers and optimizers
-cargo add nuvec-lm     # optional: the LLM runtime
 ```
 
-After the gradient check, [load a four-bit classifier and predict three digits](@/docs/first-prediction.md#rust).
+Default features are `metal`, `accelerate` (Apple's BLAS and LAPACK) and `lm` (`nuvec::lm` and the `nuvec` command); `cuda` and `jaccl` are opt-in. After the gradient check, [load a four-bit classifier and predict three digits](@/docs/first-prediction.md#rust).
 
 ## Your first computation
 
@@ -62,37 +61,35 @@ use nuvec::{Device, Stream, set_default_stream};
 let x = array![1.0, 2.0, 3.0];
 let y = with_stream(Device::cpu(), || x.exp().sum(..)); // built for the CPU
 set_default_stream(Stream::default_for(Device::cpu())); // this thread now uses the CPU
-# assert!((y.item::<f32>().unwrap() - 30.192_875).abs() < 1e-4);
+assert!((y.item::<f32>().unwrap() - 30.192_875).abs() < 1e-4);
 ```
 
-`with_stream` runs a closure on another device and restores the previous default afterwards. The default stream is per thread. Operations without a GPU kernel (for example on `float64`) run on the CPU over the same memory, so they work everywhere.
+`with_stream` runs a closure on another device and restores the previous default afterwards. The default stream is per thread. On Apple Silicon, CPU and Metal share memory. Some operations, including float64 arithmetic, use the CPU. Check [CUDA support](@/docs/gpu.md#does-nuvec-support-cuda) separately.
 
 ## Generate text
 
-With a model in your local Hugging Face cache (for example `hf download mlx-community/Qwen3-8B-4bit`):
+The command line runs a model in one step:
+
+```sh
+cargo install nuvec
+nuvec run mlx-community/Qwen3-0.6B-4bit "The capital of France is"
+```
+
+From Rust, run `cargo add nuvec`. `from_hub` downloads the model once into the Hugging Face cache (shared with mlx-lm); later runs work offline.
 
 ```rust,no_run
-use nuvec_lm::{GenerateOptions, StreamDecoder, generate, load};
+use nuvec::lm::{GenerateOptions, LocalModel, Prompt};
 
 fn main() -> nuvec::Result<()> {
-    let (model, tokenizer) = load("mlx-community/Qwen3-8B-4bit")?;
-    let prompt = tokenizer.encode("The three laws of thermodynamics are");
+    let model = LocalModel::from_hub("mlx-community/Qwen3-0.6B-4bit")?;
     let options = GenerateOptions { max_tokens: 64, ..Default::default() };
-    let mut text = StreamDecoder::default();
-    for id in generate(&model, &prompt, options)? {
-        print!("{}", text.push(&tokenizer, id?));
-    }
-    println!("{}", text.finish());
+    let answer = model.generate_text(Prompt::Raw("The capital of France is"), options)?;
+    println!("{}", answer.text);
     Ok(())
 }
 ```
 
-Or run the bundled example, which prints mlx-lm-style statistics:
-
-```sh
-cargo run --release -p nuvec-lm --example generate -- \
-    --model mlx-community/Qwen3-8B-4bit --prompt "Write a haiku about Rust"
-```
+`LocalModel::open` loads a local directory or an already cached model and never uses the network.
 
 ## Next steps
 

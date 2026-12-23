@@ -6,16 +6,34 @@
 //! array whose error (`check()`, `eval()`, …) reports the line that called `forward`.
 
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 
 use nuvec::{Array, DType, OpErrorKind, Param, Quant, QuantMode, Quantized, fast, ops, random};
 
 use crate::Module;
 
 mod conv;
+mod dropout;
+mod linear;
+mod norm;
+mod positional;
+mod recurrent;
+mod transformer;
+mod upsample;
 pub use conv::{
     AvgPool1d, AvgPool2d, AvgPool3d, Conv1d, Conv2d, Conv3d, ConvTranspose1d, ConvTranspose2d,
     ConvTranspose3d, MaxPool1d, MaxPool2d, MaxPool3d,
 };
+pub use dropout::{Dropout2d, Dropout3d};
+pub use linear::{Bilinear, Identity};
+pub use norm::{BatchNorm, GroupNorm, InstanceNorm};
+pub use positional::{Alibi, SinusoidalPositionalEncoding};
+pub use recurrent::{Gru, Lstm, Rnn};
+pub use transformer::{
+    Activation, MultiHeadAttention, MultiHeadAttentionOptions, Transformer, TransformerDecoder,
+    TransformerDecoderLayer, TransformerEncoder, TransformerEncoderLayer, TransformerOptions,
+};
+pub use upsample::{Upsample, UpsampleMode, upsample_cubic, upsample_linear, upsample_nearest};
 
 thread_local! {
     /// The key sequence before and after the bias draw of the last `Linear::new` on this
@@ -23,6 +41,26 @@ thread_local! {
     /// drawn since, so `Linear::new(i, o).without_bias()` draws exactly MLX's
     /// `nn.Linear(i, o, bias=False)`.
     static BIAS_DRAW: RefCell<Option<(Array, Array, usize)>> = const { RefCell::new(None) };
+}
+
+/// Records the bias draw that started at key `before` and ended with `last` (the last
+/// array drawn), for [`rewind_bias_draw`].
+fn record_bias_draw(before: Array, last: &Array) {
+    let after = random::sequence_key();
+    BIAS_DRAW.set(Some((before, after, nuvec::graph::id(last))));
+}
+
+/// Rewinds the key sequence to before the recorded bias draw if `last` was its last array
+/// and nothing was drawn since, so dropping a bias draws exactly MLX's `bias=False`.
+fn rewind_bias_draw(last: &Array) {
+    BIAS_DRAW.with_borrow_mut(|draw| {
+        if let Some((before, after, id)) = draw.take()
+            && id == nuvec::graph::id(last)
+            && nuvec::graph::id(&random::sequence_key()) == nuvec::graph::id(&after)
+        {
+            random::set_sequence_key(before);
+        }
+    });
 }
 
 /// A uniform draw in `[-1/√input, 1/√input)` (MLX's `nn.Linear` initialisation).
@@ -42,7 +80,36 @@ pub struct Linear {
     pub bias: Option<Param>,
 }
 
+fn layer_prefix(prefix: &str) -> nuvec::Result<String> {
+    if prefix.is_empty() {
+        return Ok(String::new());
+    }
+    if prefix.split('.').any(str::is_empty) {
+        return Err(nuvec::Error::InvalidArgument(
+            "Expected a dot-separated layer prefix".into(),
+        ));
+    }
+    Ok(format!("{prefix}."))
+}
+
+fn required_tensor(state: &BTreeMap<String, Array>, name: String) -> nuvec::Result<Array> {
+    state
+        .get(&name)
+        .cloned()
+        .ok_or_else(|| nuvec::Error::InvalidArgument(format!("Missing tensor `{name}`")))
+}
+
 impl Linear {
+    /// Share `weight` and optional `bias` from a Safetensors map.
+    /// Use `""` for root keys or a dotted prefix such as `"encoder.fc"`.
+    pub fn from_state(state: &BTreeMap<String, Array>, prefix: &str) -> nuvec::Result<Self> {
+        let base = layer_prefix(prefix)?;
+        Self::from_weights(
+            required_tensor(state, format!("{base}weight"))?,
+            state.get(&format!("{base}bias")).cloned(),
+        )
+    }
+
     /// Build a layer from a nonempty `[outputs, inputs]` weight and optional `[outputs]` bias.
     /// This shares the supplied arrays without drawing random parameters.
     pub fn from_weights(weight: Array, bias: Option<Array>) -> nuvec::Result<Self> {
@@ -74,8 +141,7 @@ impl Linear {
         let weight = uniform_init(input_dims, &[output_dims, input_dims]);
         let before = random::sequence_key();
         let bias = uniform_init(input_dims, &[output_dims]);
-        let after = random::sequence_key();
-        BIAS_DRAW.set(Some((before, after, nuvec::graph::id(&bias))));
+        record_bias_draw(before, &bias);
         Self {
             weight: Param::new(weight),
             bias: Some(Param::new(bias)),
@@ -87,14 +153,7 @@ impl Linear {
     /// `nn.Linear(i, o, bias=False)`.
     pub fn without_bias(mut self) -> Self {
         if let Some(bias) = self.bias.take() {
-            BIAS_DRAW.with_borrow_mut(|draw| {
-                if let Some((before, after, id)) = draw.take()
-                    && id == nuvec::graph::id(&bias)
-                    && nuvec::graph::id(&random::sequence_key()) == nuvec::graph::id(&after)
-                {
-                    random::set_sequence_key(before);
-                }
-            });
+            rewind_bias_draw(&bias);
         }
         self
     }
@@ -142,25 +201,14 @@ impl QuantizedLinear {
     /// The checkpoint supplies `weight`, `scales`, affine `biases` and optional
     /// output `bias`. Pass the quantization settings used when packing the weights.
     pub fn from_state(
-        state: &std::collections::BTreeMap<String, Array>,
+        state: &BTreeMap<String, Array>,
         prefix: &str,
         quant: impl Into<Quant>,
     ) -> nuvec::Result<Self> {
         let quant = quant.into();
-        let key = |field: &str| {
-            if prefix.is_empty() {
-                field.to_owned()
-            } else {
-                format!("{prefix}.{field}")
-            }
-        };
-        let required = |field| {
-            let name = key(field);
-            state.get(&name).cloned().ok_or_else(|| {
-                nuvec::Error::InvalidArgument(format!("QuantizedLinear: missing tensor `{name}`"))
-            })
-        };
-        let optional = |field| state.get(&key(field)).cloned();
+        let base = layer_prefix(prefix)?;
+        let required = |field: &str| required_tensor(state, format!("{base}{field}"));
+        let optional = |field: &str| state.get(&format!("{base}{field}")).cloned();
         let weight = required("weight")?;
         let scales = required("scales")?;
         let biases = match quant.mode {
@@ -622,25 +670,7 @@ impl Dropout {
 
     #[track_caller]
     fn apply(&self, x: &Array, key: Option<&Array>) -> Array {
-        if !(0.0..1.0).contains(&self.p) {
-            return Array::failure(
-                "dropout",
-                OpErrorKind::InvalidArgument(format!(
-                    "the probability must be in [0, 1), got {}",
-                    self.p
-                )),
-            );
-        }
-        if !self.training || self.p == 0.0 {
-            return x.clone();
-        }
-        // MLX computes `p_1 = 1 - p` and `1 / p_1` on Python floats: use `p`'s shortest
-        // decimal value as an `f64` (0.1f32 is 0.1), so both round as MLX's.
-        let p: f64 = self.p.to_string().parse().unwrap_or(f64::from(self.p));
-        let keep = 1.0 - p;
-        // MLX: `(mask * x) * (1 / p_1)`.
-        let mask = random::bernoulli(keep, x.shape(), key);
-        mask.multiply(x).multiply(1.0 / keep)
+        dropout::drop("dropout", x, self.p, self.training, x.shape(), key)
     }
 }
 

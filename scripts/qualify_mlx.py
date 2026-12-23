@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["mlx==0.32.5", "mlx-lm==0.32.2", "numpy"]
+# dependencies = ["mlx==0.33.0", "mlx-lm==0.32.2", "numpy"]
 # ///
 """Check nuvec's numerical fixtures and frozen greedy prompts against the pinned MLX."""
 
@@ -19,9 +19,22 @@ from pathlib import Path
 from bench_parity import ROOT, environment, snapshot, source_identity, write_atomic
 from release_evidence import checkout, commit, digest
 
+GENERATOR = ROOT / "scripts/fixtures/elementwise_fixtures.py"
 FIXTURE = Path("crates/nuvec-core/tests/fixtures/elementwise.txt")
 PROMPTS = Path("scripts/fixtures/qualification")
 MODELS = ("Qwen3-8B-4bit", "Qwen3.5-9B-4bit")
+
+
+def driver_digests():
+    scripts = ROOT / "scripts"
+    drivers = (
+        scripts / "qualify_mlx.py",
+        scripts / "greedy_reference.py",
+        GENERATOR,
+        scripts / "bench_parity.py",
+        scripts / "release_evidence.py",
+    )
+    return {path.name: digest(path) for path in drivers}
 
 
 def report_path(output, fixture_only):
@@ -163,7 +176,7 @@ def check_models(work, report, tree, cargo_env, inputs, dest):
                 "--quiet",
                 "--release",
                 "-p",
-                "nuvec-lm",
+                "nuvec",
                 "--example",
                 "greedy_parity",
                 "--",
@@ -230,16 +243,7 @@ def main():
             report["environment"]["rust"] = subprocess.check_output(
                 ["rustc", "-V"], cwd=tree, text=True
             ).strip()
-            report["driver_sha256"] = {
-                name: digest(ROOT / "scripts" / name)
-                for name in (
-                    "qualify_mlx.py",
-                    "greedy_reference.py",
-                    "elementwise_fixtures.py",
-                    "bench_parity.py",
-                    "release_evidence.py",
-                )
-            }
+            report["driver_sha256"] = driver_digests()
             cargo_env = dict(os.environ)
             if args.nuvec_ref:
                 cargo_env["CARGO_TARGET_DIR"] = str(directory / revision / "cargo")
@@ -284,7 +288,7 @@ def main():
             subprocess.run(
                 [
                     sys.executable,
-                    ROOT / "scripts/fixtures/elementwise_fixtures.py",
+                    GENERATOR,
                     "--out",
                     fixture,
                     "--metadata",
@@ -325,7 +329,7 @@ def main():
             )
             if not args.fixture_only:
                 report["replay_source_sha256"] = digest(
-                    tree / "crates/nuvec-lm/examples/greedy_parity.rs"
+                    tree / "crates/nuvec/examples/greedy_parity.rs"
                 )
                 check_models(work, report, tree, cargo_env, inputs, dest)
         report.update(status="passed", phase="complete")

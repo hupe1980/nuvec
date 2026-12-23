@@ -1,0 +1,49 @@
+# nuvec
+
+> Nuvec reimplements Apple MLX in pure Rust, with no bindings to MLX or any C/C++ library. It provides lazy arrays, autodiff (grad, vjp, jvp, vmap), graph compilation, neural networks, optimizers and local LLM inference. Rust and Python run on CPU, Metal (Apple Silicon, macOS 15+) and selected CUDA operations on Linux. The JavaScript package runs on Wasm and WebGPU in browsers and natively in Node.js. Licensed MIT OR Apache-2.0.
+
+- Rust: `cargo add nuvec` (one crate; re-exports `nn`, `optimizers` and `lm`)
+- Python: `pip install nuvec` (CPython 3.11+; follows `mlx.core`'s API)
+- JavaScript: `npm install nuvec`
+- Command line: `cargo install nuvec` or `pip install nuvec`, then `nuvec run mlx-community/Qwen3-0.6B-4bit`
+
+## Start
+
+- [Getting started with Rust](https://hupe1980.github.io/nuvec/docs/getting-started/): install, compute a gradient, run a model
+- [Python](https://hupe1980.github.io/nuvec/docs/python/): MLX-compatible Python API, NumPy exchange, CUDA wheels
+- [JavaScript and TypeScript](https://hupe1980.github.io/nuvec/docs/javascript/): Wasm, WebGPU and native Node.js
+- [Classify handwritten digits](https://hupe1980.github.io/nuvec/docs/first-prediction/): load one four-bit classifier in Rust, Python and JavaScript
+
+## Core
+
+- [Arrays and lazy evaluation](https://hupe1980.github.io/nuvec/docs/arrays/)
+- [Transforms: grad, vjp, jvp and vmap](https://hupe1980.github.io/nuvec/docs/transforms/)
+- [Graph compilation and kernel fusion](https://hupe1980.github.io/nuvec/docs/compile/)
+
+## GPU
+
+- [Metal, CUDA and GPU profiling](https://hupe1980.github.io/nuvec/docs/gpu/)
+- [Fused and custom Metal kernels](https://hupe1980.github.io/nuvec/docs/kernels/)
+- [Quantization](https://hupe1980.github.io/nuvec/docs/quantization/)
+
+## Libraries
+
+- [Neural networks](https://hupe1980.github.io/nuvec/docs/neural-networks/)
+- [LLM inference and fine-tuning](https://hupe1980.github.io/nuvec/docs/llm/): supported models, generation, batching, LoRA, command line
+- [Speculative decoding](https://hupe1980.github.io/nuvec/docs/speculative-decoding/)
+- [Training data and checkpoints](https://hupe1980.github.io/nuvec/docs/io/): Safetensors, GGUF, NumPy files
+- [Distributed computing](https://hupe1980.github.io/nuvec/docs/distributed/)
+- [Regression and forecasting](https://hupe1980.github.io/nuvec/docs/forecasting/)
+
+## Project
+
+- [Benchmarks](https://hupe1980.github.io/nuvec/docs/benchmarks/): matched runs against MLX and mlx-lm
+- [Testing against MLX](https://hupe1980.github.io/nuvec/docs/testing/)
+- [Architecture](https://hupe1980.github.io/nuvec/docs/architecture/)
+- [Frequently asked questions](https://hupe1980.github.io/nuvec/docs/faq/)
+- [Rust API reference](https://docs.rs/nuvec)
+- [Source code](https://github.com/hupe1980/nuvec)
+
+## Optional
+
+- [Changelog](https://github.com/hupe1980/nuvec/blob/main/CHANGELOG.md)

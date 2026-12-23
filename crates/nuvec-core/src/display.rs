@@ -131,7 +131,7 @@ mod tests {
             "array([0, 1, 2, ..., 1997, 1998, 1999], dtype=int32)"
         );
         let bad = big.reshape([7, -1]);
-        assert!(bad.to_string().starts_with("<failed: reshape at "), "{bad}");
+        assert!(bad.to_string().starts_with("<failed: [reshape] "), "{bad}");
         let debug = format!("{bad:?}");
         assert!(
             debug.contains("failed") && debug.contains("reshape"),

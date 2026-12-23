@@ -368,6 +368,44 @@ fn matmul_gradients() {
         -1.0,
         1.0,
     );
+    // Transposed operands (`x @ W.T`, `A.T @ x`) take the swapped-product rule.
+    check(
+        "matmul-transposed-b",
+        |x| x[0].matmul(&x[1].swapaxes(-1, -2)),
+        &[&[2, 3, 4], &[5, 4]],
+        -1.0,
+        1.0,
+    );
+    check(
+        "matmul-transposed-a",
+        |x| x[0].swapaxes(-1, -2).matmul(&x[1]),
+        &[&[2, 4, 3], &[2, 4, 5]],
+        -1.0,
+        1.0,
+    );
+    check(
+        "addmm-transposed-b",
+        |x| x[2].addmm(&x[0], &x[1].t(), 0.5, 1.0),
+        &[&[3, 4], &[2, 4], &[2]],
+        -1.0,
+        1.0,
+    );
+}
+
+#[test]
+fn linear_weight_gradient_is_contiguous() {
+    let x = Array::from_slice(&(0..12).map(|v| v as f32).collect::<Vec<_>>(), [3, 4]);
+    let w = Array::from_slice(&(0..8).map(|v| v as f32 * 0.5).collect::<Vec<_>>(), [2, 4]);
+    let g = ops::ones([3, 2], DType::F32);
+    let (_, grads) = vjp_flat(|p| Ok(vec![p[0].matmul(&p[1].t())]), &[x.clone(), w], &[g]).unwrap();
+    let dw = &grads[1];
+    dw.eval().unwrap();
+    assert!(graph::flags(dw).row_contiguous);
+    // dW = gᵀ·x: column sums of x in each row.
+    assert_eq!(
+        dw.to_vec::<f32>().unwrap(),
+        [12., 15., 18., 21., 12., 15., 18., 21.]
+    );
 }
 
 #[test]
@@ -1497,4 +1535,16 @@ mod trees {
             .unwrap();
         assert_eq!(bits(&got), bits(&want[0]));
     }
+}
+
+#[test]
+fn scalar_inputs_have_scalar_gradients() {
+    common::on_cpu();
+    // MLX 0.33's `grad(f)(2.0)`: a 0-D float32 input gives a 0-D float32 gradient.
+    let (value, g) = value_and_grad(|x: &Array| Ok(x * x))(&Array::from(2.0f32)).unwrap();
+    assert_eq!((value.ndim(), g.ndim(), g.dtype()), (0, 0, DType::F32));
+    assert_eq!(
+        (value.item::<f32>().unwrap(), g.item::<f32>().unwrap()),
+        (4.0, 4.0)
+    );
 }

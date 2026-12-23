@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { PlanPool, checkCache, checkPlan, checkShape, smallBatch } from "../src/webgpu/limits.js";
-import { packProjection, sameLayers } from "../src/core.js";
+import { createAPI, packProjection, sameLayers } from "../src/core.js";
 import { createSession } from "../src/webgpu/index.js";
 
 test("worker module initializes before a GPU is requested", async (t) => {
@@ -537,6 +537,10 @@ test("only unchanged components at the same projection slot can be retained", as
   assert.ok((await gated(w)).layers);
   for (let i = 0; i < 32; i++) await gated(w.slice());
   assert.ok((await gated(w)).layers);
+  for (let i = 0; i < 40; ++i) {
+    await gated(w.slice());
+    assert.equal((await gated(w)).layers, undefined);
+  }
   const plan = {
     x: new Float32Array(64),
     layers: [
@@ -600,6 +604,8 @@ test("worker refusals expose only known codes for the current request", async (t
     [undefined, "allocation", "invalid_reply"],
     [0, "adapter", "adapter"],
     [0, "allocation", "allocation"],
+    [0, "tail", "tail"],
+    [1, "tail", "invalid_reply"],
   ]) {
     reply = { id, error };
     await assert.rejects(createSession({ backend: "webgpu" }), (err) => {
@@ -609,6 +615,51 @@ test("worker refusals expose only known codes for the current request", async (t
       return true;
     });
   }
+});
+
+test("model upload reads one chunk ahead and waits for every queue barrier", async t => {
+  globalThis.self = {};
+  t.after(() => { delete globalThis.self; });
+  const { upload } = await import("../src/lm-worker.js");
+  const chunk = 16 << 20;
+  const reads = [], writes = [], barriers = [];
+  const file = {
+    size: chunk * 2 + 4,
+    slice(start, end) {
+      reads.push(start);
+      return { arrayBuffer: async () => new ArrayBuffer(Math.min(end, this.size) - start) };
+    },
+  };
+  const gpu = {
+    limits: { maxBufferSize: 1 << 26, maxStorageBufferBindingSize: 1 << 26 },
+    params: [], buffer: words => words,
+    device: { queue: {
+      writeBuffer(target, offset, data) { writes.push([target, offset, data.length]); },
+      onSubmittedWorkDone() {
+        const barrier = Promise.withResolvers();
+        barriers.push(barrier);
+        return barrier.promise;
+      },
+    } },
+  };
+  const ranges = Uint32Array.of(0, file.size / 4, 0, file.size, 0, 4);
+  const pending = upload(file, ranges, "0".repeat(64), gpu);
+  await Promise.resolve();
+  assert.deepEqual(reads, [0, chunk]);
+  assert.deepEqual(writes, [[file.size / 4, 0, chunk / 4]]);
+  const error = Error("queue lost");
+  barriers[0].reject(error);
+  await assert.rejects(pending, error);
+  assert.equal(writes.length, 1);
+
+  let drains = 0;
+  gpu.device.queue.onSubmittedWorkDone = async () => { drains++; };
+  writes.length = 0;
+  await assert.rejects(upload(file, ranges, "0".repeat(64), gpu), { code: "checkpoint" });
+  assert.equal(drains, 3);
+  assert.deepEqual(writes.map(([, offset, n]) => [offset, n]), [
+    [0, chunk / 4], [chunk, chunk / 4], [2 * chunk, 1],
+  ]);
 });
 
 test("prefill stops at each chunk boundary and preserves the balanced tail", async t => {
@@ -637,13 +688,26 @@ test("prefill stops at each chunk boundary and preserves the balanced tail", asy
   for (const stop of [1, 2, 3]) {
     turns = rows.length = 0;
     assert.equal(await prefill(model, 42, tokens, () => turns === stop), null);
-    assert.deepEqual(rows, [65, 65, 48].slice(0, stop));
+    assert.deepEqual(rows, [64, 64, 50].slice(0, stop));
   }
   turns = rows.length = 0;
   const tail = await prefill(model, 42, tokens);
-  assert.deepEqual(rows, [65, 65, 48]);
+  assert.deepEqual(rows, [64, 64, 50]);
   assert.equal(tail.length, 32);
   assert.equal(turns, 0);
+  for (let n = 1; n <= 512; n++) {
+    const ids = Uint32Array.from({ length: n }, (_, i) => i);
+    let at = 0, calls = 0;
+    const rest = await prefill({ async append(_, part) {
+      assert.ok(part.length > 0 && part.length <= 65);
+      assert.deepEqual(part, ids.slice(at, at + part.length));
+      at += part.length;
+      calls++;
+    } }, 42, ids);
+    assert.deepEqual(rest, ids.slice(at));
+    assert.ok(rest.length >= 1 && rest.length <= 65);
+    assert.equal(calls + 1, Math.ceil(n / 65));
+  }
   delete globalThis.scheduler;
   let stopped = false;
   setTimeout(() => { stopped = true; }, 0);
@@ -690,11 +754,17 @@ test("decoder stop isolates requests and retires an unresponsive worker", async 
   const before = worker.last;
   await assert.rejects(model.generate("🙂".repeat(1025)), { code: "context" });
   assert.equal(worker.last, before);
+  const over = model.generate("1".repeat(482), { maxTokens: 32 });
+  worker.reply({ overflow: 482 });
+  await assert.rejects(over, { code: "context", promptTokens: 482, maxPromptTokens: 481, maxTokens: 32 });
   const limit = model.generate("🙂".repeat(1024));
   assert.equal(worker.last.prompt.byteLength, 4096);
   assert.equal(worker.last.cancellable, false);
-  worker.reply({ result: { text: "", tokens: [] } });
-  await limit;
+  worker.reply({ result: { text: "", tokens: [], promptTokens: 1, finishReason: "eos" } });
+  assert.equal((await limit).finishReason, "eos");
+  const bounded = model.generate("a", { maxTokens: 1 });
+  worker.reply({ result: { text: "ok", tokens: [2], promptTokens: 1, finishReason: "length" } });
+  assert.equal((await bounded).finishReason, "length");
   await assert.rejects(model.generate("a", { signal: AbortSignal.abort() }), { code: "cancelled" });
   const ac = new AbortController();
   let text = "";
@@ -707,7 +777,7 @@ test("decoder stop isolates requests and retires an unresponsive worker", async 
   ac.abort();
   assert.deepEqual(worker.last, { id, stop: true });
   worker.reply({ chunk: "late" });
-  const result = { text: "ok", tokens: [1] };
+  const result = { text: "ok", tokens: [2], promptTokens: 1, finishReason: "eos" };
   worker.reply({ result });
   await assert.rejects(model.generate("b"), { code: "busy" });
   worker.reply({ stopped: true });
@@ -758,14 +828,28 @@ test("decoder stop isolates requests and retires an unresponsive worker", async 
 
   for (const fail of [() => worker.onerror(), () => worker.reply({ id: 999, result }),
     () => worker.reply({ stopped: true, result }),
-    () => worker.reply({ result: { text: "", tokens: [-1] } }),
-    () => worker.reply({ result: { text: "", tokens: Array(17).fill(1) } }),
+    ...[0, 1.5, 13, undefined].map(promptTokens => () => worker.reply({ result: { ...result, promptTokens } })),
+    ...[[], Array(1), [-1], [1], Array(16).fill(2), Array(17).fill(2)].map(tokens => () => worker.reply({ result: { ...result, tokens } })),
+    ...["length", "stop", undefined].map(finishReason => () => worker.reply({ result: { ...result, finishReason } })),
     () => worker.reply({ error: "private details" })]) {
     const fresh = await open();
     const broken = fresh.generate("test");
     fail();
     await assert.rejects(broken, { code: "runtime" });
     await assert.rejects(fresh.generate("again"), { code: "disposed" });
+  }
+  const inconsistent = await open();
+  const tooLong = inconsistent.generate("1".repeat(482), { maxTokens: 32 });
+  worker.reply({ result: { ...result, promptTokens: 482 } });
+  await assert.rejects(tooLong, { code: "runtime" });
+  await assert.rejects(inconsistent.generate("again"), { code: "disposed" });
+
+  for (const overflow of [481, 481.5, 3 * 482 + 1, "482", Infinity, null]) {
+    const bad = await open();
+    const refused = bad.generate("1".repeat(482), { maxTokens: 32 });
+    worker.reply({ overflow });
+    await assert.rejects(refused, { code: "runtime" });
+    await assert.rejects(bad.generate("retry"), { code: "disposed" });
   }
 });
 
@@ -928,6 +1012,21 @@ test("cache bounds cover the reserved pitch and last live token", () => {
   ]) assert.throws(() => checkCache({ ...request, ...change }, limits));
 });
 
+test("hot plans survive both limits without changing the upload donor", () => {
+  for (const [slots, bytes] of [[32, 4], [2, 2 ** 25]]) {
+    const pool = new PlanPool();
+    for (let i = 0; i < slots; i++) pool.put(i, bytes, i);
+    pool.use(0);
+    assert.equal(pool.source(slots), slots - 1);
+    assert.equal(pool.get(1), 1); // inspecting a candidate must not refresh it
+    pool.put(slots, bytes, slots);
+    assert.equal(pool.get(1), undefined);
+    assert.equal(pool.get(0), 0);
+    pool.clear();
+    assert.equal(pool.use(0), undefined);
+  }
+});
+
 test("plan eviction bounds bytes and slots and transfers ownership once", () => {
   const pool = new PlanPool();
   const dropped = [];
@@ -952,4 +1051,40 @@ test("plan eviction bounds bytes and slots and transfers ownership once", () => 
   pool.clear();
   assert.equal(pool.source(1), undefined);
   assert.equal(dropped.length, 37);
+});
+
+test("cache preflight preserves the prefix and submits only valid requests", async () => {
+  const starts = [];
+  const nv = createAPI(async () => ({
+    backend: "webgpu",
+    attend({ start }, [q]) {
+      starts.push(start);
+      return q;
+    },
+  }));
+  const heads = (n, h = 8) => nv.array(new Float32Array(h * n * 64), [1, h, n, 64]);
+  const x = heads(1), two = heads(2), three = heads(3);
+  const closed = await nv.withDevice("gpu", async device => {
+    const cache = new nv.nn.AttentionCache(4, device);
+    const pending = cache.attend(three, three, three);
+    await assert.rejects(cache.attend(x, x, x), /Await/);
+    await pending;
+    await assert.rejects(cache.attend(two, two, two), /capacity.*2 requested.*1 available/);
+    await assert.rejects(cache.attend(x, heads(1, 2), heads(1, 2)), /layout.*new cache/i);
+    await assert.rejects(cache.attend(two, two, two, { signal: AbortSignal.abort() }), { name: "AbortError" });
+    assert.equal(cache.length, 3);
+    await cache.attend(x, x, x);
+    for (let i = 0; i < 7; i++)
+      await new nv.nn.AttentionCache(2048, device).attend(x, x, x);
+    const extra = new nv.nn.AttentionCache(2048, device);
+    await assert.rejects(extra.attend(x, x, x), /8388608 requested.*8372224 available/);
+    const wide = heads(1, 128);
+    await assert.rejects(extra.attend(wide, wide, wide), /Reduce batch size/);
+    const long = heads(2049, 1);
+    await assert.rejects(extra.attend(long, long, long), /2048 tokens.*Shorten/);
+    assert.equal(extra.length, 0);
+    assert.deepEqual(starts, [0, 3, ...Array(7).fill(0)]);
+    return cache;
+  });
+  await assert.rejects(closed.attend(x, x, x), /scope ended/);
 });

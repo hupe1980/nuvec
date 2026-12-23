@@ -1,5 +1,5 @@
 {%- if page and page.description %}{% set page_description = page.description %}{% elif section and section.description %}{% set page_description = section.description %}{% endif %}
-{%- if page and page.title %}{% set page_title = page.title ~ " · nuvec" %}{% elif section and section.title and section.path != "/" %}{% set page_title = section.title %}{% endif %}
+{%- if page and page.title %}{% set page_title = page.title ~ " · Nuvec docs" %}{% elif section and section.title and section.path != "/" %}{% set page_title = section.title %}{% endif %}
 {%- if page %}{% set page_url = page.permalink %}{% elif section %}{% set page_url = section.permalink %}{% endif %}
 <title>{{ page_title }}</title>
 <meta name="description" content="{{ page_description }}">

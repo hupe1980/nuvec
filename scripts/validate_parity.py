@@ -417,7 +417,7 @@ def require_release(record: dict, numerics: dict, tag: str, baseline: str, root:
     if (numerics.get("mode") != "full" or numerics.get("status") != "passed"
             or numerics.get("fixture_rows") != 336):
         raise ValueError("expected complete passing numerical qualification with all 336 fixture rows")
-    replay = tagged_file(root, candidate_sha, "crates/nuvec-lm/examples/greedy_parity.rs")
+    replay = tagged_file(root, candidate_sha, "crates/nuvec/examples/greedy_parity.rs")
     if hashlib.sha256(replay).hexdigest() != numerics.get("replay_source_sha256"):
         raise ValueError("greedy replay source digest differs from release")
     fixture = tagged_file(root, candidate_sha, "crates/nuvec-core/tests/fixtures/elementwise.txt")

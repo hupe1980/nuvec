@@ -180,7 +180,10 @@ fn invalid_shapes_fail_with_invalid_shape() {
     ] {
         let e = bad.check().unwrap_err();
         assert!(
-            matches!(e.kind(), Some(OpErrorKind::InvalidShape(_))),
+            matches!(
+                e.kind(),
+                Some(OpErrorKind::InvalidShape(_) | OpErrorKind::ReshapeSize { .. })
+            ),
             "{e}"
         );
     }

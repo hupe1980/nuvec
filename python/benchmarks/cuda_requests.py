@@ -11,6 +11,7 @@ from time import perf_counter_ns, sleep
 import numpy as np
 
 import nuvec as nv
+from nuvec._device import _use
 
 SAMPLES = 200
 
@@ -41,14 +42,14 @@ def measure(callers: int, rows: int) -> dict[str, int | float]:
     start = Barrier(callers, timeout=30)
 
     def worker(index: int):
-        with nv.device("cuda"):
+        with _use("cuda"):
             a = nv.array(x[index : index + rows])
             first, bias, second, offset = weights
             outputs = np.empty((SAMPLES, rows, 256), np.float32)
             times = []
 
             def request(out: np.ndarray) -> None:
-                (nv.relu(a @ first + bias) @ second + offset).numpy(out=out)
+                out[...] = nv.maximum(a @ first + bias, 0) @ second + offset
 
             try:
                 for _ in range(10):
@@ -213,7 +214,7 @@ def compare(arrivals, deadline_us, input_mode, rate=None, caps=(1, 4, 4, 1)):
             batch = nv.array(values)
         else:
             batch = inputs[i:end]
-        (nv.relu(batch @ first + bias) @ second + offset).numpy(out=outputs[i:end])
+        outputs[i:end] = nv.maximum(batch @ first + bias, 0) @ second + offset
         return prepared
 
     for rows in range(1, 5):
@@ -241,7 +242,7 @@ if __name__ == "__main__":
     cuda = next(row for row in nv.device_report() if row.backend == "cuda")
     if not cuda.is_ready:
         raise SystemExit(f"CUDA unavailable ({cuda.status}). Run python -m nuvec --check cuda")
-    with nv.device("cuda"):
+    with _use("cuda"):
         if args.arrivals is not None:
             for report in compare(args.arrivals, args.deadline_us, args.input_mode, args.rate):
                 print(json.dumps(report), flush=True)

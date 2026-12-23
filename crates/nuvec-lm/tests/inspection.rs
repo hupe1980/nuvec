@@ -9,13 +9,13 @@ use std::fs;
 fn local_report() {
     let d = Fixture::new("inspect");
     let file = d.0.join("model.safetensors");
-    let expected = nuvec::io::safetensors_footprint(&file).unwrap();
+    let expected = nuvec_io::safetensors_footprint(&file).unwrap();
     fs::write(d.0.join("adapter.safetensors"), b"ignore").unwrap();
     let r = inspect(d.path()).unwrap();
     assert_eq!(r.text, Readiness::Ready, "{:?}", r.issues);
     assert_eq!((r.mapped, r.copied), (expected.mapped, expected.copied));
     assert_eq!(r.files.len(), 1);
-    assert!(nuvec::io::json::parse(r.to_json().as_bytes()).is_ok());
+    assert!(nuvec_io::json::parse(r.to_json().as_bytes()).is_ok());
     fs::remove_file(d.0.join("tokenizer.json")).unwrap();
     let r = inspect(d.path()).unwrap();
     assert_eq!(r.text, Readiness::Missing);
@@ -163,8 +163,8 @@ fn filtered_shards() {
         buf.extend(header.bytes());
         buf.extend([0; 4]);
         fs::write(&path, buf).unwrap();
-        let fp = nuvec::io::safetensors_footprint_filtered(&path, |k| k == "x").unwrap();
-        let loaded = nuvec::io::load_safetensors_filtered(&path, |k| k == "x").unwrap();
+        let fp = nuvec_io::safetensors_footprint_filtered(&path, |k| k == "x").unwrap();
+        let loaded = nuvec_io::load_safetensors_filtered(&path, |k| k == "x").unwrap();
         assert_eq!(loaded.tensors.len(), usize::from(key == "x"));
         expected.0 += fp.mapped;
         expected.1 += fp.copied;

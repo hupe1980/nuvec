@@ -1,13 +1,14 @@
-//! Lazy arrays and automatic differentiation for Rust on CPU and Apple Metal.
+//! Lazy arrays and automatic differentiation on CPU and Apple Metal.
+//! Build a graph with array operations, then read a value to evaluate it.
 //! On Linux, the `cuda` feature supports selected NVIDIA GPU operations.
-//! The optional `accelerate` feature uses Apple’s system BLAS and LAPACK.
+//! The default `accelerate` feature uses Apple’s system BLAS and LAPACK on macOS.
 //!
 //! ```
 //! use nuvec::prelude::*;
 //!
 //! let x = array![[0.0, 1.0, 2.0], [3.0, 4.0, 5.0]];
 //! let col = array![[10], [20]];               // broadcasts over columns
-//! let y = (&x * 2.0 + &col).t();              // lazy, float32, a view
+//! let y = (&x * 2.0 + &col).t();              // transpose shares the result storage
 //! assert_eq!(y.shape(), [3, 2]);
 //! assert_eq!(y.to_vec::<f32>().unwrap(), [10.0, 26.0, 12.0, 28.0, 14.0, 30.0]);
 //! ```
@@ -47,7 +48,7 @@
 //! ```
 //!
 //! Transforms work on *trees*: arrays, tuples, `Vec`s, maps and your own structs with
-//! `#[derive(Tree)]` (models with nuvec-nn's `#[derive(Module)]`). A gradient has the
+//! `#[derive(Tree)]` (models with [`nn`]'s `#[derive(Module)]`). A gradient has the
 //! argument's shape, and a training step over `(model, optimizer)` compiles with
 //! [`compile_mut`]:
 //!
@@ -84,7 +85,7 @@
 //! - **Evaluation** on Metal when available, submitted asynchronously ([`async_eval`],
 //!   [`schedule`]), or on the CPU; memory limits and wired memory in [`memory`], device
 //!   facts in [`metal`].
-//! - **I/O** ([`io`]): safetensors and npy, memory-mapped without a copy.
+//! - **I/O** ([`io`]): safetensors, GGUF and npy, memory-mapped without a copy.
 //!
 //! The default stream of each thread is the GPU's when Metal is available, else the CPU's
 //! ([`set_default_stream`] changes it per thread). Several threads may evaluate arrays that
@@ -100,7 +101,9 @@
 //! The crate root holds the types, [`array!`], evaluation, transforms and streams; the
 //! operations are [`Array`] methods with their free-function mirrors in [`ops`];
 //! [`prelude`] imports the everyday names; [`graph`] is the graph-level API for compilers.
-//! Neural-network layers and optimizers are in `nuvec-nn`, the LLM runtime in `nuvec-lm`.
+//! Neural-network layers and losses are in [`nn`], optimizers in [`optimizers`], and the
+//! language-model runtime in `lm` (feature `lm`, on by default, which also builds the `nuvec`
+//! command).
 //!
 //! # Determinism
 //!
@@ -153,8 +156,9 @@
 //!
 //! Not deterministic (the order in which GPU threads commit decides the rounding):
 //!
-//! - `scatter_add_along_axis` (and `at(..).add`) on floating-point values with repeated
-//!   indices, and derivatives built on it (the reverse mode of gathers, `take`,
+//! - `scatter_add_along_axis`, `scatter_along_axis` with `Sum` or `Prod` (and `at(..).add`,
+//!   `subtract`, `multiply`, `divide`) on floating-point values with repeated indices, and
+//!   derivatives built on it (the reverse mode of gathers, `take`,
 //!   `take_along_axis` and indexing with repeated indices): float atomics
 //!   (`indexing.metal`). With unique indices the result is exact.
 //! - `put_along_axis` with repeated indices *and* differing values (one of the writes wins).
@@ -164,9 +168,9 @@
 //!
 //! # Stability
 //!
-//! Semantic versioning covers every item reachable through `nuvec::` paths, and `nuvec-lm`;
-//! the sub-crates make no promise when depended on directly, and the backend crates are not
-//! reachable from here. The public modules are [`ops`], [`fast`], [`random`], [`graph`],
+//! Semantic versioning covers every item reachable through `nuvec::` paths; the sub-crates
+//! make no promise when depended on directly, and the backend crates are not reachable from
+//! here. The public modules are [`nn`], [`optimizers`], `lm`, [`ops`], [`fast`], [`random`], [`graph`],
 //! [`tree`], [`speculative`], [`row_exact`], [`compile`](mod@compile), [`distributed`], [`io`],
 //! [`memory`], [`metal`], [`macros`] and [`prelude`]. Runtimes can rely on arrays and
 //! operations, the `fast` kernels, quantized and gathered products, custom Metal kernels,
@@ -178,6 +182,9 @@
 
 #![forbid(unsafe_code)]
 
+// `nuvec::` paths inside this crate (the command, derives) as users write them.
+extern crate self as nuvec;
+
 pub use nuvec_compile as compile;
 pub use nuvec_compile::{compile, compile_flat, compile_mut};
 pub use nuvec_core::tree::{
@@ -188,11 +195,11 @@ pub use nuvec_core::{
     CudaSupport, CustomFunction, CustomFunctionFlat, DType, Device, DeviceKind, DeviceReport,
     Element, Ellipsis, Error, GatherQmm, GradOutput, InAxes, InAxis, IntoResult, IntoShape,
     NewAxis, OpErrorKind, OutAxes, QqmmWeight, Quant, QuantMode, Quantized, Result, Scalar,
-    ScalarOperand, ScalarOrArray, ScanOptions, Scheduled, Step, Stepped, Stream, VarOptions, Vmap,
-    array, async_eval, at_least_float, bf16, checkpoint, checkpoint_flat, custom_function,
-    custom_function_flat, default_device, default_stream, device_report, eval, f16, grad,
-    grad_flat, jvp, jvp_flat, promote_types, schedule, set_default_stream, value_and_grad,
-    value_and_grad_flat, vjp, vjp_flat, vmap, vmap_flat, with_stream,
+    ScalarOperand, ScalarOrArray, ScanOptions, ScatterReduce, Scheduled, Step, Stepped, Stream,
+    VarOptions, Vmap, array, async_eval, at_least_float, bf16, checkpoint, checkpoint_flat,
+    custom_function, custom_function_flat, default_device, default_stream, device_report, eval,
+    f16, grad, grad_flat, jvp, jvp_flat, promote_types, schedule, set_default_stream,
+    value_and_grad, value_and_grad_flat, vjp, vjp_flat, vmap, vmap_flat, with_stream,
 };
 pub use nuvec_core::{
     ROW_INDEPENDENT_ROWS, fast, graph, linalg, ops, random, row_exact, speculative, tree,
@@ -224,15 +231,31 @@ pub use nuvec_core::__gpu_dispatches;
 pub use nuvec_io as io;
 pub use nuvec_macros as macros;
 
-pub mod data;
-pub mod memory;
-pub mod metal;
+pub use nuvec_core::{memory, metal};
+pub use nuvec_io::data;
 
 /// The everyday names in one import: `use nuvec::prelude::*;`. The free functions are in
 /// [`ops`], best imported as a module: `use nuvec::ops as mx;`.
 pub mod prelude {
     pub use nuvec_core::prelude::*;
 }
+
+/// Neural networks as MLX's `mlx.nn`: [`Module`](nn::Module), layers, activations,
+/// [`losses`](nn::losses), initialisers and weight loading.
+pub use nuvec_nn as nn;
+
+/// Optimizers and schedules as MLX's `mlx.optimizers`.
+pub use nuvec_nn::optim as optimizers;
+
+/// Language models (MLX's `mlx-lm`): loading, tokenizers, chat templates, generation,
+/// batching, speculative decoding and LoRA training (feature `lm`, on by default).
+#[cfg(feature = "lm")]
+pub use nuvec_lm as lm;
+
+/// The `nuvec` command, also run by the Python package's `nuvec` script. Not a public API.
+#[cfg(feature = "lm")]
+#[doc(hidden)]
+pub mod cli;
 
 /// Graph internals are not at the root; they are in [`graph`]:
 ///
@@ -301,8 +324,7 @@ pub struct GradientInference;
 /// The version of this crate.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// The Rust snippets of the user guide (the site's pages that use only this crate), run as
-/// doctests so the documentation keeps compiling.
+/// The Rust snippets of the README and the user guide, run as doctests.
 #[cfg(doctest)]
 mod site_doctests {
     #[doc = include_str!("../../../site/content/_index.md")]
@@ -331,6 +353,22 @@ mod site_doctests {
     pub struct Testing;
     #[doc = include_str!("../../../site/content/docs/transforms.md")]
     pub struct Transforms;
+    #[doc = include_str!("../../../site/content/docs/neural-networks.md")]
+    pub struct NeuralNetworks;
+    #[doc = include_str!("../../../site/content/docs/distributed.md")]
+    pub struct Distributed;
+    #[cfg(feature = "lm")]
+    #[doc = include_str!("../../../README.md")]
+    pub struct Readme;
+    #[cfg(feature = "lm")]
+    #[doc = include_str!("../../../site/content/docs/getting-started.md")]
+    pub struct GettingStarted;
+    #[cfg(feature = "lm")]
+    #[doc = include_str!("../../../site/content/docs/llm.md")]
+    pub struct Llm;
+    #[cfg(feature = "lm")]
+    #[doc = include_str!("../../../site/content/docs/speculative-decoding.md")]
+    pub struct SpeculativeDecoding;
 }
 
 #[cfg(test)]
@@ -339,7 +377,6 @@ mod tests {
 
     #[test]
     fn version_is_set() {
-        assert!(!VERSION.is_empty());
         assert_eq!(VERSION, nuvec_core::VERSION);
     }
 

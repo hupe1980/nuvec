@@ -1,16 +1,16 @@
 +++
-title = "LLM runtime"
-description = "Rank local passages with Qwen3 embeddings, stream tokens, train adapters and run language models with Rust on CPU, Metal or CUDA."
+title = "Run and fine-tune LLMs in Rust"
+description = "How to load MLX and Hugging Face checkpoints, stream text, serve batched requests, split models across Macs and train LoRA adapters with nuvec::lm and the nuvec command."
 weight = 90
 [extra]
 group = "Libraries"
 +++
 
-`nuvec-lm` loads language models and generates text the way [mlx-lm](https://github.com/ml-explore/mlx-lm) does — the same model definitions, checkpoint conventions, samplers and decode loop — on nuvec instead of MLX.
+`nuvec::lm` (default feature `lm` of the `nuvec` crate) runs mlx-lm's models in Rust on CPU, Metal or CUDA: `LocalModel` for text, `generate` for token IDs, `Batcher` for many requests and `tuner` for LoRA. The `nuvec` command wraps it (`nuvec run`, `nuvec lora`; see [Command line](#command-line)). [Check CUDA support](#run-qwen3-on-cuda) before choosing a model for NVIDIA hardware.
 
 For browser inference, [run four-bit Qwen3-0.6B or Qwen3-0.6B-Base on WebGPU](@/docs/javascript.md#run-qwen3-in-a-browser) with two local files. The model list below covers the Rust runtime.
 
-## Supported models
+## Which models are supported?
 
 | Family | `model_type` | Notes |
 |---|---|---|
@@ -35,14 +35,14 @@ For browser inference, [run four-bit Qwen3-0.6B or Qwen3-0.6B-Base on WebGPU](@/
 
 ### Mixture-of-experts checkpoints
 
-Nuvec routes each token to the selected experts and uses their packed weights directly when the checkpoint is quantized. Size the checkpoint budget for all expert weights. On an M4 Pro with 48 GB, the archived quick qualification measured 95.62 tokens/s for Qwen3-30B-A3B-4bit after a 25-token prompt and 75.32 tokens/s for gpt-oss-20b-MXFP4-Q8 after 24 tokens. The pinned mlx-lm runs measured 94.38 and 74.04 tokens/s respectively. These are decode measurements for those snapshots and prompt lengths. [Machine record](/benchmarks/qualification/m4-pro-mlx-0.32.5-quick.json)
+Nuvec routes each token to the selected experts and uses their packed weights directly when the checkpoint is quantized. Size the checkpoint budget for all expert weights. On an M4 Pro with 48 GB, nuvec decodes 95.62 tokens/s for Qwen3-30B-A3B-4bit after a 25-token prompt and 75.32 tokens/s for gpt-oss-20b-MXFP4-Q8 after 24 tokens. mlx-lm 0.32.2 decodes 94.38 and 74.04 tokens/s on the same snapshots and prompts. [Machine record](../../benchmarks/qualification/m4-pro-mlx-0.32.5-quick.json)
 
 LoRA on a routed expert learns one pair of factors per expert and keeps the original weights frozen. Default LoRA targets include the last selected blocks’ attention, router and expert projections where present. To adapt only Qwen3 MoE’s routed gate, set `lora_parameters.keys` to `["mlp.switch_mlp.gate_proj"]` in the training config. The independent training fixtures cover full-precision and affine four-bit experts. For attention-only DoRA, select ordinary attention projections explicitly. Expert DoRA and tensor-parallel sharding of attached routed adapters are unsupported. [mlx-lm adapter layout](https://github.com/ml-explore/mlx-lm/blob/v0.32.2/mlx_lm/tuner/lora.py)
 
 ## Inspect a local checkpoint
 
 ```sh
-cargo run --quiet --release -p nuvec-lm --example generate -- \
+cargo run --quiet --release -p nuvec --example generate -- \
   --model mlx-community/Qwen3.5-9B-4bit --inspect
 ```
 
@@ -50,7 +50,7 @@ The example writes one versioned JSON object to stdout. Exit 0 means the model a
 
 For example, a partial cache with a missing `tokenizer.json` can report `model: Ready` and `text: Missing`. Restore the matching tokenizer or pass the complete revision directory to `--model`. A missing indexed shard names the file to restore. For unindexed shards, `Unknown` means completeness cannot be determined. If two fallback snapshots have the same modification time, the lexicographically first revision wins.
 
-In Rust, `nuvec_lm::inspect(source)?` returns the same report. It reads local metadata and tensor headers, skips unrelated adapters and never builds an aligned cache. The inspector accepts refs up to 4 KiB, configurations up to 4 MiB, and index and tokenizer metadata up to 64 MiB each. Use a stable snapshot. A report cannot authenticate payloads, validate every layer shape or guarantee that a request fits.
+In Rust, `nuvec::lm::inspect(source)?` returns the same report. It reads local metadata and tensor headers, skips unrelated adapters and never builds an aligned cache. The inspector accepts refs up to 4 KiB, configurations up to 4 MiB, and index and tokenizer metadata up to 64 MiB each. Use a stable snapshot. A report cannot authenticate payloads, validate every layer shape or guarantee that a request fits.
 
 | Field | Interpretation |
 |---|---|
@@ -73,7 +73,7 @@ hf download Qwen/Qwen3-Embedding-0.6B config.json tokenizer.json model.safetenso
 Put the query on the first line and each passage on its own line. Use `metal` on Apple Silicon or `cpu` for native CPU inference.
 
 ```sh
-cargo run --release -p nuvec-lm --example embed -- ./qwen-embed metal <<'TEXT'
+cargo run --release -p nuvec --example embed -- ./qwen-embed metal <<'TEXT'
 What is the capital of China?
 Gravity pulls objects toward the Earth.
 Beijing is the capital of China.
@@ -92,7 +92,7 @@ From a source checkout on a [supported NVIDIA host](@/docs/gpu.md#can-i-run-a-qu
 
 ```sh
 hf download mlx-community/Qwen3-0.6B-4bit --revision 73e3e38d981303bc594367cd910ea6eb48349da8 --local-dir ./qwen3
-cargo run --release --locked -p nuvec-lm --features nuvec/cuda --example generate -- \
+cargo run --release --locked -p nuvec --features cuda --example generate -- \
   --device cuda --model ./qwen3 --ignore-chat-template \
   --prompt "The capital of France is" --max-tokens 16
 ```
@@ -108,53 +108,60 @@ For frequent short-lived commands on macOS, install the Metal toolchain and requ
 ```sh
 xcodebuild -downloadComponent MetalToolchain
 xcrun metal --version
-NUVEC_REQUIRE_METALLIB=1 cargo build --release -p nuvec-lm --example generate
+NUVEC_REQUIRE_METALLIB=1 cargo build --release -p nuvec --example generate
 ```
 
 Measure first use separately from warmed throughput. Keep a loaded `LocalModel` around across requests.
 
-## Generating
+## How do I generate text?
 
 ```rust,no_run
-use nuvec_lm::{GenerateOptions, LocalModel, Prompt, Stop};
+use nuvec::lm::{GenerateOptions, LocalModel, Prompt, Stop};
 
-# fn main() -> nuvec::Result<()> {
-let model = LocalModel::open("mlx-community/Qwen3-8B-4bit")?;
-let options = GenerateOptions {
-    max_tokens: 96,
-    stop: Stop::strings(model.tokenizer(), ["<END>", "###"])?,
-    ..Default::default()
-};
-let mut output = model.stream_text(Prompt::Chat("What is unified memory?"), options)?;
-for chunk in output.by_ref() {
-    print!("{}", chunk?);
+fn main() -> nuvec::Result<()> {
+    let model = LocalModel::open("mlx-community/Qwen3-8B-4bit")?;
+    let options = GenerateOptions {
+        max_tokens: 96,
+        stop: Stop::strings(model.tokenizer(), ["<END>", "###"])?,
+        ..Default::default()
+    };
+    let mut output =
+        model.stream_text(Prompt::Chat("What is unified memory?"), options)?;
+    eprintln!("{} input tokens", output.prompt_tokens());
+    for chunk in output.by_ref() {
+        print!("{}", chunk?);
+    }
+    eprintln!(
+        "{:?} after {} tokens",
+        output.finish_reason(),
+        output.generated_tokens()
+    );
+    Ok(())
 }
-eprintln!("{:?} after {} tokens", output.finish_reason(), output.generated_tokens());
-# Ok(())
-# }
 ```
 
-`Prompt::Chat` requires the default `chat` feature and a usable template. `Prompt::Raw` works without default features. The CLI automatically uses a template when present. It rejects chat options with `--ignore-chat-template` or a missing template. Use `stream_ids` for a pre-tokenized conversation.
+`Prompt::Chat` requires the default `chat` feature and a usable template. `Prompt::Raw` works without default features. `nuvec run` and the `generate` example apply the checkpoint's template when present; the example rejects chat options with `--ignore-chat-template` or a missing template. Use `stream_ids` for a pre-tokenized conversation.
 
-Chunks contain nonempty UTF-8 text. A stop sequence can span tokens. The stream withholds possible prefixes and counts emitted IDs even if a string stop hides their text. Exhaust the iterator for the final reason. Dropping it abandons the request and leaves the model reusable. For a buffered result, `model.generate_text(prompt, options)?` returns `text`, `generated_tokens` and `finish_reason`. Use `nuvec_lm::generate` directly for individual IDs or cache access.
+Chunks contain nonempty UTF-8 text. A stop sequence can span tokens. The stream withholds possible prefixes and counts emitted IDs even if a string stop hides their text. Exhaust the iterator for the final reason. Dropping it abandons the request and leaves the model reusable. For a buffered result, `model.generate_text(prompt, options)?` returns `text`, `prompt_tokens`, `generated_tokens` and `finish_reason`. The prompt count includes chat formatting. Use `nuvec::lm::generate` directly for individual IDs or cache access.
 
 ### Stop strings and streaming latency
 
-Repeat `--stop` to end a response at any of several literal delimiters. The CLI preserves backslashes in stop strings. Use `--stop=--marker` for option-like text.
+Repeat the `generate` example's `--stop` to end a response at any of several literal delimiters. Backslashes are kept literally. Use `--stop=--marker` for option-like text.
 
 ```sh
-cargo run --release -p nuvec-lm --example generate -- \
+cargo run --release -p nuvec --example generate -- \
   --model "$MODEL" --prompt "Name one planet" --stop "." --stop "<END>" --raw-output
 ```
 
-Supply up to 64 strings of 1–1024 UTF-8 bytes each. In Rust, build them with the same tokenizer as the model and clone the resulting `Stop` across requests to share the vocabulary table. With the default minimum token count, the first token that completes a match ends generation. If several matches complete in that token, the earliest starting position wins, then list order. The matched text and any trailing bytes in that token stay hidden.
+Supply up to 64 strings of 1–1024 UTF-8 bytes each. If several matches complete in one token, the earliest starting position wins, then list order. The matched text and any trailing bytes in that token stay hidden. [Stops](#stops) covers the Rust API.
 
 `output.first_token_time()` measures the first token readback. `output.first_text_time()` measures when the iterator returns its first visible fragment, even if it arrives during the final flush. Both start after prompt encoding and include time between polls. A stop at byte zero can yield a token count of one and `None` for first text.
 
 ### Generation options
 
 - **End of sequence:** generation stops at the model's end-of-sequence ids (those of `config.json` and `generation_config.json`, as mlx-lm) without yielding them, or at `max_tokens`. `Generation::finish_reason()` says which ended it. With `ignore_eos`, they are ordinary tokens, as in vLLM, and generation runs to `max_tokens` or a stop.
-- **Samplers:** greedy (temperature 0, the default), temperature, top-p, min-p and top-k, with mlx-lm's filters chained in mlx-lm's order. Settings are checked when generation starts (`Sampler::validate`). With `GenerateOptions::seed`, sampled tokens are reproducible, also when batched with other requests.
+- **Samplers:** greedy (temperature 0, the default), temperature, top-p, min-p, XTC and top-k, with mlx-lm's filters chained in mlx-lm's order. Settings are checked when generation starts (`Sampler::validate`). With `GenerateOptions::seed`, sampled tokens are reproducible, also when batched with other requests.
+- **Penalties:** `GenerateOptions::penalties` holds mlx-lm's logits processors: logit bias, and repetition, presence and frequency penalties over the last tokens (20 by default, the prompt included). Speculative and batched generation apply them too; speculative decoding then verifies chains, not trees.
 - **Tokenizer:** BPE read from `tokenizer.json`, special tokens included: byte-level (GPT-2, Llama 3, Qwen 2/3/3.5 and o200k's gpt-oss split patterns), Tekken's (Mistral NeMo, Ministral, Mistral Small 3), and SentencePiece-style with byte fallback (Gemma, Llama 2, Mistral v0.1–v0.3); `encode` adds the tokens the tokenizer's post-processor adds (Llama's `<|begin_of_text|>`), as mlx-lm does; `encode_text` does not. `StreamDecoder` turns token ids into text without splitting multi-byte characters.
 - **Cache:** `Generation::cache()` exposes the KV cache (and Gated DeltaNet state) for inspection.
 
@@ -163,7 +170,7 @@ Supply up to 64 strings of 1–1024 UTF-8 bytes each. In Rust, build them with t
 Point `--adapter-path` at a directory containing `adapter_config.json` and `adapters.safetensors`. The generator loads the base checkpoint, attaches the saved factors and uses inference mode. To pipe exact output to a file, use `--raw-output`. It preserves trailing whitespace and sends one `GENERATE` JSON record to stderr.
 
 ```sh
-cargo run --quiet --release -p nuvec-lm --example generate -- \
+cargo run --quiet --release -p nuvec --example generate -- \
   --model "$model" --adapter-path "$adapter" --prompt "Return a Rust integer expression for 2 GiB." \
   --max-tokens 64 --raw-output > answer.txt
 ```
@@ -172,25 +179,27 @@ The record includes prompt and generated token counts, generation time in second
 
 ## Chat templates
 
-`nuvec_lm::chat` renders a checkpoint's own chat template exactly as transformers' `apply_chat_template` does (feature `chat`, on by default; pure-Rust `minijinja` in transformers' environment):
+`nuvec::lm::chat` renders a checkpoint's own chat template exactly as transformers' `apply_chat_template` does (feature `chat`, on by default; pure-Rust `minijinja` in transformers' environment):
 
 ```rust,no_run
 use nuvec::io::json;
-use nuvec_lm::chat::{ChatTemplate, RenderOptions};
+use nuvec::lm::chat::{ChatTemplate, RenderOptions};
 
-# fn main() -> nuvec::Result<()> {
-let dir = nuvec_lm::resolve("mlx-community/Qwen3-8B-4bit")?;
-let template = ChatTemplate::from_dir(&dir)?;
-let tokenizer = nuvec_lm::Tokenizer::from_file(dir.join("tokenizer.json"))?;
-let messages = json::parse(br#"[{"role": "system", "content": "Be brief."},
-                                {"role": "user", "content": "Hi!"}]"#)?;
-let options = RenderOptions::new()
-    .generation_prompt(true)
-    .arg("enable_thinking", json::Json::Bool(false));
-let text = template.render(messages.as_array().unwrap(), &options)?;
-let ids = template.encode(&tokenizer, messages.as_array().unwrap(), &options)?;
-# Ok(())
-# }
+fn main() -> nuvec::Result<()> {
+    let dir = nuvec::lm::resolve("mlx-community/Qwen3-8B-4bit")?;
+    let template = ChatTemplate::from_dir(&dir)?;
+    let tokenizer = nuvec::lm::Tokenizer::from_file(dir.join("tokenizer.json"))?;
+    let messages = json::parse(
+        br#"[{"role": "system", "content": "Be brief."},
+                                {"role": "user", "content": "Hi!"}]"#,
+    )?;
+    let options = RenderOptions::new()
+        .generation_prompt(true)
+        .arg("enable_thinking", json::Json::Bool(false));
+    let text = template.render(messages.as_array().unwrap(), &options)?;
+    let ids = template.encode(&tokenizer, messages.as_array().unwrap(), &options)?;
+    Ok(())
+}
 ```
 
 - **Sources:** `tokenizer_config.json`'s `chat_template` (one, or a named list), `chat_template.jinja` and `additional_chat_templates/*.jinja`, in transformers' precedence; with tools, `tool_use` is chosen when it exists. `TokenizerConfig` holds the special tokens the templates read (`bos_token`, `eos_token`, …).
@@ -203,27 +212,28 @@ let ids = template.encode(&tokenizer, messages.as_array().unwrap(), &options)?;
 `GenerateOptions::stop` ends generation at stop tokens or stop strings, as vLLM's `stop_token_ids` and `stop`; `min_tokens` delays every ending:
 
 ```rust,no_run
-use nuvec_lm::{FinishReason, GenerateOptions, Stop, TextStream, generate, load};
+use nuvec::lm::{FinishReason, GenerateOptions, Stop, TextStream, generate, load};
 
-# fn main() -> nuvec::Result<()> {
-let (model, tokenizer) = load("mlx-community/Qwen3-8B-4bit")?;
-let prompt = tokenizer.encode("Q: Name three planets.\nA:");
-let options = GenerateOptions {
-    stop: Stop::strings(&tokenizer, ["\nQ:", "\n\n"])?.with_tokens(tokenizer.token_id("<|im_end|>")),
-    min_tokens: 4,
-    ..Default::default()
-};
-let mut text = TextStream::new(&tokenizer, &options);
-let mut generation = generate(&model, &prompt, options)?;
-for id in generation.by_ref() {
-    print!("{}", text.push(id?));
+fn main() -> nuvec::Result<()> {
+    let (model, tokenizer) = load("mlx-community/Qwen3-8B-4bit")?;
+    let prompt = tokenizer.encode("Q: Name three planets.\nA:");
+    let options = GenerateOptions {
+        stop: Stop::strings(&tokenizer, ["\nQ:", "\n\n"])?
+            .with_tokens(tokenizer.token_id("<|im_end|>")),
+        min_tokens: 4,
+        ..Default::default()
+    };
+    let mut text = TextStream::new(&tokenizer, &options);
+    let mut generation = generate(&model, &prompt, options)?;
+    for id in generation.by_ref() {
+        print!("{}", text.push(id?));
+    }
+    print!("{}", text.finish());
+    if let Some(FinishReason::Stop(stopped)) = generation.finish_reason() {
+        eprintln!("\nstopped at {stopped:?}");
+    }
+    Ok(())
 }
-print!("{}", text.finish());
-if let Some(FinishReason::Stop(stopped)) = generation.finish_reason() {
-    eprintln!("\nstopped at {stopped:?}");
-}
-# Ok(())
-# }
 ```
 
 - **Stop tokens** end generation like end-of-sequence, and are not yielded.
@@ -237,7 +247,7 @@ if let Some(FinishReason::Stop(stopped)) = generation.finish_reason() {
 
 ## Quantized KV caches
 
-`GenerateOptions::kv_quant` quantizes attention caches as mlx-lm's `kv_bits`, `kv_group_size` and `quantized_kv_start` do: `KvQuant { bits: 8, group_size: 64, start: 5000 }` (the default) quantizes each layer's cache once it holds 5,000 positions, then every later write. Decoding runs `fast::quantized_attention`, which dequantizes the codes in registers; prompts and verification dequantize the cache into the fused attention, so no score matrix is built. On Qwen3-8B 4-bit at 38K tokens (M4 Pro) an 8-bit cache decodes 1.56× as fast as mlx-lm and prefills 1.3× as fast. With `row_exact` every step runs mlx-lm's composition, so verified rows equal decoded ones. An 8-bit cache in groups of 64 takes 0.53× the memory of a bfloat16 one, 4 bits 0.28×. Sliding-window layers and attention sinks (gpt-oss, Gemma 4) are quantized too; mlx-lm refuses them.
+`GenerateOptions::kv_quant` quantizes attention caches as mlx-lm's `kv_bits`, `kv_group_size` and `quantized_kv_start` do. It is off by default; `Some(KvQuant::default())` (8 bits, groups of 64, from 5,000 positions) quantizes each layer's cache once it holds 5,000 positions, then every later write. `KvQuant::bits` takes 2–6 or 8 and `group_size` 32, 64 or 128. The `generate` example exposes it as `--kv-bits`, `--kv-group-size`, `--quantized-kv-start` and `--kv-rotate`. Decoding runs `fast::quantized_attention`, which dequantizes the codes in registers; prompts and verification dequantize the cache into the fused attention, so no score matrix is built. On Qwen3-8B 4-bit at 38K tokens (M4 Pro) an 8-bit cache decodes 1.56× as fast as mlx-lm and prefills 1.3× as fast. With `row_exact` every step runs mlx-lm's composition, so verified rows equal decoded ones. An 8-bit cache in groups of 64 takes 0.53× the memory of a bfloat16 one, 4 bits 0.28×. Sliding-window layers and attention sinks (gpt-oss, Gemma 4) are quantized too; mlx-lm refuses them.
 
 `KvQuant { rotate: true, .. }` rotates keys and queries by the Hadamard transform, which spreads outlier features over the head and lowers the quantization error. On Qwen3-8B 4-bit (8,192 tokens of English, perplexity; the `perplexity` example):
 
@@ -267,27 +277,27 @@ For long-running batches, `Batcher::new_quantized(&model, options)` selects eigh
 
 For bf16 activations the packed KV arrays require 68 bytes per 64 components, compared with 128 bytes in dense storage. `batcher.kv_capacity_bytes()` reports the configured array payload across its layers. Weights, temporaries and allocator overhead also contribute to whole-run peak. Quantization can change tokens. `row_exact` compares the same quantized format and prompt chunk schedule. With `PagedCache::new_quantized`, insert an empty sequence or import a cache with matching codes, scales and biases. Call `KvCache::to_quantized` before the first forward for the same quantization schedule.
 
-For four Qwen3-8B requests with roughly 8K prompt tokens each, eight-bit pages reduced configured KV capacity from 4.54 to 2.41 GiB on the M4 Pro. Shorter contexts can be slower with quantized pages. Measure your workload with `just bench-paged-quantized-kv` and use `--quality` to compare perplexity on the fixed text and code corpora. [Raw timings and quality results](/nuvec/experiments/paged-kv-m4-pro.json)
+For four Qwen3-8B requests with roughly 8K prompt tokens each, eight-bit pages reduced configured KV capacity from 4.54 to 2.41 GiB on the M4 Pro. Shorter contexts can be slower with quantized pages. Measure your workload with `just bench-paged-quantized-kv` and use `--quality` to compare perplexity on the fixed text and code corpora. [Raw timings and quality results](../../experiments/paged-kv-m4-pro.json)
 
 `PagedCache` holds the keys and values of many sequences in fixed-size blocks; `decode_batch` advances several of them, each at its own length, in one forward pass. Prefill each sequence as usual, then move it into the paged cache:
 
 ```rust,no_run
 use nuvec::prelude::*;
-use nuvec_lm::{PagedCache, decode_batch, load};
+use nuvec::lm::{PagedCache, decode_batch, load};
 
-# fn main() -> Result<()> {
-let (model, _tokenizer) = load("mlx-community/Qwen3-0.6B-4bit")?;
-# let prompt_without_last_token = Array::from_slice(&[9707u32, 11], [1, 2]);
-# let last_token = 1879u32;
-let mut paged = PagedCache::new(&model, 4096, 32, 8)?; // 32-position blocks, 8 sequences
-let mut kv = model.new_cache();
-model.forward(&prompt_without_last_token, &mut kv).eval()?; // [1, L] token ids
-let id = paged.insert(&kv)?;
-let logits = decode_batch(&model, &[last_token], &[id], &mut paged)?; // [B, vocab]
-let next = logits.argmax(-1);                          // the next token of each sequence
-paged.remove(id)?;                                     // its blocks are free again
-# Ok(())
-# }
+fn main() -> Result<()> {
+    let (model, _tokenizer) = load("mlx-community/Qwen3-0.6B-4bit")?;
+    let prompt_without_last_token = Array::from_slice(&[9707u32, 11], [1, 2]);
+    let last_token = 1879u32;
+    let mut paged = PagedCache::new(&model, 4096, 32, 8)?; // 32-position blocks, 8 sequences
+    let mut kv = model.new_cache();
+    model.forward(&prompt_without_last_token, &mut kv).eval()?; // [1, L] token ids
+    let id = paged.insert(&kv)?;
+    let logits = decode_batch(&model, &[last_token], &[id], &mut paged)?; // [B, vocab]
+    let next = logits.argmax(-1); // the next token of each sequence
+    paged.remove(id)?; // its blocks are free again
+    Ok(())
+}
 ```
 
 Run under `nuvec::with_row_exact`, each sequence gets exactly the tokens it would get decoding alone. Hybrid models keep each sequence's Gated DeltaNet state in a slot of a state pool, updated in place.
@@ -299,25 +309,31 @@ Run under `nuvec::with_row_exact`, each sequence gets exactly the tokens it woul
 Products route as MLX routes them, so a request's output can differ in its low bits depending on what it is batched with, as with mlx-lm's `BatchGenerator`. A request with `GenerateOptions::row_exact` gets exactly the tokens it gets alone: while it is queued or running, every step runs row-exact, at some cost in throughput (up to about 20% on mixture-of-experts models at 8 requests). The same option makes speculative decoding's output plain decoding's.
 
 ```rust,no_run
-use nuvec_lm::{Batcher, BatcherOptions, Event, GenerateOptions, load};
+use nuvec::lm::{Batcher, BatcherOptions, Event, GenerateOptions, load};
 
-# fn main() -> nuvec::Result<()> {
-let (model, _tokenizer) = load("mlx-community/Qwen3-0.6B-4bit")?;
-# let prompts: Vec<Vec<u32>> = vec![vec![9707, 11], vec![785, 6722, 315]];
-let mut batcher = Batcher::new(&model, BatcherOptions { max_batch: 8, ..Default::default() })?;
-for prompt in prompts {
-    batcher.submit(prompt, GenerateOptions::default())?;
-}
-while batcher.is_busy() {
-    for event in batcher.step()? {
-        match event {
-            Event::Token { id, token } => { /* stream it */ }
-            Event::Finished { id, reason } => { /* done */ }
+fn main() -> nuvec::Result<()> {
+    let (model, _tokenizer) = load("mlx-community/Qwen3-0.6B-4bit")?;
+    let prompts: Vec<Vec<u32>> = vec![vec![9707, 11], vec![785, 6722, 315]];
+    let mut batcher = Batcher::new(
+        &model,
+        BatcherOptions {
+            max_batch: 8,
+            ..Default::default()
+        },
+    )?;
+    for prompt in prompts {
+        batcher.submit(prompt, GenerateOptions::default())?;
+    }
+    while batcher.is_busy() {
+        for event in batcher.step()? {
+            match event {
+                Event::Token { id, token } => { /* stream it */ }
+                Event::Finished { id, reason } => { /* done */ }
+            }
         }
     }
+    Ok(())
 }
-# Ok(())
-# }
 ```
 
 `BatcherOptions` names every setting:
@@ -342,17 +358,21 @@ A model too large for one Mac runs across several, one pipeline stage per Mac, a
 Start one process per Mac with MLX's launcher (the ring over TCP, or JACCL over Thunderbolt 5), each running the same program:
 
 ```rust,no_run
-use nuvec_lm::{GenerateOptions, Split, generate, load_model_pipelined};
+use nuvec::lm::{GenerateOptions, Split, generate, load_model_pipelined};
 
-# fn main() -> nuvec::Result<()> {
-let group = nuvec::distributed::init(true)?;
-let model = load_model_pipelined("/models/Qwen3-32B-4bit", &group, Split::memory())?;
-let options = GenerateOptions { seed: Some(0), ..GenerateOptions::default() };
-for token in generate(&model, &[9707, 11], options)? {
-    let _token = token?; // the same on every rank
+fn main() -> nuvec::Result<()> {
+    let group = nuvec::distributed::init(true)?;
+    let model =
+        load_model_pipelined("/models/Qwen3-32B-4bit", &group, Split::memory())?;
+    let options = GenerateOptions {
+        seed: Some(0),
+        ..GenerateOptions::default()
+    };
+    for token in generate(&model, &[9707, 11], options)? {
+        let _token = token?; // the same on every rank
+    }
+    Ok(())
 }
-# Ok(())
-# }
 ```
 
 **Split:**
@@ -373,16 +393,16 @@ for token in generate(&model, &[9707, 11], options)? {
 To decode one request faster across Macs cabled with Thunderbolt 5 (JACCL), split every layer instead, as mlx-lm's `model.shard(group)`. Each Mac keeps a slice of every attention, MLP, expert and Gated DeltaNet projection, and each layer's two outputs are summed over the group. An untied output head is split by vocabulary when the vocabulary divides. With greedy or seeded sampling every rank samples the same token from its own logits, as mlx-lm; otherwise rank 0 samples and shares its token.
 
 ```rust,no_run
-use nuvec_lm::{GenerateOptions, generate, load_model_sharded};
+use nuvec::lm::{GenerateOptions, generate, load_model_sharded};
 
-# fn main() -> nuvec::Result<()> {
-let group = nuvec::distributed::init(true)?;
-let model = load_model_sharded("/models/Qwen3-30B-A3B-4bit", &group)?;
-for token in generate(&model, &[9707, 11], GenerateOptions::default())? {
-    let _token = token?;
+fn main() -> nuvec::Result<()> {
+    let group = nuvec::distributed::init(true)?;
+    let model = load_model_sharded("/models/Qwen3-30B-A3B-4bit", &group)?;
+    for token in generate(&model, &[9707, 11], GenerateOptions::default())? {
+        let _token = token?;
+    }
+    Ok(())
 }
-# Ok(())
-# }
 ```
 
 - `Model::shard(&group)` does the same on a loaded model.
@@ -392,18 +412,18 @@ for token in generate(&model, &[9707, 11], GenerateOptions::default())? {
 
 Two ranks over Ethernet are slower than one Mac (an all-reduce per layer per token), so tensor parallelism is for JACCL.
 
-`examples/pipeline_generate.rs` (`--tensor` for tensor parallelism) is a ready-made program for `mlx.launch`.
+[`crates/nuvec/examples/pipeline_generate.rs`](https://github.com/hupe1980/nuvec/blob/main/crates/nuvec/examples/pipeline_generate.rs) (`--tensor` for tensor parallelism) is a ready-made program for `mlx.launch`.
 
 ## Fine-tuning
 
-`nuvec_lm::tuner` supports mlx-lm's JSONL datasets, sorted padded batches, the masked next-token loss, a compiled step over the model and any optimizer (gradient accumulation included), validation, and the trained weights saved in mlx-lm's layout (`mlx_lm.generate --adapter-path` loads them).
+`nuvec::lm::tuner` supports mlx-lm's JSONL datasets, sorted padded batches, the masked next-token loss, a compiled step over the model and any optimizer (gradient accumulation included), validation, and the trained weights saved in mlx-lm's layout (`mlx_lm.generate --adapter-path` loads them).
 
 ```sh
-cargo run --release -p nuvec-lm --example lora -- \
+nuvec lora \
     --model models/Qwen3-0.6B-4bit --data data --train --iters 1000 --batch-size 4
 ```
 
-The `lora` example takes `mlx_lm.lora`'s options and defaults, and its YAML files (`--config`, with `lora_parameters`, `optimizer_config` and `lr_schedule`):
+`nuvec lora` (also the Python wheel's `nuvec` command) takes `mlx_lm.lora`'s options and defaults, and its YAML files (`--config`, with `lora_parameters`, `optimizer_config` and `lr_schedule`):
 
 - `--fine-tune-type`: `lora`, `dora` or `full` (every parameter of the last `--num-layers` blocks, on a full-precision model);
 - `--optimizer`: `adam`, `adamw`, `muon`, `sgd` or `adafactor`;
@@ -430,7 +450,7 @@ A model porter can load one floating-point attention layer from converted mlx-lm
 
 ```rust,no_run
 use nuvec::{Array, Result, io};
-use nuvec_lm::sparse_mla::{SparseMla, SparseMlaConfig};
+use nuvec::lm::sparse_mla::{SparseMla, SparseMlaConfig};
 
 fn attend(hidden: &Array) -> Result<Array> {
     let weights = io::load_safetensors("attention.safetensors")?.tensors;
@@ -445,16 +465,32 @@ fn attend(hidden: &Array) -> Result<Array> {
 
 The session retains one compressed latent, a positional key and an index key per position. At checkpoint dimensions these occupy 1,408 logical bytes per position per layer in bfloat16. `append_with_selection` exposes the selected absolute positions for an oracle comparison. The full checkpoint's experts and language-model head are outside this layer's API.
 
-Run `just bench-sparse-mla` to compare one layer on 1K, 4K and 16K prefixes with one or 64 appended queries. [Paired timings and peak memory](/nuvec/experiments/sparse-mla-m4-pro.json)
+Run `just bench-sparse-mla` to compare one layer on 1K, 4K and 16K prefixes with one or 64 appended queries. [Paired timings and peak memory](../../experiments/sparse-mla-m4-pro.json)
 
 ## DeepSeek-V4.1 layer porting
 
-`nuvec_lm::deepseek_v41` exposes four-stream residual mixing (mHC) and Engram address and read operations for layer tests. Keep a separate `EngramHistory` for each request. End-to-end V4.1 generation is unsupported. Run the CPU and Metal reference tests with `cargo test -p nuvec-lm --test v41_layers`. [Checkpoint reference](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/tree/314113f8a7dadb388215396ba5fbee2c610a04d6/inference)
+`nuvec::lm::deepseek_v41` exposes four-stream residual mixing (mHC) and Engram address and read operations for layer tests. Keep a separate `EngramHistory` for each request. End-to-end V4.1 generation is unsupported. Run the CPU and Metal reference tests with `cargo test -p nuvec-lm --test v41_layers`. [Checkpoint reference](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/tree/314113f8a7dadb388215396ba5fbee2c610a04d6/inference)
 
 ## Command line
 
 ```sh
-cargo run --release -p nuvec-lm --example generate -- \
+cargo install nuvec                           # or: pip install nuvec
+nuvec pull mlx-community/Qwen3-8B-4bit            # download once
+nuvec run mlx-community/Qwen3-8B-4bit             # chat; /clear and /bye
+nuvec run mlx-community/Qwen3-8B-4bit "Explain borrow checking" --temp 0.7 --top-p 0.9
+nuvec generate mlx-community/Qwen3-8B-4bit "fn main() {"   # raw prompt, no template
+nuvec bench mlx-community/Qwen3-8B-4bit -p 2048 -g 128    # as mlx_lm.benchmark
+nuvec lora --model mlx-community/Qwen3-0.6B-4bit --data data --train   # as mlx_lm.lora
+nuvec inspect mlx-community/Qwen3-8B-4bit
+nuvec doctor
+```
+
+`<model>` is a Hub id or a local directory. Downloads go into the Hugging Face cache (`HF_HUB_CACHE`, `HF_HOME`), honour `HF_TOKEN`, `HF_ENDPOINT` and `HF_HUB_OFFLINE`, split large files into parallel ranges, resume and check SHA-256. They use the system `curl`; in Rust, pass your own `hub::Transport`. `--revision` pins a branch, tag or commit. Sampling flags follow mlx-lm: `--temp`, `--top-p`, `--top-k`, `--min-p`, `--seed`, `--xtc-probability`, `--xtc-threshold`, `--repetition-penalty`, `--presence-penalty` and `--frequency-penalty`. `--json` prints one record with the text, token counts, `prompt_tps`, `generation_tps` and peak memory.
+
+The bundled example exposes every generation option:
+
+```sh
+cargo run --release -p nuvec --example generate -- \
     --model mlx-community/Qwen3-8B-4bit --prompt "Explain borrow checking" \
     --max-tokens 256 --temp 0.7 --top-p 0.9
 ```

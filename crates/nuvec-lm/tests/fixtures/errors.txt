@@ -1,0 +1,25 @@
+missing directory: <dir>/nuvec-nope: not a local directory or a Hub id (owner/name)
+uncached hub id: nuvec-test/not-downloaded: not a local directory and not in the Hugging Face cache at <dir>/nuvec-errors-cache; download it with `nuvec pull nuvec-test/not-downloaded` or `LocalModel::from_hub`
+no config.json: <dir>/nuvec-errors-no-config: no config.json; a model directory holds config.json, tokenizer.json and model*.safetensors, as mlx-community checkpoints do
+unsupported family: config.json: unsupported model type "nuvec_unknown"; supported: llama, mistral, qwen2, qwen3, qwen3_5, qwen3_moe, gpt_oss, gemma4, granitemoehybrid, lfm2, lfm2_moe
+no tokenizer: <dir>/nuvec-errors-no-tokenizer: no tokenizer.json; a model directory holds config.json, tokenizer.json and model*.safetensors, as mlx-community checkpoints do
+no weights: <dir>/nuvec-errors-no-weights: no model*.safetensors files
+corrupt weights: <dir>/nuvec-errors-corrupt/model.safetensors: safetensors: header larger than the file or 100 MB
+malformed config: <dir>/nuvec-errors-bad-json/config.json: JSON: string expected at byte 1
+invalid hub id: a/b/c: not a Hub id (expected owner/name)
+offline and uncached: nuvec-test/not-downloaded: offline (HF_HUB_OFFLINE) and not in the cache; run `nuvec pull nuvec-test/not-downloaded` with network access
+missing GPU: No backend for device gpu:7: this build or machine has no such Metal or CUDA device. Use the CPU, or run `nuvec doctor` to see the devices.
+memory limit below the weights: I/O error: <dir>/nuvec-errors/model.safetensors: out of memory: loading needs 376832 bytes (mapped or read), 4096 are left under the memory limit; raise it with set_memory_limit, free memory or choose a smaller quantization
+no chat template: this checkpoint has no chat template; use Prompt::Raw, or add chat_template.jinja to the model directory
+empty prompt: generate: empty prompt
+token outside vocabulary: generate: prompt token outside the model vocabulary
+negative temperature: sampler: temperature must be finite and at least 0, got -1
+top_p out of range: sampler: top_p must be in [0, 1], got 2
+min_tokens above max_tokens: generate: min_tokens (2) exceeds max_tokens (1)
+negative repetition penalty in a batch: penalties: repetition_penalty must be finite and at least 0, got -1
+logit bias outside the vocabulary: penalties: logit_bias names token 1073741824, outside the vocabulary of 128
+shape mismatch: [matmul] Shapes (2,3) and (4,5) are incompatible.
+reshape size: [reshape] Cannot reshape array of size 6 into shape (4,2).
+invalid axis: [sum] Invalid axis 5 for array with 2 dimensions.
+dtype not supported: [bitwise_and] Not supported for float32.
+cuda not built: This build lacks CUDA. Use Metal if ready or CPU.

@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["mlx==0.32.5"]
+# dependencies = ["mlx==0.33.0"]
 # ///
 """Few-row products (B = 1..16 rows: dense, affine quantized, gathered) on the GPU: nuvec's
 default routing and its row-exact mode (`with_row_exact`, lanes that must equal their solo

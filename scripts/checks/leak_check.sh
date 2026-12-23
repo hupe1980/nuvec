@@ -13,7 +13,7 @@ short=$((steps / 10))
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$root"
 
-cargo build --release -q -p nuvec-lm --example decode_loop
+cargo build --release -q -p nuvec --example decode_loop
 bin="${CARGO_TARGET_DIR:-$root/target}/release/examples/decode_loop"
 
 log="$(mktemp -t nuvec-leak-check)"

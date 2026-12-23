@@ -1,6 +1,6 @@
 [package]
 name = "nuvec-lm"
-description = "Language model inference and fine-tuning on Apple Silicon with quantized checkpoints, speculative decoding and batched serving"
+description = "Language model inference and fine-tuning on Apple Silicon: quantized MLX checkpoints, Hugging Face Hub downloads, speculative decoding and batched serving"
 exclude.workspace = true
 version.workspace = true
 edition.workspace = true
@@ -9,44 +9,38 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 homepage.workspace = true
+documentation = "https://docs.rs/nuvec-lm"
 readme.workspace = true
-keywords = ["mlx", "metal", "apple-silicon", "llm", "inference"]
-categories.workspace = true
+keywords = ["mlx", "llm", "inference", "apple-silicon", "metal"]
+categories = ["science", "text-processing"]
 
 [dependencies]
-nuvec.workspace = true
+nuvec = { package = "nuvec-core", path = "../nuvec-core", version = "0.26.0", default-features = false }
+nuvec-compile.workspace = true
+nuvec-io.workspace = true
 nuvec-nn.workspace = true
 unicode-general-category.workspace = true
 unicode-normalization.workspace = true
 minijinja = { workspace = true, optional = true }
 minijinja-contrib = { workspace = true, optional = true }
+# SHA-256 verification of Hub downloads.
+sha1.workspace = true
+sha2.workspace = true
 
 [features]
 default = ["chat", "metal"]
-metal = ["nuvec/metal", "nuvec-nn/metal"]
+metal = ["nuvec/metal", "nuvec-compile/metal", "nuvec-io/metal", "nuvec-nn/metal"]
 accelerate = ["nuvec/accelerate"]
+cuda = ["nuvec/cuda"]
 # Chat templates (`chat::ChatTemplate`), and chat and completion training data.
 chat = ["dep:minijinja", "dep:minijinja-contrib"]
-# Routing diagnostics (`model::record_routes`, the `route_overlap` example); off by default
+# Routing diagnostics (`model::record_routes`); off by default
 # (it adds a check to every mixture-of-experts forward pass).
 diagnostics = []
 
-[[example]]
-name = "lora"
-required-features = ["chat"]
-
-[[example]]
-name = "generate"
-required-features = ["chat"]
-
-[[example]]
-name = "route_overlap"
-required-features = ["diagnostics"]
-
 [dev-dependencies]
-# Verify the pinned embedding example assets before use.
-sha2.workspace = true
-# The soak example samples the process footprint (`proc_pid_rusage`).
+# Multi-process ranks in the tensor-parallel and pipeline tests; process statistics.
+nuvec-distributed.workspace = true
 libc.workspace = true
 
 [package.metadata.docs.rs]

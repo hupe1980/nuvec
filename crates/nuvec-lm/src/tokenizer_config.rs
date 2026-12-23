@@ -3,8 +3,8 @@
 
 use std::path::Path;
 
-use nuvec::io::json::{self, Json};
 use nuvec::{Error, Result};
+use nuvec_io::json::{self, Json};
 
 /// transformers' named special tokens (`SPECIAL_TOKENS_ATTRIBUTES`), in its order.
 const NAMES: [&str; 7] = [

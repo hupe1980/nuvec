@@ -2,7 +2,8 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use nuvec::{Array, DType, Device, Result, grad, io, metal, ops, with_stream};
+use nuvec::{Array, DType, Device, Result, grad, metal, ops, with_stream};
+use nuvec_io as io;
 use nuvec_lm::sparse_mla::{SparseMla, SparseMlaConfig};
 use nuvec_nn::Yarn;
 
@@ -154,7 +155,7 @@ fn release_oracle_and_session_on_metal() {
 
 #[test]
 fn rejects_bad_input_without_changing_state() {
-    // 119-sparse-mla/SR-001: session ownership. 119-sparse-mla/SR-002: extent checks.
+    // Session ownership and extent checks.
     let mut weights = tensors("f32");
     let x = weights["input"].clone();
     let layer = SparseMla::new(config(), weights.clone()).unwrap();

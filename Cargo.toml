@@ -25,19 +25,20 @@ nuvec-gpu = { path = "crates/nuvec-gpu", version = "0.26.0", default-features = 
 nuvec-io = { path = "crates/nuvec-io", version = "0.26.0", default-features = false }
 nuvec-kernels = { path = "crates/nuvec-kernels", version = "0.26.0", default-features = false }
 nuvec-nn = { path = "crates/nuvec-nn", version = "0.26.0", default-features = false }
-nuvec-lm = { path = "crates/nuvec-lm", version = "0.26.0" }
+nuvec-lm = { path = "crates/nuvec-lm", version = "0.26.0", default-features = false }
 nuvec-macros = { path = "crates/nuvec-macros", version = "0.26.0" }
 
 bytemuck = { version = "1", features = ["derive", "extern_crate_alloc"] }
 dispatch2 = { version = "0.3", default-features = false, features = ["std", "objc2", "block2"] }
 libc = "0.2"
 # Authentication and encryption of distributed connections (RustCrypto, pure Rust).
+sha1 = { version = "0.10", default-features = false }
 sha2 = { version = "0.10", default-features = false }
 hmac = { version = "0.12", default-features = false }
 chacha20poly1305 = { version = "0.10", default-features = false }
 unicode-general-category = "1"
 # Chat templates (nuvec-lm feature `chat`): Jinja in transformers' environment, pure Rust.
-minijinja = { version = "3.0.1", default-features = false, features = ["builtins", "macros", "multi_template", "adjacent_loop_items", "loop_controls", "preserve_order"] }
+minijinja = { version = "3.0.1", default-features = false, features = ["builtins", "macros", "multi_template", "adjacent_loop_items", "loop_controls", "preserve_order", "fuel"] }
 minijinja-contrib = { version = "3.0.1", default-features = false, features = ["pycompat"] }
 unicode-normalization = { version = "0.1", default-features = false, features = ["std"] }
 # Dense decompositions (QR, SVD, eigensolvers, LU, Cholesky) for `linalg`, pure Rust.
@@ -98,4 +99,8 @@ opt-level = 1
 
 # Stripping the extension can misalign the Mach-O string table on macOS 27.
 [profile.release.package.nuvec-python]
+strip = "none"
+
+# Stripping proc-macro dylibs removes their crate metadata on macOS 27 (E0463).
+[profile.release.build-override]
 strip = "none"

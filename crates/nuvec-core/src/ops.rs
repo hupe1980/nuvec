@@ -30,11 +30,11 @@ mod shape;
 
 pub use shape::{
     DTypeCategory, Norm, PadMode, Unique, as_strided, atleast_1d, atleast_2d, atleast_3d, bartlett,
-    blackman, broadcast_arrays, can_cast, diag, diagonal, diff, einsum, einsum_path, empty,
-    empty_like, eye, flatten, flip, hamming, hanning, identity, inner, isdtype, issubdtype, kron,
-    linspace, matrix_norm, matrix_transpose, median, meshgrid, moveaxis, outer, pad, result_type,
-    roll, searchsorted, swapaxes, tensordot, tensordot_n, tile, trace, tri, tril, triu, unflatten,
-    unique, unstack, vecdot,
+    blackman, broadcast_arrays, can_cast, diag, diagonal, diff, diff_with, einsum, einsum_path,
+    empty, empty_like, eye, flatten, flip, hamming, hanning, identity, inner, isdtype, issubdtype,
+    kron, linspace, matrix_norm, matrix_transpose, median, meshgrid, moveaxis, outer, pad,
+    result_type, roll, searchsorted, swapaxes, tensordot, tensordot_n, tile, trace, tri, tril,
+    triu, unflatten, unique, unstack, vecdot,
 };
 
 pub use compose::{
@@ -42,7 +42,7 @@ pub use compose::{
     bitwise_left_shift, bitwise_right_shift, clip, conj, count_nonzero, degrees, divmod,
     flatnonzero, imag, isclose, isfinite, isinf, isnan, isneginf, isposinf, logical_and,
     logical_not, logical_or, logical_xor, minmax, nan_to_num, positive, radians, real, reciprocal,
-    square, trunc,
+    signbit, square, trunc,
 };
 
 use std::panic::Location;
@@ -50,7 +50,7 @@ use std::panic::Location;
 use smallvec::SmallVec;
 
 use crate::axes::{self, Axes, AxesSpec, Axis, IntoShape, ScanOptions, VarOptions};
-use crate::primitive::BinaryOp;
+use crate::primitive::{BinaryOp, ScatterReduce};
 use crate::scalar::{Scalar, ScalarOrArray};
 use crate::{
     Array, Category, DType, Error, GatherQmm, Quant, QuantMode, Quantized, Result, at_least_float,
@@ -895,13 +895,9 @@ fn scatter_op(
     indices: &Array,
     values: ScalarOrArray,
     axis: Option<i64>,
-    add: bool,
+    reduce: ScatterReduce,
 ) -> Array {
-    let name = if add {
-        "scatter_add_along_axis"
-    } else {
-        "put_along_axis"
-    };
+    let name = reduce.name();
     let mut ins: SmallVec<[&Array; 3]> = SmallVec::from_slice(&[a, indices]);
     if let ScalarOrArray::Array(v) = &values {
         ins.push(v);
@@ -909,11 +905,7 @@ fn scatter_op(
     Array::sticky(name, at, &ins, || {
         let values = operand(values.clone(), a.dtype())?;
         let axis = axes::given_axis(axis, a.ndim())?;
-        if add {
-            crate::indexing::scatter_add_along_axis(a, indices, &values, axis)
-        } else {
-            crate::indexing::put_along_axis(a, indices, &values, axis)
-        }
+        crate::indexing::scatter(a, indices, &values, axis, reduce)
     })
 }
 
@@ -931,7 +923,7 @@ pub fn put_along_axis(
         indices,
         values.into(),
         axis.axis_spec(),
-        false,
+        ScatterReduce::None,
     )
 }
 
@@ -950,7 +942,36 @@ pub fn scatter_add_along_axis(
         indices,
         values.into(),
         axis.axis_spec(),
-        true,
+        ScatterReduce::Sum,
+    )
+}
+
+/// A copy with `values` combined by `reduce` at `indices` along `axis`: replaced, added,
+/// multiplied, or the larger or smaller kept, with repeated indices accumulating (except
+/// for [`ScatterReduce::None`], where one of the values wins).
+///
+/// ```
+/// use nuvec_core::{ScatterReduce, array, ops};
+///
+/// let a = array![1, 1, 1];
+/// let b = ops::scatter_along_axis(&a, &array![0, 0, 2], &array![2, 3, 7], 0, ScatterReduce::Prod);
+/// assert_eq!(b.to_vec::<i32>().unwrap(), [6, 1, 7]);
+/// ```
+#[track_caller]
+pub fn scatter_along_axis(
+    a: &Array,
+    indices: &Array,
+    values: impl Into<ScalarOrArray>,
+    axis: impl Axis,
+    reduce: ScatterReduce,
+) -> Array {
+    scatter_op(
+        Location::caller(),
+        a,
+        indices,
+        values.into(),
+        axis.axis_spec(),
+        reduce,
     )
 }
 
@@ -1757,7 +1778,10 @@ fn full_op(at: &'static Location<'static>, spec: &[i64], value: ScalarOrArray) -
 
 /// Evenly spaced values `start, start + step, …` below `stop` (above it for a negative
 /// step), as MLX: int32 when every argument is an integer (int64 when they do not fit),
-/// float32 when any is a float. Use [`Array::astype`] for another dtype.
+/// float32 when any is a float. [`arange_as`] takes the dtype.
+///
+/// Each value is `start + i·step` computed in float64 and rounded once. Large ranges are
+/// filled when evaluated, on the stream's device.
 ///
 /// ```
 /// use nuvec_core::{DType, ops::arange};
@@ -1768,9 +1792,40 @@ fn full_op(at: &'static Location<'static>, spec: &[i64], value: ScalarOrArray) -
 #[track_caller]
 pub fn arange(start: impl Into<Scalar>, stop: impl Into<Scalar>, step: impl Into<Scalar>) -> Array {
     let (start, stop, step) = (start.into(), stop.into(), step.into());
-    let at = Location::caller();
+    arange_in(Location::caller(), start, stop, step, None)
+}
+
+/// [`arange`] in `dtype` (MLX's `arange(start, stop, step, dtype)`): each value is rounded
+/// once to `dtype`, not through float32.
+///
+/// ```
+/// use nuvec_core::{DType, ops::arange_as};
+///
+/// let a = arange_as(0, 4, 1, DType::F16);
+/// assert_eq!((a.dtype(), a.shape()), (DType::F16, &[4][..]));
+/// ```
+#[track_caller]
+pub fn arange_as(
+    start: impl Into<Scalar>,
+    stop: impl Into<Scalar>,
+    step: impl Into<Scalar>,
+    dtype: DType,
+) -> Array {
+    let (start, stop, step) = (start.into(), stop.into(), step.into());
+    arange_in(Location::caller(), start, stop, step, Some(dtype))
+}
+
+fn arange_in(
+    at: &'static Location<'static>,
+    start: Scalar,
+    stop: Scalar,
+    step: Scalar,
+    dtype: Option<DType>,
+) -> Array {
     let bounds = [start, stop, step];
-    let dtype = if bounds.iter().any(|s| matches!(s, Scalar::Float(_))) {
+    let dtype = if let Some(dtype) = dtype {
+        dtype
+    } else if bounds.iter().any(|s| matches!(s, Scalar::Float(_))) {
         DType::F32
     } else if bounds
         .iter()
@@ -2555,6 +2610,16 @@ methods! {
         /// assert_eq!(a.scatter_add_along_axis(&array![1, 1], 5, 0).to_vec::<i32>().unwrap(), [0, 10]);
         /// ```
         fn scatter_add_along_axis(&self, indices: &Array, values: impl Into<ScalarOrArray>, axis: impl Axis) -> Array;
+        /// A copy with `values` combined by `reduce` at `indices` along `axis`; see
+        /// [`scatter_along_axis`].
+        ///
+        /// ```
+        /// use nuvec_core::{ScatterReduce, array};
+        ///
+        /// let a = array![0, 0];
+        /// assert_eq!(a.scatter_along_axis(&array![1, 1], &array![3, 9], 0, ScatterReduce::Max).to_vec::<i32>().unwrap(), [0, 9]);
+        /// ```
+        fn scatter_along_axis(&self, indices: &Array, values: impl Into<ScalarOrArray>, axis: impl Axis, reduce: ScatterReduce) -> Array;
     }
 
     /// # Quantization and convolution

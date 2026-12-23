@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["mlx==0.32.5", "mlx-lm==0.32.2", "jsonschema==4.23.0"]
+# dependencies = ["mlx==0.33.0", "mlx-lm==0.32.2", "jsonschema==4.23.0"]
 # ///
 """Parity record: nuvec-lm vs mlx-lm over a roster of models, on the same machine and day.
 
@@ -1172,14 +1172,14 @@ def build_flags() -> dict:
 
 def build(ref: str | None, skip: bool = False) -> tuple[Path, str]:
     probe = "bench_prompt_ids"
-    src = Path(f"crates/nuvec-lm/examples/{probe}.rs")
+    src = Path(f"crates/nuvec/examples/{probe}.rs")
     sha = commit(ref or "HEAD")
     target = WORK / "builds" / sha if ref else ROOT / "target"
     directory = target / "release/examples"
     bench = directory / "bench"
     if skip and not ref:
         return bench, ""
-    args = ["cargo", "build", "--locked", "--release", "-q", "-p", "nuvec-lm",
+    args = ["cargo", "build", "--locked", "--release", "-q", "-p", "nuvec",
             "--example", "bench", "--example", probe, "--target-dir", target]
     if not ref:
         subprocess.run(args, cwd=ROOT, check=True)
@@ -1199,8 +1199,10 @@ def build(ref: str | None, skip: bool = False) -> tuple[Path, str]:
             ready = False
         if not ready:
             # The probe calls the tagged tokenizer. The timed benchmark source is untouched.
-            shutil.copyfile(ROOT / src, tree / src)
-            subprocess.run(args, cwd=tree, check=True)
+            # Releases before 0.27 keep the examples in `nuvec-lm`.
+            package = "nuvec" if (tree / src).exists() else "nuvec-lm"
+            shutil.copyfile(ROOT / src, tree / f"crates/{package}/examples/{probe}.rs")
+            subprocess.run([*args[:6], package, *args[7:]], cwd=tree, check=True)
             write_atomic(metadata, {"inputs": inputs, "bench": digest(bench), "probe": digest(directory / probe)})
     return bench, f"@{sha[:12]}"
 
@@ -1507,7 +1509,7 @@ def main() -> int:
     env["nuvec"]["binary_sha256"] = digest(bench)
     env["nuvec"]["build"] = "unverified" if args.no_build and not args.nuvec_ref else "cargo-release-default"
     env["driver_sha256"] = digest(Path(__file__))
-    env["probe_sha256"] = digest(ROOT / "crates/nuvec-lm/examples/bench_prompt_ids.rs")
+    env["probe_sha256"] = digest(ROOT / "crates/nuvec/examples/bench_prompt_ids.rs")
     env["build_flags"] = build_flags()
     if args.nuvec_ref:
         built = json.loads((WORK / "builds" / candidate_sha / "measurement-build.json").read_bytes())

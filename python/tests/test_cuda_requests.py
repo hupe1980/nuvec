@@ -146,13 +146,13 @@ def test_same_synthetic_outputs_for_both_modes(monkeypatch, count):
         "cuda_stats",
         lambda: SimpleNamespace(active_bytes=0, kernel_launches=next(launches)),
     )
-    with bench["nv"].device("cpu"):
+    with bench["_use"]("cpu"):
         for mode in ("host", "resident"):
             rows = list(bench["compare"]([0] * count, 500, mode))
             assert [r["cap"] for r in rows] == [1, 4, 4, 1]
             assert all(r["requests"] == count and r["input_mode"] == mode for r in rows)
             assert all(r["schedule"] == "supplied" for r in rows)
             assert rows[1]["batches"] == (count + 3) // 4
-        monkeypatch.setattr(bench["nv"], "relu", lambda x: x)
+        monkeypatch.setattr(bench["nv"], "maximum", lambda x, _: x)
         with pytest.raises(AssertionError):
             next(bench["compare"]([0], 500, "host"))

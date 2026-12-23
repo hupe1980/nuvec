@@ -1,10 +1,12 @@
 +++
-title = "Training data and checkpoints"
-description = "Exchange Safetensors weights between Rust, Python and JavaScript. Batch NumPy and IDX training data in Rust."
+title = "Checkpoints and training data"
+description = "How to save, load and verify Safetensors, GGUF and NumPy files with nuvec, share weights across Rust, Python and JavaScript, and batch training data."
 weight = 110
 [extra]
 group = "Libraries"
 +++
+
+`nuvec::io` reads and writes Safetensors, GGUF, NumPy `.npy` and IDX files; `nuvec::data` batches arrays and streams NumPy rows larger than memory. Safetensors files written by Rust, Python (`nv.save_safetensors`) and JavaScript (`nv.saveSafetensors`) load in all three and in MLX.
 
 ## How do I share weights across languages?
 
@@ -13,7 +15,7 @@ Safetensors stores named arrays. Rebuild the model with the same layer shapes an
 | Interface | Save | Restore |
 |---|---|---|
 | Rust | `nuvec::io::encode_safetensors` | `nuvec::io::decode_safetensors` |
-| [Python](@/docs/python.md#save-and-restore-weights) | `nv.save_safetensors` | `nv.load_safetensors` |
+| [Python](@/docs/python.md#move-data-to-and-from-numpy) | `nv.save_safetensors` | `nv.load` |
 | [JavaScript](@/docs/javascript.md#save-safetensors-weights) | `nv.saveSafetensors` | `nv.loadSafetensors` |
 
 ```rust
@@ -41,6 +43,10 @@ JavaScript [loads Safetensors weights](@/docs/javascript.md#load-safetensors-wei
 
 For four-bit projections, export each Rust layer with `save_weights`. Use [QuantizedLinear.fromResponse](@/docs/javascript.md#chain-two-packed-layers) in the browser to load the packed files and run them as one network.
 
+## How do I read GGUF files?
+
+`nuvec::io::load_gguf` (Python `nv.load`) reads llama.cpp's GGUF as MLX does. `Q4_0`, `Q4_1` and `Q8_0` tensors become MLX's affine-quantized triple with group size 32: `name`, `prefix.scales` and `prefix.biases`, where `prefix` is `name` without `.weight`. `BF16`, `Q2_K`, `Q4_K` and `Q6_K` tensors become float16. Other quantized types are errors. Metadata arrives as arrays, strings and lists of strings. `nuvec::io::save_gguf` (Python `nv.save_gguf`) writes GGUF version 3.
+
 ## How do I batch training arrays?
 
 Pass features and labels together so the same row indices select both. Columns can have different shapes and dtypes. They need the same row count and device.
@@ -48,15 +54,16 @@ Pass features and labels together so the same row indices select both. Columns c
 ```rust,no_run
 use nuvec::{data::Batches, io::load_npy};
 
-# fn main() -> nuvec::Result<()> {
-let x = load_npy("features.npy")?;
-let y = load_npy("labels.npy")?;
-for epoch in 0..3 {
-    for [features, labels] in Batches::new(64).shuffle(epoch).iter([&x, &y])? {
-        assert_eq!(features.shape()[0], labels.shape()[0]);
+fn main() -> nuvec::Result<()> {
+    let x = load_npy("features.npy")?;
+    let y = load_npy("labels.npy")?;
+    for epoch in 0..3 {
+        for [features, labels] in Batches::new(64).shuffle(epoch).iter([&x, &y])? {
+            assert_eq!(features.shape()[0], labels.shape()[0]);
+        }
     }
+    Ok(())
 }
-# Ok(()) }
 ```
 
 - Omit `shuffle` to get views in file order. Shuffling uses one 32-bit index per row and gathers each batch lazily. Reuse a seed to replay the same order.
@@ -72,15 +79,15 @@ Use `NpyRows` for sequential reads from C-order arrays with matching row counts.
 ```rust,no_run
 use nuvec::{data::Batches, io::NpyRows};
 
-# fn main() -> nuvec::Result<()> {
-let x = NpyRows::open("features.npy")?;
-let y = NpyRows::open("labels.npy")?;
-for batch in Batches::read_npy_by_bytes([&x, &y], 8 << 20)? {
-    let [features, labels] = batch?;
-    assert_eq!(features.shape()[0], labels.shape()[0]);
+fn main() -> nuvec::Result<()> {
+    let x = NpyRows::open("features.npy")?;
+    let y = NpyRows::open("labels.npy")?;
+    for batch in Batches::read_npy_by_bytes([&x, &y], 8 << 20)? {
+        let [features, labels] = batch?;
+        assert_eq!(features.shape()[0], labels.shape()[0]);
+    }
+    Ok(())
 }
-# Ok(())
-# }
 ```
 
 A 1,024-element float32 feature vector and one int32 label use 4,100 bytes per row. An 8 MiB budget fits 2,046 rows. If even one row exceeds the budget, the call fails before reading data.
@@ -107,19 +114,21 @@ On supported Metal systems, aligned safetensors files are mapped read-only and w
 ```rust,no_run
 use nuvec::io::{load_safetensors, save_safetensors};
 
-# fn main() -> nuvec::Result<()> {
-let file = load_safetensors("model.safetensors")?;
-let w = &file.tensors["model.layers.0.self_attn.q_proj.weight"]; // a view of the file when aligned
-println!("{:?} {:?}", w.shape(), w.dtype());
+fn main() -> nuvec::Result<()> {
+    let file = load_safetensors("model.safetensors")?;
+    let w = &file.tensors["model.layers.0.self_attn.q_proj.weight"]; // a view of the file when aligned
+    println!("{:?} {:?}", w.shape(), w.dtype());
 
-save_safetensors("out.safetensors", &[("weight", w)], &[("format", "mlx")])?;
-# Ok(())
-# }
+    save_safetensors("out.safetensors", &[("weight", w)], &[("format", "mlx")])?;
+    Ok(())
+}
 ```
+
+`save_safetensors` writes MLX's bytes: tensors ordered by element size, then name, and the header padded to a multiple of 8 bytes, so every tensor of a saved file can be mapped.
 
 Files whose tensors are not aligned to their element size are not mapped. mlx-community checkpoints are among them (MLX writes headers without padding). Their tensors are read once, with parallel positioned reads (up to 8 threads), into one buffer per file in which each tensor starts at a multiple of 256 bytes.
 
-- `load_safetensors_filtered(path, keep)` returns only the tensors `keep` accepts: from aligned files it maps only their pages, from unaligned files it reads only them (nuvec-lm skips vision and multi-token-prediction weights this way).
+- `load_safetensors_filtered(path, keep)` returns only the tensors `keep` accepts: from aligned files it maps only their pages, from unaligned files it reads only them (`nuvec::lm` skips vision and multi-token-prediction weights this way).
 - `align_safetensors(src, dst)` writes a copy of a file with every tensor at a multiple of 256 bytes, which then maps without a copy. `load_safetensors_cached(path, cache_dir, keep)` loads an unaligned file through such a copy in `cache_dir`, written on first use and rewritten when the source's size or modification time changes.
 - `safetensors_tensors(path)` lists a file's tensors (name, dtype, shape, bytes) from its header alone.
 - `safetensors_footprint(path)` reads only the headers of a file or a directory and reports what loading will hold: the bytes kept mapped, the bytes read into memory, and the transient peak (their sum). `safetensors_footprint_filtered(path, keep)` does the same for a filtered load. A load whose transient would pass the memory limit fails before mapping or reading anything.
@@ -148,7 +157,7 @@ This example uses `sha2` 0.11. Budget memory for the whole file plus copies of m
 
 ## Saving
 
-Saving follows the reference implementation: tensors by decreasing element size after a header padded to 8 bytes, so files nuvec writes always load without a copy. Files are written to `path.tmp` and renamed into place. `save_safetensors_async` writes in the background and returns a `SaveHandle` (`wait()` gives the result), for snapshots taken with `copy` while work continues.
+Files are written to `path.tmp` and renamed into place. `save_safetensors_async` writes in the background and returns a `SaveHandle` (`wait()` gives the result), for snapshots taken with `copy` while work continues.
 
 `nuvec::save(path, &tree)` and `nuvec::load_into(path, &mut tree)` write and read any tree of arrays (a model, an optimizer, a tuple of both) as one safetensors file, keyed by path.
 

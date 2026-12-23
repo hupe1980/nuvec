@@ -7,7 +7,7 @@ use super::{arrays_of, imp, isize_axes, resolve_pair};
 use crate::axes::Axes;
 use crate::scalar::ScalarOrArray;
 use crate::transforms::IntoResult;
-use crate::{Array, Category, DType, Result, at_least_float};
+use crate::{Array, Category, DType, Error, Result, at_least_float};
 
 /// The tolerances of [`isclose`] and [`allclose`] (MLX's defaults: `rtol = 1e-5`,
 /// `atol = 1e-8`, NaN unequal).
@@ -310,6 +310,35 @@ pub fn isneginf(a: &Array) -> Array {
             return imp::not_equal(a, a);
         }
         imp::equal(a, f64::NEG_INFINITY)
+    })
+}
+
+/// Whether each element's sign bit is set (MLX's `signbit`): true for negative numbers,
+/// `-0.0` and NaNs with the sign bit, false for booleans and unsigned integers. Complex
+/// types fail. Its derivative is zero.
+///
+/// ```
+/// use nuvec_core::{array, ops};
+///
+/// let s = ops::signbit(&array![-1.0f32, -0.0, 0.0, 2.0]);
+/// assert_eq!(s.to_vec::<bool>().unwrap(), [true, true, false, false]);
+/// ```
+#[track_caller]
+pub fn signbit(a: &Array) -> Array {
+    sticky1("signbit", a, || {
+        let bits = match a.dtype() {
+            DType::F16 | DType::BF16 => DType::I16,
+            DType::F32 => DType::I32,
+            DType::F64 => DType::I64,
+            DType::Complex64 => return Err(Error::unsupported_dtype("signbit", a.dtype())),
+            _ if a.dtype().category() == Category::Signed => return imp::less(a, 0),
+            _ => return imp::not_equal(a, a),
+        };
+        // The bits as a signed integer of the same width: negative exactly when the sign
+        // bit is set (NaNs included).
+        let x = imp::stop_gradient(a)?;
+        let view = Array::from_op(crate::primitive::Primitive::View(bits), vec![x])?.swap_remove(0);
+        imp::less(&view, 0)
     })
 }
 

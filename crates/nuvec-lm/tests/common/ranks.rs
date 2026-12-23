@@ -27,7 +27,7 @@ pub(crate) fn ranks_with(
 ) -> Option<Vec<String>> {
     if let Ok(name) = std::env::var(CHILD) {
         if name == test {
-            body(nuvec::distributed::init(true).expect("init"));
+            body(nuvec_distributed::init(true).expect("init"));
         }
         return None;
     }

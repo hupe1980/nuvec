@@ -1,12 +1,12 @@
 //! Linear algebra, as MLX's `mx.linalg`: decompositions, inverses, solves, determinants,
 //! norms and the cross product, over the last two axes and batched over the others, in
-//! float32 and float64.
+//! float32 and float64. The SVD and the eigendecompositions also take complex64.
 //!
 //! - **Devices:** the decompositions run on the CPU (pure Rust, `faer`; Accelerate's LAPACK
 //!   with the feature `accelerate`), also inside a GPU computation: on unified memory the
 //!   kernels read and write the GPU graph's buffers, so a GPU stream needs no copy (MLX asks
 //!   for a CPU stream instead).
-//! - **Gradients:** all except [`lstsq`], [`weighted_lstsq`], `eig`, `eigvals` and the LU factors' pivots are
+//! - **Gradients:** all except [`lstsq`], [`weighted_lstsq`], `eig`, `eigvals`, complex inputs and the LU factors' pivots are
 //!   differentiable (`grad`, `vjp`, `jvp`, `vmap`), with the published rules (Giles 2008,
 //!   Murray 2016, Walter and Lehmann 2018, Townsend 2016). MLX's `inv`, `solve`, `qr`,
 //!   `svd`, `eigh` and `cholesky` have none. `eigh` and `cholesky` take the input as
@@ -129,8 +129,8 @@ pub fn eigvals(a: &Array) -> Array {
 }
 
 /// The LU factorisation with partial pivoting, as MLX's `lu_factor`: the packed `LU` of
-/// `P A` and LAPACK's 0-based pivots (uint32: row `i` was swapped with `pivots[i]`). No
-/// derivative.
+/// `P A` and LAPACK's 0-based pivots (uint32: row `i` was swapped with `pivots[i]`).
+/// Differentiable through `LU`.
 #[track_caller]
 pub fn lu_factor(a: &Array) -> [Array; 2] {
     sticky_n("linalg::lu_factor", &[a], || {
@@ -146,7 +146,7 @@ pub fn lu_factor(a: &Array) -> [Array; 2] {
 pub fn lu(a: &Array) -> [Array; 3] {
     sticky_n("linalg::lu", &[a], || {
         let mut out = record(LinalgOp::LuFactor, vec![a.clone()])?;
-        let packed = ops::stop_gradient(&out.remove(0));
+        let packed = out.remove(0);
         let rows = out.remove(0);
         let n = a.dims()[a.ndim() - 1] as i32;
         let eye = ops::eye(n, None, 0, a.dtype());
@@ -206,6 +206,12 @@ pub fn pinv(a: &Array) -> Array {
                 "linalg::pinv: arrays must have at least 2 dimensions".into(),
             ));
         }
+        if !matches!(a.dtype(), DType::F32 | DType::F64) {
+            return Err(Error::InvalidArgument(format!(
+                "linalg::pinv: arrays must have type float32 or float64, not {}",
+                a.dtype().name()
+            )));
+        }
         let (m, n) = (a.dims()[nd - 2] as i32, a.dims()[nd - 1] as i32);
         let k = m.min(n);
         let [u, s, vt] = svd(a);
@@ -225,7 +231,7 @@ pub fn pinv(a: &Array) -> Array {
     })
 }
 
-/// `X = A⁻¹ B`: `b` is `[.., n]` (vectors) or `[.., n, k]`, broadcast against `a`'s batch.
+/// `X = A⁻¹ B`: `b` is a vector `[n]` or matrices `[.., n, k]`, broadcast against `a`'s batch.
 #[track_caller]
 pub fn solve(a: &Array, b: &Array) -> Array {
     sticky("linalg::solve", &[a, b], || {
@@ -251,14 +257,18 @@ fn solve_with(op: LinalgOp, a: &Array, b: &Array) -> Result<Array> {
     // The operands promote to a common dtype, as MLX's.
     let dtype = crate::promote_types(a.dtype(), b.dtype());
     let (a, b) = (&a.astype(dtype), &b.astype(dtype));
-    // A vector right-hand side has one dimension fewer than the matrices.
-    let vector = b.ndim() == a.ndim() - 1;
+    // Only a 1-D right-hand side is a vector, as MLX's and NumPy 2's.
+    let vector = b.ndim() == 1;
     let b2 = if vector { b.expand_dims(-1) } else { b.clone() };
-    let nd = a.ndim().max(b2.ndim());
+    if b2.ndim() < 2 {
+        return Err(Error::InvalidArgument(format!(
+            "{}: the right-hand side must have at least 1 dimension",
+            op_name(op)
+        )));
+    }
     let batch_a = &a.dims()[..a.ndim() - 2];
     let batch_b = &b2.dims()[..b2.ndim() - 2];
     let batch = crate::view::broadcast_shapes(op_name(op), batch_a, batch_b)?.to_vec();
-    let _ = nd;
     let with = |x: &Array| -> Result<Array> {
         let mut shape = batch.clone();
         shape.extend_from_slice(&x.dims()[x.ndim() - 2..]);
@@ -280,6 +290,7 @@ fn op_name(op: LinalgOp) -> &'static str {
 #[track_caller]
 pub fn det(a: &Array) -> Array {
     sticky("linalg::det", &[a], || {
+        let (a, dtype) = &lu_precision(a);
         let f = custom_function_flat(|xs: &[Array]| {
             let [sign, logabs] = signed_log_det(&xs[0])?;
             Ok(vec![sign.multiply(logabs.exp()).into_result()?])
@@ -297,8 +308,20 @@ pub fn det(a: &Array) -> Array {
                 d.multiply(trace_of_solve(&p[0], &t[0])).into_result()?,
             ])
         });
-        Ok(f.call(std::slice::from_ref(a))?.remove(0))
+        Ok(f.call(std::slice::from_ref(a))?.remove(0).astype(*dtype))
     })
+}
+
+/// `a` in a precision LU supports, and the dtype MLX returns: integers give float32;
+/// float16 and bfloat16 are factored in float32.
+fn lu_precision(a: &Array) -> (Array, DType) {
+    let out = crate::at_least_float(a.dtype());
+    let work = if matches!(out, DType::F16 | DType::BF16) {
+        DType::F32
+    } else {
+        out
+    };
+    (a.astype(work), out)
 }
 
 /// `(sign, log|det|)` (MLX's `slogdet`): `sign` is −1, 0 or 1, and `log|det|` is −∞ for a
@@ -306,6 +329,7 @@ pub fn det(a: &Array) -> Array {
 #[track_caller]
 pub fn slogdet(a: &Array) -> [Array; 2] {
     sticky_n("linalg::slogdet", &[a], || {
+        let (a, dtype) = &lu_precision(a);
         let f = custom_function_flat(|xs: &[Array]| Ok(signed_log_det(&xs[0])?.to_vec()))
             .with_vjp(|p: &[Array], _o: &[Array], c: &[Array]| {
                 let inv_t = ops::swapaxes(&inv(&p[0]), -1, -2);
@@ -323,7 +347,10 @@ pub fn slogdet(a: &Array) -> [Array; 2] {
                     trace_of_solve(&p[0], &t[0]).into_result()?,
                 ])
             });
-        f.call(std::slice::from_ref(a))
+        Ok(f.call(std::slice::from_ref(a))?
+            .into_iter()
+            .map(|x| x.astype(*dtype))
+            .collect())
     })
 }
 

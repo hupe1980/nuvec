@@ -123,7 +123,7 @@ pub fn save_prompt_cache(
     }
     let tensors: Vec<(&str, &Array)> = tensors.iter().map(|(k, a)| (k.as_str(), a)).collect();
     let meta: Vec<(&str, &str)> = meta.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-    nuvec::io::save_safetensors(path, &tensors, &meta)
+    nuvec_io::save_safetensors(path, &tensors, &meta)
 }
 
 /// Loads a prompt cache for `model` saved by [`save_prompt_cache`] or mlx-lm's
@@ -135,7 +135,7 @@ pub fn load_prompt_cache(
     path: impl AsRef<Path>,
     model: &Model,
 ) -> Result<(Vec<KvCache>, BTreeMap<String, String>)> {
-    let file = nuvec::io::load_safetensors(path)?;
+    let file = nuvec_io::load_safetensors(path)?;
     let (t, m) = (&file.tensors, &file.metadata);
     let metadata = m
         .iter()

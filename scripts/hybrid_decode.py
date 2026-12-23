@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["mlx==0.32.5", "mlx-lm==0.32.2", "jsonschema==4.23.0"]
+# dependencies = ["mlx==0.33.0", "mlx-lm==0.32.2", "jsonschema==4.23.0"]
 # ///
 """Collect or check a pinned, two-session Qwen decode record."""
 
@@ -209,7 +209,7 @@ def tagged_workers(quick):
     from release_evidence import release_commit
 
     env = quick["environment"]
-    source = parity.ROOT / "crates/nuvec-lm/examples/bench_prompt_ids.rs"
+    source = parity.ROOT / "crates/nuvec/examples/bench_prompt_ids.rs"
     require(digest(source) == env["probe_sha256"], "probe source differs")
     binaries = {}
     for engine, tag, sha in (("nuvec", "v0.17.0", TAG), ("previous", "v0.16.0", PREV)):

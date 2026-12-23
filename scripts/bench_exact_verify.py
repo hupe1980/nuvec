@@ -78,7 +78,7 @@ def main(run_dir):
     if not model or not draft:
         ap.error("both target and DFlash snapshots must be in the local cache")
     subprocess.run(
-        ["cargo", "build", "--release", "-p", "nuvec-lm", "--example", "bench"],
+        ["cargo", "build", "--release", "-p", "nuvec", "--example", "bench"],
         cwd=ROOT,
         check=True,
     )

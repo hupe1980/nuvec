@@ -317,14 +317,13 @@ impl Buffer {
         self.in_flight.unsubmitted()
     }
 
-    /// The fences GPU work using the buffer waits for: its own pending uses' and, for reused
-    /// memory, the previous owner's.
-    pub(crate) fn pending_fences(&self, write: bool) -> Vec<Fence> {
-        let mut fences = self.in_flight.pending_fences(write);
+    /// Visits the fences GPU work using the buffer waits for: its own pending uses' and, for
+    /// reused memory, the previous owner's.
+    pub(crate) fn pending_fences(&self, write: bool, mut visit: impl FnMut(&Fence)) {
+        self.in_flight.pending_fences(write, &mut visit);
         if let Some(previous) = &self.previous {
-            fences.extend(previous.pending_fences(true));
+            previous.pending_fences(true, &mut visit);
         }
-        fences
     }
 
     /// Identity for hazard tracking (unique per live buffer, including empty ones).
@@ -398,27 +397,31 @@ impl Guard {
 
     /// The fences to wait for before using the buffer: the pending writer's for a read, and
     /// every pending user's for a write.
-    pub(crate) fn pending_fences(&self, write: bool) -> Vec<Fence> {
-        if self.users.load(Ordering::Acquire) == 0 {
-            return Vec::new();
+    pub(crate) fn pending_fences(&self, write: bool, visit: &mut impl FnMut(&Fence)) {
+        if self.users.load(Ordering::Acquire) == 0
+            || (!write && self.writers.load(Ordering::Acquire) == 0)
+        {
+            return;
         }
         let fences = self.fences.lock().unwrap_or_else(PoisonError::into_inner);
         if write {
-            fences.users.clone()
-        } else if self.writers.load(Ordering::Acquire) != 0 {
-            fences.writer.iter().cloned().collect()
+            fences.users.iter().for_each(visit);
         } else {
-            Vec::new()
+            fences.writer.iter().for_each(visit);
         }
     }
 
-    /// Records the fence of a command buffer that uses the buffer (before it is committed).
+    /// Records the fence of a command buffer that uses the buffer (before it is committed),
+    /// once however often it is recorded.
     pub(crate) fn record(&self, fence: &Fence, write: bool) {
         let mut fences = self.fences.lock().unwrap_or_else(PoisonError::into_inner);
         if write {
             fences.writer = Some(fence.clone());
         }
-        fences.users.push(fence.clone());
+        let ptr = Retained::as_ptr(fence);
+        if !fences.users.iter().any(|f| Retained::as_ptr(f) == ptr) {
+            fences.users.push(fence.clone());
+        }
     }
 
     /// Whether no submitted GPU work uses the buffer.
@@ -469,14 +472,20 @@ impl Guard {
         self.unsubmitted.fetch_sub(1, Ordering::AcqRel);
     }
 
+    /// A command buffer begins to use the buffer (once per command buffer).
     pub(crate) fn acquire(&self, write: bool) {
         self.uncommitted.fetch_add(1, Ordering::AcqRel);
         self.unsubmitted.fetch_add(1, Ordering::AcqRel);
         self.users.fetch_add(1, Ordering::AcqRel);
         if write {
-            self.unsubmitted_writers.fetch_add(1, Ordering::AcqRel);
-            self.writers.fetch_add(1, Ordering::AcqRel);
+            self.acquire_write();
         }
+    }
+
+    /// A command buffer that reads the buffer also writes it.
+    pub(crate) fn acquire_write(&self) {
+        self.unsubmitted_writers.fetch_add(1, Ordering::AcqRel);
+        self.writers.fetch_add(1, Ordering::AcqRel);
     }
 
     /// A use's command buffer completed (or was abandoned); `fence` is its fence, if it

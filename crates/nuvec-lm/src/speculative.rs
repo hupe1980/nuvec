@@ -581,7 +581,10 @@ pub fn speculative_generate<'a, D: Drafter>(
     }
     let keys = Keys::new(options.seed);
     let modes = modes::Modes::new(
-        policy == DraftPolicy::Auto && !options.row_exact && model.attention_only(),
+        policy == DraftPolicy::Auto
+            && !options.row_exact
+            && model.attention_only()
+            && options.penalties.is_empty(),
     );
     Ok(SpeculativeGeneration {
         model,
@@ -657,12 +660,28 @@ impl<D: Drafter> SpeculativeGeneration<'_, D> {
         self.context.len() - self.prompt
     }
 
+    /// The last tokens of the context the penalties look at, then `more`.
+    fn history(&self, more: &[&Array]) -> Array {
+        let tail = &self.context[self
+            .context
+            .len()
+            .saturating_sub(self.options.penalties.window())..];
+        let mut parts = vec![Array::from_slice(tail, [tail.len() as i32])];
+        parts.extend(more.iter().map(|a| a.reshape([-1])));
+        ops::concatenate(&parts, 0)
+    }
+
     /// The token chosen from `logits` `[1, 1, vocab]` as the `n`-th generated: the
-    /// argmax, or a sample.
-    fn choose(&mut self, logits: &Array, n: usize) -> Result<Array> {
-        let sampler = self.options.sampler;
+    /// argmax, or a sample. `fresh` is the token before it when the context lacks it yet.
+    fn choose(&mut self, logits: &Array, n: usize, fresh: Option<&Array>) -> Result<Array> {
+        let sampler = self.options.sampler.clone();
         let eos = &self.model.config.eos_token_ids;
-        let last = self.options.mask(logits.reshape([1, -1]), eos, n);
+        let mut last = logits.reshape([1, -1]);
+        if !self.options.penalties.is_empty() {
+            let history = self.history(fresh.as_slice());
+            last = self.options.penalties.apply(&history, &last)?;
+        }
+        let last = self.options.mask(last, eos, n);
         if sampler.temperature == 0.0 {
             return Ok(last.argmax(-1).reshape([1]));
         }
@@ -671,18 +690,19 @@ impl<D: Drafter> SpeculativeGeneration<'_, D> {
         Ok(sampler.sample_with(&logprobs, key.as_ref())?.reshape([1]))
     }
 
-    /// Submits a single-token step after `token` (`[1]`, maybe not computed yet) and
-    /// returns its token, the `n`-th generated, not read.
-    fn submit(&mut self, token: &Array, n: usize) -> Result<Array> {
+    /// Submits a single-token step after `token` (`[1]`, maybe not computed yet; `fresh`
+    /// when the context lacks it) and returns its token, the `n`-th generated, not read.
+    fn submit(&mut self, token: &Array, n: usize, fresh: bool) -> Result<Array> {
+        let fresh = fresh.then_some(token);
         let input = token.reshape([1, 1]);
         let next = if self.drafter.needs_hidden() {
             let (logits, hidden) = forward_for(self.model, &self.drafter, &input, &mut self.cache);
-            let next = self.choose(&logits, n)?;
+            let next = self.choose(&logits, n, fresh)?;
             self.drafter.observe(self.model, &next, Some(&hidden))?;
             next
         } else {
             let logits = self.model.forward(&input, &mut self.cache);
-            let next = self.choose(&logits, n)?;
+            let next = self.choose(&logits, n, fresh)?;
             self.drafter.observe(self.model, &next, None)?;
             next
         };
@@ -728,7 +748,17 @@ impl<D: Drafter> SpeculativeGeneration<'_, D> {
         } else {
             (self.model.forward(&input, &mut self.cache), None)
         };
-        let rows = logits.reshape([k as i32 + 1, -1]);
+        let mut rows = logits.reshape([k as i32 + 1, -1]);
+        if !self.options.penalties.is_empty() {
+            // Row r sees the context and the first r draft tokens, as plain decoding would.
+            let penalized = (0..=k as i32)
+                .map(|r| {
+                    let history = self.history(&[&draft.tokens.i(..r)]);
+                    self.options.penalties.apply(&history, &rows.i(r..r + 1))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            rows = ops::concatenate(&penalized, 0);
+        }
         // Row r chooses the token after the last and r draft tokens.
         let first = self.generated() + 1;
         let rows = match first <= self.options.min_tokens {
@@ -742,7 +772,7 @@ impl<D: Drafter> SpeculativeGeneration<'_, D> {
             }
         };
         let none = Array::from_slice(&[0u32; 0], [0]);
-        let sampler = self.options.sampler;
+        let sampler = self.options.sampler.clone();
         let decision = match sampler.temperature {
             // The draft tokens equal to the argmax at their position, then the argmax.
             0.0 => nuvec::speculative::accept_greedy(&rows, &draft.tokens, &none),
@@ -821,6 +851,8 @@ impl<D: Drafter> SpeculativeGeneration<'_, D> {
     fn tree_due(&self) -> bool {
         matches!(self.policy, DraftPolicy::Auto | DraftPolicy::Tree(_))
             && !self.options.row_exact
+            // Tree rows do not follow one history; penalties verify chains.
+            && self.options.penalties.is_empty()
             && self.model.attention_only()
     }
 
@@ -868,7 +900,7 @@ impl<D: Drafter> SpeculativeGeneration<'_, D> {
                 ops::concatenate(&masked, 0)
             }
         };
-        let sampler = self.options.sampler;
+        let sampler = self.options.sampler.clone();
         let chosen = match sampler.temperature {
             0.0 => rows.argmax(-1),
             _ => {
@@ -981,7 +1013,7 @@ impl<D: Drafter> SpeculativeGeneration<'_, D> {
     fn plain_step(&mut self) -> Result<u32> {
         let last = Array::from_slice(&[*self.context.last().expect("never empty")], [1]);
         let n = self.generated() + 1;
-        self.inflight = Some(self.submit(&last, n)?);
+        self.inflight = Some(self.submit(&last, n, false)?);
         self.draft_due = false;
         self.advance()
     }
@@ -1000,7 +1032,7 @@ impl<D: Drafter> SpeculativeGeneration<'_, D> {
             if !self.draft_due && more {
                 // `y` is the next generated token; the step after it samples the one after.
                 let n = self.generated() + 2;
-                self.inflight = Some(self.submit(&y, n)?);
+                self.inflight = Some(self.submit(&y, n, true)?);
             }
             let t = y.item::<u32>()?;
             self.context.push(t);
@@ -1191,7 +1223,7 @@ mod tree_verification {
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures")
             .join(name);
-        let expected = nuvec::io::load_safetensors(dir.join("expected.safetensors"))
+        let expected = nuvec_io::load_safetensors(dir.join("expected.safetensors"))
             .unwrap()
             .tensors;
         let prompt = expected["prompt"].to_vec::<u32>().unwrap();

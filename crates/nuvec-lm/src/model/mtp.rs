@@ -180,7 +180,7 @@ impl Model {
     /// mismatch is an error naming it.
     pub fn attach_mtp(&mut self, path: impl AsRef<Path>) -> Result<()> {
         let path = path.as_ref();
-        let raw = nuvec::io::load_safetensors(path)?.tensors;
+        let raw = nuvec_io::load_safetensors(path)?.tensors;
         let weights = sanitize_mtp(raw.into_iter().collect())?;
         if weights.is_empty() {
             return Err(Error::InvalidArgument(format!(

@@ -15,6 +15,7 @@ const wasm = globalThis.WebAssembly;
 try {
   globalThis.WebAssembly = undefined;
   assert.deepEqual(await y.eval({ device }), Float32Array.of(5, 11));
+  assert.deepEqual(await y.softmax().eval({ device }), Float32Array.of(1, 1));
 } finally {
   globalThis.WebAssembly = wasm;
 }
@@ -81,7 +82,8 @@ await nv.withDevice("gpu", async (scope) => {
   const pending = run(expr);
   await assert.rejects(run(expr), { code: "busy" });
   await pending;
-  for (const bad of [expr.gelu().gelu(), expr.softmax(), expr.sum()])
+  for (const bad of [expr.gelu().gelu(), expr.softmax().relu(), expr.sum(),
+    nv.array([1]).softmax(), nv.array(new Float32Array(1025), [1, 1025]).softmax()])
     await assert.rejects(run(bad), { code: "unsupported_graph" });
   let many = nv.array([[1]]);
   for (let i = 0; i < 32; i++) many = many.matmul([[1]]);
@@ -101,6 +103,16 @@ const { createRequire } = await import("node:module");
 const addon = createRequire(import.meta.url)(
   "./node_modules/nuvec/nuvec.node",
 );
+// The same four-word instruction stream crosses Wasm and native boundaries.
+const words = Uint32Array.of(99, 0, 0, 2, 3, 0, 6, 3, 4, 4, 0, 1, 0, 99);
+const lowered = addon.lowerDense(words.subarray(1, -1));
+assert.ok(lowered instanceof Uint32Array);
+assert.equal(lowered.length, 26);
+assert.equal(lowered[0], 1);
+assert.deepEqual([...lowered.subarray(13, 19)], [6, 0, 0, 2, 3, 4]);
+for (const length of [0, 11, 13, 4 * 65537])
+  assert.equal(addon.lowerDense(new Uint32Array(length)), null);
+assert.equal(addon.lowerDense(words.subarray(1)), null);
 const { Dense, BACKEND: backend } = addon;
 assert.equal(backend, process.argv[2]);
 let attempts = 0;
@@ -145,6 +157,14 @@ for (const change of [
   { shape: [16777216, 1, 1] },
 ])
   assert.throws(() => new Dense([{ ...stage, ...change }]));
+const softmax = { shape: [1, 1, 1], flags: 4096 };
+for (const change of [
+  { shape: [1, 1, 2] }, { shape: [1, 1025, 1025] }, { shape: [8388609, 1, 1] },
+  { weights: Float32Array.of(1) }, { bias: Float32Array.of(1) },
+  { eps: 1e-5 }, { attention: [1, 1, 1, 1, 0, 0] }, { flags: 4097 },
+]) assert.throws(() => new Dense([{ ...softmax, ...change }]));
+assert.throws(() => new Dense([softmax, stage]));
+assert.throws(() => new Dense([stage, { ...softmax, shape: [2, 1, 1] }]));
 assert.throws(() => new Dense([]));
 assert.throws(() => new Dense(Array(33).fill(stage)));
 assert.throws(() => new Dense([stage, { ...stage, shape: [2, 1, 1] }]));
@@ -154,6 +174,7 @@ const large = {
   weights: new Float32Array(1024 ** 2),
 };
 assert.throws(() => new Dense([large, large]));
+assert.throws(() => new Dense([large, { ...softmax, shape: large.shape }]));
 const raw = new Dense([stage]);
 stage.weights[0] = 0;
 assert.throws(() => raw.run(Float32Array.of(0, 0)));
@@ -379,6 +400,7 @@ assert.throws(
   for (let i = 0; i < 31; i++) x = x.matmul(w);
   const y = x.add(x.matmul(w.transpose()).relu()).relu();
   assert.deepEqual(await y.eval({ device }), Float32Array.of(0));
+  await assert.rejects(y.softmax().eval({ device }), { code: "unsupported_graph" });
   assert.deepEqual(
     await x.add(x.matmul(w)).eval({ device }),
     Float32Array.of(-4),

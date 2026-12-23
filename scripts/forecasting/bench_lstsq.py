@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["numpy", "mlx==0.32.5; sys_platform == 'darwin' and platform_machine == 'arm64'"]
+# dependencies = ["numpy", "mlx==0.33.0; sys_platform == 'darwin' and platform_machine == 'arm64'"]
 # ///
 """Run from the repo root with uv run scripts/forecasting/bench_lstsq.py [--accelerate]."""
 

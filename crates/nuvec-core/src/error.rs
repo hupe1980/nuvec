@@ -79,6 +79,13 @@ pub enum OpErrorKind {
     /// A shape is invalid: a negative or too large dimension, two `-1`, or an element
     /// count that does not match.
     InvalidShape(Vec<i64>),
+    /// A `reshape` target whose element count differs from the array's `size`.
+    ReshapeSize {
+        /// Elements of the array.
+        size: usize,
+        /// The requested shape, `-1` included.
+        shape: Vec<i64>,
+    },
     /// An index is out of bounds or malformed.
     InvalidIndex(String),
     /// Host memory for this many bytes could not be allocated.
@@ -210,25 +217,40 @@ pub(crate) fn dims_i32(shape: &[usize]) -> Vec<i32> {
         .collect()
 }
 
+/// A shape as MLX prints it: `(2,3)`, `(3)`, `()`.
+fn mlx_shape<T: fmt::Display>(dims: &[T]) -> String {
+    let parts: Vec<String> = dims.iter().map(ToString::to_string).collect();
+    format!("({})", parts.join(","))
+}
+
 impl fmt::Display for OpErrorKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::ShapeMismatch { lhs, rhs } => write!(f, "shape mismatch, {lhs:?} vs {rhs:?}"),
-            Self::DTypeMismatch { lhs, rhs } => write!(f, "dtype mismatch, {lhs} vs {rhs}"),
+            Self::ShapeMismatch { lhs, rhs } => write!(
+                f,
+                "Shapes {} and {} are incompatible.",
+                mlx_shape(lhs),
+                mlx_shape(rhs)
+            ),
+            Self::DTypeMismatch { lhs, rhs } => {
+                write!(f, "Types {lhs} and {rhs} are incompatible.")
+            }
             Self::SizeMismatch { expected, actual } => {
-                write!(
-                    f,
-                    "size mismatch, the shape needs {expected} values, got {actual}"
-                )
+                write!(f, "The shape needs {expected} values, got {actual}.")
             }
-            Self::UnsupportedDType(dtype) => write!(f, "not supported for {dtype}"),
+            Self::UnsupportedDType(dtype) => write!(f, "Not supported for {dtype}."),
             Self::InvalidAxis { axis, ndim } => {
-                write!(f, "invalid axis {axis} for an array of {ndim} dimensions")
+                write!(f, "Invalid axis {axis} for array with {ndim} dimensions.")
             }
-            Self::InvalidShape(shape) => write!(f, "invalid shape {shape:?}"),
-            Self::InvalidIndex(msg) => write!(f, "invalid index: {msg}"),
-            Self::OutOfMemory(n) => write!(f, "out of memory: cannot allocate {n} bytes"),
-            Self::InvalidArgument(msg) => write!(f, "invalid argument: {msg}"),
+            Self::InvalidShape(shape) => write!(f, "Invalid shape {}.", mlx_shape(shape)),
+            Self::ReshapeSize { size, shape } => write!(
+                f,
+                "Cannot reshape array of size {size} into shape {}.",
+                mlx_shape(shape)
+            ),
+            Self::InvalidIndex(msg) => write!(f, "Invalid index: {msg}"),
+            Self::OutOfMemory(n) => write!(f, "Out of memory: cannot allocate {n} bytes."),
+            Self::InvalidArgument(msg) => write!(f, "{msg}"),
         }
     }
 }
@@ -236,24 +258,28 @@ impl fmt::Display for OpErrorKind {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Op { op, at: None, kind } => write!(f, "{op}: {kind}"),
+            Self::Op { op, at: None, kind } => write!(f, "[{op}] {kind}"),
             Self::Op {
                 op,
                 at: Some(at),
                 kind,
             } => write!(
                 f,
-                "{op} at {}:{}:{}: {kind}",
+                "[{op}] {kind} (at {}:{}:{})",
                 at.file(),
                 at.line(),
                 at.column()
             ),
-            Self::OutOfMemory(n) => write!(f, "out of memory: cannot allocate {n} bytes"),
+            Self::OutOfMemory(n) => write!(f, "Out of memory: cannot allocate {n} bytes."),
             Self::Backend(msg) => write!(f, "GPU backend error: {msg}"),
-            Self::UnsupportedDevice(device) => write!(f, "no backend for device {device}"),
+            Self::UnsupportedDevice(device) => write!(
+                f,
+                "No backend for device {device}: this build or machine has no such Metal or \
+                 CUDA device. Use the CPU, or run `nuvec doctor` to see the devices."
+            ),
             Self::Io(msg) => write!(f, "I/O error: {msg}"),
-            Self::Released => write!(f, "the output was released after its handles were dropped"),
-            Self::InvalidArgument(msg) => write!(f, "invalid argument: {msg}"),
+            Self::Released => write!(f, "The output was released after its handles were dropped."),
+            Self::InvalidArgument(msg) => write!(f, "{msg}"),
         }
     }
 }
@@ -271,7 +297,7 @@ mod tests {
         assert_eq!(
             e.to_string(),
             format!(
-                "matmul at {}:{}:{}: shape mismatch, [2, 3] vs [4, 5]",
+                "[matmul] Shapes (2,3) and (4,5) are incompatible. (at {}:{}:{})",
                 at.file(),
                 at.line(),
                 at.column()
@@ -286,7 +312,7 @@ mod tests {
     fn unlocated_errors_take_the_outer_op() {
         let inner = Error::unsupported_dtype("exp", DType::Complex64);
         assert_eq!(inner.location(), None);
-        assert_eq!(inner.to_string(), "exp: not supported for complex64");
+        assert_eq!(inner.to_string(), "[exp] Not supported for complex64.");
         let at = Location::caller();
         let outer = inner.locate("softmax", at);
         assert_eq!(outer.op_name(), Some("softmax"));

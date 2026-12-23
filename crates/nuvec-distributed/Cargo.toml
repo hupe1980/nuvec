@@ -9,9 +9,10 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 homepage.workspace = true
+documentation = "https://docs.rs/nuvec-distributed"
 readme.workspace = true
-keywords.workspace = true
-categories.workspace = true
+keywords = ["mlx", "distributed", "rdma", "thunderbolt", "allreduce"]
+categories = ["science", "network-programming"]
 
 [features]
 default = ["metal"]

@@ -330,6 +330,25 @@ pub enum ScatterReduce {
     None,
     /// The update is added to the value (repeated indices accumulate).
     Sum,
+    /// The value is multiplied by the update (repeated indices accumulate).
+    Prod,
+    /// The larger of the value and the update (NaN propagates, as `maximum`).
+    Max,
+    /// The smaller of the value and the update (NaN propagates, as `minimum`).
+    Min,
+}
+
+impl ScatterReduce {
+    /// The name of the op that records this scatter.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::None => "put_along_axis",
+            Self::Sum => "scatter_add_along_axis",
+            Self::Prod => "scatter_prod_along_axis",
+            Self::Max => "scatter_max_along_axis",
+            Self::Min => "scatter_min_along_axis",
+        }
+    }
 }
 
 /// An operation recorded in the graph, with its parameters.
@@ -507,6 +526,18 @@ pub enum Primitive {
         /// Bytes per element: 1, 2 or 4.
         width: u8,
     },
+    /// `start + i·step` for `i` in `0..len`, computed in float64 and rounded once to `dtype`.
+    /// No inputs: it is evaluated on the stream's device (MLX's `Arange`).
+    Arange {
+        /// `f64::to_bits` of the first value.
+        start: u64,
+        /// `f64::to_bits` of the step.
+        step: u64,
+        /// The number of values.
+        len: usize,
+        /// The output dtype.
+        dtype: DType,
+    },
     /// A call of a [`crate::custom_function`]: the inputs are the primals followed by the
     /// function's outputs, which this node presents unchanged (views); transforms use the
     /// function's custom rules.
@@ -576,11 +607,7 @@ impl Primitive {
             Self::Reduce { op, .. } => op.name(),
             Self::ArgReduce { op, .. } => op.name(),
             Self::GatherAxis { .. } => "take_along_axis",
-            Self::ScatterAxis {
-                reduce: ScatterReduce::None,
-                ..
-            } => "put_along_axis",
-            Self::ScatterAxis { .. } => "scatter_add_along_axis",
+            Self::ScatterAxis { reduce, .. } => reduce.name(),
             Self::Concatenate { .. } => "concatenate",
             Self::Sort { .. } => "sort",
             Self::ArgSort { .. } => "argsort",
@@ -588,6 +615,7 @@ impl Primitive {
             Self::Matmul => "matmul",
             Self::AddMM { .. } => "addmm",
             Self::RandomBits { .. } => "random_bits",
+            Self::Arange { .. } => "arange",
             Self::Fast(op) => op.name(),
             Self::Linalg(op) => op.name(),
             Self::Compiled(_) => "compiled",
@@ -617,6 +645,7 @@ impl Primitive {
             | Self::SliceUpdate { .. }
             | Self::Broadcast(_)
             | Self::RandomBits { .. }
+            | Self::Arange { .. }
             | Self::MetalKernel(_)
             | Self::Fast(FastOp::Attention { .. } | FastOp::CausalSoftmax { .. })
             | Self::Collective {
@@ -1025,9 +1054,17 @@ impl Primitive {
                 self.indexed(src, indices, *axis)?;
                 computed(src.dtype(), indices.dims())
             }
-            Self::ScatterAxis { axis, .. } => {
+            Self::ScatterAxis { axis, reduce } => {
                 let [dst, indices, updates] = self.arity::<3>(inputs)?;
                 self.indexed(dst, indices, *axis)?;
+                if matches!(reduce, ScatterReduce::Max | ScatterReduce::Min)
+                    && dst.dtype() == DType::Complex64
+                {
+                    return Err(Error::InvalidArgument(format!(
+                        "{}: complex64 has no order",
+                        self.name()
+                    )));
+                }
                 if updates.dims() != indices.dims() {
                     return Err(Error::shape_mismatch(
                         self.name(),
@@ -1179,6 +1216,10 @@ impl Primitive {
                     .copied()
                     .collect();
                 computed(dtype, &out)
+            }
+            Self::Arange { len, dtype, .. } => {
+                self.arity::<0>(inputs)?;
+                computed(*dtype, &[*len])
             }
             Self::Linalg(op) => {
                 return Ok(op

@@ -1,6 +1,6 @@
 +++
 title = "Frequently asked questions"
-description = "Compare Nuvec with MLX, Candle and Burn. Find hardware requirements, browser support, training options and license terms."
+description = "Answers to common questions about nuvec: how it relates to MLX, mlx-rs, Candle and Burn, supported hardware, Linux, Python, browsers, training, stability and license."
 weight = 150
 [extra]
 group = "Project"
@@ -8,11 +8,11 @@ group = "Project"
 
 ## Is nuvec a binding to MLX?
 
-nuvec implements lazy arrays and transforms in Rust. It reaches Metal through Apple’s system frameworks and compiles its own kernels, including kernels ported from MLX.
+No. nuvec reimplements MLX in pure Rust: lazy arrays, transforms, layers and language models, with no binding to MLX or any C/C++ library. It calls Apple's system frameworks to run Metal kernels, many of them ported from MLX.
 
 ## How does it compare with mlx-rs?
 
-[mlx-rs](https://github.com/oxiglade/mlx-rs) wraps the MLX C API. nuvec provides its own Rust runtime and Metal kernels. The optional [Python BF16 extra](@/docs/python.md) uses ml-dtypes for NumPy interoperability.
+[mlx-rs](https://github.com/oxiglade/mlx-rs) wraps the MLX C API, so it needs MLX's C++ library. nuvec is its own Rust runtime with its own Metal kernels and no C or C++ dependency.
 
 ## How does Nuvec compare with Candle and Burn?
 
@@ -40,15 +40,15 @@ Yes. Install with `python -m pip install nuvec` on CPython 3.11+. The [Python gu
 
 ## Can I run a neural network in the browser?
 
-Yes. The [JavaScript guide](@/docs/javascript.md#run-a-neural-network) shows a two-layer classifier. Use Wasm for CPU evaluation and gradients. WebGPU runs dense and four-bit networks. You can also [stream Qwen3 completions](@/docs/javascript.md#run-qwen3-in-a-browser) using local weights. Browser applications access the GPU through WebGPU.
+Yes. The [JavaScript guide](@/docs/javascript.md#run-a-neural-network) shows a two-layer classifier. Use Wasm for CPU evaluation and gradients. Use WebGPU for supported dense and four-bit networks. You can also [stream Qwen3 completions](@/docs/javascript.md#run-qwen3-in-a-browser) using local weights. Browsers cannot call Metal or CUDA directly.
 
 ## Can I train models?
 
-Use [`nuvec::data::Batches`](@/docs/io.md#how-do-i-batch-training-arrays) to shuffle arrays or stream NumPy files. Define layers and optimizers with `nuvec-nn` and compile training steps with `compile_mut`. For a loaded language model, the `lora` example supports LoRA, DoRA and full fine-tuning on text, chat or completion data. [Fine-tuning](@/docs/llm.md#fine-tuning)
+Use [`nuvec::data::Batches`](@/docs/io.md#how-do-i-batch-training-arrays) to shuffle arrays or stream NumPy files. Define layers and optimizers with `nuvec::nn` and `nuvec::optimizers` and compile training steps with `compile_mut`. For a language model, `nuvec lora` supports LoRA, DoRA and full fine-tuning on text, chat or completion data. [Fine-tuning](@/docs/llm.md#fine-tuning)
 
 ## Is the API stable?
 
-Before 1.0, minor releases may break the API. Semantic versioning covers `nuvec` and `nuvec-lm`. Use the `nuvec` facade for stable paths. [Changelog](https://github.com/hupe1980/nuvec/blob/main/CHANGELOG.md)
+Before 1.0, minor releases may break the API. Semantic versioning covers the `nuvec` crate; the `nuvec-*` crates beneath it make no promise. [Changelog](https://github.com/hupe1980/nuvec/blob/main/CHANGELOG.md)
 
 ## What is the license?
 

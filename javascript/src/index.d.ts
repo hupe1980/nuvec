@@ -1,5 +1,15 @@
 /** Prepare CPU execution before synchronous reads or gradients in a lazy browser import. */
 export function ready(): Promise<void>;
+/** A backend's state: `ready`, or why not (`not_built`, `no_device`, `driver_error`) and what to do. */
+export interface DeviceStatus {
+  backend: "cpu" | "gpu";
+  status: "ready" | "not_built" | "no_device" | "driver_error";
+  action: string;
+  /** The native addon's backend. */
+  name?: string;
+}
+/** The runtime and its CPU and GPU backends, as `nuvec doctor` reports them. */
+export function doctor(): Promise<{ runtime: string; devices: [DeviceStatus, DeviceStatus] }>;
 export type NestedInput = number | readonly NestedInput[];
 export type TensorList = number | TensorList[];
 export type ArrayLikeInput = NestedInput | Float32Array;
@@ -22,7 +32,7 @@ export interface Tensor {
   relu(): Tensor;
   /** Error-function GELU. GPU support covers matmul, Linear and WebGPU QuantizedLinear results. */
   gelu(): Tensor;
-  /** Normalize the last axis. WebGPU accepts a final matrix of 1–1024 finite scores per row. */
+  /** Normalize the last axis. GPU backends accept a final matrix of 1–1024 finite scores per row. */
   softmax(): Tensor;
   /** Keep CPU values without the lazy graph. Blocks the calling thread. */
   materialize(): Tensor;
@@ -116,6 +126,7 @@ export namespace nn {
       | { output?: never; residual?: never; feedForward?: never }
     )): Promise<Tensor>;
     truncate(length: number): void;
+    /** Start a new request with the same layout. The scope retains the reservation. */
     clear(): void;
   }
   /** Mean squared error over all elements. Shapes must match exactly. */

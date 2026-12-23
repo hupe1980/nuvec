@@ -375,7 +375,13 @@ fn case(rng: &mut SplitMix64) -> (Primitive, Vec<Array>) {
         }
         14 => (Primitive::GatherAxis { axis: rng.size() }, 2),
         15 => {
-            let reduce = [ScatterReduce::None, ScatterReduce::Sum][rng.below(2)];
+            let reduce = [
+                ScatterReduce::None,
+                ScatterReduce::Sum,
+                ScatterReduce::Prod,
+                ScatterReduce::Max,
+                ScatterReduce::Min,
+            ][rng.below(5)];
             let p = Primitive::ScatterAxis {
                 axis: rng.size(),
                 reduce,

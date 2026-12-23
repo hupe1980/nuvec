@@ -326,10 +326,7 @@ impl Fused {
                 );
             }
         }
-        let _ = writeln!(
-            s,
-            "  for (uint i = tid * {per_thread}; i < min(size, (tid + 1) * {per_thread}); ++i) {{"
-        );
+        write_element_loop(&mut s, per_thread);
         for (i, (d, load)) in g.inputs.iter().zip(loads).enumerate() {
             let index = match load {
                 Load::Scalar => "0".into(),
@@ -367,6 +364,14 @@ impl Fused {
         s.push_str("  }\n}\n");
         s
     }
+}
+
+fn write_element_loop(s: &mut String, per_thread: usize) {
+    // The next thread's base can wrap to zero at the end of a 32-bit grid.
+    let _ = writeln!(
+        s,
+        "  for (uint lane = 0, i = tid * {per_thread}; lane < {per_thread} && i < size; ++lane, ++i) {{"
+    );
 }
 
 /// A fused constant as a scalar array (for the composition).
@@ -467,6 +472,38 @@ mod tests {
             &[1, 2],
         )
         .unwrap()
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    #[test]
+    fn final_thread_near_the_metal_index_limit() {
+        use crate::fast::{KernelConfig, MetalKernel};
+
+        if !crate::gpu::available() {
+            return;
+        }
+        // Simulate each last thread with a counter instead of a multi-GiB tensor.
+        crate::with_stream(crate::Device::gpu(0), || {
+            for width in [1, 2, 4, 8] {
+                let mut body = format!(
+                    "uint j = thread_position_in_grid.x, size = 0xfffffffeu - j;
+                     uint tid = (size - 1) / {width}u, count = 0;\n"
+                );
+                write_element_loop(&mut body, width);
+                body.push_str("count++; } out[j] = count;");
+                let kernel = MetalKernel::new("last_thread", &[], &["out"], &body);
+                let config = KernelConfig {
+                    grid: [16, 1, 1],
+                    threadgroup: [16, 1, 1],
+                    ..Default::default()
+                };
+                let counts = kernel.call(&[], &[(&[16], DType::U32)], &config);
+                for (j, count) in counts[0].to_vec::<u32>().unwrap().into_iter().enumerate() {
+                    let size = u32::MAX as usize - 1 - j;
+                    assert_eq!(count as usize, 1 + (size - 1) % width);
+                }
+            }
+        });
     }
 
     #[test]

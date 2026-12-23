@@ -57,9 +57,11 @@ mod spec_062 {
         fn display_shape() {
             let e = nuvec::array![1.0, 2.0].reshape([3]).check().unwrap_err();
             let at = e.location().unwrap();
+            let text = e.to_string();
             assert!(
-                e.to_string()
-                    .starts_with(&format!("reshape at {}:", at.file()))
+                text.starts_with("[reshape] Cannot reshape array of size 2 into shape (3).")
+                    && text.contains(&format!("(at {}:", at.file())),
+                "{text}"
             );
         }
     }
@@ -215,11 +217,12 @@ mod spec_062 {
         const SPLIT_N: fn(&Array) -> [Array; 2] = |x| x.split_n::<2>(-1);
         const SHAPE_N: fn(&Array) -> nuvec::Result<[i32; 2]> = Array::shape_n;
         const SHAPE_OF: for<'a> fn(&'a Array) -> &'a [i32] = Array::shape;
-        const GATHER: [M; 4] = [
+        const GATHER: [M; 5] = [
             |x, i| x.take(i, ..),
             |x, i| x.take_along_axis(i, 0),
             |x, i| x.put_along_axis(i, 0.0, 0),
             |x, i| x.scatter_add_along_axis(i, 1.0, -1),
+            |x, i| x.scatter_along_axis(i, 2.0, 0, nuvec::ScatterReduce::Prod),
         ];
         const QUANT: fn(&Array) -> nuvec::Quantized = |w| w.quantize(nuvec::Quant::affine(64, 4));
         const QUANT_OPS: [fn(&Array, &nuvec::Quantized) -> Array; 3] = [
@@ -299,7 +302,7 @@ mod spec_062 {
         }
     }
 
-    /// `x.i(..)` for every index form, `at(..).set/add`, `Ellipsis`, `NewAxis`, `step`.
+    /// `x.i(..)` for every index form, every `at(..)` update, `Ellipsis`, `NewAxis`, `step`.
     mod indexing {
         use nuvec::{Array, ArrayIndex, At, Ellipsis, NewAxis, Step};
 
@@ -308,6 +311,13 @@ mod spec_062 {
         const AT: fn(Array) -> At = |x| x.at(0);
         const SET: fn(At, f32) -> Array = At::set;
         const ADD: fn(At, &Array) -> Array = |at, v| at.add(v);
+        const COMBINE: [fn(At, &Array) -> Array; 5] = [
+            |at, v| at.subtract(v),
+            |at, v| at.multiply(v),
+            |at, v| at.divide(v),
+            |at, v| at.maximum(v),
+            |at, v| at.minimum(v),
+        ];
 
         fn forms(x: &Array, idx: &Array) -> [Array; 9] {
             [
@@ -483,7 +493,7 @@ mod spec_063 {
             heads: i32,
         }
 
-        #[derive(Clone, nuvec_nn::Module)]
+        #[derive(Clone, nuvec::nn::Module)]
         struct Model {
             w: Param,
             #[tree(skip)]
@@ -594,11 +604,11 @@ mod spec_063 {
     /// storage rounding, and nuvec-lm's drafters, policy and MTP head.
     mod speculation {
         use nuvec::fast::{self, StepOptions};
-        use nuvec::{Array, DType, Result, speculative};
-        use nuvec_lm::{
+        use nuvec::lm::{
             Auto, Draft, DraftPolicy, Drafter, Model, MtpDrafter, PromptLookup, SpeculativeStats,
             SuffixDecoding,
         };
+        use nuvec::{Array, DType, Result, speculative};
 
         #[test]
         fn pinned() -> Result<()> {
@@ -633,9 +643,9 @@ mod spec_063 {
             s.remember(&[1, 2, 3]);
             let _: Vec<u32> = s.suggest(&[1, 2], 1);
             const _: fn(&Model) -> Result<MtpDrafter> = MtpDrafter::new;
-            const _: fn(&Model, bool) -> usize = nuvec_lm::verify_rows;
+            const _: fn(&Model, bool) -> usize = nuvec::lm::verify_rows;
             const _: fn(&Model) -> bool = Model::has_mtp;
-            const _: fn(&Model, &Array, &Array, &mut [nuvec_lm::KvCache]) -> Array =
+            const _: fn(&Model, &Array, &Array, &mut [nuvec::lm::KvCache]) -> Array =
                 Model::mtp_forward;
             const _: fn(&Model, &Array) -> Array = Model::logits;
             let _: fn(&mut Model, &str) -> Result<()> = |m, p| m.attach_mtp(p);
@@ -731,13 +741,13 @@ mod spec_063 {
 
     /// nuvec-nn: `Module`, introspection, weights, optimizers (reached with the facade).
     mod nn {
-        use nuvec_nn::optim::{
-            Adam, AdamSlot, AdamW, LearningRate, Lion, MomentumSlot, MultiOptimizer, Muon,
-            Optimizer, OptimizerState, Sgd, SgdSlot, clip_grad_norm, schedules,
-        };
-        use nuvec_nn::{
+        use nuvec::nn::{
             Dropout, LayerNorm, Linear, LoraBase, LoraLinear, Module, ModuleDisplay,
             QuantizedEmbedding, QuantizedLinear, RmsNorm, Rope, Summary, SummaryRow, WeightSource,
+        };
+        use nuvec::optimizers::{
+            Adam, AdamSlot, AdamW, LearningRate, Lion, MomentumSlot, MultiOptimizer, Muon,
+            Optimizer, OptimizerState, Sgd, SgdSlot, clip_grad_norm, schedules,
         };
 
         use super::*;
@@ -773,7 +783,7 @@ mod spec_063 {
             let _: QuantizedLinear =
                 QuantizedLinear::from_linear_with(&l, nuvec::Quant::affine(32, 4));
             let _: QuantizedLinear = QuantizedLinear::from_linear_with(&l, nuvec::QuantMode::Mxfp4);
-            let e = nuvec_nn::Embedding::new(10, 64);
+            let e = nuvec::nn::Embedding::new(10, 64);
             let _: QuantizedEmbedding = QuantizedEmbedding::from_embedding(&e);
             let _: RmsNorm = RmsNorm::new(4).eps(1e-6);
             let _: LayerNorm = LayerNorm::new(4).eps(1e-6).affine(false).without_bias();
@@ -822,11 +832,11 @@ mod spec_063 {
 
     /// nuvec-lm: LoRA by path and mlx-lm adapter directories.
     mod lm {
-        use nuvec_lm::lora::{
+        use nuvec::lm::lora::{
             AdapterConfig, LoraParams, linear_to_lora_layers, load_adapters, save_adapters,
         };
-        use nuvec_lm::model::Projection;
-        use nuvec_lm::{Batcher, Model, Split, Stage, load_model_pipelined};
+        use nuvec::lm::model::Projection;
+        use nuvec::lm::{Batcher, Model, Split, Stage, load_model_pipelined};
 
         use super::*;
 
@@ -852,8 +862,8 @@ mod spec_063 {
             // Tensor parallelism.
             m.shard(g)?;
             let _: Option<&nuvec::distributed::Group> = m.sharding();
-            let _ = nuvec_lm::load_model_sharded("dir", g);
-            let options = nuvec_lm::BatcherOptions {
+            let _ = nuvec::lm::load_model_sharded("dir", g);
+            let options = nuvec::lm::BatcherOptions {
                 micro_batches: Some(2),
                 ..Default::default()
             };
@@ -862,8 +872,8 @@ mod spec_063 {
         }
 
         /// Generation controls and batcher options.
-        fn controls(m: &Model, t: &nuvec_lm::Tokenizer) -> Result<()> {
-            use nuvec_lm::{
+        fn controls(m: &Model, t: &nuvec::lm::Tokenizer) -> Result<()> {
+            use nuvec::lm::{
                 BatcherOptions, FinishReason, GenerateOptions, Stop, Stopped, TextStream,
             };
             let stop: Stop = Stop::strings(t, ["\n\n"])?.with_tokens([7]);
@@ -878,7 +888,7 @@ mod spec_063 {
             options.validate()?;
             let mut stream = TextStream::new(t, &options);
             let _: String = stream.push(1) + &stream.finish();
-            let mut g = nuvec_lm::generate(m, &[1], options.clone())?;
+            let mut g = nuvec::lm::generate(m, &[1], options.clone())?;
             let _ = g.next();
             let reason: Option<&FinishReason> = g.finish_reason();
             let _ = match reason {
@@ -904,8 +914,8 @@ mod spec_063 {
             let _: Batcher<'_> = Batcher::new(m, b)?;
             let _: usize = m.kv_bytes_per_position();
             let _ = (
-                nuvec_lm::stop::MAX_STOP_STRINGS,
-                nuvec_lm::stop::MAX_STOP_BYTES,
+                nuvec::lm::stop::MAX_STOP_STRINGS,
+                nuvec::lm::stop::MAX_STOP_BYTES,
             );
             Ok(())
         }
@@ -922,22 +932,22 @@ mod spec_063 {
             };
             let c = AdapterConfig::new(2, p)
                 .keys(["self_attn.q_proj"])
-                .fine_tune_type(nuvec_lm::lora::FineTuneType::Dora);
+                .fine_tune_type(nuvec::lm::lora::FineTuneType::Dora);
             let _: (usize, &Option<Vec<String>>, LoraParams) = (c.num_layers, &c.keys, c.params);
-            let _: nuvec_lm::lora::FineTuneType = c.fine_tune_type;
+            let _: nuvec::lm::lora::FineTuneType = c.fine_tune_type;
             c
         }
 
         /// Fine-tuning: the chunked loss, mlx-lm's tuner and its options.
         fn training(
             m: &mut Model,
-            data: &nuvec_lm::tuner::Dataset,
+            data: &nuvec::lm::tuner::Dataset,
             c: &AdapterConfig,
         ) -> Result<()> {
-            use nuvec_lm::lora::{
+            use nuvec::lm::lora::{
                 FineTuneType, apply, linear_to_dora_layers, load_weights, save_weights,
             };
-            use nuvec_lm::tuner::{
+            use nuvec::lm::tuner::{
                 AnyOptimizer, Event, TrainingArgs, build_optimizer, build_schedule, default_loss,
                 evaluate, read_config, train,
             };
@@ -957,7 +967,7 @@ mod spec_063 {
             train(m, &mut opt, data, Some(data), &args, c, |e: &Event| {
                 drop(e.clone())
             })?;
-            let mut adam = nuvec_nn::optim::Adam::new(1e-5);
+            let mut adam = nuvec::optimizers::Adam::new(1e-5);
             train(m, &mut adam, data, None, &args, c, |_| {})?;
             let _: f32 = evaluate(m, data, 4, Some(2), 2048)?;
             m.set_grad_checkpoint(true);
@@ -972,14 +982,14 @@ mod spec_063 {
                 |x, w| x.matmul(&w[0].t()),
                 Some(128),
             );
-            let _: Array = nuvec_nn::losses::linear_cross_entropy(
+            let _: Array = nuvec::nn::losses::linear_cross_entropy(
                 &h,
                 &t,
                 std::slice::from_ref(&h),
                 |x, w| x.matmul(&w[0].t()),
-                nuvec_nn::losses::Reduction::Mean,
+                nuvec::nn::losses::Reduction::Mean,
             );
-            let _ = nuvec_nn::optim::Adafactor::new(1e-3)
+            let _ = nuvec::optimizers::Adafactor::new(1e-3)
                 .eps(1e-30, 1e-3)
                 .clip_threshold(1.0)
                 .decay_rate(-0.8)
@@ -988,7 +998,7 @@ mod spec_063 {
                 .scale_parameter(true)
                 .relative_step(true)
                 .warmup_init(false);
-            let l = nuvec_nn::LoraLinear::from_base(nuvec_nn::Linear::new(4, 4), 2).dora();
+            let l = nuvec::nn::LoraLinear::from_base(nuvec::nn::Linear::new(4, 4), 2).dora();
             let _: &Option<nuvec::Param> = &l.m;
             Ok(())
         }
@@ -1026,11 +1036,11 @@ mod spec_063 {
 
         /// Convolutions and their layers.
         fn convolutions(x: &Array, w: &Array) {
-            use nuvec::ops::{self, ConvArg, ConvOptions, ConvolveMode};
-            use nuvec_nn::{
+            use nuvec::nn::{
                 AvgPool1d, AvgPool2d, AvgPool3d, Conv1d, Conv2d, Conv3d, ConvTranspose1d,
                 ConvTranspose2d, ConvTranspose3d, MaxPool1d, MaxPool2d, MaxPool3d,
             };
+            use nuvec::ops::{self, ConvArg, ConvOptions, ConvolveMode};
             let _: ConvArg<2> = 3.into();
             let _: ConvArg<2> = [3, 2].into();
             let _ = (
@@ -1231,42 +1241,42 @@ mod spec_063 {
                 ops::isdtype(DType::I8, "signed integer") && ops::can_cast(DType::I8, DType::I32);
             let _: Option<DType> = ops::result_type(&[DType::I8, DType::F16]);
             let _ = (
-                nuvec_nn::gelu(a),
-                nuvec_nn::softplus(a),
-                nuvec_nn::mish(a),
-                nuvec_nn::glu(a, -1),
+                nuvec::nn::gelu(a),
+                nuvec::nn::softplus(a),
+                nuvec::nn::mish(a),
+                nuvec::nn::glu(a, -1),
             );
             let _ = (
-                nuvec_nn::elu(a, 1.0),
-                nuvec_nn::celu(a, 1.0),
-                nuvec_nn::selu(a),
-                nuvec_nn::log_sigmoid(a),
+                nuvec::nn::elu(a, 1.0),
+                nuvec::nn::celu(a, 1.0),
+                nuvec::nn::selu(a),
+                nuvec::nn::log_sigmoid(a),
             );
             let _ = (
-                nuvec_nn::relu2(a),
-                nuvec_nn::relu6(a),
-                nuvec_nn::leaky_relu(a, 0.01),
-                nuvec_nn::softsign(a),
+                nuvec::nn::relu2(a),
+                nuvec::nn::relu6(a),
+                nuvec::nn::leaky_relu(a, 0.01),
+                nuvec::nn::softsign(a),
             );
             let _ = (
-                nuvec_nn::softshrink(a, 0.5),
-                nuvec_nn::hard_shrink(a, 0.5),
-                nuvec_nn::hard_tanh(a, -1.0, 1.0),
+                nuvec::nn::softshrink(a, 0.5),
+                nuvec::nn::hard_shrink(a, 0.5),
+                nuvec::nn::hard_tanh(a, -1.0, 1.0),
             );
             let _ = (
-                nuvec_nn::hardswish(a),
-                nuvec_nn::prelu(a, b),
-                nuvec_nn::step(a, 0.0),
+                nuvec::nn::hardswish(a),
+                nuvec::nn::prelu(a, b),
+                nuvec::nn::step(a, 0.0),
             );
-            let _ = (nuvec_nn::log_softmax(a, -1), nuvec_nn::softmin(a, -1));
+            let _ = (nuvec::nn::log_softmax(a, -1), nuvec::nn::softmin(a, -1));
         }
 
         /// Chat templates and mlx-lm's chat and completion data.
-        fn chat(tokenizer: &nuvec_lm::Tokenizer, model: &nuvec_lm::Config) -> Result<()> {
+        fn chat(tokenizer: &nuvec::lm::Tokenizer, model: &nuvec::lm::Config) -> Result<()> {
             use nuvec::io::json::Json;
-            use nuvec_lm::TokenizerConfig;
-            use nuvec_lm::chat::{self, ChatTemplate, RenderOptions};
-            use nuvec_lm::tuner::{self, DataOptions, Dataset};
+            use nuvec::lm::TokenizerConfig;
+            use nuvec::lm::chat::{self, ChatTemplate, RenderOptions};
+            use nuvec::lm::tuner::{self, DataOptions, Dataset};
             let config: TokenizerConfig = TokenizerConfig::from_dir("m")?;
             let _: Option<&str> = config.special_token("eos_token");
             let _: &Vec<(String, String)> = &config.templates;
@@ -1410,8 +1420,8 @@ mod spec_055 {
         }
     }
 
-    fn nn(l: &nuvec_nn::Linear, e: &nuvec_nn::Embedding) {
-        use nuvec_nn::{QuantizedEmbedding, QuantizedLinear};
+    fn nn(l: &nuvec::nn::Linear, e: &nuvec::nn::Embedding) {
+        use nuvec::nn::{QuantizedEmbedding, QuantizedLinear};
         let q = QuantizedLinear::from_linear_with(l, Quant::new(QuantMode::Nvfp4));
         let _: (&Option<Array>, Quant) = (&q.biases, q.quant);
         let _: Quantized = q.quantized();
@@ -1420,21 +1430,22 @@ mod spec_055 {
         let _: (&Option<Array>, Quant, Quantized) = (&qe.biases, qe.quant, qe.quantized());
     }
 
-    fn lm(q: &nuvec_lm::Quantization) {
+    fn lm(q: &nuvec::lm::Quantization) {
         let _: Quant = q.default;
-        let _: &Vec<nuvec_lm::LayerQuant> = &q.layers;
-        let l: Option<&nuvec_lm::LayerQuant> = q.for_layer("model.layers.0.mlp.gate");
+        let _: &Vec<nuvec::lm::LayerQuant> = &q.layers;
+        let l: Option<&nuvec::lm::LayerQuant> = q.for_layer("model.layers.0.mlp.gate");
         let _ = l.map(|l| (&l.path, l.quant, l.global_scale));
     }
-    const _: fn(&nuvec_lm::Config) -> Option<&nuvec_lm::Quantization> = |c| c.quantization.as_ref();
-    const _: fn(&Array) -> Array = nuvec_lm::quant::mxfp4_from_hf_blocks;
+    const _: fn(&nuvec::lm::Config) -> Option<&nuvec::lm::Quantization> =
+        |c| c.quantization.as_ref();
+    const _: fn(&Array) -> Array = nuvec::lm::quant::mxfp4_from_hf_blocks;
     type Weights = std::collections::BTreeMap<String, Array>;
-    const _: fn(Weights, nuvec_lm::PackedFormat, Quant) -> nuvec::Result<Weights> =
-        nuvec_lm::quant::convert_packed;
-    fn packed(q: &nuvec_lm::Quantization) -> u8 {
+    const _: fn(Weights, nuvec::lm::PackedFormat, Quant) -> nuvec::Result<Weights> =
+        nuvec::lm::quant::convert_packed;
+    fn packed(q: &nuvec::lm::Quantization) -> u8 {
         match q.packed {
-            Some(nuvec_lm::PackedFormat::Awq) => 1,
-            Some(nuvec_lm::PackedFormat::Gptq { v1 }) => 2 + u8::from(v1),
+            Some(nuvec::lm::PackedFormat::Awq) => 1,
+            Some(nuvec::lm::PackedFormat::Gptq { v1 }) => 2 + u8::from(v1),
             Some(_) => 4,
             None => 0,
         }
@@ -1446,8 +1457,8 @@ mod spec_055 {
 /// the model settings.
 mod spec_056 {
     use nuvec::fast::{self, AttentionKernel, AttentionOptions, Rotation};
+    use nuvec::nn::{Llama3, LongRope, Rope, RopeScaling, Yarn};
     use nuvec::{Array, ops};
-    use nuvec_nn::{Llama3, LongRope, Rope, RopeScaling, Yarn};
 
     fn attention(q: &Array, k: &Array, sinks: &Array, tables: &Array, lengths: &Array) {
         let o = AttentionOptions::causal().window(128).sinks(Some(sinks));
@@ -1469,10 +1480,10 @@ mod spec_056 {
 
     const _: fn(&Array, &Array) -> Array = |a, b| a.power(b);
     const _: fn(&Array, &Array) -> Array = |a, b| ops::power(a, b);
-    const _: fn(&Array, &Array, f32, f32) -> Array = nuvec_nn::swiglu_oai;
-    const _: fn(&Array, &Array) -> Array = nuvec_nn::geglu;
-    const _: fn(&Array) -> Array = nuvec_nn::gelu_approx;
-    const _: fn(&Array, f32) -> Array = nuvec_nn::logit_softcap;
+    const _: fn(&Array, &Array, f32, f32) -> Array = nuvec::nn::swiglu_oai;
+    const _: fn(&Array, &Array) -> Array = nuvec::nn::geglu;
+    const _: fn(&Array) -> Array = nuvec::nn::gelu_approx;
+    const _: fn(&Array, f32) -> Array = nuvec::nn::logit_softcap;
 
     fn rope() {
         let scalings = [
@@ -1494,11 +1505,11 @@ mod spec_056 {
         }
     }
 
-    fn lm(c: &nuvec_lm::Config) {
+    fn lm(c: &nuvec::lm::Config) {
         let _: &Vec<Option<usize>> = &c.layer_windows;
         let _: bool = c.attention_sinks;
         if let Some(g) = &c.gemma4 {
-            let _: &nuvec_lm::Gemma4 = g;
+            let _: &nuvec::lm::Gemma4 = g;
             let _ = (
                 g.global_head_dim,
                 g.global_kv_heads,
@@ -1511,8 +1522,8 @@ mod spec_056 {
             let _: usize = g.first_shared(c.num_hidden_layers);
             let _ = g.moe.as_ref().map(|m| m.experts_per_token);
         }
-        let _ = nuvec_lm::Activation::GeGlu;
-        let _ = nuvec_lm::Activation::SwiGluOai {
+        let _ = nuvec::lm::Activation::GeGlu;
+        let _ = nuvec::lm::Activation::SwiGluOai {
             alpha: 1.702,
             limit: 7.0,
         };
@@ -1847,8 +1858,8 @@ mod spec_099_100 {
     use std::collections::BTreeMap;
     use std::path::Path;
 
+    use nuvec::lm::{KvCache, Model};
     use nuvec::{Array, Result, fast};
-    use nuvec_lm::{KvCache, Model};
 
     #[test]
     fn the_items_exist() {
@@ -1865,10 +1876,10 @@ mod spec_099_100 {
         ) -> (Array, Array) = fast::ssm_scan;
         let _ =
             |p: &Path, m: &Model, c: &[KvCache], meta: &BTreeMap<String, String>| -> Result<()> {
-                nuvec_lm::save_prompt_cache(p, m, c, meta)
+                nuvec::lm::save_prompt_cache(p, m, c, meta)
             };
         let _ = |p: &Path, m: &Model| -> Result<(Vec<KvCache>, BTreeMap<String, String>)> {
-            nuvec_lm::load_prompt_cache(p, m)
+            nuvec::lm::load_prompt_cache(p, m)
         };
     }
 }

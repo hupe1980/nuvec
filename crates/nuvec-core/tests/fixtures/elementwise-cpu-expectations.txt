@@ -1,4 +1,4 @@
-# MLX 0.32.5, Apple M4 Pro, macOS 27.2.1 build 26B131.
+# MLX 0.33.0, Apple M4 Pro, macOS 27.2.1 build 26B131.
 # dtype op [differing zero-based chunk indices]; no indices = exact.
 float16 abs
 float16 arccos 11
@@ -43,8 +43,8 @@ float16 power 1 2 3 4 6 7 8 9 11 13
 float16 arctan2 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15
 float16 fast:rms_norm 0 1 5 6 7 9
 float16 fast:layer_norm 0 4 5 7 9
-float16 fast:rope 0 2 3 4 5 6 7 8 9 10 11 12 13 14 15
-float16 fast:rope_traditional 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15
+float16 fast:rope
+float16 fast:rope_traditional
 float16 fast:softmax 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15
 float16 fast:logsumexp 2 3 4 6 8 10 11 12 13 15
 float16 fast:sum 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15
@@ -52,7 +52,7 @@ float16 fast:mean 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15
 float16 fast:max
 float16 fast:cumsum
 float16 fast:logcumsumexp 11
-float16 fast:hadamard 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15
+float16 fast:hadamard
 float16 fast:conv_depthwise 0 1 2 3 5 6 7 8 9 10 12 15
 float16 fast:sum_columns 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15
 float16 fast:sum_long_columns 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15
@@ -100,7 +100,7 @@ bfloat16 arctan2
 bfloat16 fast:rms_norm
 bfloat16 fast:layer_norm
 bfloat16 fast:rope
-bfloat16 fast:rope_traditional 0 1 2 3 4 5 6 7 8 9 10 13 14 15
+bfloat16 fast:rope_traditional
 bfloat16 fast:softmax 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15
 bfloat16 fast:logsumexp
 bfloat16 fast:sum
@@ -108,7 +108,7 @@ bfloat16 fast:mean
 bfloat16 fast:max
 bfloat16 fast:cumsum
 bfloat16 fast:logcumsumexp 0 2 3 5 7 8 10 11 12 13 15
-bfloat16 fast:hadamard 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15
+bfloat16 fast:hadamard
 bfloat16 fast:conv_depthwise
 bfloat16 fast:sum_columns
 bfloat16 fast:sum_long_columns
@@ -124,7 +124,7 @@ float32 cos
 float32 cosh 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15
 float32 erf 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15
 float32 erfinv 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15
-float32 exp 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15
+float32 exp
 float32 expm1 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15
 float32 floor
 float32 log 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15
@@ -158,12 +158,12 @@ float32 fast:layer_norm 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15
 float32 fast:rope 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15
 float32 fast:rope_traditional 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15
 float32 fast:softmax 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15
-float32 fast:logsumexp 12
+float32 fast:logsumexp 7 12
 float32 fast:sum 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15
 float32 fast:mean 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15
 float32 fast:max
 float32 fast:cumsum
-float32 fast:logcumsumexp 0 1 2 5 6 7 8 9 10 11 12 13 14 15
+float32 fast:logcumsumexp 0 2 5 6 7 8 9 11 13 14
 float32 fast:hadamard
 float32 fast:conv_depthwise 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15
 float32 fast:sum_columns 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15

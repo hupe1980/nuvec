@@ -5,9 +5,9 @@ Rust, Python and JavaScript share the workspace version. Run `python3 scripts/ch
 1. Commit the release changes and concise user-facing notes under `## [Unreleased]` in `CHANGELOG.md`.
 2. For kernel, scheduler or model changes, run `just bench-parity --tier smoke --baseline "$previous" --out target/smoke.json` on the reference Mac in normal power mode on AC with other builds paused. The runner checks power and compiler activity around fresh workers. After interruption restore these conditions and use `--resume` with the same inputs. Probes can miss short bursts between samples. Verify the saved record with `just bench-validate --require-smoke "$previous" target/smoke.json`. Smoke and quick require at least 0.97× before rounding. A miss triggers one matched repeat of the section. Incomplete evidence exits with status 1. A confirmed regression exits with status 4. Fix it or obtain a release-owner exception and describe the cost in the changelog.
 3. Run `just release X.Y.Z`. It updates workspace versions and the changelog, runs CI, verifies all packages with a publish dry run, checks the public API, and creates the release commit and local tag.
-4. Push `main` and `vX.Y.Z` to `origin`. The release workflow checks the tagged commit’s CI, publishes the workspace to crates.io, and creates the GitHub release. Verify the workflow and package versions before announcing the release.
+4. Push `main` and `vX.Y.Z` to `origin`. One release run checks the tagged commit's CI, the API, the Python distributions, the npm archive and the physical GPU suites (Metal on every tag; A40 and L4 when CUDA code changed since the last stable tag). It then writes `SHA256SUMS` and a CycloneDX SBOM, attests every file's provenance, publishes to crates.io, PyPI and npm through Trusted Publishing, and creates the GitHub release. If a registry fails, the release stays a draft titled "(incomplete)". Before announcing, verify the files with `sha256sum -c SHA256SUMS` and `gh attestation verify <file> --repo hupe1980/nuvec`.
 
-Release candidate tags such as `vX.Y.Z-rc.1` use the stable workspace version and its changelog section. They create a GitHub prerelease only. Cargo and PyPI publication require the stable tag.
+Release candidate tags such as `vX.Y.Z-rc.1` use the stable workspace version and its changelog section. They run every gate and create a GitHub prerelease only. Publication requires the stable tag.
 
 ## Rehearse a version change
 
@@ -15,9 +15,9 @@ In a disposable copy of the source tree, run `python3 scripts/checks/version.py 
 
 A preparation error or keyboard interrupt restores the original release files. A process kill or disk failure can interrupt recovery. Check the diff before retrying. Later CI or packaging failures leave the candidate intact for inspection. Run the full release from the original clean checkout after fixing the cause.
 
-Rust 1.97.0 is the release compiler. Install stable Rust alongside it for the API comparison. Use the same stable rustdoc for both sides of the comparison. Run `just msrv` to test an independent consumer. If a release fails because of 1.97, restore 1.99 across the workspace, toolchain, workflows, remote builder and docs before retrying. Rebuild and verify all artifacts together.
+Rust 1.97.0 is the release compiler. Install stable Rust alongside it for the API comparison. Use the same stable rustdoc for both sides of the comparison. Run `just msrv` to test an independent consumer.
 
-For a pre-1.0 minor bump, the default semver comparison can skip every rule. To review potential breaks explicitly, run `cargo +stable semver-checks --package nuvec --package nuvec-lm --release-type patch` after the regular API check finishes.
+For a pre-1.0 minor bump, the default semver comparison can skip every rule. To review potential breaks explicitly, run `cargo +stable semver-checks --package nuvec --release-type patch` after the regular API check finishes.
 
 Keep a separate Cargo target directory for each checkout. If a candidate used another tree’s target directory, rebuild in a fresh directory before recording results.
 
@@ -35,28 +35,19 @@ The packer installs the tarball in a clean consumer directory and runs the publi
 
 Only the portable package goes to the npm publishing job. For separate hardware checks run `bash javascript/scripts/pack-native.sh metal` on Apple Silicon or `bash javascript/scripts/pack-native.sh cuda` on Linux x64 with the CUDA toolchain. These local native builds are excluded from publication. Run the installed dense network tests on each target GPU. Cross-compilation alone cannot verify execution.
 
-Before dispatch, record `npm view nuvec@latest version dist.integrity maintainers`. Confirm the maintainer, repository and trusted publisher on npm. Keep the prior version available. If validation fails after publication, an authorized maintainer can run `npm dist-tag add "nuvec@$previous" latest` with the recorded version and confirm `npm view nuvec@latest version dist.integrity`. Consumers pinned to the affected version need a new release.
+Before tagging, record `npm view nuvec@latest version dist.integrity`. If validation fails after publication, an authorized maintainer can run `npm dist-tag add "nuvec@$previous" latest` and confirm `npm view nuvec@latest version dist.integrity`. Consumers pinned to the affected version need a new release.
 
 Use `javascript/scripts/build-wasm.sh` through the packer. It restricts dtype dispatch to F32, Bool and I32 for npm. When adding a layer, test its forward and reverse paths in the installed archive. Check both `nuvec` and `nuvec/lazy` in the installed package. The packer limits the GPU path to 80 KB gzip and the complete browser runtime to 350 KB Brotli and 450 KB gzip. Browser tests must serve the CPU binary as `application/wasm` from the worker origin.
 
-Install `wasm32-unknown-unknown` and fetch the locked dependencies with `cargo fetch --locked --manifest-path javascript/rust/wasm/Cargo.toml --target wasm32-unknown-unknown`. Use the shared version. Only publish the staged archive. The source directory lacks generated asset identities and the Wasm binary. Run `bash javascript/scripts/check-pack.sh` and `just test-scripts test_npm_release.py` offline. Confirm that main declares `npm_publish_sha256` before dispatch. Older workflows publish on a version-only dispatch.
-
-Rehearse with an explicit empty digest. Review the run commit, download the npm-package artifact and compare its SHA-256 with the verification summary. The publisher must be skipped.
-
-```sh
-version=$(python3 scripts/checks/version.py)
-gh workflow run release.yml --ref main -f npm_version="$version" -f npm_publish_sha256=''
-```
-
-Only for an authorized, unpublished version, set `reviewed` to that archive digest and rerun with `-f npm_publish_sha256="$reviewed"` in place of the blank input. The rebuilt archive must match the reviewed bytes. Use the same workflow and checkout path for both runs. Local Wasm builds in different directories can produce different digests. Only the publisher can request OIDC credentials. Configure npm for `hupe1980/nuvec`, `release.yml` and the main-only `npm` environment. Verify `npm view nuvec@latest version dist.attestations` after publication.
+Install `wasm32-unknown-unknown` and fetch the locked dependencies with `cargo fetch --locked --manifest-path javascript/rust/wasm/Cargo.toml --target wasm32-unknown-unknown`. Only the staged archive is published; the source directory lacks generated asset identities and the Wasm binary. Run `bash javascript/scripts/check-pack.sh` and `just test-scripts test_npm_release.py` offline. Configure npm Trusted Publishing for `hupe1980/nuvec`, `release.yml` and the `npm` environment. After publication, verify `npm view nuvec@latest version dist.attestations`.
 
 ## Python distributions
 
 Run `just python` with uv installed. The unpublished Cargo package inherits the workspace version. The reusable `python.yml` workflow tests the installed standard and free-threaded wheels for Apple Silicon and both Linux architectures, plus a clean installation from the source distribution. It checks the Python licenses against the repository and requires a precompiled Metal library on the macOS wheel runners.
 
-For a hosted rehearsal, open **Actions → Python → Run workflow** on the candidate branch. The same check runs for relevant pull requests and pushes to main. Inspect **Verify the complete Python distribution set** for all six wheels and the source archive. It checks filenames, embedded identities, tags and Python requirements. Each wheel must include its package initializer and one native extension matching the build slot. Every file except `RECORD` itself must match the size and SHA-256 in `RECORD`. Every distribution must declare NumPy as the sole base dependency and reserve ml-dtypes for the bf16 extra. The source archive’s project and build-system tables must match the checkout. Review intended dependency changes in `scripts/python_release.py` alongside `python/pyproject.toml`. Rehearsals use read-only repository permissions and cannot publish.
+For a hosted rehearsal, open **Actions → Python → Run workflow** on the candidate branch. The same check runs for relevant pull requests and pushes to main. Inspect **Verify the complete Python distribution set** for all six wheels and the source archive. It checks filenames, embedded identities, tags and Python requirements. Each wheel must include its package initializer and one native extension matching the build slot. Every file except `RECORD` itself must match the size and SHA-256 in `RECORD`. Every distribution must declare no base dependency and reserve ml-dtypes for the bf16 extra. The source archive’s project and build-system tables must match the checkout. Review intended dependency changes in `scripts/python_release.py` alongside `python/pyproject.toml`. Rehearsals use read-only repository permissions and cannot publish.
 
-For stable tags, `release.yml` passes the tag to the same job. Cargo publication requires the approved bundle ID and inventory digest. After Cargo succeeds, the Python publisher downloads that bundle by ID and verifies every file again.
+For stable tags, `release.yml` passes the tag to the same job. The Python publisher downloads the approved bundle by ID and verifies every file again.
 
 To rehearse locally, put each workflow artifact in a separate subdirectory of `producers/`. Install the pinned tooling first or use a populated uv cache.
 
@@ -102,7 +93,7 @@ just bench-parity --paired-decode "$record" "$attempt"
 just bench-validate --paired "$record" "$attempt/paired.json"
 ```
 
-The first command verifies the local files offline. Records without `probe_binary_sha256` cannot establish the executable identity. Collect a fresh record and retain the original verdict. The replay runs 24 fresh processes in two sessions, each with six ordered MLX and nuvec pairs. Each process warms up before timing 128 tokens. Compare the median nuvec/MLX speed ratio in each session with 0.98. Two misses give `repeated_miss`, two passes give `stable`, and split or incomplete evidence gives `inconclusive`. New v2 records sample Rust and Clang compiler presence immediately before and after each worker. Detected activity or an unavailable probe gives `inconclusive` with affected sessions and preserves the medians. A clear sample cannot rule out interference between checks. Legacy v1 results show `compilers: unobserved` and retain their original arithmetic. The validator exits successfully only for `stable`. Keep the original release verdict and all partial attempts.
+The first command verifies the local files offline. The replay runs 24 fresh processes in two sessions, each with six ordered MLX and nuvec pairs. Each process warms up before timing 128 tokens. Compare the median nuvec/MLX speed ratio in each session with 0.98. Two misses give `repeated_miss`, two passes give `stable`, and split or incomplete evidence gives `inconclusive`. Rust or Clang compiler activity sampled around a worker, or an unavailable probe, gives `inconclusive`. The validator exits successfully only for `stable`. Keep the original release verdict and all partial attempts.
 
 ## Linux CUDA
 

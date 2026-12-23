@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["mlx==0.32.5", "mlx-lm==0.32.2"]
+# dependencies = ["mlx==0.33.0", "mlx-lm==0.32.2"]
 # ///
 """Confirm one archived decode cell on a Mac, or check a saved confirmation offline."""
 
@@ -211,7 +211,7 @@ def collect(quick, data, tmp):
     snap = parity.snapshot(data["model"], snapshot)
     require(snap is not None, "pinned checkpoint is missing from the local cache")
     driver = replay_driver(original["driver_sha256"], tmp)
-    probe_source = parity.ROOT / "crates/nuvec-lm/examples/bench_prompt_ids.rs"
+    probe_source = parity.ROOT / "crates/nuvec/examples/bench_prompt_ids.rs"
     data.update(
         protocol=PROTOCOL,
         snapshot=snapshot,
@@ -257,7 +257,7 @@ def collect(quick, data, tmp):
             # Rust binary and Metal library must come from the same source revision.
             target = tmp / "working-build"
             subprocess.run(
-                ["cargo", "build", "--locked", "--release", "-q", "-p", "nuvec-lm",
+                ["cargo", "build", "--locked", "--release", "-q", "-p", "nuvec",
                  "--example", "bench", "--example", "bench_prompt_ids", "--target-dir", target],
                 cwd=parity.ROOT, check=True,
             )

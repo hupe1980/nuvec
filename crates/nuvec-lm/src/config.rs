@@ -2,8 +2,8 @@
 
 use std::path::Path;
 
-use nuvec::io::json::{self, Json};
 use nuvec::{Error, Quant, QuantMode, Result};
+use nuvec_io::json::{self, Json};
 
 fn invalid(msg: impl std::fmt::Display) -> Error {
     Error::InvalidArgument(format!("config.json: {msg}"))
@@ -325,7 +325,7 @@ pub struct Config {
 fn read_json(path: &Path) -> Result<Json> {
     let bytes = std::fs::read(path)
         .map_err(|e| Error::InvalidArgument(format!("{}: {e}", path.display())))?;
-    json::parse(&bytes)
+    json::parse(&bytes).map_err(|e| Error::InvalidArgument(format!("{}: {e}", path.display())))
 }
 
 /// A non-negative integer.
@@ -431,7 +431,12 @@ impl Config {
             "gemma4" => (false, false, true),
             "granitemoehybrid" => (flag("attention_bias"), flag("attention_bias"), false),
             "lfm2" | "lfm2_moe" => (false, false, true),
-            other => return Err(invalid(format!("unsupported model type {other:?}"))),
+            other => {
+                return Err(invalid(format!(
+                    "unsupported model type {other:?}; supported: llama, mistral, qwen2, qwen3, \
+                     qwen3_5, qwen3_moe, gpt_oss, gemma4, granitemoehybrid, lfm2, lfm2_moe"
+                )));
+            }
         };
         let granite = model_type == "granitemoehybrid";
         let lfm2_moe = model_type == "lfm2_moe";

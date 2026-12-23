@@ -83,17 +83,32 @@ document.querySelector("form").onsubmit = async event => {
       status.textContent = "Loading local files…";
       model = await loadDecoder({ ...selected, signal });
     }
-    status.textContent = `${name} · Generating…`;
+    status.textContent = `${name} · Processing prompt…`;
+    const start = performance.now();
+    let first;
     const result = await model.generate(prompt.value, {
       signal,
       maxTokens: 32,
-      onText(chunk) { answer.append(chunk); },
+      onText(chunk) {
+        if (first === undefined) {
+          first = Math.round(performance.now() - start);
+          status.textContent = `${name} · Generating…`;
+        }
+        answer.append(chunk);
+      },
     });
-    status.textContent = `Finished · ${name} · ${result.tokens.length} tokens`;
+    const elapsed = Math.round(performance.now() - start);
+    const count = result.tokens.length;
+    const timing = first === undefined ? "No text" : `First text in ${first} ms`;
+    const reason = result.finishReason === "length" ? "Output limit reached" : "End of sequence";
+    status.textContent = `Finished · ${name} · ${reason} · ${result.promptTokens} input tokens · ${count} output tokens · ${timing} · ${elapsed} ms total`;
   } catch (error) {
     if (!["context", "cancelled"].includes(error.code)) release();
     if (error.code === "cancelled") status.textContent = "Stopped";
-    else if (error.code === "context") status.textContent = "Shorten your prompt to 481 tokens or fewer to leave room for 32 generated tokens.";
+    else if (error.code === "context" && error.promptTokens !== undefined) {
+      const excess = error.promptTokens - error.maxPromptTokens;
+      status.textContent = `Remove at least ${excess} token${excess === 1 ? "" : "s"} and retry. Prompt length: ${error.promptTokens} tokens. Limit: ${error.maxPromptTokens}.`;
+    }
     else status.textContent = error.message;
   } finally {
     files.disabled = generate.disabled = prompt.disabled = false;

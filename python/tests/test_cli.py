@@ -1,11 +1,12 @@
 import json
 import subprocess
 import sys
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 
 import nuvec as nv
+from nuvec import _native
 
 
 def run(*args):
@@ -53,7 +54,7 @@ def test_invalid_selector(args):
 @pytest.mark.parametrize(
     "device,value",
     [
-        ("metal", 11),
+        ("int", 11),
         ("cpu", 0),
         *[
             ("cpu", exc("private"))
@@ -64,18 +65,20 @@ def test_invalid_selector(args):
 def test_execution_failure(monkeypatch, capsys, device, value):
     from nuvec.__main__ import main
 
-    previous = nv.current_device()
-    output = Mock(device=device, shape=(1, 1), dtype=nv.float32)
+    previous = _native._current_backend()
+    output = Mock(shape=(1, 1), dtype=nv.float32 if device == "cpu" else nv.int32)
     if isinstance(value, Exception):
         output.item.side_effect = value
     else:
         output.item.return_value = value
-    monkeypatch.setattr(nv.Array, "__matmul__", lambda *_: output)
+    operand = MagicMock()
+    operand.__matmul__.return_value = output
+    monkeypatch.setattr("nuvec.__main__.array", lambda *_, **__: operand)
     assert main(["--check", "cpu", "--json"]) == 1
     raw = capsys.readouterr().out
     assert "private" not in raw
     assert json.loads(raw)["check"]["status"] == "failed"
-    assert nv.current_device() == previous
+    assert _native._current_backend() == previous
 
 
 def test_packed_check():
@@ -101,30 +104,28 @@ def test_bad_workload(args):
 def test_packed_failure(monkeypatch, capsys):
     import nuvec.__main__ as cli
 
-    previous = nv.current_device()
+    previous = _native._current_backend()
     monkeypatch.setattr(cli, "quantized_matmul", Mock(side_effect=RuntimeError("private")))
     assert cli.main(["--check", "cpu", "--workload", "packed", "--json"]) == 1
     raw = capsys.readouterr().out
     assert "private" not in raw
     assert json.loads(raw)["check"]["status"] == "failed"
-    assert nv.current_device() == previous
+    assert _native._current_backend() == previous
 
 
 @pytest.mark.parametrize("mutation", ["reversed", "groups", "words"])
 def test_layout_failure(monkeypatch, capsys, mutation):
     import nuvec.__main__ as cli
 
-    def corrupt(x, q):
-        words = q.weight.tolist()[0]
+    def corrupt(x, w, scales, biases):
+        words = w.tolist()[0]
         if mutation == "reversed":
             words = [int(f"{w:08x}"[::-1], 16) for w in words]
         elif mutation == "groups":
             words = words[8:] + words[:8]
         else:
             words[0], words[1] = words[1], words[0]
-        return nv.quantized_matmul(
-            x, nv.Quantized(nv.array([words], dtype=nv.uint32), q.scales, q.biases)
-        )
+        return nv.quantized_matmul(x, nv.array([words], dtype=nv.uint32), scales, biases)
 
     monkeypatch.setattr(cli, "quantized_matmul", corrupt)
     assert cli.main(["--check", "cpu", "--workload", "packed", "--json"]) == 1
@@ -133,11 +134,11 @@ def test_layout_failure(monkeypatch, capsys, mutation):
     assert "--check cpu" in check["action"] and "--workload packed" not in check["action"]
 
 
-@pytest.mark.parametrize("reason", ["shape", "dtype", "device", "execution"])
+@pytest.mark.parametrize("reason", ["shape", "dtype", "execution"])
 def test_packed_reason(monkeypatch, capsys, reason):
     import nuvec.__main__ as cli
 
-    output = Mock(device="cpu", shape=(1, 1), dtype=nv.float32)
+    output = Mock(shape=(1, 1), dtype=nv.float32)
     output.item.return_value = 29932
     if reason == "execution":
         output.item.side_effect = RuntimeError("private")
@@ -197,9 +198,9 @@ def test_model_metadata_does_not_prove_generation(monkeypatch, capsys):
     model.generate.side_effect = ValueError("private payload")
     monkeypatch.setattr(nv.lm, "LocalModel", Mock(return_value=model))
     monkeypatch.setattr(nv.lm, "inspect", Mock(return_value=Mock(text="Ready")))
-    previous = nv.current_device()
+    previous = _native._current_backend()
     assert cli.main(["--check", "cpu", "--model", "private", "--json"]) == 1
     output = capsys.readouterr().out
     assert "private" not in output
     assert json.loads(output)["check"]["reason"] == "generation"
-    assert nv.current_device() == previous
+    assert _native._current_backend() == previous

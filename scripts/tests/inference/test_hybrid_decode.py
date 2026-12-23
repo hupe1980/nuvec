@@ -150,7 +150,7 @@ class Hybrid(unittest.TestCase):
                 h.check(r)
 
     def test_preflight(self):
-        """hybrid-decode/SR-001 and hybrid-decode/SR-002, using an isolated cache."""
+        """Runs with an isolated cache."""
         import os
 
         with (
@@ -278,7 +278,7 @@ class Hybrid(unittest.TestCase):
         quick = fixture()["quick"]
         env = quick["environment"]
         env["probe_sha256"] = h.digest(
-            h.parity.ROOT / "crates/nuvec-lm/examples/bench_prompt_ids.rs"
+            h.parity.ROOT / "crates/nuvec/examples/bench_prompt_ids.rs"
         )
         with (
             tempfile.TemporaryDirectory() as tmp,

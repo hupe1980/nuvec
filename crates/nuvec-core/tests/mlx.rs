@@ -10,7 +10,7 @@ use nuvec_core::{Device, with_stream};
 #[test]
 fn fixture_meta() {
     let (meta, cases) = load();
-    assert_eq!(meta, "mlx=0.32.5 device=cpu seed=20261016");
+    assert_eq!(meta, "mlx=0.33.0 device=cpu seed=20261016");
     assert!(cases.len() >= 150, "only {} cases", cases.len());
 }
 
@@ -64,7 +64,7 @@ fn comparator_detects_corruption() {
 )]
 fn mlx_gpu_fixtures_bit_for_bit() {
     let (meta, cases) = load_gpu();
-    assert_eq!(meta, "mlx=0.32.5 device=gpu seed=20261016");
+    assert_eq!(meta, "mlx=0.33.0 device=gpu seed=20261016");
     let mut devices = vec![];
     if common::require_gpu().is_some() {
         devices.push(Device::gpu(0));

@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["mlx==0.32.5", "mlx-lm==0.32.2"]
+# dependencies = ["mlx==0.33.0", "mlx-lm==0.32.2"]
 # ///
 """Measure one prefill chunk and the first completed token with MLX-LM."""
 

@@ -51,7 +51,7 @@ fn q() -> KvQuant {
 }
 
 #[test]
-/// 118-paged-quantized-kv/SR-001 and SR-003: invalid capacities, mismatched imports and rollback.
+/// Invalid capacities, mismatched imports and rollback.
 fn packed_capacity_format_validation_and_reuse() -> Result<()> {
     nuvec::set_default_stream(Stream::default_for(Device::cpu()));
     let m = model(64, 2, DType::BF16);
@@ -185,7 +185,7 @@ fn packed_capacity_format_validation_and_reuse() -> Result<()> {
 }
 
 #[test]
-/// 118-paged-quantized-kv/SR-002: distinct sequences see exactly their own compressed history.
+/// Distinct sequences see exactly their own compressed history.
 fn packed_exact_steps_match_solo_histories() -> Result<()> {
     for device in [Device::cpu(), Device::gpu(0)] {
         if device == Device::gpu(0) && !nuvec::metal::is_available() {

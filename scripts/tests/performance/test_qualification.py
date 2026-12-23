@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr, redirect_stdout
@@ -81,10 +82,11 @@ class QualificationTests(unittest.TestCase):
 
     def test_fixture_rows(self):
         raw = (ROOT / qualification.FIXTURE).read_bytes()
-        self.assertEqual(qualification.fixture_rows(raw, "0.32.5"), 336)
+        mlx = tomllib.loads((ROOT / "scripts/oracle.toml").read_text())["mlx"]
+        self.assertEqual(qualification.fixture_rows(raw, mlx), 336)
         lines = raw.splitlines()
         for bad, reason in [
-            (raw.replace(b"mlx=0.32.5", b"mlx=0.32.4"), "expected MLX"),
+            (raw.replace(f"mlx={mlx}".encode(), b"mlx=0.0.1"), "expected MLX"),
             (raw.replace(lines[2], lines[1]), "duplicate"),
             (b"\n".join(lines[:-1]), "incomplete"),
             (raw.replace(b"gpu float16 abs ", b"gpu float16 typo "), "inconsistent"),
@@ -92,7 +94,7 @@ class QualificationTests(unittest.TestCase):
             (raw + b"bad row", "invalid"),
         ]:
             with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, reason):
-                qualification.fixture_rows(bad, "0.32.5")
+                qualification.fixture_rows(bad, mlx)
 
     def test_interrupted_numerics(self):
         with (
@@ -165,6 +167,13 @@ class QualificationTests(unittest.TestCase):
                     frozen.read_bytes(),
                     (ROOT / qualification.PROMPTS / f"{name}.json").read_bytes(),
                 )
+
+    def test_driver_digest_uses_the_fixture_generator(self):
+        drivers = qualification.driver_digests()
+        self.assertEqual(
+            drivers["elementwise_fixtures.py"],
+            digest(ROOT / "scripts/fixtures/elementwise_fixtures.py"),
+        )
 
     def test_reference_prompt_substitution(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -353,7 +362,7 @@ class QualificationTests(unittest.TestCase):
             git("init", "--quiet")
             git("commit", "--allow-empty", "-m", "previous")
             git("tag", "v0.15.0")
-            replay = ROOT / "crates/nuvec-lm/examples/greedy_parity.rs"
+            replay = ROOT / "crates/nuvec/examples/greedy_parity.rs"
             for source in [ROOT / "scripts/qualify_mlx.py", replay, *sorted((ROOT / "scripts/fixtures/qualification").glob("*.json")),
                            ROOT / "crates/nuvec-core/tests/fixtures/elementwise.txt"]:
                 dest = root / source.relative_to(ROOT)
@@ -367,6 +376,9 @@ class QualificationTests(unittest.TestCase):
             numerical = json.loads((ROOT / "site/static/qualification/m4-pro-mlx-0.32.5.json").read_bytes())
             env = record["environment"]
             env.update(driver_sha256="b" * 64, probe_sha256="c" * 64, build_flags={})
+            oracle = tomllib.loads((ROOT / "scripts/oracle.toml").read_text())
+            env.update(mlx=oracle["mlx"], mlx_lm=oracle["mlx-lm"])
+            numerical.update(mlx=oracle["mlx"], mlx_lm=oracle["mlx-lm"])
             env["nuvec"].update(build="cargo-release-default", dirty=False, version=tag[1:],
                                 commit=release_commit(tag, root))
             record["settings"]["decode_eos"] = "ignored"
@@ -376,7 +388,9 @@ class QualificationTests(unittest.TestCase):
                 for row in model["decode"] + model["ttft"]["legacy"]:
                     row["prompt_tokens"]["baseline"] = row["prompt_tokens"]["nuvec"]
                     row["prompt_sha256"] = dict.fromkeys(("nuvec", "mlx_lm", "baseline"), "a" * 64)
-            numerical.update(replay_source_sha256=digest(replay), environment=copy.deepcopy(env), mode="full", driver_sha256=dict.fromkeys(
+            # The archived record names the fixture of its own release; this one is the current file.
+            fixture = ROOT / "crates/nuvec-core/tests/fixtures/elementwise.txt"
+            numerical.update(replay_source_sha256=digest(replay), fixture_sha256=digest(fixture), environment=copy.deepcopy(env), mode="full", driver_sha256=dict.fromkeys(
                 ("qualify_mlx.py", "greedy_reference.py", "elementwise_fixtures.py",
                  "bench_parity.py", "release_evidence.py"), "a" * 64))
             require_release(record, numerical, tag, prior, root)

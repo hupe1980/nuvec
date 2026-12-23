@@ -10,7 +10,7 @@
 //!   fields aliased as transformers aliases them.
 //!
 //! ```no_run
-//! use nuvec::io::json;
+//! use nuvec_io::json;
 //! use nuvec_lm::chat::{ChatTemplate, RenderOptions};
 //!
 //! # fn main() -> nuvec::Result<()> {
@@ -31,8 +31,8 @@ use std::time::SystemTime;
 use minijinja::syntax::SyntaxConfig;
 use minijinja::value::{Kwargs, Value};
 use minijinja::{AutoEscape, Environment, ErrorKind};
-use nuvec::io::json::Json;
 use nuvec::{Error, Result};
+use nuvec_io::json::Json;
 
 use crate::Tokenizer;
 use crate::tokenizer_config::TokenizerConfig;
@@ -169,6 +169,9 @@ impl ChatTemplate {
                 .map_err(|e| Error::InvalidArgument(e.to_string()))?,
         );
         env.set_auto_escape_callback(|_| AutoEscape::None);
+        // Bounds the work a template can do (an endless loop is an error, not a hang);
+        // real templates over long conversations use well under 1% of it.
+        env.set_fuel(Some(TEMPLATE_FUEL));
         env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
         env.set_formatter(|out, _state, value| {
             match python::py_str(value) {
@@ -484,6 +487,12 @@ fn value(json: &Json) -> Value {
     }
 }
 
+/// The template instructions one render may run.
+const TEMPLATE_FUEL: u64 = 100_000_000;
+
+/// The widest `tojson` indent; wider is an error rather than an unbounded allocation.
+const MAX_INDENT: i64 = 64;
+
 /// transformers' `tojson`: `json.dumps(x, ensure_ascii=False, indent=None,
 /// separators=None, sort_keys=False)`.
 fn tojson(v: &Value, kwargs: Kwargs) -> std::result::Result<Value, minijinja::Error> {
@@ -494,6 +503,12 @@ fn tojson(v: &Value, kwargs: Kwargs) -> std::result::Result<Value, minijinja::Er
     let indent: Option<Value> = kwargs.get("indent")?;
     if let Some(indent) = indent.filter(|i| !i.is_none()) {
         o.indent = Some(match indent.as_i64() {
+            Some(n) if n > MAX_INDENT => {
+                return Err(minijinja::Error::new(
+                    ErrorKind::InvalidOperation,
+                    format!("tojson: indent {n} exceeds {MAX_INDENT}"),
+                ));
+            }
             Some(n) => " ".repeat(n.max(0) as usize),
             None => indent.to_string(),
         });
@@ -522,7 +537,8 @@ fn strip_generation_tags(source: &str) -> String {
     while let Some(start) = rest.find("{%") {
         out.push_str(&rest[..start]);
         let tag = &rest[start..];
-        let Some(end) = tag.find("%}") else {
+        // The close comes after the open: `{%}` is not a tag.
+        let Some(end) = tag[2..].find("%}").map(|e| e + 2) else {
             out.push_str(tag);
             return out;
         };
@@ -630,7 +646,7 @@ pub fn prompt_ids(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nuvec::io::json;
+    use nuvec_io::json;
 
     fn messages(s: &str) -> Vec<Json> {
         json::parse(s.as_bytes())
@@ -642,6 +658,24 @@ mod tests {
 
     fn render(t: &str, m: &str, o: &RenderOptions) -> Result<String> {
         ChatTemplate::new(t).unwrap().render(&messages(m), o)
+    }
+
+    // Found by the chat_template fuzz target.
+    #[test]
+    fn hostile_templates_fail_without_panics_or_unbounded_work() {
+        let o = RenderOptions::new();
+        let user = r#"[{"role": "user", "content": "x"}]"#;
+        assert!(
+            ChatTemplate::new("{%}")
+                .and_then(|t| t.render(&messages(user), &o))
+                .is_err()
+        );
+        assert_eq!(strip_generation_tags("a{%}b"), "a{%}b");
+        let err = render("{{ 1|tojson(indent=100000000) }}", user, &o).unwrap_err();
+        assert!(err.to_string().contains("indent"), "{err}");
+        let t = "{% for a in range(100000) %}{% for b in range(100000) %}{% endfor %}{% endfor %}";
+        let err = render(t, user, &o).unwrap_err();
+        assert!(err.to_string().contains("fuel"), "{err}");
     }
 
     #[test]
@@ -705,10 +739,7 @@ mod tests {
         let user = r#"[{"role": "user", "content": "Hi"}]"#;
         let o = RenderOptions::new();
         let e = render("{{ raise_exception('roles must alternate') }}", user, &o).unwrap_err();
-        assert_eq!(
-            e.to_string(),
-            "invalid argument: chat template default: roles must alternate"
-        );
+        assert_eq!(e.to_string(), "chat template default: roles must alternate");
         assert!(ChatTemplate::new("{% if %}").is_err());
         assert!(render("{{ messages[0].content + [1] }}", user, &o).is_err());
         let o = RenderOptions::new()

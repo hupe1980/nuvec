@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["mlx==0.32.5", "numpy==2.5.4"]
+# dependencies = ["mlx==0.33.0", "numpy==2.5.4"]
 # ///
 """Compares nuvec and MLX on the same machine.
 
@@ -30,7 +30,8 @@ def median_us(samples: list[float]) -> float:
 
 
 def bench(reps: int, run) -> float:
-    for _ in range(3):
+    # As many warm-up runs as timed ones, as the Rust side: the GPU clock ramps up.
+    for _ in range(max(reps, 3)):
         run()
     samples = []
     for _ in range(reps):
@@ -72,6 +73,15 @@ def mlx_results(device=mx.cpu, prefix: str = "", *, activations_only: bool = Fal
 
     if not prefix:
         out["dispatch_10k_named"] = bench(20, dispatch_named)
+    # Op-level cells: element-wise, reduction and creation kernels at 1K and 1M elements.
+    for tag, size in (("1k", 1_000), ("1m", 1_000_000)):
+        x = mx.arange(0, size, 1, dtype=mx.float32) / size
+        mx.eval(x)
+        out[f"{prefix}op_exp_{tag}"] = bench(50, lambda x=x: mx.eval(mx.exp(x)))
+        out[f"{prefix}op_mul_{tag}"] = bench(50, lambda x=x: mx.eval(x * x))
+        out[f"{prefix}op_max_{tag}"] = bench(50, lambda x=x: mx.eval(mx.max(x)))
+        out[f"{prefix}op_arange_{tag}"] = bench(
+            50, lambda size=size: mx.eval(mx.arange(0, size, 1, dtype=mx.float32)))
     a = mx.arange(0, 1e6, 1, dtype=mx.float32)
     b = mx.ones((1_000_000,), dtype=mx.float32)
     mx.eval(a, b)
@@ -90,7 +100,8 @@ def mlx_results(device=mx.cpu, prefix: str = "", *, activations_only: bool = Fal
 
 def nuvec_results(activations_only: bool) -> dict[str, float]:
     proc = subprocess.run(
-        ["cargo", "bench", "-q", "-p", "nuvec-core", "--bench", "vs_mlx",
+        # `accelerate` as `nuvec` enables it by default (MLX's CPU uses Accelerate too).
+        ["cargo", "bench", "-q", "-p", "nuvec-core", "--features", "accelerate", "--bench", "vs_mlx",
          *(["--", "--activations-only"] if activations_only else [])],
         cwd=ROOT, capture_output=True, text=True, check=True,
     )

@@ -15,13 +15,19 @@ fn raw() {
         assert!(m.stream_text(Prompt::Raw(""), options()).is_err());
         drop(m.stream_text(Prompt::Raw("a"), options()).unwrap());
         let mut s = m.stream_text(Prompt::Raw("a"), options()).unwrap();
+        assert_eq!(s.prompt_tokens(), 1);
         assert_eq!(s.finish_reason(), None);
         assert_eq!(s.next().unwrap().unwrap(), "b");
         assert!(s.next().is_none() && s.next().is_none());
         assert_eq!(s.finish_reason(), Some(&FinishReason::Length));
         let c = m.generate_text(Prompt::Raw("a"), options()).unwrap();
         assert_eq!(c.text, "b");
+        assert_eq!(c.prompt_tokens, 1);
         assert_eq!(c.generated_tokens, 1);
+        assert_eq!(
+            m.stream_ids(&[3, 3, 3], options()).unwrap().prompt_tokens(),
+            3
+        );
         for (stop, visible) in [("b", None), ("bc", Some("b"))] {
             let mut stream = m
                 .stream_text(
@@ -78,6 +84,7 @@ fn frozen_template() {
             },
         )
         .unwrap();
+    assert_eq!(c.prompt_tokens, 1);
     assert_eq!(c.text, "b");
 }
 

@@ -925,6 +925,17 @@ fn cpu(primitive: &Primitive, operands: &[Operand<'_>]) -> Result<Vec<Data>> {
                 n * primitive_width(primitive),
             )?)
         }
+        Primitive::Arange {
+            start,
+            step,
+            len,
+            dtype,
+        } => new(kernels::arange(
+            f64::from_bits(*start),
+            f64::from_bits(*step),
+            *len,
+            *dtype,
+        )?),
         Primitive::Fast(op) => op.eval_cpu(operands),
         Primitive::Linalg(op) => op.eval_cpu(operands),
         Primitive::MetalKernel(_) => Err(Error::InvalidArgument(

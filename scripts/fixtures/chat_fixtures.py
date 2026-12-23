@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["transformers==5.22.1", "jinja2==3.1.6", "mlx==0.32.5", "mlx-lm==0.32.2", "huggingface_hub"]
+# dependencies = ["transformers==5.22.1", "jinja2==3.1.6", "mlx==0.33.0", "mlx-lm==0.32.2", "huggingface_hub"]
 # ///
 """Chat-template and chat-dataset fixtures for nuvec-lm, recorded from transformers and mlx-lm.
 

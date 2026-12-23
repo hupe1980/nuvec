@@ -248,7 +248,17 @@ pub(crate) fn nocopy_reshape(
 
 /// Element count of `requested` with at most one `-1` inferred to give `size` elements.
 pub(crate) fn infer_shape(size: usize, requested: &[isize]) -> Result<Shape> {
-    let invalid = || Error::invalid_shape("reshape", requested.iter().map(|&d| d as i64));
+    let shape = || requested.iter().map(|&d| d as i64);
+    let invalid = || Error::invalid_shape("reshape", shape());
+    let mismatch = || {
+        Error::op(
+            "reshape",
+            crate::OpErrorKind::ReshapeSize {
+                size,
+                shape: shape().collect(),
+            },
+        )
+    };
     if requested.iter().filter(|&&d| d == -1).count() > 1 || requested.iter().any(|&d| d < -1) {
         return Err(invalid());
     }
@@ -259,13 +269,13 @@ pub(crate) fn infer_shape(size: usize, requested: &[isize]) -> Result<Shape> {
         .ok_or_else(invalid)?;
     let inferred = if requested.contains(&-1) {
         if known == 0 || !size.is_multiple_of(known) {
-            return Err(invalid());
+            return Err(mismatch());
         }
         size / known
     } else if known == size {
         0
     } else {
-        return Err(invalid());
+        return Err(mismatch());
     };
     Ok(requested
         .iter()

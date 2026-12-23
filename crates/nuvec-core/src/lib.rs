@@ -28,7 +28,7 @@
 //! let x = array![[1.0, 2.0, 3.0]];
 //! let y = x.reshape([2, -1]).exp(); // 3 elements cannot be [2, -1]
 //! let err = y.check().unwrap_err();
-//! assert!(matches!(err.kind(), Some(OpErrorKind::InvalidShape(_))));
+//! assert!(matches!(err.kind(), Some(OpErrorKind::ReshapeSize { size: 3, .. })));
 //! assert_eq!(err.location().unwrap().file(), file!());
 //! ```
 //!
@@ -100,6 +100,8 @@ pub mod fast;
 mod file;
 mod fp8;
 mod hadamard;
+pub mod memory;
+pub mod metal;
 mod products;
 // Parts of it are only used by the Metal backend.
 #[cfg_attr(
@@ -149,6 +151,10 @@ pub use error::{Error, OpErrorKind, Result};
 pub use eval::{Scheduled, async_eval, eval, schedule};
 pub use file::{MappedFile, MappedRanges};
 pub use index::{ArrayIndex, At, Ellipsis, NewAxis, Step, Stepped};
+pub use nuvec_macros as macros;
+#[doc(hidden)]
+pub use nuvec_macros::{Static, Tree};
+pub use primitive::ScatterReduce;
 pub use products::QqmmWeight;
 pub use quantized::{GatherQmm, Quant, QuantMode, Quantized};
 pub use scalar::{Scalar, ScalarOperand, ScalarOrArray};
@@ -156,7 +162,6 @@ pub use transforms::{
     GradOutput, InAxes, InAxis, IntoResult, OutAxes, Vmap, grad, grad_flat, jvp, jvp_flat,
     value_and_grad, value_and_grad_flat, vjp, vjp_flat, vmap, vmap_flat,
 };
-#[doc(hidden)]
 pub use tree::__derive;
 pub use tree::{
     LeafKind, Leaves, LoadMode, Param, Static, Tree, TreeDef, Visit, VisitMut, Visitor, VisitorMut,

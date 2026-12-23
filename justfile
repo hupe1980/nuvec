@@ -126,6 +126,10 @@ lm-fixtures *args:
 nn-fixtures:
     uv run scripts/fixtures/nn_fixtures.py
 
+# Re-records the nuvec-nn layer fixtures (forward values and gradients) from MLX (needs uv).
+nn-layer-fixtures:
+    uv run scripts/fixtures/nn_layer_fixtures.py
+
 # Re-records the safetensors and npy files written by MLX and NumPy for nuvec-io's tests.
 io-fixtures:
     uv run scripts/fixtures/io_fixtures.py
@@ -179,8 +183,9 @@ bench-paged:
     cargo bench -q -p nuvec-core --bench paged
 
 # GPU compiled element-wise functions (GELU, SwiGLU gating, Adam step): nuvec vs MLX.
-bench-compile:
-    uv run scripts/benchmarks/compile.py
+[positional-arguments]
+bench-compile *args:
+    uv run scripts/benchmarks/compile.py "$@"
 
 # all_sum over the TCP ring (2 and 4 ranks over loopback): nuvec vs MLX's ring backend.
 bench-distributed:
@@ -225,7 +230,7 @@ hybrid-decode *args:
 # first differing step with both engines' margins).
 parity-tokens model="mlx-community/Qwen3-8B-4bit" tokens="256":
     uv run --python 3.13 scripts/greedy_reference.py {{model}} --tokens {{tokens}} --out target/parity/$(basename {{model}}).json
-    cargo run --release -q -p nuvec-lm --example greedy_parity -- --model {{model}} --reference target/parity/$(basename {{model}}).json
+    cargo run --release -q -p nuvec --example greedy_parity -- --model {{model}} --reference target/parity/$(basename {{model}}).json
 
 # Validates the committed benchmark records (default: everything under site/static/benchmarks).
 [positional-arguments]
@@ -309,7 +314,7 @@ bench-verify *filter:
 # A server-like workload on a caller-owned thread for HOURS hours: fails if the process
 # footprint grows by 64 MiB or more after warm-up (CSV in target/soak/).
 soak HOURS="1":
-    cargo run --release -p nuvec-lm --example soak -- --hours {{HOURS}}
+    cargo run --release -p nuvec --example soak -- --hours {{HOURS}}
 
 # Determinism across build modes: the precompiled and the runtime-compiled kernels give
 # the same output hash.
@@ -360,23 +365,27 @@ layering:
     allowed='
     nuvec-core -> nuvec-cpu
     nuvec-core -> nuvec-gpu
+    nuvec-core -> nuvec-macros
     nuvec-compile -> nuvec-core
     nuvec-io -> nuvec-core
     nuvec-distributed -> nuvec-core
     nuvec-gpu -> nuvec-kernels
+    nuvec-nn -> nuvec-core
+    nuvec-nn -> nuvec-compile
+    nuvec-nn -> nuvec-io
+    nuvec-lm -> nuvec-core
+    nuvec-lm -> nuvec-compile
+    nuvec-lm -> nuvec-io
+    nuvec-lm -> nuvec-nn
     nuvec -> nuvec-core
     nuvec -> nuvec-compile
-    nuvec -> nuvec-cpu
     nuvec -> nuvec-gpu
     nuvec -> nuvec-io
     nuvec -> nuvec-distributed
     nuvec -> nuvec-macros
-    nuvec-nn -> nuvec
-    nuvec-lm -> nuvec
-    nuvec-lm -> nuvec-nn
+    nuvec -> nuvec-nn
+    nuvec -> nuvec-lm
     nuvec-python -> nuvec
-    nuvec-python -> nuvec-nn
-    nuvec-python -> nuvec-lm
     '
     edges=$(cargo metadata --format-version 1 --no-deps | jq -r '
         .packages[] | .name as $from | .dependencies[]
@@ -459,9 +468,13 @@ docs-rs:
 docs-claims:
     scripts/checks/check_docs_claims.sh
 
+# Build the guides' Rust snippets in a fresh project; run those not marked `no_run`.
+doc-snippets:
+    python3 scripts/checks/doc_snippets.py
+
 # Stable rustdoc can read published baselines whose MSRV exceeds the current minimum.
 semver:
-    cargo +stable semver-checks --package nuvec --package nuvec-lm
+    cargo +stable semver-checks --package nuvec
 
 # The release's API gate: the pinned surface, then semver.
 api-check:
@@ -485,12 +498,40 @@ release version:
     git tag "v$v"
     echo "tagged v$v; push with: git push origin main v$v"
 
+# Every MLX and mlx-lm pin under scripts/ matches scripts/oracle.toml.
+oracle-pins:
+    python3 scripts/checks/oracle_pins.py
+
+# Move the MLX oracle: rewrite scripts/oracle.toml and every script pin, then check.
+pin-mlx mlx mlx-lm:
+    python3 scripts/checks/oracle_pins.py --set {{quote(mlx)}} {{quote(mlx-lm)}}
+
+# Fuzz one target (nightly, cargo-fuzz); lists the targets without one.
+fuzz target="" secs="60":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    [ -d fuzz ] || { echo "✗ no fuzz/ crate in this checkout" >&2; exit 1; }
+    cd fuzz
+    if [ -z {{quote(target)}} ]; then cargo +nightly fuzz list; exit 0; fi
+    mkdir -p corpus/{{target}}
+    cargo +nightly fuzz run {{quote(target)}} corpus/{{target}} seeds/{{target}} -- -max_total_time={{quote(secs)}} -max_len=262144
+
+# Fuzz every target for `secs` seconds each.
+fuzz-all secs="60":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    [ -d fuzz ] || { echo "✗ no fuzz/ crate in this checkout" >&2; exit 1; }
+    for target in $(cd fuzz && cargo +nightly fuzz list); do
+        just fuzz "$target" {{quote(secs)}}
+    done
+
 # ── Everything ────────────────────────────────────────────────────────────────
 
 # GPU tests fail instead of skipping without a Metal device (`NUVEC_REQUIRE_GPU=1`).
 ci:
     python3 scripts/checks/version.py
-    NUVEC_REQUIRE_GPU=1 just fmt-check lint test doc miri deny metallib-check metal-check nax-check internal-paths layering api-hygiene no-hand-visits notices docs-rs docs-claims portable-check
+    python3 scripts/checks/oracle_pins.py
+    NUVEC_REQUIRE_GPU=1 just fmt-check lint test doc miri deny metallib-check metal-check nax-check internal-paths layering api-hygiene no-hand-visits notices docs-rs docs-claims doc-snippets portable-check
 
 # Compare the current MLX reference with nuvec on a physical Apple GPU.
 [positional-arguments]
@@ -513,6 +554,17 @@ bench-paged-quantized-kv *args:
 # Build the Python wheel, check annotations and test the installed package.
 python:
     scripts/python-check.sh
+
+# Regenerate the native module's type stubs (python/nuvec/_native/*.pyi) after binding changes.
+python-stubs:
+    cd python && uvx --from 'maturin>=1.16,<2' maturin generate-stubs -o target-stubs
+    rm -rf python/nuvec/_native && mv python/target-stubs/nuvec/_native python/nuvec/_native
+    rm -rf python/target-stubs
+
+# Compare the Python API with MLX's (names and signatures) and time calls against MLX.
+python-parity:
+    uv run --python 3.11 --with 'mlx==0.33.0' --with ./python python scripts/checks/python_surface.py
+    uv run --python 3.11 --with 'mlx==0.33.0' --with ./python python scripts/benchmarks/python_calls.py
 
 # RunPod CUDA qualification (paid). Sync uses the current commit.
 [positional-arguments]

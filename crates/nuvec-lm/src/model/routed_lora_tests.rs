@@ -24,7 +24,7 @@ fn compare(got: &Array, expected: &Array, what: &str) -> Result<()> {
 fn oracle() -> Result<()> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/adapters_qwen3_moe/layer.safetensors");
-    let t = nuvec::io::load_safetensors(path)?.tensors;
+    let t = nuvec_io::load_safetensors(path)?.tensors;
     for kind in ["dense", "packed"] {
         let bias = Some(Param::new(t["bias"].clone()));
         let linear = if kind == "dense" {

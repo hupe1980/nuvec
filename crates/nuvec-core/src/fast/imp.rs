@@ -1282,7 +1282,7 @@ impl FastOp {
                     && hk > 0
                     && hv % hk == 0
                     && dk.is_multiple_of(32)
-                    && g.dims() == [b, t, hv]
+                    && (g.dims() == [b, t, hv] || g.dims() == [b, t, hv, dk])
                     && beta.dims() == [b, t, hv]
                     && kernel_float(g)
                     && kernel_float(beta)
@@ -3806,26 +3806,69 @@ fn attention_graph(
         })
         .transpose()?
     } else if has_mask {
-        let m = &inputs[3];
-        Some(if rep > 1 {
-            reshape(m, &[i(b), i(hkv), i(rep), i(lq), i(lk)])?
-        } else {
-            m.clone()
-        })
+        // The mask before its broadcast to `[B, Hq, Lq, Lk]` when that is still pending (a
+        // training mask is `[Lq, Lk]`): the visibility pass and the lifted mask then cover
+        // its own elements, and the scores broadcast it.
+        let m = match crate::graph::primitive(&inputs[3]) {
+            Some(Primitive::Broadcast(_)) => crate::graph::inputs(&inputs[3])
+                .pop()
+                .unwrap_or_else(|| inputs[3].clone()),
+            _ => inputs[3].clone(),
+        };
+        let m = match m.ndim() {
+            n @ 0..4 if rep > 1 => {
+                let mut shape = vec![1; 4 - n];
+                shape.extend(m.dims().iter().map(|&d| i(d)));
+                let m = reshape(&m, &shape)?;
+                let (mb, mh, ml, mk) = (m.dims()[0], m.dims()[1], m.dims()[2], m.dims()[3]);
+                match mh {
+                    1 => reshape(&m, &[i(mb), 1, 1, i(ml), i(mk)])?,
+                    _ => reshape(&m, &[i(mb), i(hkv), i(rep), i(ml), i(mk)])?,
+                }
+            }
+            0..4 => m,
+            _ => {
+                let (mb, mh, ml, mk) = (m.dims()[0], m.dims()[1], m.dims()[2], m.dims()[3]);
+                if rep > 1 && mh == 1 {
+                    reshape(&m, &[i(mb), 1, 1, i(ml), i(mk)])?
+                } else if rep > 1 {
+                    reshape(&m, &[i(mb), i(hkv), i(rep), i(ml), i(mk)])?
+                } else {
+                    m
+                }
+            }
+        };
+        Some(m)
     } else {
         None
     };
     let mut live_rows = None;
-    if let Some(m) = mask {
-        // An empty row has no probability mass, including leading queries before key zero. Substituting
-        // finite logits before the softmax also keeps its backward well-defined.
+    // Whether dead rows are handled on the (broadcast, smaller) mask and the output rather
+    // than on the scores and probabilities.
+    let mut lifted = false;
+    if let Some(mut m) = mask {
+        // A row that sees no key (including leading queries before key zero) has no
+        // probability mass and a zero output. Its logits are made finite so the softmax and
+        // its backward stay well-defined: on the mask when the mask is smaller than the
+        // scores (two passes over a broadcast mask instead of the scores), otherwise on the
+        // scores in place.
         if !has_sinks && (has_mask || (causal && offset.unwrap_or(tail) < 0)) {
-            let visible = if m.dtype() == DType::Bool {
+            let bool_mask = m.dtype() == DType::Bool;
+            let visible = if bool_mask {
                 m.clone()
             } else {
                 ops::not_equal(&m, f64::NEG_INFINITY)?
             };
-            live_rows = Some(ops::any(&visible, &[-1], true)?);
+            let live = ops::any(&visible, &[-1], true)?;
+            if m.size() < scores.size() {
+                lifted = true;
+                m = match bool_mask {
+                    // `m || !live`, in bool.
+                    true => crate::ops::imp::greater_equal(&m, &live)?,
+                    false => where_(&live, &m, 0.0)?,
+                };
+            }
+            live_rows = Some(live);
         }
         scores = if m.dtype() == DType::Bool {
             let hidden = if live_rows.is_some() {
@@ -3837,7 +3880,7 @@ fn attention_graph(
         } else {
             add(&scores, &m)?
         };
-        if let Some(live) = &live_rows {
+        if let Some(live) = live_rows.as_ref().filter(|_| !lifted) {
             scores = where_(live, &scores, 0.0)?;
         }
     }
@@ -3866,11 +3909,14 @@ fn attention_graph(
     } else {
         softmax_graph(&scores, true)?
     };
-    let probs = match live_rows {
-        Some(live) => where_(&live, &probs, 0.0)?,
-        None => probs,
+    let probs = match &live_rows {
+        Some(live) if !lifted => where_(live, &probs, 0.0)?,
+        _ => probs,
     };
-    let out = crate::ops::imp::matmul(&probs, &v)?;
+    let mut out = crate::ops::imp::matmul(&probs, &v)?;
+    if let Some(live) = live_rows.filter(|_| lifted) {
+        out = where_(&live, &out, 0.0)?;
+    }
     if rep > 1 {
         reshape(&out, &[i(b), i(hq), i(lq), i(v.dims()[n - 1])])
     } else {
@@ -3900,6 +3946,97 @@ pub(crate) fn gated_delta_steps(
     state: &Array,
 ) -> Result<(Array, Array)> {
     gated_delta_op(q, k, v, g, beta, state, true)
+}
+
+/// The body of [`crate::fast::gated_delta_at`]: the first `state_at` steps, then the rest
+/// from their float32 state.
+pub(crate) fn gated_delta_at(
+    q: &Array,
+    k: &Array,
+    v: &Array,
+    g: &Array,
+    beta: &Array,
+    state: &Array,
+    state_at: usize,
+) -> Result<(Array, Array)> {
+    let t = if q.ndim() == 4 { q.dims()[1] } else { 0 };
+    if state_at == 0 || state_at >= t {
+        return Err(Error::InvalidArgument(format!(
+            "state_at must be in (0, T) but got {state_at} with T = {t}."
+        )));
+    }
+    let split = |x: &Array, from: usize, to: usize| -> Result<Array> {
+        let mut args = vec![SliceArg::full(); x.ndim()];
+        args[1] = SliceArg::new(Some(from as isize), Some(to as isize), 1);
+        slice(x, &args)
+    };
+    let part = |from: usize, to: usize, s: &Array| -> Result<(Array, Array)> {
+        let [q, k, v, g, beta] = [q, k, v, g, beta].map(|x| split(x, from, to));
+        gated_delta(&q?, &k?, &v?, &g?, &beta?, s)
+    };
+    let (y1, s1) = part(0, state_at, &astype(state, DType::F32)?)?;
+    let (y2, s2) = part(state_at, t, &s1)?;
+    Ok((
+        crate::indexing::concatenate(&[y1, y2], 1)?,
+        stack(&[s1, s2], 0)?,
+    ))
+}
+
+/// The body of [`crate::fast::gated_delta_update`].
+pub(crate) fn gated_delta_update(
+    (q, k, v, g, beta): (&Array, &Array, &Array, &Array, &Array),
+    state: Option<&Array>,
+    mask: Option<&Array>,
+    states: crate::fast::DeltaStates,
+) -> Result<(Array, Array)> {
+    let promoted = crate::promote_types(q.dtype(), k.dtype());
+    let dtype = match promoted.category() {
+        Category::Float => promoted,
+        _ => crate::promote_types(promoted, DType::F32),
+    };
+    let (q, k, v) = (astype(q, dtype)?, astype(k, dtype)?, astype(v, dtype)?);
+    // Gates sit close to 1, beyond a 16-bit type's precision: float32, as MLX.
+    let (mut g, mut beta) = (astype(g, DType::F32)?, astype(beta, DType::F32)?);
+    let dim = |a: &Array, i: usize| a.dims().get(i).copied().unwrap_or(0);
+    let (b, t) = (dim(&q, 0), dim(&q, 1));
+    let state = match state {
+        Some(s) => astype(s, DType::F32)?,
+        None => zeros(&[b, dim(&v, 2), dim(&v, 3), dim(&q, 3)], DType::F32)?,
+    };
+    // A masked step keeps the state (gate 1, no write) and outputs zeros.
+    let mask = match mask {
+        Some(m) if m.dims() != [b, t] => {
+            return Err(Error::InvalidArgument(format!(
+                "gated_delta: mask must be [{b}, {t}], got {:?}",
+                m.dims()
+            )));
+        }
+        Some(m) => Some(astype(m, DType::Bool)?),
+        None => None,
+    };
+    if let Some(m) = &mask {
+        let m3 = expand_dims(m, -1)?;
+        let mg = if g.ndim() == 4 {
+            expand_dims(&m3, -1)?
+        } else {
+            m3.clone()
+        };
+        g = where_(mg, g, 1.0)?;
+        beta = where_(m3, beta, 0.0)?;
+    }
+    let (y, s) = match states {
+        crate::fast::DeltaStates::Final => gated_delta(&q, &k, &v, &g, &beta, &state)?,
+        crate::fast::DeltaStates::At(c) => gated_delta_at(&q, &k, &v, &g, &beta, &state, c)?,
+        crate::fast::DeltaStates::Every => {
+            let (y, s) = gated_delta_steps(&q, &k, &v, &g, &beta, &state)?;
+            (y, ops::transpose(&s, &[1, 0, 2, 3, 4])?)
+        }
+    };
+    let y = match &mask {
+        Some(m) => where_(reshape(m, &[b as isize, t as isize, 1, 1])?, y, 0.0)?,
+        None => y,
+    };
+    Ok((y, s))
 }
 
 /// The body of [`crate::fast::gated_delta_slots`].
@@ -3987,9 +4124,11 @@ fn gated_delta_op(
             v.dims()
         ));
     }
-    if g.dims() != [b, t, hv] || beta.dims() != [b, t, hv] {
+    let gates = g.dims() == [b, t, hv] || g.dims() == [b, t, hv, dk];
+    if !gates || beta.dims() != [b, t, hv] {
         return invalid(format!(
-            "g and beta must be [{b}, {t}, {hv}], got {:?} and {:?}",
+            "g must be [{b}, {t}, {hv}] or [{b}, {t}, {hv}, {dk}] and beta [{b}, {t}, {hv}], \
+             got {:?} and {:?}",
             g.dims(),
             beta.dims()
         ));
@@ -4058,7 +4197,9 @@ fn gated_delta_graph(inputs: &[Array], steps: bool) -> Result<Vec<Array>> {
     let mut states = Vec::with_capacity(if steps { t } else { 0 });
     for i in 0..t {
         let (qt, kt, vt) = (at(&qh, i)?, expand_dims(&at(&kh, i)?, 2)?, at(v, i)?);
-        let decay = reshape(&at(g, i)?, &[b as isize, hv as isize, 1, 1])?;
+        // A gate per head, or per head and key dimension.
+        let last = if g.ndim() == 4 { dk as isize } else { 1 };
+        let decay = reshape(&at(g, i)?, &[b as isize, hv as isize, 1, last])?;
         s = multiply(&s, &decay)?;
         let kv_mem = sum(&multiply(&s, &kt)?, &[-1], false)?;
         let delta = multiply(subtract(&vt, &kv_mem)?, expand_dims(&at(beta, i)?, -1)?)?;

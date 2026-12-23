@@ -3,22 +3,20 @@
 import json
 import subprocess
 import sys
-from importlib.util import find_spec
 
 import pytest
 
 import nuvec as nv
+from nuvec import _native
 
 # Keep the calculation identical to the Python quickstart.
 CALCULATION = """import nuvec as nv
 
-with nv.device("cpu"):
+with nv.stream(nv.cpu):
     step = nv.value_and_grad(lambda x, y: x * y, argnums=(0, 1))
-    result = step(nv.array(2.0), nv.array(3.0))
-    nv.eval(result)
-    value, (dx, dy) = result
-    assert dx.is_evaluated and dy.is_evaluated
-    print(value.device, value.item())  # cpu 6.0
+    value, (dx, dy) = step(nv.array(2.0), nv.array(3.0))
+    nv.eval(value, dx, dy)
+    print(value.item(), dx.item(), dy.item())  # 6.0 3.0 2.0
 """
 
 
@@ -41,7 +39,7 @@ def test_first_session(start, tmp_path):
     retry = "python -m nuvec --check cpu --workload packed"
     if start == "discover":
         report = run(*cli)
-        backend = nv.current_device()
+        backend = _native._current_backend()
         assert f"python -m nuvec --check {backend}" in report
         assert "FP32 matmul passed" in run(*cli, "--check", backend)
     elif start == "unavailable":
@@ -52,14 +50,13 @@ def test_first_session(start, tmp_path):
         assert retry in run(*cli, *packed, code=2)
     elif start == "optional":
         args = (*cli, "--check", "cpu", "--workload", "bf16")
-        if find_spec("ml_dtypes") is None:
-            assert "ml-dtypes" in run(*args, code=1)
-        else:
-            assert "BF16 cast passed" in run(*args)
+        assert "BF16 cast passed" in run(*args)
     else:
         info = json.loads(run(*cli, "--json"))
         assert info["check"] is None
-        assert [r["backend"] for r in info["devices"] if r["selected"]] == [nv.current_device()]
+        assert [r["backend"] for r in info["devices"] if r["selected"]] == [
+            _native._current_backend()
+        ]
         check = json.loads(run(*cli, "--check", "cpu", *packed, "--json"))
         assert check["devices"] == info["devices"]
         assert check["check"] == {"backend": "cpu", "status": "passed", "workload": "packed"}
@@ -67,6 +64,6 @@ def test_first_session(start, tmp_path):
     # Use fixed arguments even when the CLI suggests the command.
     success = run(*cli, "--check", "cpu", *packed)
     assert "packed 4-bit product passed" in success and "model" in success
-    script = "import nuvec as nv\nbefore = nv.current_device()\n" + CALCULATION
-    script += "assert nv.current_device() == before and value.is_evaluated\n"
-    assert run("-c", script).strip() == "cpu 6.0"
+    script = "import nuvec as nv\nbefore = nv.default_device()\n" + CALCULATION
+    script += "assert nv.default_device() == before\n"
+    assert run("-c", script).strip() == "6.0 3.0 2.0"

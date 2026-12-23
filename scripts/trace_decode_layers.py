@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["mlx==0.32.5", "mlx-lm==0.32.2"]
+# dependencies = ["mlx==0.33.0", "mlx-lm==0.32.2"]
 # ///
 """Compare the decoder boundaries on the archived gpt-oss shared prefix."""
 
@@ -298,7 +298,7 @@ def assemble(model, binary, ref_capture, native_capture):
         "confirmation_sha256": digest(CONFIRMATION),
         "scores_sha256": digest(SCORES),
         "config_sha256": digest(model / "config.json"),
-        "example_sha256": digest(ROOT / "crates/nuvec-lm/examples/greedy_parity.rs"),
+        "example_sha256": digest(ROOT / "crates/nuvec/examples/greedy_parity.rs"),
         "binary_sha256": digest(binary),
         "reference_driver_sha256": digest(ROOT / "scripts/greedy_reference.py"),
         "collector_sha256": digest(Path(__file__)),
@@ -332,7 +332,7 @@ def collect(model, tmp):
     require(
         release_commit("v0.16.0") == scores["release_commit"], "local tag differs from the measured release"
     )
-    example = Path("crates/nuvec-lm/examples/greedy_parity.rs")
+    example = Path("crates/nuvec/examples/greedy_parity.rs")
     target = tmp / "build"
     with checkout(scores["release_commit"]) as tree:
         shutil.copyfile(ROOT / example, tree / example)
@@ -343,7 +343,7 @@ def collect(model, tmp):
                 "--locked",
                 "--release",
                 "-p",
-                "nuvec-lm",
+                "nuvec",
                 "--example",
                 "greedy_parity",
                 "--target-dir",

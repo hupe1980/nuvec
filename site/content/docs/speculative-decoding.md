@@ -1,31 +1,36 @@
 +++
 title = "Speculative decoding"
-description = "Choose a draft method for nuvec-lm, verify generated tokens and compare throughput with ordinary decoding on the same prompt."
+description = "How nuvec speeds up LLM decoding with DFlash, MTP, prompt-lookup and suffix drafters, draft trees and exact verification, and how to measure the gain."
 weight = 100
 [extra]
 group = "Libraries"
 +++
 
-Decoding is bound by memory bandwidth: every step reads all the model's weights. **Speculative decoding** lets a cheap *drafter* propose the next tokens and verifies them all in one forward pass, so every accepted token saves most of a step.
+**Speculative decoding** makes decoding faster without changing its output distribution: a cheap *drafter* proposes the next tokens and the model verifies them all in one forward pass. Decoding is bound by memory bandwidth (every step reads all weights), so each accepted token saves most of a step. `nuvec::lm::speculative_generate` takes any drafter and a `DraftPolicy`.
 
-## Using it
+## How do I use it?
 
 ```rust,no_run
-use nuvec_lm::{DraftPolicy, GenerateOptions, MtpDrafter, load, speculative_generate};
+use nuvec::lm::{DraftPolicy, GenerateOptions, MtpDrafter, load, speculative_generate};
 
-# fn main() -> nuvec::Result<()> {
-let (mut model, tokenizer) = load("mlx-community/Qwen3.5-9B-4bit")?;
-// mlx-community conversions drop the MTP head: attach it from the original checkpoint
-// (`uv run scripts/extract_mtp.py Qwen/Qwen3.5-9B` downloads only those tensors).
-model.attach_mtp("Qwen--Qwen3.5-9B.safetensors")?;
-let prompt = tokenizer.encode("Write a story about a lighthouse keeper.");
-let drafter = MtpDrafter::new(&model)?;
-let mut generation =
-    speculative_generate(&model, &prompt, GenerateOptions::default(), drafter, DraftPolicy::Auto)?;
-let ids: Vec<u32> = generation.by_ref().collect::<nuvec::Result<_>>()?;
-let stats = generation.stats(); // steps, verifies, drafted, accepted, pauses
-# Ok(())
-# }
+fn main() -> nuvec::Result<()> {
+    let (mut model, tokenizer) = load("mlx-community/Qwen3.5-9B-4bit")?;
+    // mlx-community conversions drop the MTP head: attach it from the original checkpoint
+    // (`uv run scripts/extract_mtp.py Qwen/Qwen3.5-9B` downloads only those tensors).
+    model.attach_mtp("Qwen--Qwen3.5-9B.safetensors")?;
+    let prompt = tokenizer.encode("Write a story about a lighthouse keeper.");
+    let drafter = MtpDrafter::new(&model)?;
+    let mut generation = speculative_generate(
+        &model,
+        &prompt,
+        GenerateOptions::default(),
+        drafter,
+        DraftPolicy::Auto,
+    )?;
+    let ids: Vec<u32> = generation.by_ref().collect::<nuvec::Result<_>>()?;
+    let stats = generation.stats(); // steps, verifies, drafted, accepted, pauses
+    Ok(())
+}
 ```
 
 Stops, `ignore_eos` and `min_tokens` apply as in `generate` (see [stops](@/docs/llm.md#stops)), and a stop inside an accepted draft ends generation at that token; `generation.finish_reason()` says why it ended.
@@ -56,7 +61,7 @@ On Qwen3.6-35B-A3B 4-bit, three recurrent proposals from its single MTP layer ga
 | Code, 20 input tokens | 89.80 | 108.75 | **119.14** | 93 / 99 | 132 / 177 |
 | Repeated prose, 4,734 input tokens | 85.69 | **95.52** | 90.24 | 84 / 108 | 123 / 198 |
 
-These are medians of three order-rotated runs on a 48 GiB M4 Pro with row-exact verification. Acceptance counts sum the three runs. Decode timing starts after the first token. The code prompt's median peak rose from 18.26 GiB at depth zero to 18.87 GiB at depth three. The long prompt peaked at 19.93 GiB serially and 20.38 GiB with either draft depth. A fixed depth of three applies the same Qwen head recurrently. [Raw timings, token IDs and verified rounds](/nuvec/experiments/native-mtp-depth-m4-pro.json)
+These are medians of three order-rotated runs on a 48 GiB M4 Pro with row-exact verification. Acceptance counts sum the three runs. Decode timing starts after the first token. The code prompt's median peak rose from 18.26 GiB at depth zero to 18.87 GiB at depth three. The long prompt peaked at 19.93 GiB serially and 20.38 GiB with either draft depth. A fixed depth of three applies the same Qwen head recurrently. [Raw timings, token IDs and verified rounds](../../experiments/native-mtp-depth-m4-pro.json)
 
 During Qwen3.5/3.6 verification, Nuvec evaluates the draft block once and restores the gated-delta state at the accepted prefix.
 
@@ -81,7 +86,7 @@ With the Qwen3.5-9B 4-bit target and its DFlash checkpoint in the local Hugging 
 just bench-exact-verify --out target/exact-verify/report.json
 ```
 
-Compare output tokens per second at fixed draft widths of three, five and seven. The benchmark checks each accepted prefix and the next target token against serial greedy generation. On a 48 GB M4 Pro, three exact drafts gave the highest throughput on all three Qwen3.5-9B prompts. [Measurements by prompt and width](/nuvec/experiments/exact-verify-m4-pro.json)
+Compare output tokens per second at fixed draft widths of three, five and seven. The benchmark checks each accepted prefix and the next target token against serial greedy generation. On a 48 GB M4 Pro, three exact drafts gave the highest throughput on all three Qwen3.5-9B prompts. [Measurements by prompt and width](../../experiments/exact-verify-m4-pro.json)
 
 To inspect decisions in your own generation, call `generation.record_rounds(false)` before consuming tokens and `generation.take_rounds()` to drain completed rounds. Each round includes its output position, proposed IDs, accepted count and next ID. Call `record_rounds(true)` for stage timing, which synchronizes the draft on the device.
 
@@ -91,7 +96,7 @@ With a temperature, verifications use the lossless rule: a draft token is accept
 
 The rule is also available on its own, on the device, for runtimes that bring their own drafters: `nuvec::speculative::accept_greedy` and `accept_sampled` return `[accepted, next, eos_hit]` in one `[3]` array, so a verification costs one small read. `nuvec::fast::gated_delta_steps_with` keeps every step's Gated DeltaNet state rounded to a storage dtype (bfloat16 caches), for exact rollback.
 
-## Measuring speedups
+## How do I measure the speedup?
 
 Use `just bench-dflash` for a block drafter or `just bench-spec` for multi-token prediction. Compare output tokens per second with plain decoding on representative prompts. A wider draft can accept more tokens and still take longer to verify, especially when its rows route to different experts. Turn on `row_exact` when your application requires serial greedy output.
 

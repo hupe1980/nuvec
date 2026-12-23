@@ -59,6 +59,24 @@ fn index_forms(expr: &str) -> Vec<Index> {
         "x[a1, None]" => vec![|x, a| x.i((&a[0], NewAxis))],
         "x[::-1, a1]" => vec![|x, a| x.i(((..).step(-1), &a[0]))],
         "x[a1, a2, a1]" => vec![|x, a| x.i((&a[0], &a[1], &a[0]))],
+        // Slice-separated advanced indices (mlx#5134).
+        "x[1, 0:2, a1]" => vec![|x, a| x.i((1, 0..2, &a[0]))],
+        "x[-1, :, a2]" => vec![|x, a| x.i((-1, .., &a[1]))],
+        "x[0:2, a1, :, 1]" => vec![|x, a| x.i((0..2, &a[0], .., 1))],
+        "x[0:2, 1, None, a2]" => vec![|x, a| x.i((0..2, 1, NewAxis, &a[1]))],
+        "x[a2, :, 1, None]" => vec![|x, a| x.i((&a[1], .., 1, NewAxis))],
+        "x[None, a1, :, -2]" => vec![|x, a| x.i((NewAxis, &a[0], .., -2))],
+        "x[a1, ::2, 1]" => vec![|x, a| x.i((&a[0], (..).step(2), 1))],
+        "x[1, ::-1, a1, 2]" => vec![|x, a| x.i((1, (..).step(-1), &a[0], 2))],
+        "x[a1, 1:, a2]" => vec![|x, a| x.i((&a[0], 1.., &a[1]))],
+        "x[a1, 0:2, 0, :]" => vec![|x, a| x.i((&a[0], 0..2, 0, ..))],
+        "x[1, :, a1, 1:3]" => vec![|x, a| x.i((1, .., &a[0], 1..3))],
+        "x[a1, :, a2, :]" => vec![|x, a| x.i((&a[0], .., &a[1], ..))],
+        "x[1, a1, :]" => vec![|x, a| x.i((1, &a[0], ..))],
+        "x[:, 1, a1]" => vec![|x, a| x.i((.., 1, &a[0]))],
+        "x[a1, 1, ::2]" => vec![|x, a| x.i((&a[0], 1, (..).step(2)))],
+        "x[a1, None, :]" => vec![|x, a| x.i((&a[0], NewAxis, ..))],
+        "x[0:2, a1, None]" => vec![|x, a| x.i((0..2, &a[0], NewAxis))],
         other => panic!("no nuvec spelling for {other}"),
     }
 }
@@ -79,6 +97,41 @@ fn update_form(expr: &str) -> Update {
         "x.at[a1].add(v)" => |x, a, v| x.at(&a[0]).add(v),
         "x.at[a1, a2].add(v)" => |x, a, v| x.at((&a[0], &a[1])).add(v),
         "x.at[:, a1].add(v)" => |x, a, v| x.at((.., &a[0])).add(v),
+        // Slice-separated advanced indices (mlx#5134).
+        "x[1, 0:2, a1]=v" => |x, a, v| x.at((1, 0..2, &a[0])).set(v),
+        "x.at[1, 0:2, a1].add(v)" => |x, a, v| x.at((1, 0..2, &a[0])).add(v),
+        "x[-1, :, a2]=v" => |x, a, v| x.at((-1, .., &a[1])).set(v),
+        "x.at[-1, :, a2].add(v)" => |x, a, v| x.at((-1, .., &a[1])).add(v),
+        "x[0:2, a1, :, 1]=v" => |x, a, v| x.at((0..2, &a[0], .., 1)).set(v),
+        "x.at[0:2, a1, :, 1].add(v)" => |x, a, v| x.at((0..2, &a[0], .., 1)).add(v),
+        "x[0:2, 1, None, a2]=v" => |x, a, v| x.at((0..2, 1, NewAxis, &a[1])).set(v),
+        "x.at[0:2, 1, None, a2].add(v)" => |x, a, v| x.at((0..2, 1, NewAxis, &a[1])).add(v),
+        "x[a2, :, 1, None]=v" => |x, a, v| x.at((&a[1], .., 1, NewAxis)).set(v),
+        "x.at[a2, :, 1, None].add(v)" => |x, a, v| x.at((&a[1], .., 1, NewAxis)).add(v),
+        "x[None, a1, :, -2]=v" => |x, a, v| x.at((NewAxis, &a[0], .., -2)).set(v),
+        "x.at[None, a1, :, -2].add(v)" => |x, a, v| x.at((NewAxis, &a[0], .., -2)).add(v),
+        "x[a1, ::2, 1]=v" => |x, a, v| x.at((&a[0], (..).step(2), 1)).set(v),
+        "x.at[a1, ::2, 1].add(v)" => |x, a, v| x.at((&a[0], (..).step(2), 1)).add(v),
+        "x[1, ::-1, a1, 2]=v" => |x, a, v| x.at((1, (..).step(-1), &a[0], 2)).set(v),
+        "x.at[1, ::-1, a1, 2].add(v)" => |x, a, v| x.at((1, (..).step(-1), &a[0], 2)).add(v),
+        "x[a1, 1:, a2]=v" => |x, a, v| x.at((&a[0], 1.., &a[1])).set(v),
+        "x.at[a1, 1:, a2].add(v)" => |x, a, v| x.at((&a[0], 1.., &a[1])).add(v),
+        "x[a1, 0:2, 0, :]=v" => |x, a, v| x.at((&a[0], 0..2, 0, ..)).set(v),
+        "x.at[a1, 0:2, 0, :].add(v)" => |x, a, v| x.at((&a[0], 0..2, 0, ..)).add(v),
+        "x[1, :, a1, 1:3]=v" => |x, a, v| x.at((1, .., &a[0], 1..3)).set(v),
+        "x.at[1, :, a1, 1:3].add(v)" => |x, a, v| x.at((1, .., &a[0], 1..3)).add(v),
+        "x[a1, :, a2, :]=v" => |x, a, v| x.at((&a[0], .., &a[1], ..)).set(v),
+        "x.at[a1, :, a2, :].add(v)" => |x, a, v| x.at((&a[0], .., &a[1], ..)).add(v),
+        "x[1, a1, :]=v" => |x, a, v| x.at((1, &a[0], ..)).set(v),
+        "x.at[1, a1, :].add(v)" => |x, a, v| x.at((1, &a[0], ..)).add(v),
+        "x[:, 1, a1]=v" => |x, a, v| x.at((.., 1, &a[0])).set(v),
+        "x.at[:, 1, a1].add(v)" => |x, a, v| x.at((.., 1, &a[0])).add(v),
+        "x[a1, 1, ::2]=v" => |x, a, v| x.at((&a[0], 1, (..).step(2))).set(v),
+        "x.at[a1, 1, ::2].add(v)" => |x, a, v| x.at((&a[0], 1, (..).step(2))).add(v),
+        "x[a1, None, :]=v" => |x, a, v| x.at((&a[0], NewAxis, ..)).set(v),
+        "x.at[a1, None, :].add(v)" => |x, a, v| x.at((&a[0], NewAxis, ..)).add(v),
+        "x[0:2, a1, None]=v" => |x, a, v| x.at((0..2, &a[0], NewAxis)).set(v),
+        "x.at[0:2, a1, None].add(v)" => |x, a, v| x.at((0..2, &a[0], NewAxis)).add(v),
         other => panic!("no nuvec spelling for {other}"),
     }
 }
@@ -162,6 +215,62 @@ fn updates_match_mlx() {
         });
     }
     assert!(n >= 24 * devices, "{n} cases on {devices} devices");
+    assert!(
+        failures.is_empty(),
+        "{} failures:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+/// `x.at[...].op(v)` for MLX's other accumulating updates.
+fn at_update(expr: &str) -> impl Fn(Array, &[Array], &Array) -> Array {
+    let (index, op) = expr
+        .strip_prefix("x.at[")
+        .and_then(|e| e.strip_suffix("(v)"))
+        .and_then(|e| e.split_once("]."))
+        .unwrap_or_else(|| panic!("no nuvec spelling for {expr}"));
+    let at: fn(Array, &[Array]) -> At = match index {
+        "a1" => |x, a| x.at(&a[0]),
+        "a1, a2" => |x, a| x.at((&a[0], &a[1])),
+        ":, a1" => |x, a| x.at((.., &a[0])),
+        "1:3" => |x, _| x.at(1..3),
+        other => panic!("no nuvec spelling for x.at[{other}]"),
+    };
+    let op: fn(At, &Array) -> Array = match op {
+        "subtract" => |u, v| u.subtract(v),
+        "multiply" => |u, v| u.multiply(v),
+        "divide" => |u, v| u.divide(v),
+        "maximum" => |u, v| u.maximum(v),
+        "minimum" => |u, v| u.minimum(v),
+        other => panic!("no nuvec spelling for .{other}"),
+    };
+    move |x, a, v| op(at(x, a), v)
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "dozens of cases: covered natively")]
+fn accumulating_updates_match_mlx() {
+    let cases = api::cases("at");
+    assert!(cases.len() >= 60, "{} cases", cases.len());
+    let mut failures = Vec::new();
+    for device in [Device::cpu(), Device::gpu(0)] {
+        if device != Device::cpu() && !gpu_available() {
+            continue;
+        }
+        run_on(device, || {
+            for case in &cases {
+                let xs = api::inputs(case);
+                let (x, rest) = xs.split_first().unwrap();
+                let (v, idx) = rest.split_last().unwrap();
+                let out = at_update(&case.params["expr"])(x.clone(), idx, v);
+                // Repeated positions combine in another order on the GPU (atomics).
+                if let Err(e) = api::compare(case, &out, 8.0) {
+                    failures.push(format!("{device}: {e}"));
+                }
+            }
+        });
+    }
     assert!(
         failures.is_empty(),
         "{} failures:\n{}",
@@ -359,7 +468,67 @@ fn indexing_and_updates_differentiate() {
             -1.0,
             1.0,
         );
+        for (name, op) in [
+            (
+                "at maximum (repeated)",
+                (|u, v| u.maximum(v)) as fn(At, &Array) -> Array,
+            ),
+            ("at minimum (repeated)", |u, v| u.minimum(v)),
+            ("at subtract (repeated)", |u, v| u.subtract(v)),
+        ] {
+            let i = idx.clone();
+            api::check_grad(
+                name,
+                &move |xs| op(xs[0].clone().at(&i), &xs[1]),
+                &[&[3, 2], &[3, 2]],
+                -1.0,
+                1.0,
+            );
+        }
     });
+}
+
+#[test]
+fn maximum_and_minimum_updates_give_ties_the_gradient() {
+    // MLX's values: the kept value and every update equal to it receive the cotangent.
+    let x = Array::from([1.0f32, 2.0, 3.0, 4.0]);
+    let idx = Array::from([1i32, 1, 3]);
+    let u = Array::from([5.0f32, 0.5, 4.0]);
+    for (op, du) in [
+        (
+            (|a, v| a.maximum(v)) as fn(At, &Array) -> Array,
+            [1.0, 0.0, 1.0],
+        ),
+        (|a, v| a.minimum(v), [0.0, 1.0, 1.0]),
+    ] {
+        let i = idx.clone();
+        let f = |xs: &[Array]| Ok(vec![op(xs[0].clone().at(&i), &xs[1])]);
+        let (_, g) = vjp_flat(f, &[x.clone(), u.clone()], &[x.ones_like()]).unwrap();
+        assert_eq!(g[0].to_vec::<f32>().unwrap(), [1.0, 0.0, 1.0, 1.0]);
+        assert_eq!(g[1].to_vec::<f32>().unwrap(), du);
+    }
+    // Forward mode is the transpose: both ties' tangents reach the kept position.
+    let max = |xs: &[Array]| Ok(vec![xs[0].clone().at(&idx).maximum(&xs[1])]);
+    let (_, t) = jvp_flat(
+        max,
+        &[x.clone(), u.clone()],
+        &[x.ones_like(), u.ones_like()],
+    )
+    .unwrap();
+    assert_eq!(t[0].to_vec::<f32>().unwrap(), [1.0, 1.0, 1.0, 2.0]);
+    // Products have no derivative (MLX).
+    for mode in ["vjp", "jvp"] {
+        let prod = |xs: &[Array]| Ok(vec![xs[0].clone().at(&idx).multiply(&xs[1])]);
+        let (p, t) = (&[x.clone(), u.clone()], &[x.ones_like(), u.ones_like()]);
+        let e = match mode {
+            "vjp" => vjp_flat(prod, p, &[x.ones_like()]).unwrap_err(),
+            _ => jvp_flat(prod, p, t).unwrap_err(),
+        };
+        assert!(
+            e.to_string().contains("there is no derivative"),
+            "{mode}: {e}"
+        );
+    }
 }
 
 #[test]

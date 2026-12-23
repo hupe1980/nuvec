@@ -16,8 +16,8 @@ use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Mutex, PoisonError};
 
-use nuvec::io::json::{self, Json};
 use nuvec::{Error, Result};
+use nuvec_io::json::{self, Json};
 use unicode_general_category::{GeneralCategory, get_general_category};
 use unicode_normalization::UnicodeNormalization;
 
@@ -627,7 +627,11 @@ impl Tokenizer {
         };
         let spm_mode = model.get("byte_fallback").and_then(Json::as_bool) == Some(true)
             || metaspace_pre(file.get("pre_tokenizer"));
-        let mut vocab = HashMap::new();
+        let entries = model
+            .get("vocab")
+            .and_then(Json::as_object)
+            .ok_or_else(|| invalid("no vocab"))?;
+        let mut vocab = HashMap::with_capacity(entries.len());
         let mut tokens: Vec<Option<String>> = Vec::new();
         let put = |tokens: &mut Vec<Option<String>>, s: &str, id: u32| {
             if tokens.len() <= id as usize {
@@ -635,23 +639,18 @@ impl Tokenizer {
             }
             tokens[id as usize] = Some(s.to_owned());
         };
-        for (token, id) in model
-            .get("vocab")
-            .and_then(Json::as_object)
-            .ok_or_else(|| invalid("no vocab"))?
-        {
+        for (token, id) in entries {
             let id = token_id(id.as_i64().ok_or_else(|| invalid("bad id"))?)?;
             vocab.insert(token.clone(), id);
             put(&mut tokens, token, id);
         }
-        let mut merges = HashMap::new();
-        for (rank, m) in model
+        let rules = model
             .get("merges")
             .and_then(Json::as_array)
-            .unwrap_or_default()
-            .iter()
-            .enumerate()
-        {
+            .unwrap_or_default();
+        let mut merges = HashMap::with_capacity(rules.len().min(vocab.len()));
+        let mut joined = String::new();
+        for (rank, m) in rules.iter().enumerate() {
             let (a, b) = match m {
                 Json::Str(s) => s.split_once(' ').ok_or_else(|| invalid("bad merge"))?,
                 Json::Array(pair) if pair.len() == 2 => (
@@ -661,7 +660,13 @@ impl Tokenizer {
                 _ => return Err(invalid("bad merge")),
             };
             let id = |s: &str| vocab.get(s).copied();
-            if let (Some(l), Some(r), Some(m)) = (id(a), id(b), id(&format!("{a}{b}"))) {
+            let (Some(l), Some(r)) = (id(a), id(b)) else {
+                continue;
+            };
+            joined.clear();
+            joined.push_str(a);
+            joined.push_str(b);
+            if let Some(m) = id(&joined) {
                 merges.insert((l, r), (rank as u32, m));
             }
         }
@@ -1429,6 +1434,21 @@ pub(crate) mod tests {
         assert_eq!(t.encode("<|bos|>hi"), t.encode("hi"));
         assert_eq!(t.encode_text("hi").len(), 2);
         assert_eq!(tiny().encode("hello"), tiny().encode_text("hello"));
+    }
+
+    #[test]
+    fn merge_ranks_survive_skipped_rules_and_shorter_pairs() {
+        let file = json::parse(
+            r#"{"pre_tokenizer":{"type":"ByteLevel"},
+               "model":{"type":"BPE","vocab":{"long":0,"er":1,"longer":2,"é":3,"a":4,"éa":5},
+                "merges":["long er",["missing","a"],"a er",["é","a"]]}}"#
+                .as_bytes(),
+        )
+        .unwrap();
+        let tokenizer = Tokenizer::from_json(&file).unwrap();
+        assert_eq!(tokenizer.merges.len(), 2);
+        assert_eq!(tokenizer.merges[&(0, 1)], (0, 2));
+        assert_eq!(tokenizer.merges[&(3, 4)], (3, 5));
     }
 
     #[test]

@@ -68,6 +68,9 @@ impl Primitive {
         let x = &inputs[0];
         let at_front = |p: Primitive| Ok((record(p, vec![front(x, axes[0])?])?, 0));
         match self {
+            Self::Arange { .. } => Err(crate::Error::InvalidArgument(
+                "arange has no inputs to batch".into(),
+            )),
             Self::Depends { .. } => {
                 // Batched `x` keeps its axis; the dependencies only order the work.
                 let (x, axis) = match axes[0] {

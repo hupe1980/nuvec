@@ -66,7 +66,7 @@ def main():
         parser.error("target snapshot is missing weight shards; use --model-dir for a full cached copy")
     if args.out.exists():
         parser.error("choose a new output file to preserve the previous measurement")
-    subprocess.run(["cargo", "build", "--release", "--example", "bench", "--example", "bench_prompt_ids", "-p", "nuvec-lm"], cwd=ROOT, check=True)
+    subprocess.run(["cargo", "build", "--release", "--example", "bench", "--example", "bench_prompt_ids", "-p", "nuvec"], cwd=ROOT, check=True)
     target = json.loads(subprocess.check_output(["cargo","metadata","--format-version","1","--no-deps"], cwd=ROOT))["target_directory"]
     prompts = {"code": PROMPTS["code"], "long_prose": (
         "During a clear night a garden cools as the soil radiates energy. Clouds and wind change the rate. " * 205

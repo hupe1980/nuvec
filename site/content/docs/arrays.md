@@ -1,12 +1,12 @@
 +++
 title = "Arrays and lazy evaluation"
-description = "Create and index lazy arrays in Rust. Learn dtype promotion, broadcasting, views, reductions and when evaluation moves data to the host."
+description = "How to create, index and evaluate lazy nuvec arrays in Rust: dtypes, promotion, broadcasting, views, reductions, linear algebra, convolutions and errors."
 weight = 20
 [extra]
 group = "Core"
 +++
 
-An `Array` is a handle to a graph node. Cloning the handle shares the node. Most operations record work until you request a result.
+An `Array` is a lazy n-dimensional array with MLX semantics: operations record a graph, and reading a result (`item`, `to_vec`, `eval`) runs it. Cloning an `Array` shares the graph node.
 
 ## Arrays and tensors
 
@@ -26,13 +26,13 @@ Nuvec calls an n-dimensional tensor an `Array`. Its shape gives the length of ea
 
 ```rust
 use nuvec::{Array, Result, array, grad};
-# fn main() -> Result<()> {
-let loss = |w: &Array| w.multiply(w).sum(..); // sum(w²)
-let w = array![1.0, 2.0];
-let g = grad(loss)(&w)?;                      // PyTorch: loss(w).backward(); w.grad
-assert_eq!(g.to_vec::<f32>()?, [2.0, 4.0]);
-# Ok(())
-# }
+fn main() -> Result<()> {
+    let loss = |w: &Array| w.multiply(w).sum(..); // sum(w²)
+    let w = array![1.0, 2.0];
+    let g = grad(loss)(&w)?; // PyTorch: loss(w).backward(); w.grad
+    assert_eq!(g.to_vec::<f32>()?, [2.0, 4.0]);
+    Ok(())
+}
 ```
 
 ## Creating arrays
@@ -46,6 +46,7 @@ let b = Array::from_slice(&[1.0f32, 2.0, 3.0, 4.0], [2, 2]); // data + shape
 let c = mx::full([2, 2], 0.5);
 let d = mx::zeros([3, 4], DType::BF16);
 let e = mx::arange(0, 10, 2);                             // int32: [0, 2, 4, 6, 8]
+let h = mx::arange_as(0, 4, 1, DType::F16);               // MLX's arange(..., dtype)
 let f = Array::from(3u8);                                 // a 0-D uint8 scalar
 let g: Array = (0..4).map(|i| i as f32).collect();        // from an iterator
 ```
@@ -61,7 +62,7 @@ Explicit `f32` to `bf16` casts on CPU and Metal round to nearest with ties to ev
 Binary operations **promote** mixed types with MLX's table (`int32 × float16 → float16`, `bool + int8 → int8`) and **broadcast** shapes with NumPy's rules. Rust scalars are *weak*: `&x * 2.0` keeps `x`'s dtype instead of promoting to a 64-bit float.
 
 ```rust
-# use nuvec::prelude::*;
+use nuvec::prelude::*;
 let x = array![1, 2, 3];
 let y = array![0.5];
 let h = y.astype(DType::F16);
@@ -81,15 +82,15 @@ NUVEC_REQUIRE_CPU_PROFILE=1 cargo test --locked --release -p nuvec-core \
   --test elementwise cpu::qualified_cpu_ledger -- --exact
 ```
 
-For half-precision sigmoid and log-add-exp, arrays of at least 512 elements can initialize a lookup table. Using both operations can retain up to 192 KiB per dtype. [Activation timings](/nuvec/experiments/cpu-activations-m4-pro.json)
+For half-precision sigmoid and log-add-exp, arrays of at least 512 elements can initialize a lookup table. Using both operations can retain up to 192 KiB per dtype. [Activation timings](../../experiments/cpu-activations-m4-pro.json)
 
 ## Views
 
 `reshape`, `transpose` (and `.t()`), indexing with `i`, `broadcast_to`, `expand_dims` and `squeeze` return **views** that share their input's memory whenever the layout allows. Kernels accept arbitrary strides, so views are never copied just to be read.
 
 ```rust
-# use nuvec::prelude::*;
-# use nuvec::ops as mx;
+use nuvec::prelude::*;
+use nuvec::ops as mx;
 let m = mx::arange(0.0, 12.0, 1.0).reshape([3, 4]);
 let col = m.i((.., 1..2));        // m[:, 1:2], [3, 1], a view
 let rev = m.i((..).step(-1));     // m[::-1], rows reversed
@@ -101,10 +102,10 @@ assert_eq!(row.sum(..).item::<f32>().unwrap(), 38.0);
 
 ## Indexing and joining
 
-`x.i(...)` is MLX's `x[...]`: integers (negative from the end), ranges (`1..3`, `..=2`, `1..`), `..` for a whole axis, stepped ranges (`(0..6).step(2)`), `Ellipsis`, `NewAxis` and integer arrays (gathers), combined in a tuple. When the rank is known only at run time, a slice or `Vec` of ranges indexes the leading axes, one range each (`x.i(&ranges)`, `x.slice_update(&u, &ranges)`). `x.at(...)` is MLX's `x.at[...]`: `set` and `add` return the updated array.
+`x.i(...)` is MLX's `x[...]`: integers (negative from the end), ranges (`1..3`, `..=2`, `1..`), `..` for a whole axis, stepped ranges (`(0..6).step(2)`), `Ellipsis`, `NewAxis` and integer arrays (gathers), combined in a tuple. When the rank is known only at run time, a slice or `Vec` of ranges indexes the leading axes, one range each (`x.i(&ranges)`, `x.slice_update(&u, &ranges)`). `x.at(...)` is MLX's `x.at[...]`: `set`, `add`, `subtract`, `multiply`, `divide`, `maximum` and `minimum` return the updated array. Repeated indices accumulate, except in `set`, where one value wins.
 
 ```rust
-# use nuvec::prelude::*;
+use nuvec::prelude::*;
 let x = array![[1, 2, 3], [4, 5, 6]];
 let picked = x.i((.., &array![2, 0]));   // x[:, [2, 0]]: [[3, 1], [6, 4]]
 let x = x.at((.., 0)).set(0);            // x[:, 0] = 0
@@ -115,7 +116,7 @@ assert_eq!(x.to_vec::<i32>().unwrap(), [0, 2, 3, 10, 15, 16]);
 
 `at` takes the array by value: when nothing else holds it (no other handle, view or pending consumer), the GPU writes the update **in place** — the reason a language model's KV cache costs one write per token. Keep a copy with `x.clone().at(...)`.
 
-`take`, `take_along_axis`, `put_along_axis`, `scatter_add_along_axis`, `split`, `split_at` and the free functions `ops::concatenate` and `ops::stack` cover the rest of indexing and joining.
+`take`, `take_along_axis`, `put_along_axis`, `scatter_add_along_axis`, `scatter_along_axis` (with a `ScatterReduce`), `split`, `split_at` and the free functions `ops::concatenate` and `ops::stack` cover the rest of indexing and joining.
 
 Rearranging, as MLX: `flip`, `roll`, `tile`, `pad` (constant, edge, reflect or symmetric), `moveaxis`, `swapaxes`, `matrix_transpose`, `flatten`, `unflatten`, `unstack`, `atleast_1d`/`2d`/`3d`, `broadcast_arrays`, `tril`, `triu`, `diag`, `diagonal` and `as_strided` (a gather, so any strides are safe).
 
@@ -127,22 +128,22 @@ Rearranging, as MLX: `flip`, `roll`, `tile`, `pad` (constant, edge, reflect or s
   - `sin`, `cos`, `tan`, `sinh`, `cosh`, `tanh` and their inverses (`arcsin`, …, `arctan2`), `degrees`, `radians`;
   - `floor`, `ceil`, `round` (with decimals, ties to even), `trunc`;
   - `bitwise_and`, `bitwise_or`, `bitwise_xor`, `bitwise_invert`, `left_shift`, `right_shift`, and `logical_and`, `logical_or`, `logical_xor`, `logical_not`;
-  - `isnan`, `isinf`, `isfinite`, `isposinf`, `isneginf`, `nan_to_num`, `isclose`, `allclose`, `array_equal`.
+  - `isnan`, `isinf`, `isfinite`, `isposinf`, `isneginf`, `signbit`, `nan_to_num`, `isclose`, `allclose`, `array_equal`.
 
   On the GPU these give MLX's bits in every float dtype; the CPU meets MLX's tolerance.
 - Reductions over any axes: `sum`, `prod`, `max`, `min`, `mean`, `argmax`, `argmin`, `all`, `any`, `logsumexp`, `softmax` and `softmax_precise` (MLX's `precise=True`). Axes are an index (`-1`), a list (`[0, 2]`) or `..` for all of them; `sum_keepdims` and the other `*_keepdims` twins keep the reduced axes.
 - Sorting and scans with MLX's kernels: `sort`, `argsort`, `partition`, `argpartition`, `topk`, `cumsum`, `cumprod`, `cummax`, `cummin`, `logcumsumexp`. Rust `topk(k, axis)` returns the largest `k` values in ascending order, including when `k` spans the full axis.
 - `ops::flatnonzero(&x, size, fill_value)` returns a lazy int32 array of row-major positions. It keeps the first `size` matches and pads the rest with `fill_value`. Use `ops::count_nonzero(&x, .., false)` to count all matches. Large Metal masks use parallel scans of independent blocks. Each block adds the total count from earlier blocks to preserve row-major order.
-- Statistics and search: `median`, `diff`, `count_nonzero`, `minmax`, `searchsorted`, `unique` (a fixed output size, so nothing is evaluated early).
-- Linear algebra: `matmul` (batched, broadcasting), `addmm`, `gather_mm`, `segmented_mm` (one product per segment of the inner axis), `block_masked_mm`, `tensordot`, `inner`, `outer`, `kron`, `vecdot`, `einsum` (MLX's greedy contraction order; `einsum_path` reports it), `trace`, `matrix_norm` (every vector and matrix norm, the SVD-based ones included).
+- Statistics and search: `median`, `diff` (`diff_with` adds `prepend` and `append`), `count_nonzero`, `minmax`, `searchsorted`, `unique` (a fixed output size, so nothing is evaluated early).
+- Linear algebra: `matmul` (batched, broadcasting), `addmm`, `gather_mm`, `segmented_mm` (one product per segment of the inner axis), `block_masked_mm`, `tensordot`, `inner`, `outer` (1-D inputs), `kron`, `vecdot`, `einsum` (MLX's greedy contraction order; `einsum_path` reports it), `trace`, `matrix_norm` (every vector and matrix norm, the SVD-based ones included).
 - Transforms: `hadamard_transform` (sizes `m · 2^k`, `m` in 1, 12, 20, 28) on MLX's kernels and bits.
 - Quantized products: `quantized_matmul`, `gather_qmm`, and `qqmm` and `gather_qqmm`, which quantize the activations too (MXFP4, MXFP8, NVFP4; with a dense weight `qqmm`'s gradients are quantized products, as MLX's).
 - Convolutions: `conv1d`, `conv2d`, `conv3d`, `conv_transpose1d`/`2d`/`3d`, `conv_general` and `convolve`. See [Convolutions](#convolutions).
-- Decompositions (`nuvec::linalg`, MLX's `mx.linalg`): `qr`, `svd`, `eigh`, `eigvalsh`, `eig`, `eigvals`, `lu`, `lu_factor`, `cholesky`, `inv`, `tri_inv`, `cholesky_inv`, `pinv`, `solve`, `solve_triangular`, `det`, `slogdet`, `cross` and `norm`, in float32 and float64, batched. See [Linear algebra](#linear-algebra).
+- Decompositions (`nuvec::linalg`, MLX's `mx.linalg`): `qr`, `svd`, `eigh`, `eigvalsh`, `eig`, `eigvals`, `lu`, `lu_factor`, `cholesky`, `inv`, `tri_inv`, `cholesky_inv`, `pinv`, `solve`, `solve_triangular`, `det`, `slogdet`, `cross` and `norm`, in float32 and float64, batched; `svd`, `eigh`, `eigvalsh`, `eig` and `eigvals` also take complex64. See [Linear algebra](#linear-algebra).
 - Random numbers (`nuvec::random`): `uniform`, `normal`, `gumbel`, `categorical`, `randint`, `bernoulli`, bit-identical to MLX for the same key.
 
 ```rust
-# use nuvec::prelude::*;
+use nuvec::prelude::*;
 let x = array![[1.0, 5.0, 3.0], [4.0, 2.0, 6.0]];
 let total = x.sum(..);                      // every axis: a 0-D array
 let rows = x.max(-1);                       // [5, 6]
@@ -161,20 +162,20 @@ For a square or tall f64 design, [`linalg::lstsq`](@/docs/forecasting.md#fit-a-r
 Other decompositions in `nuvec::linalg` follow MLX's `mx.linalg`.
 
 - **Any stream:** the decompositions run on the CPU, also inside a GPU computation. On unified memory the CPU kernels read and write the GPU graph's buffers, so no copy is made; MLX asks for a CPU stream instead.
-- **Gradients:** `inv`, `solve`, `solve_triangular`, `tri_inv`, `cholesky`, `cholesky_inv`, `qr` (square and tall), `eigh`, `eigvalsh`, `svd`, `pinv`, `det`, `slogdet` and the SVD-based norms are differentiable (`grad`, `vjp`, `jvp`, `vmap`); MLX's `inv`, `solve`, `qr`, `svd`, `eigh` and `cholesky` are not. `eigh` and `cholesky` take their input as symmetric. `svd`'s vectors need distinct singular values. `eig` and the LU pivots have no derivative.
+- **Gradients:** `inv`, `solve`, `solve_triangular`, `tri_inv`, `cholesky`, `cholesky_inv`, `qr` (square and tall), `eigh`, `eigvalsh`, `svd`, `pinv`, `det`, `slogdet`, `lu`, `lu_factor` (square) and the SVD-based norms are differentiable (`grad`, `vjp`, `jvp`, `vmap`); MLX's `inv`, `solve`, `qr`, `svd`, `eigh` and `cholesky` are not. `eigh` and `cholesky` take their input as symmetric. `svd`'s vectors need distinct singular values. `eig`, complex inputs and the LU pivots have no derivative.
 
 ```rust
-# use nuvec::prelude::*;
+use nuvec::prelude::*;
 use nuvec::linalg;
 
 let a = array![[4.0f32, 1.0], [1.0, 3.0]];
 let [w, v] = linalg::eigh(&a, false);                 // ascending eigenvalues
 let g = nuvec::grad(|x: &Array| Ok(linalg::inv(x).sum(..)))(&a).unwrap();
 let x = linalg::solve(&a, &array![1.0f32, 2.0]);
-# let _ = (w, v, g, x);
+let _ = (w, v, g, x);
 ```
 
-The portable backend uses `faer`. It selects bidiagonal QR for SVD to preserve small singular values on deficient designs. This can take longer than divide and conquer for large matrices. With `accelerate`, Apple targets use Accelerate's LAPACK for decompositions and BLAS for large dense f32 projections. Run `uv run scripts/benchmarks/linalg.py` with and without `--accelerate` to compare against MLX on the same host.
+On Apple targets the `nuvec` crate's default `accelerate` feature uses Accelerate's LAPACK for decompositions and BLAS for large dense f32 projections. Elsewhere, or with default features off, the portable backend uses `faer`, with bidiagonal QR for SVD to keep small singular values on deficient designs. `uv run scripts/benchmarks/linalg.py [--accelerate]` compares either backend with MLX on the same host.
 
 ## Convolutions
 
@@ -183,7 +184,7 @@ For `conv2d`, use channels-last images `[N, H, W, C]` and kernels `[out, height,
 Pass one stride or padding value for both axes, or a pair such as `[2, 1]` for height and width. `conv_general` also supports asymmetric padding, negative padding to crop a dilated input, input dilation and flipped kernels.
 
 ```rust
-# use nuvec::prelude::*;
+use nuvec::prelude::*;
 use nuvec::ops::{self, ConvOptions};
 
 let x = nuvec::random::normal([1, 8, 8, 3], DType::F32, 0.0, 1.0, None);
@@ -212,19 +213,19 @@ An invalid shape, axis or index can produce a **failed array**. Later operations
 - I/O, model loading and transforms return `Result` directly.
 
 ```rust
-# use nuvec::prelude::*;
-# fn main() -> Result<()> {
-let x = array![[1.0, 2.0, 3.0]];
-let y = x.reshape([2, 2]).exp().sum(-1);   // 3 elements cannot be [2, 2]
-let err = y.check().unwrap_err();          // the first error wins
-assert_eq!(err.op_name(), Some("reshape"));
-assert!(err.location().is_some());         // where `reshape` was called
-println!("{err}");                         // "reshape at <file>:<line>:<column>: …"
+use nuvec::prelude::*;
+fn main() -> Result<()> {
+    let x = array![[1.0, 2.0, 3.0]];
+    let y = x.reshape([2, 2]).exp().sum(-1); // 3 elements cannot be [2, 2]
+    let err = y.check().unwrap_err(); // the first error wins
+    assert_eq!(err.op_name(), Some("reshape"));
+    assert!(err.location().is_some()); // where `reshape` was called
+    println!("{err}"); // "reshape at <file>:<line>:<column>: …"
 
-let ok = x.reshape([3, 1]).sum(..).check()?; // `?` belongs at the boundary
-assert_eq!(ok.item::<f32>()?, 6.0);
-# Ok(())
-# }
+    let ok = x.reshape([3, 1]).sum(..).check()?; // `?` belongs at the boundary
+    assert_eq!(ok.item::<f32>()?, 6.0);
+    Ok(())
+}
 ```
 
 A function that builds arrays and returns `Result<Array>` ends with `Ok(expr)`, or with `expr.check()` to fail early.
@@ -238,17 +239,17 @@ Call `eval()?` to finish pending work without copying values to the host. Readin
 Use `copy_to_slice` to fill an existing Rust slice in row-major order. Use `to_vec` when you need an independent vector for each result.
 
 ```rust
-use nuvec::{array, Result};
-# fn main() -> Result<()> {
-let x = array![[1, 2], [3, 4]];
-let mut output = [0; 4];
-x.copy_to_slice(&mut output)?;
-assert_eq!(output, [1, 2, 3, 4]);
+use nuvec::{Result, array};
+fn main() -> Result<()> {
+    let x = array![[1, 2], [3, 4]];
+    let mut output = [0; 4];
+    x.copy_to_slice(&mut output)?;
+    assert_eq!(output, [1, 2, 3, 4]);
 
-x.t().copy_to_slice(&mut output)?;
-assert_eq!(output, [1, 3, 2, 4]);
-# Ok(())
-# }
+    x.t().copy_to_slice(&mut output)?;
+    assert_eq!(output, [1, 3, 2, 4]);
+    Ok(())
+}
 ```
 
 The slice must contain exactly `x.size()` elements of the same dtype. A mismatch returns an error before evaluation or writes. For a larger buffer, pass `&mut output[..x.size()]`. After a device transfer error, discard the destination contents.
@@ -258,20 +259,24 @@ The slice must contain exactly `x.size()` elements of the same dtype. A mismatch
 `async_eval` submits work. A successful submission can still fail during execution. Call `eval()?` to wait without copying the output, or read the value when you need it.
 
 ```rust
-# use nuvec::prelude::*;
 use nuvec::async_eval;
-# fn expensive_step(state: &Array) -> Array { state.exp().sum(..) }
-# fn prepare_next_batch() -> Result<()> { Ok(()) }
-# fn main() -> Result<()> {
-# let state = array![1.0, 2.0];
+use nuvec::prelude::*;
+fn expensive_step(state: &Array) -> Array {
+    state.exp().sum(..)
+}
+fn prepare_next_batch() -> Result<()> {
+    Ok(())
+}
+fn main() -> Result<()> {
+    let state = array![1.0, 2.0];
 
-let step = expensive_step(&state);
-async_eval(&step)?;
-prepare_next_batch()?;
-let value = step.item::<f32>()?;
-# let _ = value;
-# Ok(())
-# }
+    let step = expensive_step(&state);
+    async_eval(&step)?;
+    prepare_next_batch()?;
+    let value = step.item::<f32>()?;
+    let _ = value;
+    Ok(())
+}
 ```
 
 ### When does computation finish?
@@ -280,14 +285,14 @@ On Metal you can use a pending result in another evaluation. The final read chec
 
 ```rust
 use nuvec::{Array, async_eval};
-# fn main() -> nuvec::Result<()> {
-let x = Array::from_slice(&[1.0f32, 2.0], [2]);
-let pending = -&x;
-async_eval(&pending)?;
-let result = -pending;
-assert_eq!(result.to_vec::<f32>()?, [1.0, 2.0]);
-# Ok(())
-# }
+fn main() -> nuvec::Result<()> {
+    let x = Array::from_slice(&[1.0f32, 2.0], [2]);
+    let pending = -&x;
+    async_eval(&pending)?;
+    let result = -pending;
+    assert_eq!(result.to_vec::<f32>()?, [1.0, 2.0]);
+    Ok(())
+}
 ```
 
-[Handling Metal errors](@/docs/gpu.md#how-work-reaches-the-gpu)
+[Handling Metal errors](@/docs/gpu.md#how-does-work-reach-the-metal-gpu)

@@ -13,6 +13,7 @@ use std::panic::Location;
 use smallvec::SmallVec;
 
 use crate::ops::imp;
+use crate::primitive::ScatterReduce;
 use crate::scalar::ScalarOrArray;
 use crate::shape::Shape;
 use crate::view::SliceArg;
@@ -568,7 +569,8 @@ impl Array {
     }
 
     /// A functional update of this array at `index` (JAX's `x.at[...]`): finish it with
-    /// [`At::set`] or [`At::add`]. It takes the array by value, so that
+    /// [`At::set`], [`At::add`], [`At::subtract`], [`At::multiply`], [`At::divide`],
+    /// [`At::maximum`] or [`At::minimum`]. It takes the array by value, so that
     /// `let x = x.at(..).set(&v);` leaves the update the only owner of `x`'s buffer and the
     /// write happens in place; `x.clone().at(..)` keeps `x`.
     ///
@@ -596,13 +598,18 @@ impl Array {
         let mut ins: SmallVec<[&Array; 4]> = SmallVec::from_slice(&[self, update]);
         ins.extend(index_arrays(&items));
         Array::sticky("slice_update", Location::caller(), &ins, || {
-            update_at(self, &items, ScalarOrArray::Array(update.clone()), false)
+            update_at(
+                self,
+                &items,
+                ScalarOrArray::Array(update.clone()),
+                ScatterReduce::None,
+            )
         })
     }
 }
 
 /// A pending functional update made by [`Array::at`].
-#[must_use = "an update does nothing until `set` or `add` is called"]
+#[must_use = "an update does nothing until `set`, `add` or another update is called"]
 #[derive(Debug, Clone)]
 pub struct At {
     base: Array,
@@ -616,14 +623,74 @@ impl At {
     /// With repeated index-array positions, one of the values wins.
     #[track_caller]
     pub fn set(self, value: impl Into<ScalarOrArray>) -> Array {
-        self.apply("at.set", Location::caller(), value.into(), false)
+        self.apply("at.set", Location::caller(), value.into(), Combine::Set)
     }
 
     /// The array with `value` added to the indexed region; repeated index-array positions
     /// accumulate (MLX's `x.at[...].add(v)`).
     #[track_caller]
     pub fn add(self, value: impl Into<ScalarOrArray>) -> Array {
-        self.apply("at.add", Location::caller(), value.into(), true)
+        self.apply("at.add", Location::caller(), value.into(), Combine::Add)
+    }
+
+    /// The array with `value` subtracted from the indexed region; repeated positions
+    /// accumulate (MLX's `x.at[...].subtract(v)`).
+    #[track_caller]
+    pub fn subtract(self, value: impl Into<ScalarOrArray>) -> Array {
+        self.apply(
+            "at.subtract",
+            Location::caller(),
+            value.into(),
+            Combine::Subtract,
+        )
+    }
+
+    /// The array with the indexed region multiplied by `value`; repeated positions
+    /// accumulate (MLX's `x.at[...].multiply(v)`).
+    #[track_caller]
+    pub fn multiply(self, value: impl Into<ScalarOrArray>) -> Array {
+        self.apply(
+            "at.multiply",
+            Location::caller(),
+            value.into(),
+            Combine::Multiply,
+        )
+    }
+
+    /// The array with the indexed region multiplied by the reciprocal of `value` (cast to
+    /// the array's dtype); repeated positions accumulate (MLX's `x.at[...].divide(v)`).
+    #[track_caller]
+    pub fn divide(self, value: impl Into<ScalarOrArray>) -> Array {
+        self.apply(
+            "at.divide",
+            Location::caller(),
+            value.into(),
+            Combine::Divide,
+        )
+    }
+
+    /// The array with the indexed region raised to at least `value`; repeated positions
+    /// keep the largest (MLX's `x.at[...].maximum(v)`). NaN propagates.
+    #[track_caller]
+    pub fn maximum(self, value: impl Into<ScalarOrArray>) -> Array {
+        self.apply(
+            "at.maximum",
+            Location::caller(),
+            value.into(),
+            Combine::Maximum,
+        )
+    }
+
+    /// The array with the indexed region lowered to at most `value`; repeated positions
+    /// keep the smallest (MLX's `x.at[...].minimum(v)`). NaN propagates.
+    #[track_caller]
+    pub fn minimum(self, value: impl Into<ScalarOrArray>) -> Array {
+        self.apply(
+            "at.minimum",
+            Location::caller(),
+            value.into(),
+            Combine::Minimum,
+        )
     }
 
     fn apply(
@@ -631,7 +698,7 @@ impl At {
         op: &'static str,
         at: &'static Location<'static>,
         value: ScalarOrArray,
-        add: bool,
+        how: Combine,
     ) -> Array {
         let At { base, items } = self;
         let failed = std::iter::once(&base)
@@ -644,10 +711,48 @@ impl At {
         if let Some(error) = failed {
             return Array::failed(error, base.dtype(), base.dims());
         }
-        match update_at(&base, &items, value, add) {
+        let updated = how
+            .value(value, base.dtype())
+            .and_then(|(value, reduce)| update_at(&base, &items, value, reduce));
+        match updated {
             Ok(out) => out,
             Err(e) => Array::failed(e.locate(op, at), base.dtype(), base.dims()),
         }
+    }
+}
+
+/// How an [`At`] update combines its value with the region.
+#[derive(Clone, Copy)]
+enum Combine {
+    Set,
+    Add,
+    Subtract,
+    Multiply,
+    Divide,
+    Maximum,
+    Minimum,
+}
+
+impl Combine {
+    /// The value to scatter and how: subtraction adds the negated value and division
+    /// multiplies by the reciprocal, as MLX.
+    fn value(self, value: ScalarOrArray, dtype: DType) -> Result<(ScalarOrArray, ScatterReduce)> {
+        let array = |v: ScalarOrArray| v.into_array(Some(dtype));
+        Ok(match self {
+            Self::Set => (value, ScatterReduce::None),
+            Self::Add => (value, ScatterReduce::Sum),
+            Self::Subtract => (
+                ScalarOrArray::Array(imp::negative(&array(value)?)?),
+                ScatterReduce::Sum,
+            ),
+            Self::Multiply => (value, ScatterReduce::Prod),
+            Self::Divide => (
+                ScalarOrArray::Array(imp::divide(1.0, &array(value)?)?),
+                ScatterReduce::Prod,
+            ),
+            Self::Maximum => (value, ScatterReduce::Max),
+            Self::Minimum => (value, ScatterReduce::Min),
+        })
     }
 }
 
@@ -659,7 +764,7 @@ fn update_along_axis(
     base: &Array,
     r: &Resolved,
     value: &Array,
-    add: bool,
+    reduce: ScatterReduce,
 ) -> Result<Option<Array>> {
     let mut adv_dims = Vec::new();
     for (slot, arg) in r.slots.iter().zip(&r.args) {
@@ -703,16 +808,17 @@ fn update_along_axis(
     index_shape.push(m);
     index_shape.extend(std::iter::repeat_n(1, post.len()));
     let indices = imp::broadcast_to(&imp::reshape_to(&linear, index_shape)?, &along)?;
-    let out = if add {
-        crate::indexing::scatter_add_along_axis(&flat_base, &indices, &update, k as isize)?
-    } else {
-        crate::indexing::put_along_axis(&flat_base, &indices, &update, k as isize)?
-    };
+    let out = crate::indexing::scatter(&flat_base, &indices, &update, k as isize, reduce)?;
     Ok(Some(imp::reshape_to(&out, dims.into())?))
 }
 
-/// `base` with the region at `items` replaced by (or, with `add`, increased by) `value`.
-fn update_at(base: &Array, items: &[IndexItem], value: ScalarOrArray, add: bool) -> Result<Array> {
+/// `base` with the region at `items` replaced by (or combined by `reduce` with) `value`.
+fn update_at(
+    base: &Array,
+    items: &[IndexItem],
+    value: ScalarOrArray,
+    reduce: ScatterReduce,
+) -> Result<Array> {
     let r = resolve(items, base.dims())?;
     let value = value.into_array(Some(base.dtype()))?;
     if !r.has_arrays() {
@@ -721,14 +827,16 @@ fn update_at(base: &Array, items: &[IndexItem], value: ScalarOrArray, add: bool)
         let indexed = basic_shape(&r, region.dims());
         let update = imp::broadcast_to(&imp::astype(&value, base.dtype())?, &indexed)?;
         let update = imp::reshape_to(&update, region.dims().into())?;
-        let update = if add {
-            imp::add(&region, &update)?
-        } else {
-            update
+        let update = match reduce {
+            ScatterReduce::None => update,
+            ScatterReduce::Sum => imp::add(&region, &update)?,
+            ScatterReduce::Prod => imp::multiply(&region, &update)?,
+            ScatterReduce::Max => imp::maximum(&region, &update)?,
+            ScatterReduce::Min => imp::minimum(&region, &update)?,
         };
         return imp::slice_update(base, &update, &r.args);
     }
-    if let Some(out) = update_along_axis(base, &r, &value, add)? {
+    if let Some(out) = update_along_axis(base, &r, &value, reduce)? {
         return Ok(out);
     }
     // Index arrays on axes that are not adjacent, mixed with partial slices or new axes:
@@ -749,11 +857,7 @@ fn update_at(base: &Array, items: &[IndexItem], value: ScalarOrArray, add: bool)
     let n = selected.size();
     let positions = imp::reshape_to(&selected, Shape::from_elem(n, 1))?;
     let update = imp::reshape_to(&imp::contiguous(&update)?, Shape::from_elem(n, 1))?;
-    let out = if add {
-        crate::indexing::scatter_add_along_axis(&flat, &positions, &update, 0)?
-    } else {
-        crate::indexing::put_along_axis(&flat, &positions, &update, 0)?
-    };
+    let out = crate::indexing::scatter(&flat, &positions, &update, 0, reduce)?;
     imp::reshape_to(&out, base.dims().into())
 }
 

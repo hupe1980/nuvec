@@ -78,7 +78,7 @@ def identity(role, binary, versions):
         files += ["chronos_forecast.py", "chronos_patch.py"]
     else:
         if role != "official":
-            files += ["../../crates/nuvec-nn/examples/chronos2.rs"]
+            files += ["../../crates/nuvec/examples/chronos2.rs"]
     root = Path(__file__).parent
     source = digest("".join(file_digest(root / f) for f in files).encode())
     hardware = platform.machine()

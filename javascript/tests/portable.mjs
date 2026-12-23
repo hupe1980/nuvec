@@ -111,6 +111,7 @@ for (const logits of [browser.array([1]), browser.array(new Float32Array(1025), 
 await assert.rejects(browser.ready(), { code: "asset_origin" });
 assert.deepEqual(Object.keys(nv), [
   "array",
+  "doctor",
   "grad",
   "loadSafetensors",
   "nn",
@@ -496,7 +497,8 @@ assert.equal(named.bias, undefined);
 layers.clear();
 assert.deepEqual(named.forward(nv.array([[1, 2]])).toList(), [[8]]);
 assert.throws(() => nv.nn.Linear.fromWeights(tensors, "head"), /head\.weight/);
-assert.throws(() => nv.nn.Linear.fromWeights(tensors, "head."), /prefix/);
+for (const prefix of [".head", "head.", "net..0"])
+  assert.throws(() => nv.nn.Linear.fromWeights(tensors, prefix), /prefix/);
 assert.throws(() => nv.nn.Linear.fromWeights(new Map([["weight", [[1]]]])), TypeError);
 for (const bias of [undefined, null, [1]]) {
   const invalid = new Map(tensors).set("bias", bias);
@@ -1404,4 +1406,11 @@ for (const traditional of [false, true]) {
   grad.evalSync().forEach((v, i) => assert.ok(Math.abs(v - 2 * (i + 1)) < 4e-6));
   for (const bad of [{ base: NaN }, { base: 1e40 }, { offset: -1 }, { offset: 2**24-1 }, { traditional: 1 }])
     assert.throws(() => nv.rope(x, bad), RangeError);
+}
+{
+  // In Node, the CPU runs Wasm; the GPU needs the native archive.
+  const { runtime, devices } = await nv.doctor();
+  assert.match(runtime, /^node /);
+  assert.deepEqual(devices.map(d => [d.backend, d.status]), [["cpu", "ready"], ["gpu", "not_built"]]);
+  assert.match(devices[1].action, /native Node archive/);
 }

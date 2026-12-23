@@ -117,7 +117,6 @@ fn tiny_design_keeps_representable_coefficients() {
     close(&fit.residuals, &[1.0]);
 }
 
-// threatspec: verifies 143-regression-forecast/SR-001
 #[test]
 fn invalid_inputs_fail_before_factorization() {
     let a = ops::ones([3, 2], DType::F64);

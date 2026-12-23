@@ -1,6 +1,6 @@
 //! `nuvec-nn` behaviour: derived modules, introspection, freezing, train/eval mode, loading
 //! and saving weights, optimizers' path-keyed state and the layers against
-//! values recorded from MLX 0.32.5.
+//! values recorded from MLX 0.33.0.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -241,7 +241,7 @@ fn optimizers_equal_mlx() {
     }
 }
 
-/// Three Adafactor steps on a `[3, 4]` matrix (factored) and a vector, against MLX 0.32.5's
+/// Three Adafactor steps on a `[3, 4]` matrix (factored) and a vector, against MLX 0.33.0's
 /// `optimizers.Adafactor` (values recorded on its CPU stream).
 #[test]
 fn adafactor_equals_mlx() {
@@ -439,6 +439,39 @@ fn load_packed_linear() {
     let mut bad = packed;
     bad.quant = nuvec::Quant::affine(32, 4);
     assert!(QuantizedLinear::from_weights(bad, None).is_err());
+}
+
+#[test]
+fn dense_linear_from_state() {
+    let mut state = BTreeMap::from([
+        ("weight".into(), array![[2.0, 3.0]]),
+        ("bias".into(), array![1.0]),
+        ("net.0.weight".into(), array![[3.0, 2.0]]),
+        ("net.01.bias".into(), array![5.0]),
+    ]);
+    for prefix in [".net", "net.", "net..0"] {
+        let err = Linear::from_state(&state, prefix).unwrap_err();
+        assert!(err.to_string().contains("prefix"));
+        let err =
+            QuantizedLinear::from_state(&state, prefix, nuvec::Quant::affine(64, 4)).unwrap_err();
+        assert!(err.to_string().contains("prefix"));
+    }
+    let err = Linear::from_state(&state, "net.1").unwrap_err();
+    assert!(err.to_string().contains("net.1.weight"));
+    state.insert("net.0.bias".into(), array![1.0, 2.0]);
+    assert!(Linear::from_state(&state, "net.0").is_err());
+    state.remove("net.0.bias");
+    let nested = Linear::from_state(&state, "net.0").unwrap();
+    let root = Linear::from_state(&state, "").unwrap();
+    assert!(nested.bias.is_none());
+    assert_eq!(
+        nuvec::graph::id(&state["net.0.weight"]),
+        nuvec::graph::id(&nested.weight)
+    );
+    state.clear();
+    let x = array![[1.0, 2.0]];
+    assert_eq!(values(&nested.forward(&x)), [7.0]);
+    assert_eq!(values(&root.forward(&x)), [9.0]);
 }
 
 #[test]
@@ -739,7 +772,7 @@ fn saving_weights() {
     model.layers[0].weight.set_frozen(true);
     let path = temp("trainable.safetensors");
     model.save_trainable(&path).unwrap();
-    let file = nuvec::io::load_safetensors(&path).unwrap();
+    let file = nuvec_io::load_safetensors(&path).unwrap();
     assert_eq!(file.tensors.keys().collect::<Vec<_>>(), ["layers.0.bias"]);
     // An unloaded placeholder is an error naming it.
     model.layers[0].weight = Param::new(
@@ -1010,8 +1043,8 @@ fn optimizer_state_is_a_tree() {
     );
 }
 
-/// Checkpoint and resume a run in two lines: `nuvec::save(path, &(model, opt))` and
-/// `nuvec::load_into(path, &mut (model, opt))`.
+/// Checkpoint and resume a run in two lines: `nuvec_io::save(path, &(model, opt))` and
+/// `nuvec_io::load_into(path, &mut (model, opt))`.
 #[test]
 fn checkpoint_and_resume_are_bit_identical() {
     random::seed(7);
@@ -1028,7 +1061,7 @@ fn checkpoint_and_resume_are_bit_identical() {
         step(&mut state);
     }
     let path = temp("resume.safetensors");
-    nuvec::save(&path, &state).unwrap();
+    nuvec_io::save(&path, &state).unwrap();
     let mut resumed = (Mlp::new(&[4, 8, 3]), Adam::new(1e-2).bias_correction());
     resumed.1.init(&resumed.0);
     let before = resumed.flatten();
@@ -1046,7 +1079,7 @@ fn checkpoint_and_resume_are_bit_identical() {
         assert_eq!(a.shape(), b.shape());
         assert_eq!(values(a), values(&b), "{name} changed after failed restore");
     }
-    nuvec::load_into(&path, &mut resumed).unwrap();
+    nuvec_io::load_into(&path, &mut resumed).unwrap();
     for _ in 0..2 {
         step(&mut state);
         step(&mut resumed);
@@ -1059,7 +1092,7 @@ fn checkpoint_and_resume_are_bit_identical() {
             "{p}"
         );
     }
-    let file = nuvec::io::load_safetensors(&path).unwrap();
+    let file = nuvec_io::load_safetensors(&path).unwrap();
     assert_eq!(file.metadata["step"], "3");
 }
 
@@ -1130,7 +1163,7 @@ fn compiled_training_steps_follow_the_structure() {
         m.inner[0].0.forward(&h)
     };
     let traces = Cell::new(0);
-    let step = nuvec::compile_mut(
+    let step = nuvec_compile::compile_mut(
         |(m, opt): &mut (Regularised, Adam), (x, y): &(Array, Array)| {
             traces.set(traces.get() + 1);
             let loss = |m: &Regularised| forward(m, x).subtract(y).multiply(2.0).sum(..);

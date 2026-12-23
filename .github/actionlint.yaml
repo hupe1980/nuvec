@@ -1,0 +1,3 @@
+# Labels of the self-hosted hardware runners (.github/workflows/hardware.yml).
+self-hosted-runner:
+  labels: [metal, cuda, a40, l4]

@@ -76,8 +76,8 @@ pub fn affine_row(
     })
 }
 
-/// Decode BF16 affine groups without materializing the full matrix.
-/// Match dequantization's two roundings before the f32 dot product.
+/// Decode BF16 affine groups without materializing the full matrix. The weights stay in
+/// f32 (as MLX's quantized products read them): one rounding, of the result.
 pub fn affine_row_bf16(
     x: &[f32],
     words: &[u32],
@@ -86,8 +86,7 @@ pub fn affine_row_bf16(
     dst: &mut [f32],
 ) -> Result<(), crate::MatmulError> {
     affine_row_impl(x, words, scales, biases, dst, |scale, code, bias| {
-        let product = half::bf16::from_f32(scale.to_f32() * code);
-        half::bf16::from_f32(product.to_f32() + bias.to_f32()).to_f32()
+        scale.to_f32() * code + bias.to_f32()
     })
 }
 

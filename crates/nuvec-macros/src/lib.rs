@@ -1,5 +1,5 @@
 //! Derive macros for nuvec, re-exported as `nuvec::Tree`, `nuvec::Static` and
-//! `nuvec_nn::Module`: use them through those crates.
+//! `nuvec::nn::Module`: use them through `nuvec`.
 //!
 //! One expansion engine generates `Leaves` and `Tree` impls; `derive(Module)` is
 //! `derive(Tree)` plus a lint against bare `Array` fields. The generated code names only

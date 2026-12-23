@@ -10,7 +10,7 @@ cargo run --release --locked -- cpu detect yolov8n.safetensors photo.jpg
 cargo run --release --locked -- cpu pose yolov8n-pose.safetensors photo.jpg
 ```
 
-Replace `cpu` with `metal` on a Metal build. The network runs on the selected device. The host resizes the image, decodes predictions and suppresses overlapping boxes per class.
+Replace `cpu` with `metal` on Apple Silicon. The network runs on the selected device. The host resizes the image, decodes predictions and suppresses overlapping boxes per class.
 
 Each JSON result has a zero-based COCO class, confidence score and `box` in original pixel coordinates (left, top, right, bottom). Pose adds 17 `points` in COCO order, each with x, y and confidence. An empty array means no detection passed the threshold.
 

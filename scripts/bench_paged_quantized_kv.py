@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["mlx==0.32.5", "mlx-lm==0.32.2"]
+# dependencies = ["mlx==0.33.0", "mlx-lm==0.32.2"]
 # ///
 """Compare dense and eight-bit pages on the same full-attention Qwen3 and token IDs.
 
@@ -227,7 +227,7 @@ def main():
                     "build",
                     "--release",
                     "-p",
-                    "nuvec-lm",
+                    "nuvec",
                     "--example",
                     "perplexity",
                 ],

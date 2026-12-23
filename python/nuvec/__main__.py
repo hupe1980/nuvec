@@ -3,55 +3,45 @@
 import argparse
 import json
 
-import numpy as np
-
 from . import (
-    Quantized,
     __version__,
     array,
-    device,
+    bfloat16,
     device_report,
     float32,
     quantized_matmul,
+    uint16,
     uint32,
 )
-from ._array import _bfloat16
-from ._device import DeviceReport
+from ._device import DeviceReport, _use
 
 
-def _verify(backend: str, workload: str | None) -> str | None:
+def _verify(workload: str | None) -> str | None:
     if workload == "bf16":
         # Both subnormal signs, negative zero, even and odd ties, then just above a tie.
-        inputs = np.array(
-            [0x8001, 0x80008001, 0x80000000, 0x3F808000, 0x3F818000, 0x41CA8003],
-            dtype=np.uint32,
-        )
-        result = array(inputs.view(np.float32)).astype("bfloat16")
-        if result.device != backend:
-            return "device"
-        if result.shape != inputs.shape:
+        words = [0x8001, 0x80008001, 0x80000000, 0x3F808000, 0x3F818000, 0x41CA8003]
+        result = array(words, dtype=uint32).view(float32).astype(bfloat16)
+        if result.shape != (len(words),):
             return "shape"
-        if result.dtype != _bfloat16():
+        if result.dtype != bfloat16:
             return "dtype"
         expected_bits = [1, 0x8001, 0x8000, 0x3F80, 0x3F82, 0x41CB]
-        return None if np.array_equal(result.numpy().view(np.uint16), expected_bits) else "value"
+        return None if result.view(uint16).tolist() == expected_bits else "value"
 
     if workload == "packed":
         # Distinct words and groups make packing order observable in the sum.
         codes = [(i + i // 8) % 16 for i in range(128)]
         words = [sum(codes[i + j] << (4 * j) for j in range(8)) for i in range(0, 128, 8)]
-        weights = Quantized(
+        result = quantized_matmul(
+            array([list(range(1, 129))], dtype=float32),
             array([words], dtype=uint32),
             array([[0.5, 0.25]], dtype=float32),
             array([[-1.0, 2.0]], dtype=float32),
         )
-        result = quantized_matmul(array([list(range(1, 129))], dtype=float32), weights)
         expected = 29932
     else:
         result = array([[1, 2]], dtype=float32) @ array([[3], [4]], dtype=float32)
         expected = 11
-    if result.device != backend:
-        return "device"
     if result.shape != (1, 1):
         return "shape"
     if result.dtype != float32:
@@ -69,7 +59,7 @@ def _check_model(report: DeviceReport, source: str) -> dict[str, str]:
     try:
         if lm.inspect(source).text != "Ready":
             raise ValueError("incomplete checkpoint")
-        with device(report.backend):
+        with _use(report.backend):
             stage = "load"
             model = lm.LocalModel(source)
             stage = "generation"
@@ -99,21 +89,15 @@ def _check(report: DeviceReport, workload: str | None) -> dict[str, str]:
     if not report.is_ready:
         return {**fields, "status": "unavailable"}
     try:
-        with device(backend):
-            reason = _verify(backend, workload)
-    except ImportError:
-        reason = "dependency" if workload == "bf16" else "execution"
+        with _use(backend):
+            reason = _verify(workload)
     except (RuntimeError, ValueError, MemoryError, OSError, TypeError):
         reason = "execution"
     if reason is None:
         return {**fields, "status": "passed"}
-    if reason == "dependency":
+    if workload == "bf16":
         action = (
-            "Check for a local ml_dtypes.py or install with python -m pip install 'ml-dtypes>=0.5'."
-        )
-    elif workload == "bf16":
-        action = (
-            "Verify the installed wheel and NumPy dtype provider."
+            "Verify the installed wheel."
             if backend == "cpu"
             else "Compare the same cast with --check cpu --workload bf16."
         )

@@ -1,10 +1,12 @@
 +++
-title = "GPU, memory and profiling"
-description = "Check CUDA support on Linux, run mixed-precision matrix products, manage Apple Metal memory and profile GPU workloads in Nuvec."
+title = "GPU support: Metal, CUDA and WebGPU"
+description = "Which devices nuvec runs on, how to select Metal or CUDA, what CUDA supports, and how to manage and profile GPU memory."
 weight = 50
 [extra]
 group = "GPU"
 +++
+
+Nuvec runs on the CPU everywhere, on Metal on Apple Silicon by default, on selected NVIDIA CUDA operations on Linux with the `cuda` feature, and on WebGPU in browsers. Call `nuvec::device_report()` in Rust or run `python -m nuvec` to see which devices are ready.
 
 ## Which package should I install?
 
@@ -14,18 +16,18 @@ group = "GPU"
 
 ## Do I need a Metal feature in Cargo?
 
-No. On macOS, `cargo add nuvec` includes Metal automatically. The same applies to `nuvec-nn` and `nuvec-lm`. All three crates expose `accelerate` for CPU math routines. The `cuda` feature enables the NVIDIA backend on Linux.
+No. The default features of `nuvec` are `metal`, `accelerate` and `lm`, so `cargo add nuvec` on macOS includes Metal and Apple's Accelerate for CPU matrix products and linear algebra, as MLX's CPU does. The `cuda` feature enables the NVIDIA backend on Linux.
 
 To run on CPU on a Mac, select `Device::cpu()` with `with_stream`. You can keep Metal available for other requests.
 
-To build without Metal, disable defaults on every Nuvec dependency. In a workspace checkout, try the same example both ways.
+To build without Metal, disable the default features; add `accelerate` and `lm` back as needed. Without `accelerate` the CPU runs pure Rust. In a workspace checkout, try the same example both ways.
 
 ```sh
-cargo run -p nuvec-nn --example digits --no-default-features -- cpu
-cargo run -p nuvec-nn --example digits --no-default-features --features metal -- metal
+cargo run -p nuvec --example digits --no-default-features -- cpu
+cargo run -p nuvec --example digits --no-default-features --features metal -- metal
 ```
 
-For `nuvec-lm`, enable `chat` explicitly if you still need chat templates. If another dependency enables Metal, `cargo tree -e features -i nuvec-core` shows which one.
+If another dependency enables Metal, `cargo tree -e features -i nuvec-core` shows which one.
 
 ## Which operations ran on each device?
 
@@ -83,7 +85,7 @@ Check the exact checkpoint with `python -m nuvec --check cuda --model /path/to/c
 
 Yes. Rust supports float32 projections on NVIDIA A40 and L4 with driver 595.112.07 on Linux x86-64. Build with CUDA 13.2. Check GPU availability with `DeviceReport::cuda()`, then run the projection below to verify kernel execution and readback. A ready device can still reject an unsupported operation or dtype.
 
-Linux uses the CPU by default. Rust and [Python](@/docs/python.md#how-do-i-run-python-on-cuda) source builds with the `cuda` feature can run f32 projections on NVIDIA GPU 0. Private Python [`+cu13` wheels](@/docs/python.md#how-do-i-switch-between-cpu-and-cuda-wheels) target x86_64 Linux with glibc 2.28+. Standard Linux wheels use the CPU.
+Linux uses the CPU by default. Rust and [Python](@/docs/python.md#how-do-i-run-python-on-cuda) source builds with the `cuda` feature can run f32 projections on NVIDIA GPU 0. Private Python [`+cu13` wheels](@/docs/python.md#how-do-i-run-python-on-cuda) target x86_64 Linux with glibc 2.28+. Standard Linux wheels use the CPU.
 
 To build, use CUDA Toolkit 13.2+ (13.3+ for Hopper), libclang and a compatible driver. The GPU must support compute capability 8.0 or later and concurrent managed access. Once installed, default float32 projections require only the NVIDIA driver for PTX compilation. Keep the CUDA toolkit on `PATH` for float16, bfloat16, TF32 or explicit tile overrides. Enable `features = ["cuda"]` on your `nuvec` dependency.
 
@@ -105,13 +107,13 @@ fn main() -> Result<()> {
 }
 ```
 
-For [rotary positions](@/docs/python.md#how-do-i-apply-rotary-positions), CUDA rotates full float32 heads in either split or adjacent pairs. Rust callers pass a scalar i32 offset to `nuvec::fast::rope`. Partial widths and custom frequency tensors require another backend.
+For [rotary positions](@/docs/python.md#run-attention), CUDA rotates full float32 heads in either split or adjacent pairs. Rust callers pass a scalar i32 offset to `nuvec::fast::rope`. Partial widths and custom frequency tensors require another backend.
 
-For ReLU, use `x.maximum(0.0)` in Rust or [`nv.relu(x)`](@/docs/python.md#how-do-i-apply-relu) in Python. For SiLU, use `x.multiply(x.sigmoid())` in Rust or `nv.silu(x)` in Python. [SwiGLU](@/docs/python.md#how-do-i-use-swiglu) adds a second projection as a multiplicative input. CUDA runs these as separate elementwise operations. Nuvec supports float32 `x.divide(y)` and `x.erf()` on CUDA. Together they let `nuvec_nn::gelu(&x)` use its standard error-function formula.
+For ReLU, use `x.maximum(0.0)` in Rust or `nv.maximum(x, 0)` in Python. For SiLU, use `x.multiply(x.sigmoid())` in Rust or `x * nv.sigmoid(x)` in Python. SwiGLU adds a second projection as a multiplicative input. CUDA runs these as separate elementwise operations. Nuvec supports float32 `x.divide(y)` and `x.erf()` on CUDA. Together they let `nuvec::nn::gelu(&x)` use its standard error-function formula.
 
-CUDA can join f32 views with `nv.concatenate` and apply [RMS normalization](@/docs/python.md#how-do-i-normalize-token-embeddings) before a projection. Joining copies each nonempty input directly into its part of the output. Normalization may need a contiguous temporary for strided inputs.
+CUDA can join f32 views with `nv.concatenate` and apply RMS normalization (`nv.fast.rms_norm`) before a projection. Joining copies each nonempty input directly into its part of the output. Normalization may need a contiguous temporary for strided inputs.
 
-For [bidirectional attention](@/docs/python.md#how-do-i-run-bidirectional-attention), use `fast::scaled_dot_product_attention` with default options or `nv.scaled_dot_product_attention`. CUDA updates softmax as keys arrive without storing a global score matrix. For unmasked float32 self-attention on an A40 with shape `[1, 20, 1500, 64]`, each warp handles four queries. Other shapes use one query per warp. Strided inputs may require contiguous copies. CUDA supports float32 forward attention without attention sinks.
+For [bidirectional attention](@/docs/python.md#run-attention), use `fast::scaled_dot_product_attention` with default options or `nv.fast.scaled_dot_product_attention`. CUDA updates softmax as keys arrive without storing a global score matrix. For unmasked float32 self-attention on an A40 with shape `[1, 20, 1500, 64]`, each warp handles four queries. Other shapes use one query per warp. Strided inputs may require contiguous copies. CUDA supports float32 forward attention without attention sinks.
 
 ### Which NVIDIA GPU is device zero?
 
@@ -185,7 +187,7 @@ fn project() -> Result<()> {
 }
 ```
 
-Run `project()` on CPU for a reference. Use `nuvec::with_stream(nuvec::Device::from_backend("cuda")?, project)?` with the CUDA feature enabled. Rust supports float32 and bfloat16 floating inputs. Mixed formats follow promotion rules. The kernel unpacks one word per lane, accumulates in float32 and rounds the output when required. See [Python packing and reuse](@/docs/python.md#how-do-i-reuse-packed-weights).
+Run `project()` on CPU for a reference. Use `nuvec::with_stream(nuvec::Device::from_backend("cuda")?, project)?` with the CUDA feature enabled. Rust supports float32 and bfloat16 floating inputs. Mixed formats follow promotion rules. The kernel unpacks one word per lane, accumulates in float32 and rounds the output when required. See [Python packing and reuse](@/docs/python.md#reuse-packed-weights).
 
 ### How much CUDA memory is my graph using?
 
@@ -196,10 +198,11 @@ To check for retained allocations, warm up the graph, record `active_bytes`, the
 ```python
 import nuvec as nv
 
-with nv.device("cuda"):
+with nv.stream(nv.gpu):
     x = nv.array([2.0, 3.0])
     before = nv.cuda_stats()
-    y = (x + x).eval()
+    y = x + x
+    nv.eval(y)
     after = nv.cuda_stats()
     assert before is not None and after is not None
     print(after.active_bytes, after.kernel_launches - before.kernel_launches)
@@ -254,7 +257,7 @@ For a CPU check on macOS or Linux, build the release example without `--features
 
 For **float16 or bfloat16**, use two matrices with the same dtype and a nonzero inner dimension. The cuTile kernel accumulates in float32 and rounds the result to the input dtype. Leave `tileiras` on `PATH` at runtime. The first call can compile a kernel. Contiguous matrices starting at offset zero avoid packing. Nuvec packs other supported views on the GPU.
 
-On Python, [reuse a matching NumPy destination](@/docs/python.md#how-do-i-reuse-a-numpy-output-buffer) for repeated host transfers. Use ordinary evaluation for these products. The strict profile covers float32. Convert the contiguous result to float32 before bias addition or activation. See the [Python example](@/docs/python.md#how-do-i-run-a-cuda-matrix-product).
+In Python, use ordinary evaluation for these products. The strict profile covers float32. Convert the contiguous result to float32 before bias addition or activation. See the [Python example](@/docs/python.md#how-do-i-run-python-on-cuda).
 
 **Float32** matrix products use full precision by default. Pass the original dimensions to `[M, K] @ [K, N]`. Nuvec chooses a kernel automatically. Vectorized kernels require K divisible by 8 and each matrix smaller than 4 GiB. For partial 64-row tiles, the size check rounds M up to the next multiple of 64.
 
@@ -270,7 +273,7 @@ For example, `[4, 512] @ [512, 1024]` uses one warp per group of 32 output colum
 
 CUDA reuses compiled functions on the same device. Changing batch size can reuse a pointwise kernel when the operation, dtype and indexing mode match. Warm up each workload before measuring steady-state latency.
 
-For `x.maximum(0.0)` in Rust or `nv.relu(x)` in Python, CUDA can skip uploading the float32 zero when the allocator returns a block that still contains it. The block follows the normal cache and memory limits. Negative zero keeps its sign when uploaded.
+For `x.maximum(0.0)` in Rust or `nv.maximum(x, 0)` in Python, CUDA can skip uploading the float32 zero when the allocator returns a block that still contains it. The block follows the normal cache and memory limits. Negative zero keeps its sign when uploaded.
 
 The [Chronos-2 input embedding](@/docs/benchmarks.md#chronos-2-input-embedding) uses the short projection kernel with 208 rows. It needs no padding or temporary matrix. The [first encoder block](@/docs/benchmarks.md#how-do-i-check-group-isolation) also exercises 53-token time attention and two-token group attention. For all 12 blocks, run the [wheel comparison](@/docs/forecasting.md#how-do-i-check-a-python-wheel).
 
@@ -404,8 +407,6 @@ MLX checks its fast attention API against separate matrix products and softmax b
 NUVEC_REQUIRE_GPU=1 cargo test --release --locked -p nuvec-gpu --features cuda --test cuda_spike attention_row_tails -- --exact
 ```
 
-The memory and profiling controls below apply to Metal.
-
 ## Can I check a graph before submitting it?
 
 Use `let pending = nuvec::schedule(&outputs);` followed by `pending.validate()?;`. The check borrows the schedule. You can then call `pending.eval()?;` or `pending.async_eval()?;`. Both paths enforce CUDA constraints even if you skip the optional check. CPU and Metal report recorded errors only. [Python example](@/docs/python.md#how-can-i-check-a-graph-without-running-it)
@@ -424,7 +425,7 @@ assert_eq!(pending.cuda_profile()?.status, "candidate");
 let report = schedule(&[y.sin()]).cuda_profile()?;
 assert_eq!(report.code, "unsupported_operation");
 assert!(!y.is_evaluated());
-# Ok::<(), nuvec::Error>(())
+Ok::<(), nuvec::Error>(())
 ```
 
 | Status | Meaning |
@@ -445,7 +446,7 @@ use nuvec::{DType, fast::{AttentionOptions, plan_cuda_attention}};
 let shape = [1, 1, 2, 64];
 let plan = plan_cuda_attention(&shape, &shape, &shape, DType::F32, &AttentionOptions::causal())?;
 assert_eq!(plan.max_intermediate_bytes, 0);
-# Ok::<(), nuvec::Error>(())
+Ok::<(), nuvec::Error>(())
 ```
 
 For causal attention, use a head width of 64, 128 or 256 and at least as many keys as queries.
@@ -465,7 +466,7 @@ The supported configuration uses CUDA device zero on stream zero, default float3
 
 Use `code` for branching and `remedy` for display. Rebuild on another device only by explicit choice. The check never migrates arrays.
 
-## How work reaches the GPU
+## How does work reach the Metal GPU?
 
 Nuvec groups Metal operations into command buffers so the CPU can prepare new work while the GPU runs.
 
@@ -476,11 +477,11 @@ Nuvec groups Metal operations into command buffers so the CPU can prepare new wo
 
 Kernels are compiled ahead of time into `nuvec.metallib` when Apple's Metal toolchain is installed. Otherwise their sources are embedded and compiled, with the same options, when the GPU is first used: about 20 seconds once, then cached by macOS (`NUVEC_METALLIB=off` selects this mode; `NUVEC_REQUIRE_METALLIB=1` makes it a build error).
 
-Metal shader validation can increase threadgroup memory requirements. Nuvec checks the compiled size before selecting an attention kernel. [See the measured memory and timing differences](/nuvec/experiments/attention-forward-resources-m4-pro.json).
+Metal shader validation can increase threadgroup memory requirements. Nuvec checks the compiled size before selecting an attention kernel. [See the measured memory and timing differences](../../experiments/attention-forward-resources-m4-pro.json).
 
 To exercise the affected routes, run `MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 NUVEC_REQUIRE_GPU=1 cargo test -p nuvec-core --test fast attention -- --test-threads=1`.
 
-When comparing revisions, give each checkout its own Cargo target directory. The kernel build script tracks the checkout path as well as shader source changes. The decode confirmation isolates its temporary working build automatically.
+When comparing revisions, give each checkout its own Cargo target directory. The kernel build script tracks the checkout path as well as shader source changes.
 
 ## Unified memory, safely
 
@@ -512,23 +513,23 @@ The memory limit bounds `active + mapped` and refuses with an out-of-memory erro
 
 ## Wired memory
 
-`memory::set_wired_limit` keeps buffers resident while the GPU runs, through Metal **residency sets** attached to the command queue. As in MLX 0.32, the wired buffers are spread over sets of at most 5% of the GPU's working set each (64 MiB at least; `MLX_RESIDENCY_SET_MAX_PCT`), up to 32, so a set that loses residency under memory pressure brings back only its own buffers; `MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS` renews the sets' residency periodically. New buffers and memory-mapped checkpoints join the sets up to the limit; raising the limit wires waiting buffers, lowering it unwires them. Mapped checkpoints are not in `active` or `peak` (which count the allocator's buffers): `mapped`, `wired_mapped`, `active_with_mapped` and `peak_with_mapped` include them. It needs macOS 15 and a Metal 3 GPU (`memory::can_wire`), and the default is 0, as in MLX.
+`memory::set_wired_limit` keeps buffers resident while the GPU runs, through Metal **residency sets** attached to the command queue. As in MLX, the wired buffers are spread over sets of at most 5% of the GPU's working set each (64 MiB at least; `MLX_RESIDENCY_SET_MAX_PCT`), up to 32, so a set that loses residency under memory pressure brings back only its own buffers; `MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS` renews the sets' residency periodically. New buffers and memory-mapped checkpoints join the sets up to the limit; raising the limit wires waiting buffers, lowering it unwires them. Mapped checkpoints are not in `active` or `peak` (which count the allocator's buffers): `mapped`, `wired_mapped`, `active_with_mapped` and `peak_with_mapped` include them. It needs macOS 15 and a Metal 3 GPU (`memory::can_wire`), and the default is 0, as in MLX.
 
 ```rust,no_run
-# fn main() -> Result<(), Box<dyn std::error::Error>> {
-let info = nuvec::metal::device_info().expect("a Metal GPU");
-nuvec::memory::set_wired_limit(info.recommended_working_set as usize)?;
-# Ok(())
-# }
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let info = nuvec::metal::device_info().expect("a Metal GPU");
+    nuvec::memory::set_wired_limit(info.recommended_working_set as usize)?;
+    Ok(())
+}
 ```
 
-`nuvec_lm::WiredLimit` does this for the duration of a generation, as mlx-lm does.
+`nuvec::lm::WiredLimit` does this for the duration of a generation, as mlx-lm does.
 
 ## Neural Accelerators (M5)
 
 M5-class GPUs have a Neural Accelerator in every GPU core, reached through Metal 4's TensorOps (`matmul2d` from Metal Performance Primitives). nuvec ships kernels for them in a second kernel library for macOS 26.2 and later; the baseline still runs on macOS 15. They cover dense GEMM (64 × 64 tiles, thin tiles of 16 or 32 rows or columns, and split K), affine 2/4/8-bit quantized products, and the sorted mixture-of-experts gather.
 
-Read `nuvec::metal::NAX_MODE` without initializing a device. The `NaxMode` variants describe precompiled kernels (`Precompiled`), embedded sources (`RuntimeSource`) or no library (`Absent`). Include a wildcard in matches for future modes. Use `nuvec::metal::nax().is_active()` for the runtime decision.
+Read `nuvec::metal::NAX_MODE` without initializing a device. The `NaxMode` variants describe precompiled kernels (`Precompiled`), embedded sources (`RuntimeSource`) or no library (`Absent`). `NaxMode` is non-exhaustive. Use `nuvec::metal::nax().is_active()` for the runtime decision.
 
 - `NUVEC_NAX=auto` (default), `on` or `off`; `nuvec::metal::nax()` reports whether they run and why not.
 - Under `auto` they run on M5-class GPUs (MLX's rule: generation 17 or later, 18 for the `p` class) and nowhere else.
@@ -540,7 +541,7 @@ Read `nuvec::metal::NAX_MODE` without initializing a device. The `NaxMode` varia
 Set `NUVEC_PROFILE=1` to record the GPU time of every kernel:
 
 ```sh
-NUVEC_PROFILE=1 cargo run --release -p nuvec-lm --example bench -- \
+NUVEC_PROFILE=1 cargo run --release -p nuvec --example bench -- \
     --model mlx-community/Qwen3-0.6B-4bit --text "Hello. " --repeats 160 --max-tokens 1
 ```
 
@@ -551,7 +552,7 @@ GPU time, 961 prompt tokens: 823.0 ms
    24.24 ms   2.9%    336  nuvec_copy_into_128_g3
 ```
 
-In this mode every dispatch runs alone and is waited for, so each total is that kernel's own cost. The GPU idles between dispatches and its clocks drop, so absolute times are inflated: use the shares to find hotspots and the benchmarks to measure speed. `NUVEC_PROFILE=shapes` also splits totals by grid size; `nuvec::metal::profile::report()` returns the table to your program.
+In this mode every dispatch runs alone and is waited for, so each total is that kernel's own cost. The GPU idles between dispatches and its clocks drop, so absolute times are inflated: use the shares to find hotspots and the benchmarks to measure speed. `NUVEC_PROFILE=shapes` also splits totals by grid size; `nuvec::metal::profile::report()` returns the table to your program, and `nuvec.metal.profile_report(reset=True)` does in Python.
 
 ## Captures
 

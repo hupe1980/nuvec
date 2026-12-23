@@ -1,7 +1,7 @@
 //! Workloads compared against MLX by `scripts/benchmarks/vs_mlx.py` (`just bench-mlx`).
 //!
-//! Prints one `name<TAB>median_us` line per workload. Each workload is warmed up, then
-//! timed over repeated runs; the median is reported.
+//! Prints one `name<TAB>median_us` line per workload. Each workload is warmed up as many
+//! times as it is timed, then timed over repeated runs; the median is reported.
 
 use std::time::Instant;
 
@@ -13,7 +13,8 @@ fn median_us(mut samples: Vec<f64>) -> f64 {
 }
 
 fn bench(name: &str, reps: usize, mut run: impl FnMut() -> Result<()>) -> Result<()> {
-    for _ in 0..3 {
+    // As many warm-up runs as timed ones: the GPU clock ramps over the first ~100 µs runs.
+    for _ in 0..reps.max(3) {
         run()?;
     }
     let samples = (0..reps)
@@ -29,6 +30,21 @@ fn bench(name: &str, reps: usize, mut run: impl FnMut() -> Result<()>) -> Result
 fn evaluated(a: Array) -> Result<Array> {
     a.eval()?;
     Ok(a)
+}
+
+/// Op-level cells: element-wise, reduction and creation kernels at 1K and 1M elements.
+fn op_cells(prefix: &str) -> Result<()> {
+    for (tag, size) in [("1k", 1_000usize), ("1m", 1_000_000)] {
+        let n = size as f64;
+        let x = evaluated(ops::arange(0.0, n, 1.0) / n as f32)?;
+        bench(&format!("{prefix}op_exp_{tag}"), 50, || x.exp().eval())?;
+        bench(&format!("{prefix}op_mul_{tag}"), 50, || (&x * &x).eval())?;
+        bench(&format!("{prefix}op_max_{tag}"), 50, || x.max(..).eval())?;
+        bench(&format!("{prefix}op_arange_{tag}"), 50, || {
+            ops::arange(0.0, n, 1.0).eval()
+        })?;
+    }
+    Ok(())
 }
 
 fn main() -> Result<()> {
@@ -68,6 +84,7 @@ fn main() -> Result<()> {
         x.eval()
     })?;
 
+    op_cells("")?;
     let a = evaluated(ops::arange(0.0, 1e6, 1.0))?;
     let b = evaluated(ops::ones([1_000_000], DType::F32))?;
     bench("add_1m", 50, || (&a + &b).eval())?;
@@ -97,6 +114,7 @@ fn main() -> Result<()> {
         }
         x.eval()
     })?;
+    op_cells("gpu_")?;
     bench("gpu_add_1m", 50, || (&a + &b).eval())?;
     bench("gpu_sum_1m", 50, || a.sum(..).eval())?;
     bench("gpu_add_strided_1m", 50, || (&m.t() + &n).eval())?;

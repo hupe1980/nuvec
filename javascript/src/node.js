@@ -8,6 +8,7 @@ function openGPU() {
 }
 export const {
   ready,
+  doctor,
   array,
   grad,
   valueAndGrad,
@@ -18,4 +19,7 @@ export const {
   rope,
   scaledDotProductAttention,
   swiglu,
-} = createAPI(openGPU, host);
+} = createAPI(openGPU, host, undefined, async () => ({
+  status: "not_built",
+  action: "Install a native Node archive for GPU execution, or use the cpu device.",
+}));

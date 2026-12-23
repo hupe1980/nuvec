@@ -9,6 +9,7 @@ from time import perf_counter
 import numpy as np
 
 import nuvec as nv
+from nuvec._device import _use
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("case", nargs="?", choices=("full", "duplicate", "constant", "weighted"))
@@ -19,7 +20,7 @@ h = i // 4 % 24
 day = i // 96
 month = np.searchsorted([31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334], day, side="right")
 y = 20.0 + np.sin(0.07 * i)
-with nv.device("cpu"):
+with _use("cpu"):
     for case, rank, rss in [
         ("full", 285, 17431.0560162),
         ("duplicate", 284, 17431.26602392),
@@ -28,7 +29,7 @@ with nv.device("cpu"):
     ]:
         if selected and selected != case:
             continue
-        weights = nv.asarray(np.full(m, 2.0)) if case == "weighted" else None
+        weights = nv.asarray(np.full(m, 2.0), nv.float64) if case == "weighted" else None
         a = np.zeros((m, n))
         a[i, 7 * h + (day + 2) % 7] = 1.0
         t = (
@@ -43,7 +44,7 @@ with nv.device("cpu"):
             a[k, 240 + (month[k] - 1) * 4 + j] = t[k] ** j
         a[:, 284] = a[:, 0] if case == "duplicate" else i / m
         start = perf_counter()
-        x, b = nv.asarray(a), nv.asarray(y)
+        x, b = nv.asarray(a, nv.float64), nv.asarray(y, nv.float64)
         print(case, "rank", rank, "input conversion ms", 1e3 * (perf_counter() - start))
         del a
         times = []
@@ -51,7 +52,7 @@ with nv.device("cpu"):
             start = perf_counter()
             fit = nv.linalg.lstsq(x, b, sample_weight=weights)
             assert abs(fit.residuals.item() - rss) < 1e-6 and fit.rank == rank
-            assert np.isfinite(fit.coefficients.numpy()).all()
+            assert np.isfinite(np.asarray(fit.coefficients)).all()
             times.append(1e3 * (perf_counter() - start))
         print("solve ms", times[1:], "median", median(times[1:]))
         del x, b

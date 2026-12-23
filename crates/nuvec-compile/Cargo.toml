@@ -9,8 +9,9 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 homepage.workspace = true
+documentation = "https://docs.rs/nuvec-compile"
 readme.workspace = true
-keywords.workspace = true
+keywords = ["mlx", "compiler", "kernel-fusion", "jit", "autodiff"]
 categories.workspace = true
 
 [features]

@@ -5,7 +5,7 @@
 //! model's type (as `nuvec::value_and_grad` returns it): `opt.update(&mut model, &grads)`.
 //! Its state is a tree (`step`, `learning_rate`, and the slots by parameter path), so an
 //! optimizer is part of a compiled training step's state and of a checkpoint
-//! (`nuvec::save(path, &(model, opt))`):
+//! (`nuvec_io::save(path, &(model, opt))`):
 //!
 //! - state is keyed by parameter path: freezing, unfreezing or replacing parameters never
 //!   moves state between them, and the state of a parameter that is not updated is kept;
@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use nuvec::tree::{Leaves, Visit, VisitMut};
-use nuvec::{Array, Category, DType, Error, OpErrorKind, Result, Tree, ops};
+use nuvec::{Array, DType, Error, OpErrorKind, Result, Tree, ops};
 
 use crate::Module;
 
@@ -1098,6 +1098,295 @@ impl Optimizer for Lion {
     state_access!(MomentumSlot);
 }
 
+/// An invalid hyperparameter, as MLX's constructors reject it.
+fn check_hyper(ok: bool, message: impl FnOnce() -> String) -> Result<()> {
+    if ok {
+        Ok(())
+    } else {
+        Err(Error::InvalidArgument(message()))
+    }
+}
+
+/// RMSprop's and Adagrad's state: the running (or summed) squared gradient.
+#[derive(Debug, Clone, Tree)]
+pub struct SquareSlot {
+    /// The squared-gradient estimate.
+    pub v: Array,
+}
+
+impl SquareSlot {
+    fn zeros(p: &Array) -> Self {
+        Self { v: zeros(p) }
+    }
+}
+
+/// RMSprop, as MLX's `optimizers.RMSprop` (Tieleman and Hinton, 2012):
+/// `v = αv + (1 − α)g²`, `w −= lr · g / (√v + eps)`.
+#[derive(Debug, Clone, Tree)]
+pub struct RmsProp {
+    #[tree(skip, static_unchecked)]
+    schedule: LearningRate,
+    #[tree(skip)]
+    alpha: f64,
+    #[tree(skip)]
+    eps: f64,
+    #[tree(rename = "")]
+    state: OptimizerState<SquareSlot>,
+}
+
+impl RmsProp {
+    /// RMSprop with MLX's defaults: `alpha = 0.99`, `eps = 1e-8`.
+    pub fn new(learning_rate: impl Into<LearningRate>) -> Self {
+        let schedule = learning_rate.into();
+        Self {
+            state: fresh(&schedule),
+            schedule,
+            alpha: 0.99,
+            eps: 1e-8,
+        }
+    }
+
+    /// Sets the smoothing constant (≥ 0).
+    pub fn alpha(mut self, alpha: f64) -> Self {
+        self.alpha = alpha;
+        self
+    }
+
+    /// Sets `eps` (> 0), added to the denominator.
+    pub fn eps(mut self, eps: f64) -> Self {
+        self.eps = eps;
+        self
+    }
+}
+
+impl Optimizer for RmsProp {
+    fn apply(&mut self, params: &[(&str, &Array)], grads: &[&Array]) -> Result<Vec<Array>> {
+        let (alpha, eps) = (self.alpha, self.eps);
+        check_hyper(alpha >= 0.0, || {
+            format!("RMSprop alpha should be >= 0, got {alpha}")
+        })?;
+        check_hyper(eps > 0.0, || {
+            format!("RMSprop eps should be > 0, got {eps}")
+        })?;
+        let f = |p: &Array, g: &Array, s: &mut SquareSlot, lr: &Array, _: &Array| {
+            let lr = rate(lr, g);
+            s.v = s.v.multiply(alpha).add(g.square().multiply(1.0 - alpha));
+            p.subtract(lr.multiply(g).divide(s.v.sqrt().add(eps)))
+        };
+        step(
+            &mut self.state,
+            &self.schedule,
+            params,
+            grads,
+            SquareSlot::zeros,
+            f,
+        )
+    }
+
+    state_access!(SquareSlot);
+}
+
+/// Adagrad, as MLX's `optimizers.Adagrad` (Duchi et al., 2011): `v += g²`,
+/// `w −= lr · g / (√v + eps)`.
+#[derive(Debug, Clone, Tree)]
+pub struct Adagrad {
+    #[tree(skip, static_unchecked)]
+    schedule: LearningRate,
+    #[tree(skip)]
+    eps: f64,
+    #[tree(rename = "")]
+    state: OptimizerState<SquareSlot>,
+}
+
+impl Adagrad {
+    /// Adagrad with MLX's default `eps = 1e-8`.
+    pub fn new(learning_rate: impl Into<LearningRate>) -> Self {
+        let schedule = learning_rate.into();
+        Self {
+            state: fresh(&schedule),
+            schedule,
+            eps: 1e-8,
+        }
+    }
+
+    /// Sets `eps` (> 0), added to the denominator.
+    pub fn eps(mut self, eps: f64) -> Self {
+        self.eps = eps;
+        self
+    }
+}
+
+impl Optimizer for Adagrad {
+    fn apply(&mut self, params: &[(&str, &Array)], grads: &[&Array]) -> Result<Vec<Array>> {
+        let eps = self.eps;
+        check_hyper(eps > 0.0, || {
+            format!("Adagrad eps should be > 0, got {eps}")
+        })?;
+        let f = |p: &Array, g: &Array, s: &mut SquareSlot, lr: &Array, _: &Array| {
+            let lr = rate(lr, g);
+            s.v = s.v.add(g.square());
+            p.subtract(lr.multiply(g).divide(s.v.sqrt().add(eps)))
+        };
+        step(
+            &mut self.state,
+            &self.schedule,
+            params,
+            grads,
+            SquareSlot::zeros,
+            f,
+        )
+    }
+
+    state_access!(SquareSlot);
+}
+
+/// AdaDelta's state: the running squared gradient and squared update.
+#[derive(Debug, Clone, Tree)]
+pub struct AdaDeltaSlot {
+    /// The squared-gradient estimate.
+    pub v: Array,
+    /// The squared-update estimate.
+    pub u: Array,
+}
+
+impl AdaDeltaSlot {
+    fn zeros(p: &Array) -> Self {
+        Self {
+            v: zeros(p),
+            u: zeros(p),
+        }
+    }
+}
+
+/// AdaDelta, as MLX's `optimizers.AdaDelta` (Zeiler, 2012): `v = ρv + (1 − ρ)g²`,
+/// `d = √(u + eps) / √(v + eps) · g`, `u = ρu + (1 − ρ)d²`, `w −= lr · d`.
+#[derive(Debug, Clone, Tree)]
+pub struct AdaDelta {
+    #[tree(skip, static_unchecked)]
+    schedule: LearningRate,
+    #[tree(skip)]
+    rho: f64,
+    #[tree(skip)]
+    eps: f64,
+    #[tree(rename = "")]
+    state: OptimizerState<AdaDeltaSlot>,
+}
+
+impl AdaDelta {
+    /// AdaDelta with MLX's defaults: `rho = 0.9`, `eps = 1e-6`.
+    pub fn new(learning_rate: impl Into<LearningRate>) -> Self {
+        let schedule = learning_rate.into();
+        Self {
+            state: fresh(&schedule),
+            schedule,
+            rho: 0.9,
+            eps: 1e-6,
+        }
+    }
+
+    /// Sets the decay coefficient (≥ 0).
+    pub fn rho(mut self, rho: f64) -> Self {
+        self.rho = rho;
+        self
+    }
+
+    /// Sets `eps` (> 0), added under both square roots.
+    pub fn eps(mut self, eps: f64) -> Self {
+        self.eps = eps;
+        self
+    }
+}
+
+impl Optimizer for AdaDelta {
+    fn apply(&mut self, params: &[(&str, &Array)], grads: &[&Array]) -> Result<Vec<Array>> {
+        let (rho, eps) = (self.rho, self.eps);
+        check_hyper(rho >= 0.0, || {
+            format!("AdaDelta rho should be >= 0, got {rho}")
+        })?;
+        check_hyper(eps > 0.0, || {
+            format!("AdaDelta eps should be > 0, got {eps}")
+        })?;
+        let f = |p: &Array, g: &Array, s: &mut AdaDeltaSlot, lr: &Array, _: &Array| {
+            let lr = rate(lr, g);
+            s.v = s.v.multiply(rho).add(g.square().multiply(1.0 - rho));
+            let d = s.u.add(eps).sqrt().divide(s.v.add(eps).sqrt()).multiply(g);
+            s.u = s.u.multiply(rho).add(d.square().multiply(1.0 - rho));
+            p.subtract(lr.multiply(&d))
+        };
+        step(
+            &mut self.state,
+            &self.schedule,
+            params,
+            grads,
+            AdaDeltaSlot::zeros,
+            f,
+        )
+    }
+
+    state_access!(AdaDeltaSlot);
+}
+
+/// Adamax, as MLX's `optimizers.Adamax` (Kingma and Ba, 2015): Adam with the infinity
+/// norm, `m = β₁m + (1 − β₁)g`, `v = max(β₂v, |g|)`, `w −= lr · m / (v + eps)`.
+#[derive(Debug, Clone, Tree)]
+pub struct Adamax {
+    #[tree(skip, static_unchecked)]
+    schedule: LearningRate,
+    #[tree(skip)]
+    betas: (f64, f64),
+    #[tree(skip)]
+    eps: f64,
+    #[tree(rename = "")]
+    state: OptimizerState<AdamSlot>,
+}
+
+impl Adamax {
+    /// Adamax with MLX's defaults: betas `(0.9, 0.999)`, `eps = 1e-8`.
+    pub fn new(learning_rate: impl Into<LearningRate>) -> Self {
+        let schedule = learning_rate.into();
+        Self {
+            state: fresh(&schedule),
+            schedule,
+            betas: (0.9, 0.999),
+            eps: 1e-8,
+        }
+    }
+
+    /// Sets the betas.
+    pub fn betas(mut self, b1: f64, b2: f64) -> Self {
+        self.betas = (b1, b2);
+        self
+    }
+
+    /// Sets `eps`, added to the denominator.
+    pub fn eps(mut self, eps: f64) -> Self {
+        self.eps = eps;
+        self
+    }
+}
+
+impl Optimizer for Adamax {
+    fn apply(&mut self, params: &[(&str, &Array)], grads: &[&Array]) -> Result<Vec<Array>> {
+        let ((b1, b2), eps) = (self.betas, self.eps);
+        let f = |p: &Array, g: &Array, s: &mut AdamSlot, lr: &Array, _: &Array| {
+            let lr = rate(lr, g);
+            s.m = s.m.multiply(b1).add(g.multiply(1.0 - b1));
+            s.v = s.v.multiply(b2).maximum(g.abs());
+            p.subtract(lr.multiply(&s.m).divide(s.v.add(eps)))
+        };
+        step(
+            &mut self.state,
+            &self.schedule,
+            params,
+            grads,
+            AdamSlot::zeros,
+            f,
+        )
+    }
+
+    state_access!(AdamSlot);
+}
+
 /// Muon, as MLX's `optimizers.Muon`: momentum (Nesterov by default) whose update is
 /// orthogonalised by Newton–Schulz iterations for parameters of two or more dimensions.
 #[derive(Debug, Clone, Tree)]
@@ -1359,8 +1648,8 @@ impl Optimizer for MultiOptimizer {
 }
 
 /// `grads` scaled so that their joint L2 norm is at most `max_norm`, and that norm before
-/// scaling, as MLX's `optimizers.clip_grad_norm` (float16 norms in float32). A negative
-/// `max_norm` gives failed arrays.
+/// scaling, as MLX's `optimizers.clip_grad_norm`: the norm and the scaling in float32, each
+/// gradient cast back to its dtype. A negative `max_norm` gives failed arrays.
 #[track_caller]
 pub fn clip_grad_norm<T: Tree>(grads: &T, max_norm: f32) -> (T, Array) {
     if max_norm < 0.0 {
@@ -1373,11 +1662,7 @@ pub fn clip_grad_norm<T: Tree>(grads: &T, max_norm: f32) -> (T, Array) {
     }
     let mut squared: Option<Array> = None;
     grads.for_each(|_, g| {
-        let g = if g.dtype() == DType::F16 {
-            g.astype(DType::F32)
-        } else {
-            g.clone()
-        };
+        let g = g.astype(DType::F32);
         let s = g.multiply(&g).sum(..);
         squared = Some(match squared.take() {
             Some(acc) => acc.add(&s),
@@ -1386,13 +1671,6 @@ pub fn clip_grad_norm<T: Tree>(grads: &T, max_norm: f32) -> (T, Array) {
     });
     let total = squared.unwrap_or_else(|| Array::from(0.0f32)).sqrt();
     let normalizer = ops::divide(f64::from(max_norm), total.add(1e-6)).minimum(1.0);
-    let clipped = grads.map(|_, g| {
-        let scaled = g.multiply(&normalizer);
-        if g.dtype().category() == Category::Float {
-            scaled.astype(g.dtype())
-        } else {
-            scaled
-        }
-    });
+    let clipped = grads.map(|_, g| g.astype(DType::F32).multiply(&normalizer).astype(g.dtype()));
     (clipped, total)
 }

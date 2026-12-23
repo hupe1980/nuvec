@@ -1,11 +1,9 @@
 //! Offline structural checks. Source selection and shard discovery are shared with loading.
 use super::{Config, Tokenizer, dropped, model_files};
-use nuvec::{
-    Error, Result,
-    io::{
-        json::{self, Json, quote},
-        safetensors_layout,
-    },
+use nuvec::{Error, Result};
+use nuvec_io::{
+    json::{self, Json, quote},
+    safetensors_layout,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -211,7 +209,7 @@ pub(super) fn select_checkpoint(model: &str) -> Result<(PathBuf, Selection)> {
 fn cached(hub: &Path, model: &str) -> Result<(PathBuf, Selection)> {
     if !model.split('/').all(basename) {
         return Err(invalid(format!(
-            "{model}: not a local directory or cache ID"
+            "{model}: not a local directory or a Hub id (owner/name)"
         )));
     }
     let repo = hub.join(format!("models--{}", model.replace('/', "--")));
@@ -219,7 +217,8 @@ fn cached(hub: &Path, model: &str) -> Result<(PathBuf, Selection)> {
     let main = repo.join("refs/main");
     let missing = || {
         invalid(format!(
-            "{model}: not a directory and not in the Hugging Face cache at {}",
+            "{model}: not a local directory and not in the Hugging Face cache at {}; \
+             download it with `nuvec pull {model}` or `LocalModel::from_hub`",
             hub.display()
         ))
     };

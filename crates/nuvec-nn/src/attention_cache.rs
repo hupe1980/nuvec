@@ -88,8 +88,11 @@ impl AttentionCache {
         if q.device().backend() == "cuda" && !matches!(width, 64 | 128 | 256) {
             return Err(invalid("CUDA requires head width 64, 128 or 256"));
         }
-        if tokens > self.capacity - self.len {
-            return Err(invalid("capacity exceeded"));
+        let remaining = self.capacity - self.len;
+        if tokens > remaining {
+            return Err(invalid(&format!(
+                "token capacity exceeded ({tokens} requested, {remaining} available). For a longer sequence, replay the prefix in a larger cache"
+            )));
         }
         let shape = [batch, kv, self.capacity, width];
         if let Some([keys, _]) = &self.storage

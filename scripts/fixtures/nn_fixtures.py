@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["mlx==0.32.5", "numpy==2.5.4"]
+# dependencies = ["mlx==0.33.0", "numpy==2.5.4"]
 # ///
 """Records `mlx.nn` and `mlx.optimizers` results as test fixtures for nuvec-nn.
 
@@ -268,6 +268,84 @@ put("pool", x1=xp1, x2=xp2, x3=xp3,
     max2d=nn.MaxPool2d(3, stride=2, padding=1)(xp2), avg2d_tiled=nn.AvgPool2d(2)(xp2[:, :6]),
     avg2d_padded=nn.AvgPool2d(3, stride=2, padding=1)(xp2), max3d=nn.MaxPool3d(2)(xp3),
     avg3d=nn.AvgPool3d((2, 1, 2), stride=(1, 1, 2), padding=(1, 0, 0))(xp3))
+
+# MLX 0.33 clips in float32 for every dtype: bfloat16 squares sum in float32.
+gb = [rand(64, 64).astype(mx.bfloat16) * 30, rand(7)]
+(clipped, norm) = optim.clip_grad_norm(gb, 2.0)
+put("clip_bf16", g0=gb[0], g1=gb[1], c0=clipped[0], c1=clipped[1], norm=norm)
+
+# ── Losses: values (no reduction) and gradients of the mean ───────────────
+
+# Their own generator, so the cases above keep their draws.
+loss_rng = np.random.default_rng(20261222)
+
+
+def l_rand(*shape: int) -> mx.array:
+    return mx.array(loss_rng.normal(size=shape).astype(np.float32))
+
+
+L = nn.losses
+logits = l_rand(4, 5) * 3
+labels = mx.array([1, 4, 0, 2], dtype=mx.int32)
+probs = mx.softmax(l_rand(4, 5), axis=-1)
+cw = mx.abs(l_rand(4))
+target = l_rand(3, 4)
+bits = mx.array((loss_rng.random((3, 4)) > 0.5).astype(np.float32))
+signs = bits * 2 - 1
+var = mx.abs(l_rand(3, 4)) + 0.1
+logq = nn.log_softmax(l_rand(3, 4), axis=-1)
+pos, neg = l_rand(3, 4), l_rand(3, 4)
+s2, rank = l_rand(5), mx.array([1.0, -1.0, 1.0, 1.0, -1.0])
+put("loss_in", logits=logits, labels=labels, probs=probs, class_weights=cw,
+    target=target, bits=bits, signs=signs, var=var, logq=logq, positives=pos, negatives=neg,
+    s2=s2, rank=rank)
+
+LOSSES = {
+    "ce_index": lambda x: L.cross_entropy(x, labels),
+    "ce_probs": lambda x: L.cross_entropy(x, probs),
+    "ce_weighted_smoothed": lambda x: L.cross_entropy(x, labels, weights=cw, label_smoothing=0.1),
+    "ce_probs_smoothed": lambda x: L.cross_entropy(x, probs, label_smoothing=0.2),
+    "ce_axis0": lambda x: L.cross_entropy(x.T, labels, axis=0),
+    "nll": lambda x: L.nll_loss(nn.log_softmax(x, axis=-1), labels),
+    "bce_logits": lambda x: L.binary_cross_entropy(x[:3, :4], bits, reduction="none"),
+    "bce_logits_weighted": lambda x: L.binary_cross_entropy(x[:3, :4], bits, weights=var, reduction="none"),
+    "bce_probs": lambda x: L.binary_cross_entropy(mx.sigmoid(x[:3, :4]), bits, with_logits=False, reduction="none"),
+    "l1": lambda x: L.l1_loss(x[:3, :4], target, reduction="none"),
+    "mse": lambda x: L.mse_loss(x[:3, :4], target, reduction="none"),
+    "gaussian_nll": lambda x: L.gaussian_nll_loss(x[:3, :4], target, var, reduction="none"),
+    "gaussian_nll_full": lambda x: L.gaussian_nll_loss(x[:3, :4], target, var, full=True, reduction="none"),
+    "kl_div": lambda x: L.kl_div_loss(nn.log_softmax(x, axis=-1)[:3, :4], logq),
+    "smooth_l1": lambda x: L.smooth_l1_loss(x[:3, :4], target, beta=0.5, reduction="none"),
+    "triplet": lambda x: L.triplet_loss(x[:3, :4], pos, neg),
+    "triplet_p1": lambda x: L.triplet_loss(x[:3, :4], pos, neg, p=1, margin=0.5),
+    "hinge": lambda x: L.hinge_loss(x[:3, :4], signs),
+    "huber": lambda x: L.huber_loss(x[:3, :4], target, delta=0.7),
+    "log_cosh": lambda x: L.log_cosh_loss(x[:3, :4], target),
+    "cosine": lambda x: L.cosine_similarity_loss(x[:3, :4], target),
+    "cosine_axis0": lambda x: L.cosine_similarity_loss(x[:3, :4], target, axis=0),
+    "margin_ranking": lambda x: L.margin_ranking_loss(x[0, :], s2, rank, margin=0.3),
+}
+for name, f in LOSSES.items():
+    value = f(logits)
+    grad = mx.grad(lambda x: f(x).mean())(logits)
+    put(f"loss_{name}", value=value, grad=grad)
+
+# ── RMSprop, Adagrad, AdaDelta, Adamax: three steps as the optimizers above ──
+
+for name, make in {
+    "rmsprop": lambda: optim.RMSprop(0.01),
+    "rmsprop_alpha": lambda: optim.RMSprop(optim.exponential_decay(0.05, 0.9), alpha=0.9, eps=1e-6),
+    "adagrad": lambda: optim.Adagrad(0.1),
+    "adadelta": lambda: optim.AdaDelta(1.0),
+    "adadelta_rho": lambda: optim.AdaDelta(0.5, rho=0.5, eps=1e-4),
+    "adamax": lambda: optim.Adamax(0.1),
+    "adamax_betas": lambda: optim.Adamax(0.05, betas=[0.8, 0.9], eps=1e-6),
+}.items():
+    opt, p = make(), dict(params)
+    for i, g in enumerate(grads):
+        p = opt.apply_gradients(g, p)
+        mx.eval(p)
+        put(f"optim_{name}", **{f"s{i}_{k}": p[k] for k in p})
 
 mx.eval(out)
 OUT.parent.mkdir(parents=True, exist_ok=True)

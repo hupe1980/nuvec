@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["mlx==0.32.5"]
+# dependencies = ["mlx==0.33.0"]
 # ///
 """Attention under a score-memory cap at long-prefill chunk shapes: the measurements behind
 nuvec's capped routing rule (`capped_tiled` in the attention planner) and its uncapped

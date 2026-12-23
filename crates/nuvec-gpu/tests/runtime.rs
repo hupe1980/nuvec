@@ -755,6 +755,39 @@ fn unordered_work_on_busy_memory_and_reads_of_unsubmitted_writes_are_refused() {
     assert_gpu_ok();
 }
 
+#[test]
+fn a_buffer_read_then_written_in_one_command_buffer_orders_later_readers() {
+    let _long = long_running();
+    let Some(device) = device() else { return };
+    let pipeline = device.pipeline("nuvec_add_f32").unwrap();
+    let n = 1 << 16;
+    let mut x = device.buffer_from(&f32s(&vec![1.0; n])).unwrap();
+    let mut y = device.new_buffer(n * 4).unwrap();
+    // Many uses of `x` in one command buffer: first reads, then a write.
+    let mut cmd = device.ordered_command_buffer().unwrap();
+    for _ in 0..100 {
+        add(&mut cmd, &device, &x, &x, &mut y, n as u32);
+    }
+    add(&mut cmd, &device, &y, &y, &mut x, n as u32);
+    // The write is not submitted yet: another command buffer may not read `x`.
+    let mut early = device.ordered_command_buffer().unwrap();
+    let mut z = device.new_buffer(n * 4).unwrap();
+    assert_eq!(
+        try_add(&mut early, &pipeline, &x, &x, &mut z, n as u32),
+        Err(GpuError::BufferInUse)
+    );
+    drop(early);
+    let pending = cmd.commit_then(record_failure);
+    // A later reader waits for the write.
+    let mut reader = device.ordered_command_buffer().unwrap();
+    add(&mut reader, &device, &x, &x, &mut z, n as u32);
+    reader.commit().wait().unwrap();
+    pending.wait();
+    assert!(read_f32(&z).iter().all(|&v| v == 8.0));
+    assert!(!x.in_use() && !y.in_use() && !z.in_use());
+    assert_gpu_ok();
+}
+
 /// Metal source for kernel `name` (`out[i] = 7`) with `count` distinct helper functions,
 /// slow to compile for large counts. `salt` keeps Metal's compiler cache from returning an
 /// earlier compilation.

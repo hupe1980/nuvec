@@ -18,11 +18,9 @@ cuda = ["nuvec/cuda"]
 
 [dependencies]
 half.workspace = true
-nuvec = { workspace = true, features = ["accelerate", "metal"] }
-nuvec-lm.workspace = true
-nuvec-nn.workspace = true
+nuvec = { workspace = true, features = ["accelerate", "metal", "lm"] }
 numpy = { version = "0.30", features = ["half"] }
-pyo3 = { version = "0.30", features = ["abi3-py311"] }
+pyo3 = { version = "0.30", features = ["abi3-py311", "experimental-inspect"] }
 
 [lints]
 workspace = true

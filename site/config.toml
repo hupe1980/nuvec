@@ -1,6 +1,6 @@
 base_url = "https://hupe1980.github.io/nuvec"
-title = "nuvec — Lazy arrays and autodiff for Rust, Python and JavaScript"
-description = "Nuvec is a Rust machine learning library with Python and JavaScript APIs. Train on CPU or Metal and run inference with CUDA, WebAssembly or WebGPU."
+title = "nuvec — Local machine learning and LLMs in Rust, Python and JavaScript"
+description = "Nuvec reimplements Apple MLX in pure Rust, with MLX's Python API and a JavaScript package. Train on CPU or Metal. Run inference on CUDA, Wasm or WebGPU."
 default_language = "en"
 compile_sass = true
 minify_html = true
@@ -28,6 +28,7 @@ include_content = true
 index_format = "elasticlunr_json"
 
 [extra]
+version = "0.26.0"
 repo = "https://github.com/hupe1980/nuvec"
 docs_rs = "https://docs.rs/nuvec"
-tagline = "Lazy arrays and autodiff for Rust, Python and JavaScript."
+tagline = "Embeddable machine learning for local AI in Rust, Python and JavaScript."

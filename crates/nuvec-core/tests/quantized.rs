@@ -2501,6 +2501,13 @@ fn packed_cpu_row_views_and_gradients() {
                     assert!(u.to_bits() == v.to_bits() || (u.is_nan() && v.is_nan()));
                 }
             };
+            // Combine offset weights with offset and strided small batches.
+            let batch = random(&mut rng, &[9, k], DType::F32);
+            let strided = random(&mut rng, &[k, 8], DType::F32).t();
+            for rows in [2, 3, 8] {
+                check(&batch.i(1..rows + 1), &q);
+                check(&strided.i(..rows), &q);
+            }
             check(&x, &q);
             check(&x.squeeze(0), &q);
             check(&random(&mut rng, &[k, 2], DType::F32).i((.., 0..1)).t(), &q);
@@ -2595,10 +2602,18 @@ fn packed_cpu_bf16_row_matches_dense_bits() {
                 let matrix = random(&mut rng, &[68, k], DType::BF16);
                 let (w, s, b) = parts(aq(&matrix, group, 4));
                 let q = qw(&w.i(1..), &s.i(1..), &b.i(1..), group, 4);
+                // MLX's CPU: float32 weights and sums, one rounding to bfloat16.
+                let (s32, b32) = (s.i(1..).astype(DType::F32), b.i(1..).astype(DType::F32));
+                let dense = qw(&w.i(1..), &s32, &b32, group, 4).dequantize(None).t();
                 let strided = random(&mut rng, &[k, 2], DType::BF16).i((.., 0..1)).t();
                 for a in [x.clone(), x.reshape([1, 1, k]), strided] {
                     let actual = a.quantized_matmul(&q, true).to_vec::<bf16>().unwrap();
-                    let expected = a.matmul(&q.dequantize(None).t()).to_vec::<bf16>().unwrap();
+                    let expected = a
+                        .astype(DType::F32)
+                        .matmul(&dense)
+                        .astype(DType::BF16)
+                        .to_vec::<bf16>()
+                        .unwrap();
                     assert_eq!(actual.len(), 67);
                     assert!(
                         actual

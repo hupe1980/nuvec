@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["mlx==0.33.0"]
+# dependencies = ["mlx==0.33.0", "numpy>=2"]
 # ///
 """Compiled element-wise functions (GELU, SwiGLU gating, an Adam step): nuvec vs MLX on
 the same machine, uncompiled and compiled.
@@ -11,11 +11,15 @@ alternating the two programs twice, then prints microseconds per call and the nu
 time ratios with their geometric means.
 
 Usage: `just bench-compile`. Use `uv run scripts/benchmarks/compile.py --replay` for CPU replay.
+Use --adam for matched trials. Redirect stdout to save every sample. Columns are
+size, dtype, variant, mode, first runtime,
+Nuvec µs and MLX µs. First use includes compilation, excluding process startup.
 """
 
 from __future__ import annotations
 
 import math
+import os
 import platform
 import subprocess
 import sys
@@ -100,12 +104,106 @@ def nuvec_results() -> dict[tuple[str, int, str], tuple[float, float]]:
     return out
 
 
+def matched_adam(n: int, label: str, variant: str) -> None:
+    """One fresh driver and one Rust process per case. Emit paired microseconds."""
+    import numpy as np
+
+    if os.environ.get("NUVEC_PROFILE", "0") != "0":
+        raise ValueError("Run the Rust bench directly for profiling. Disable NUVEC_PROFILE for timings.")
+    if n not in SIZES or label not in DTYPES or variant not in ("eager", "compiled"):
+        raise ValueError("unknown Adam case")
+    dtype = DTYPES[label]
+    mx.set_default_device(mx.gpu)
+    run = mx.compile(adam) if variant == "compiled" else adam
+    # Tiling gives both runtimes the same exactly representable inputs.
+    table = (1 + np.arange(127)[:, None] * np.arange(1, 5) % 127) / 128
+    xs = [mx.array(np.resize(col, n).astype(label)) for col in table.T]
+    mx.eval(xs)
+    start = time.perf_counter_ns()
+    first = run(*xs)
+    mx.eval(first)
+    cold = (time.perf_counter_ns() - start) / 1000
+    second = run(*first, xs[3][::-1])
+    tol = 1e-5 if dtype == mx.float32 else 5e-3
+    p, m, v, g = table.T
+    for result in (first, second):
+        m = 0.9 * m + 0.1 * g
+        v = 0.999 * v + 0.001 * g * g
+        p = p - 1e-3 * m / (np.sqrt(v) + 1e-8)
+        for actual, ref in zip(reversed(result), (v, m, p), strict=True):
+            if actual.dtype != dtype or actual.shape != (n,):
+                raise ValueError("unexpected Adam output")
+            np.testing.assert_allclose(np.asarray(actual), np.resize(ref, n), rtol=tol, atol=tol)
+        g = g[(n - 1 - np.arange(127)) % 127]
+    del first, second, result, actual
+
+    def mlx_sample(mode):
+        reps = min(max(100_000_000 // n, 20), 4000) if mode == "burst" else 1
+        start = time.perf_counter_ns()
+        for _ in range(reps - 1):
+            mx.async_eval(run(*xs))
+        y = run(*xs)
+        built = time.perf_counter_ns()
+        mx.eval(y)
+        stop = built if mode == "build" else time.perf_counter_ns()
+        return (stop - start) / (1000 * reps)
+
+    def record(mode, order, a, b):
+        if not sys.stdout.isatty():
+            print(n, label, variant, mode, order, a, b)
+
+    cmd = ["cargo", "bench", "-q", "-p", "nuvec-compile", "--bench", "compile",
+           "--", "--adam", str(n), label, variant]
+    with subprocess.Popen(cmd, cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          text=True) as proc:
+        def rust_sample(mode):
+            print(mode, file=proc.stdin, flush=True)
+            return float(proc.stdout.readline())
+
+        rust_cold = float(proc.stdout.readline())
+        record("first", "mlx", rust_cold, cold)
+        print(f"{n} {label} {variant} · Nuvec / MLX µs · first {rust_cold:.2f} / {cold:.2f}",
+              file=sys.stderr)
+        for mode in ("build", "completed", "burst"):
+            samples = {"rust": [], "mlx": []}
+            for i in range(-10, 60):
+                if i % 2:
+                    a, b = rust_sample(mode), mlx_sample(mode)
+                else:
+                    b, a = mlx_sample(mode), rust_sample(mode)
+                if i >= 0:
+                    order = "rust" if i % 2 else "mlx"
+                    samples[order].append((a, b))
+                    record(mode, order, a, b)
+            for order, pairs in samples.items():
+                a, b = np.asarray(pairs).T
+                p95 = np.quantile([a, b], 0.95, axis=1, method="inverted_cdf")
+                print(f"  {mode} ({order} first) p50 {np.median(a):.2f} / {np.median(b):.2f}"
+                      f"  p95 {p95[0]:.2f} / {p95[1]:.2f}  paired {np.median(a/b):.3f}×",
+                      file=sys.stderr)
+        proc.stdin.close()
+        if proc.wait():
+            raise RuntimeError("Rust Adam benchmark failed")
+
+
 def main() -> None:
+    if sys.argv[1:] == ["--adam"]:
+        for n in reversed(SIZES):
+            for label in DTYPES:
+                for variant in ("compiled", "eager"):
+                    subprocess.run([sys.executable, __file__, "--adam", str(n), label, variant],
+                                   check=True)
+        return
+    if len(sys.argv) == 5 and sys.argv[1] == "--adam":
+        matched_adam(int(sys.argv[2]), sys.argv[3], sys.argv[4])
+        return
     if sys.argv[1:] == ["--replay"]:
         print("CPU replay · steps, first trace + replay (ns), warm replay (ns), completed (ns)", flush=True)
         subprocess.run(["cargo", "bench", "-q", "-p", "nuvec-compile", "--bench", "compile",
                         "--", "--replay"], cwd=ROOT, check=True)
         return
+    if sys.argv[1:]:
+        raise SystemExit("usage: compile.py [--replay | --adam [SIZE DTYPE eager|compiled]]")
     runs = [(nuvec_results(), mlx_results()) for _ in range(2)]
 
     def best(side, key, i):

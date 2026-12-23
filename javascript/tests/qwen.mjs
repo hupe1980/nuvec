@@ -3,7 +3,7 @@ import { loadDecoder } from "./package/lm.js";
 
 async function rejects(fn, code) {
   try { await fn(); } catch (e) {
-    if (e.code === code) return;
+    if (e.code === code) return e;
     throw e;
   }
   throw Error("expected " + code);
@@ -33,12 +33,35 @@ export async function trial() {
   for (const eos of [-1, 0.5, 151936, 2 ** 32]) {
     await rejects(() => loadDecoder({ ...files, checkpoint: { ...checkpoint, eos } }), "checkpoint");
   }
+  const controller = new AbortController();
+  const opening = loadDecoder({ ...files, signal: controller.signal });
+  controller.abort();
+  await rejects(() => opening, "cancelled");
+  // Make the known first prediction the stop token for this run.
+  const early = await loadDecoder({ ...files, checkpoint: { ...checkpoint, eos: 12095 } });
+  try {
+    const done = await early.generate("The capital of France is", {
+      maxTokens: 1, onText() { throw Error("EOS leaked into stream"); },
+    });
+    if (done.finishReason !== "eos" || done.promptTokens !== 5 || done.text || done.tokens.length)
+      throw Error("immediate EOS");
+  } finally { early.dispose(); }
   const begin = performance.now();
   const model = await loadDecoder(files);
   const load = performance.now() - begin;
   const samples = [];
   try {
-    await rejects(() => model.generate("1".repeat(513)), "context");
+    for (const [count, maxTokens] of [[482, 32], [513, 1], [2, 512]]) {
+      const error = await rejects(() => model.generate("1".repeat(count), { maxTokens }), "context");
+      if (error.promptTokens !== count || error.maxPromptTokens !== count - 1 ||
+          error.maxTokens !== maxTokens) throw Error("wrong prompt budget");
+    }
+    const expanded = await rejects(() => model.generate("\u0344".repeat(400)), "context");
+    if (expanded.promptTokens <= 800 || expanded.maxPromptTokens !== 497)
+      throw Error("NFC expansion lost the prompt budget");
+    const bytes = await rejects(() => model.generate("a".repeat(4097)), "context");
+    if ("promptTokens" in bytes) throw Error("byte limit cannot predict token count");
+    await rejects(() => model.generate("a", { maxTokens: 0 }), "context");
     await rejects(() => model.generate("🙂".repeat(1025)), "context");
     await rejects(() => model.generate("The capital of France is", { maxTokens: 509 }), "context");
     await rejects(() => model.generate("a", { maxTokens: 513 }), "context");
@@ -48,12 +71,12 @@ export async function trial() {
       const pending = model.generate(prompt);
       await rejects(() => model.generate("x"), "busy");
       const { text, tokens } = await pending;
-      console.log(prompt, text, String(tokens));
-      if (String(tokens) !== String(ids) || !text.length) throw Error("token mismatch");
       samples.push(performance.now()-t);
+      if (String(tokens) !== String(ids) || !text.length) throw Error("token mismatch");
     }
     const check = await model.generate("The capital of France is", { maxTokens: 1 });
-    if (check.text !== " Paris" || String(check.tokens) !== "12095") throw Error("decode");
+    if (check.finishReason !== "length" || check.promptTokens !== 5 ||
+        check.text !== " Paris" || String(check.tokens) !== "12095") throw Error("decode");
     const lengths = [];
     for (const [length, ids] of Object.entries(expected)) {
       if (!/^\d+$/.test(length)) continue;
@@ -69,7 +92,8 @@ export async function trial() {
           streamed += chunk;
         },
       });
-      if (String(result.tokens) !== String(ids) || streamed !== result.text)
+      if (result.promptTokens !== n || result.finishReason !== "length" ||
+          String(result.tokens) !== String(ids) || streamed !== result.text)
         throw Error("prefix mismatch at " + n + " tokens: " + result.tokens);
       lengths.push([n, first, performance.now() - t]);
     }
@@ -104,6 +128,8 @@ export async function trial() {
     } finally { rejected.dispose(); }
     const damaged = await corrupt(weights);
     await rejects(() => loadDecoder({ checkpoint, weights: damaged, tokenizer }), "checkpoint");
+    const intact = await model.generate("Hello", { maxTokens: 1 });
+    if (intact.tokens[0] !== expected.Hello[0]) throw Error("failed open affected live model");
     return { load, samples, lengths, resident: model.residentBytes };
   } finally { model.dispose(); }
 }

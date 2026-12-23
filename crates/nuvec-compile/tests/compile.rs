@@ -240,9 +240,27 @@ fn one_kernel_computes_several_outputs() {
     };
     let mut rng = Rng(11);
     let compiled = compile_flat(adam);
+    // Reuse the callable across devices and consume the moments first.
+    for (device, g) in [
+        (Device::gpu(0), 0.5f32),
+        (Device::cpu(), -0.5),
+        (Device::gpu(0), 0.25),
+    ] {
+        nuvec_core::with_stream(device, || {
+            let xs = [array![1.0f32], array![0.5f32], array![0.25f32], array![g]];
+            let mut out = compiled(&xs).unwrap();
+            let mut reference = adam(&xs).unwrap();
+            assert!(
+                out.iter()
+                    .all(|a| a.stream() == Stream::default_for(device))
+            );
+            out.reverse();
+            reference.reverse();
+            assert_eq!(bits(&out), bits(&reference));
+        });
+    }
     for dtype in [DType::F32, DType::F16, DType::BF16] {
-        // Random layouts, then contiguous inputs, whose kernel computes several elements
-        // per thread (the size is not a multiple of their count).
+        // Compare strided and contiguous multi-output updates on an odd length.
         let shape = [3, 70_001];
         let random: Vec<Array> = (0..4).map(|_| input(&mut rng, &shape, dtype)).collect();
         let n = 3 * 70_001;
@@ -259,6 +277,25 @@ fn one_kernel_computes_several_outputs() {
                 "one operation"
             );
             assert_eq!(bits(&out), bits(&adam(&xs).unwrap()), "{dtype}");
+        }
+    }
+}
+
+#[test]
+fn single_output_fusion_handles_offset_views_and_partial_threads() {
+    if !gpu() {
+        return;
+    }
+    let f = |xs: &[Array]| Ok(vec![xs[0].multiply(2.0).add(1.0)]);
+    let compiled = compile_flat(f);
+    for dtype in [DType::F16, DType::F32] {
+        let data: Vec<f32> = (0..65_540).map(|i| (i % 127) as f32).collect();
+        let x = Array::from_slice(&data, [data.len()]).astype(dtype);
+        x.eval().unwrap();
+        for n in 65_535..=65_539 {
+            let input = [x.i(1..n + 1)];
+            let result = compiled(&input).unwrap();
+            assert_eq!(bits(&result), bits(&f(&input).unwrap()), "{dtype} {n}");
         }
     }
 }

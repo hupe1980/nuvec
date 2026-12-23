@@ -618,3 +618,43 @@ template [[host_name("nuvec_copy_128_g3")]] [[kernel]] void copy_g3<uint4>(
 template [[host_name("nuvec_copy_128_g3s")]] [[kernel]] void copy_g3s<uint4>(
     device const uint4*, device uint4*, constant long&, constant int*, constant long*,
     constant int&, uint3);
+
+// `arange`: `start + i·step` rounded once to T. The host takes these kernels only when the
+// sum is exact in their arithmetic (dyadic bounds within 2^24 units for float, integers in
+// T's range for long), so the result equals nuvec's CPU value computed in float64.
+template <typename T>
+[[kernel]] void arange_f(
+    constant float& start [[buffer(0)]],
+    constant float& step [[buffer(1)]],
+    device T* out [[buffer(2)]],
+    uint i [[thread_position_in_grid]]) {
+    out[i] = static_cast<T>(start + float(i) * step);
+}
+
+template <typename T>
+[[kernel]] void arange_i(
+    constant long& start [[buffer(0)]],
+    constant long& step [[buffer(1)]],
+    device T* out [[buffer(2)]],
+    uint i [[thread_position_in_grid]]) {
+    out[i] = static_cast<T>(start + long(i) * step);
+}
+
+#define NUVEC_ARANGE_F(name, T)                                                             \
+    template [[host_name("nuvec_arange_" #name)]] [[kernel]] void arange_f<T>(               \
+        constant float&, constant float&, device T*, uint);
+#define NUVEC_ARANGE_I(name, T)                                                             \
+    template [[host_name("nuvec_arange_" #name)]] [[kernel]] void arange_i<T>(               \
+        constant long&, constant long&, device T*, uint);
+
+NUVEC_ARANGE_F(float32, float)
+NUVEC_ARANGE_F(float16, half)
+NUVEC_ARANGE_F(bfloat16, bfloat)
+NUVEC_ARANGE_I(int8, char)
+NUVEC_ARANGE_I(int16, short)
+NUVEC_ARANGE_I(int32, int)
+NUVEC_ARANGE_I(int64, long)
+NUVEC_ARANGE_I(uint8, uchar)
+NUVEC_ARANGE_I(uint16, ushort)
+NUVEC_ARANGE_I(uint32, uint)
+NUVEC_ARANGE_I(uint64, ulong)

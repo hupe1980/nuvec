@@ -50,6 +50,9 @@ pub fn map1<A: Copy, U>(shape: &[usize], a: View<'_, A>, out: &mut [U], f: impl 
         out,
         |row, [ba], [sa]| match lane(a.data, ba, sa, row.len()) {
             Lane::Slice(x) => row.iter_mut().zip(x).for_each(|(o, &x)| *o = f(x)),
+            la if let Some(x) = la.stepped(row.len()) => {
+                row.iter_mut().zip(x).for_each(|(o, &x)| *o = f(x));
+            }
             la => row
                 .iter_mut()
                 .enumerate()
@@ -89,6 +92,18 @@ pub fn map2<A: Copy, B: Copy, U>(
                 }
                 (Lane::Repeat(x), Lane::Slice(y)) => {
                     row.iter_mut().zip(y).for_each(|(o, &y)| *o = f(x, y))
+                }
+                (Lane::Slice(x), lb) if let Some(y) = lb.stepped(n) => {
+                    row.iter_mut()
+                        .zip(x)
+                        .zip(y)
+                        .for_each(|((o, &x), &y)| *o = f(x, y));
+                }
+                (la, Lane::Slice(y)) if let Some(x) = la.stepped(n) => {
+                    row.iter_mut()
+                        .zip(x)
+                        .zip(y)
+                        .for_each(|((o, &x), &y)| *o = f(x, y));
                 }
                 (la, lb) => row
                     .iter_mut()
@@ -161,6 +176,21 @@ impl<T: Copy> Lane<'_, T> {
             Self::Slice(x) => x[j],
             Self::Repeat(x) => *x,
             Self::Strided { data, start, step } => data[index(start + j as isize * step)],
+        }
+    }
+}
+
+impl<'a, T: Copy> Lane<'a, T> {
+    /// A positive-stride lane of `n` elements as a bounds-checked-once slice walked with
+    /// `step_by` (no per-element match), or `None` for other lanes.
+    fn stepped(&self, n: usize) -> Option<std::iter::StepBy<std::slice::Iter<'a, T>>> {
+        match *self {
+            Self::Strided { data, start, step } if step > 0 && n > 0 => {
+                let first = index(start);
+                let last = index(start + (n as isize - 1) * step);
+                Some(data[first..=last].iter().step_by(step as usize))
+            }
+            _ => None,
         }
     }
 }

@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT
 //
 // MLX's Hadamard transform kernels (mlx/backend/metal/kernels/hadamard.h and the codelets of
-// mlx/backend/metal/hadamard.cpp), ported from MLX v0.32.4: butterflies in float32 within
-// a radix pass, rounded to the input type between passes and stages, as MLX's (so the
-// bits are MLX's). One change: the size of a pass is a template parameter and its stride
-// an argument (no run-time compilation).
+// mlx/backend/metal/hadamard.cpp), ported from MLX v0.33.0: butterflies in float32,
+// rounded to the input type only between kernels (stages), as MLX's (so the bits are
+// MLX's). One change: the size of a pass is a template parameter and its stride an
+// argument (no run-time compilation).
 //
 // Copyright © 2024 Apple Inc. Licensed under the MIT License:
 // https://github.com/ml-explore/mlx/blob/main/LICENSE
@@ -131,7 +131,8 @@ METAL_FUNC void hadamard_radix_m<28>(thread float* x) {
 }
 
 // A transform of size N = 2^k over every N elements (`stride` 1) or over every N elements
-// `stride` apart.
+// `stride` apart. Intermediates stay in float32 (a float threadgroup buffer), so one kernel
+// rounds once, as MLX 0.33's: the first step reads device memory and the last writes it.
 template <typename TI, typename TO, int N, int max_radix, int read_width>
 [[kernel]] void hadamard_n(
     const device TI* in [[buffer(0), function_constant(had_has_input)]],
@@ -140,35 +141,17 @@ template <typename TI, typename TO, int N, int max_radix, int read_width>
     constant const int& stride [[buffer(3)]],
     uint3 elem [[thread_position_in_grid]]) {
   if (is_function_constant_defined(had_in_place) && had_in_place) in = reinterpret_cast<const device TI*>(out);
-  constexpr short num_threads = N / max_radix;
   constexpr short logN = __builtin_ctz(N);
   constexpr short logR = __builtin_ctz(max_radix);
   constexpr short num_steps = logN / logR;
   constexpr short logFinal = logN % logR;
   constexpr short final_radix = 1 << (logFinal);
+  constexpr short num_threads = N / max_radix;
 
   size_t batch_idx = size_t(elem.y) * N * stride + elem.z;
   short i = elem.x;
 
-  threadgroup TO buf[N];
-
-  if (stride == 1) {
-    HADAMARD_UNROLL
-    for (short j = 0; j < max_radix / read_width; j++) {
-      short index = j * read_width * num_threads + i * read_width;
-      HADAMARD_UNROLL
-      for (short r = 0; r < read_width; r++) {
-        buf[index + r] = TO(in[batch_idx + index + r]);
-      }
-    }
-  } else {
-    HADAMARD_UNROLL
-    for (short j = 0; j < max_radix; j++) {
-      buf[j * num_threads + i] = TO(in[batch_idx + size_t(j * num_threads + i) * stride]);
-    }
-  }
-
-  threadgroup_barrier(mem_flags::mem_threadgroup);
+  threadgroup float buf[N];
 
   float x[max_radix];
   short h = 1;
@@ -179,15 +162,22 @@ template <typename TI, typename TO, int N, int max_radix, int read_width>
     short j = ((i - k) << logR) + k;
     HADAMARD_UNROLL
     for (short r = 0; r < max_radix; r++) {
-      x[r] = buf[j + h * r];
+      x[r] = (s == 0) ? float(in[batch_idx + size_t(j + r) * stride]) : buf[j + h * r];
     }
     hadamard_radix<max_radix>(x);
-    HADAMARD_UNROLL
-    for (short r = 0; r < max_radix; r++) {
-      buf[j + h * r] = TO(x[r]);
+    if (final_radix == 1 && s == num_steps - 1) {
+      HADAMARD_UNROLL
+      for (short r = 0; r < max_radix; r++) {
+        out[batch_idx + size_t(j + h * r) * stride] = TO(x[r] * scale);
+      }
+    } else {
+      HADAMARD_UNROLL
+      for (short r = 0; r < max_radix; r++) {
+        buf[j + h * r] = x[r];
+      }
+      h <<= logR;
+      threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    h <<= logR;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 
   if (final_radix > 1) {
@@ -203,25 +193,8 @@ template <typename TI, typename TO, int N, int max_radix, int read_width>
       hadamard_radix<final_radix>(x);
       HADAMARD_UNROLL
       for (short r = 0; r < final_radix; r++) {
-        buf[j + h * r] = TO(x[r]);
+        out[batch_idx + size_t(j + h * r) * stride] = TO(x[r] * scale);
       }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-  }
-
-  if (stride == 1) {
-    HADAMARD_UNROLL
-    for (short j = 0; j < max_radix / read_width; j++) {
-      short index = j * read_width * num_threads + i * read_width;
-      HADAMARD_UNROLL
-      for (short r = 0; r < read_width; r++) {
-        out[batch_idx + index + r] = TO(float(buf[index + r]) * scale);
-      }
-    }
-  } else {
-    HADAMARD_UNROLL
-    for (short j = 0; j < max_radix; j++) {
-      out[batch_idx + size_t(j * num_threads + i) * stride] = TO(float(buf[j * num_threads + i]) * scale);
     }
   }
 }

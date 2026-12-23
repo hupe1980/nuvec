@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["mlx==0.32.5", "mlx-lm==0.32.2"]
+# dependencies = ["mlx==0.33.0", "mlx-lm==0.32.2"]
 # ///
 """Single DeepSeek-V3.2 attention layer, release and pinned upstream peers on the same Mac.
 
@@ -210,7 +210,7 @@ def main():
             "build",
             "--release",
             "-p",
-            "nuvec-lm",
+            "nuvec",
             "--example",
             "sparse_mla_bench",
         ],
@@ -265,7 +265,7 @@ def main():
                         "run",
                         "--no-project",
                         "--with",
-                        "mlx==0.32.5",
+                        "mlx==0.33.0",
                         "--with",
                         f"mlx-lm @ git+https://github.com/ml-explore/mlx-lm@{UPSTREAM}",
                         "python",

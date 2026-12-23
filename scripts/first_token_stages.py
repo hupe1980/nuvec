@@ -86,7 +86,7 @@ def build(destination, candidate):
         with (lib / "src/lib.rs").open("a") as out:
             out.write("\nmod stage_marks;\npub use stage_marks::{stage_mark, stage_report};\n")
         shutil.copyfile(FIXTURES / "probe.rs", lib / f"examples/{PROBE}.rs")
-        subprocess.run(["cargo", "build", "--release", "--locked", "-p", "nuvec-lm", "--example", PROBE],
+        subprocess.run(["cargo", "build", "--release", "--locked", "-p", "nuvec", "--example", PROBE],
                        cwd=tree, env={**os.environ, "CARGO_TARGET_DIR": str(tree / "target")}, check=True)
         identity = {"native_sha256": native, "binary_sha256": sha(binary(tree)), "base_commit": tag}
         (tree / "identity.json").write_text(json.dumps(identity))

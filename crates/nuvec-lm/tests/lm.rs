@@ -35,7 +35,7 @@ fn fixture(name: &str) -> (PathBuf, Vec<u32>, Vec<f32>, Vec<i32>, Vec<u32>) {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures")
         .join(name);
-    let expected = nuvec::io::load_safetensors(dir.join("expected.safetensors"))
+    let expected = nuvec_io::load_safetensors(dir.join("expected.safetensors"))
         .unwrap()
         .tensors;
     let logits = &expected["logits"];
@@ -162,7 +162,7 @@ fn recorded_gpu() -> bool {
 /// read as one family, a wrapper's vocabulary taking precedence (mlx-lm's `gemma4`).
 #[test]
 fn gemma4_model_types_read_alike() {
-    use nuvec::io::json;
+    use nuvec_io::json;
     let text = std::fs::read_to_string(
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/gemma4_kv_f32/config.json"),
     )
@@ -1150,7 +1150,7 @@ fn qwen3_tokenizer_matches_hugging_face() {
     // model's tokenizer.json in the local Hugging Face cache.
     let path =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/qwen3_tokenizer.json");
-    let fixture = nuvec::io::json::parse(&std::fs::read(path).unwrap()).unwrap();
+    let fixture = nuvec_io::json::parse(&std::fs::read(path).unwrap()).unwrap();
     let model = fixture.get("model").and_then(|m| m.as_str()).unwrap();
     let Ok(dir) = nuvec_lm::resolve(model) else {
         eprintln!("skipped: {model} is not in the Hugging Face cache");
@@ -1179,7 +1179,7 @@ fn sampler_filters_match_mlx_lm() {
     }
     let path =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/samplers.safetensors");
-    let fixtures = nuvec::io::load_safetensors(path).unwrap().tensors;
+    let fixtures = nuvec_io::load_safetensors(path).unwrap().tensors;
     let logprobs = &fixtures["logprobs"];
     let cases: [(&str, Array); 6] = [
         ("top_p_0.9", apply_top_p(logprobs, 0.9).unwrap()),
@@ -1242,7 +1242,7 @@ fn sampling_draws_only_kept_tokens() {
     }
     let path =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/samplers.safetensors");
-    let fixtures = nuvec::io::load_safetensors(path).unwrap().tensors;
+    let fixtures = nuvec_io::load_safetensors(path).unwrap().tensors;
     let logprobs = &fixtures["logprobs"];
     let greedy = Sampler::default()
         .sample(logprobs)
@@ -1272,6 +1272,93 @@ fn sampling_draws_only_kept_tokens() {
                 "row {row} drew {t}"
             );
         }
+    }
+}
+
+/// A generation that owns its model handle (`into_owned`, as bindings keep one) continues
+/// exactly where the borrowed one was, and outlives the model it was started from.
+#[test]
+fn owned_generations_continue_where_they_were() {
+    if !gpu() {
+        return;
+    }
+    let (dir, prompt, _, _, greedy) = fixture("qwen3_f32");
+    let options = GenerateOptions {
+        max_tokens: greedy.len(),
+        ..Default::default()
+    };
+    let owned = {
+        let model = load_model(&dir).unwrap();
+        let mut g = generate(&model, &prompt, options).unwrap();
+        let first: Vec<u32> = g.by_ref().take(3).collect::<nuvec::Result<_>>().unwrap();
+        assert_eq!(first, greedy[..3]);
+        g.into_owned()
+    };
+    let rest: Vec<u32> = owned.collect::<nuvec::Result<_>>().unwrap();
+    assert_eq!(rest, greedy[3..]);
+}
+
+/// With penalties and logit bias, speculative decoding gives plain decoding's tokens: each
+/// verification row is penalized with the draft tokens before it.
+#[test]
+fn speculative_decoding_keeps_penalized_output() {
+    use nuvec_lm::{
+        Draft, DraftPolicy, Drafter, Model, Penalties, PromptLookup, speculative_generate,
+    };
+    if !gpu() {
+        return;
+    }
+    struct Fixed {
+        prompt: usize,
+        tokens: Vec<u32>,
+    }
+    impl Drafter for Fixed {
+        fn draft(&mut self, _: &Model, context: &[u32], max: usize) -> nuvec::Result<Draft> {
+            let done = context.len() - self.prompt;
+            let d: Vec<u32> = self.tokens.iter().skip(done).take(max).copied().collect();
+            Ok(Draft::from_tokens(&d))
+        }
+    }
+    for name in ["qwen3_f32", "qwen3_5_f32"] {
+        let (dir, prompt, _, _, greedy) = fixture(name);
+        let model = load_model(&dir).unwrap();
+        let options = exact(GenerateOptions {
+            max_tokens: greedy.len(),
+            penalties: Penalties {
+                logit_bias: vec![(greedy[1], -3.0)],
+                repetition_penalty: 1.5,
+                presence_penalty: 0.5,
+                frequency_penalty: 0.25,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let plain: Vec<u32> = generate(&model, &prompt, options.clone())
+            .unwrap()
+            .collect::<nuvec::Result<_>>()
+            .unwrap();
+        assert_ne!(plain, greedy, "{name}: the penalties change the output");
+        let run = |drafter: Box<dyn Drafter>, policy| {
+            let mut g =
+                speculative_generate(&model, &prompt, options.clone(), drafter, policy).unwrap();
+            let ids: Vec<u32> = g.by_ref().collect::<nuvec::Result<_>>().unwrap();
+            (ids, g.stats())
+        };
+        let oracle = Fixed {
+            prompt: prompt.len(),
+            tokens: plain.clone(),
+        };
+        let (ids, stats) = run(Box::new(oracle), DraftPolicy::Fixed(4));
+        assert_eq!(ids, plain, "{name}: oracle drafts");
+        assert_eq!(stats.accepted, stats.drafted, "{name}: {stats:?}");
+        let wrong = Fixed {
+            prompt: prompt.len(),
+            tokens: plain.iter().map(|t| (t + 1) % 128).collect(),
+        };
+        let (ids, _) = run(Box::new(wrong), DraftPolicy::Adaptive(3));
+        assert_eq!(ids, plain, "{name}: wrong drafts");
+        let (ids, _) = run(Box::<PromptLookup>::default(), DraftPolicy::Auto);
+        assert_eq!(ids, plain, "{name}: prompt lookup");
     }
 }
 
@@ -1493,7 +1580,7 @@ fn speculative_decoding_keeps_the_greedy_output() {
 /// random `fc` (the drafts are poor; the output must not depend on them).
 fn mtp_file(source: &str) -> PathBuf {
     let (dir, ..) = fixture(source);
-    let weights = nuvec::io::load_safetensors(dir.join("model.safetensors"))
+    let weights = nuvec_io::load_safetensors(dir.join("model.safetensors"))
         .unwrap()
         .tensors;
     let mut out: Vec<(String, nuvec::Array)> = Vec::new();
@@ -1519,7 +1606,7 @@ fn mtp_file(source: &str) -> PathBuf {
         std::process::id()
     ));
     let refs: Vec<(&str, &nuvec::Array)> = out.iter().map(|(k, v)| (k.as_str(), v)).collect();
-    nuvec::io::save_safetensors(&path, &refs, &[]).unwrap();
+    nuvec_io::save_safetensors(&path, &refs, &[]).unwrap();
     path
 }
 
@@ -1537,7 +1624,7 @@ fn the_mtp_head_equals_mlx_lm_s_layers() {
     use nuvec_nn::Module;
     for name in ["qwen3_5_f32", "qwen3_5_moe_f32"] {
         let (dir, prompt, ..) = fixture(name);
-        let want = nuvec::io::load_safetensors(dir.join("mtp_expected.safetensors"))
+        let want = nuvec_io::load_safetensors(dir.join("mtp_expected.safetensors"))
             .unwrap()
             .tensors["logits"]
             .to_vec::<f32>()
@@ -1546,7 +1633,7 @@ fn the_mtp_head_equals_mlx_lm_s_layers() {
         assert!(!model.has_mtp());
         model.config.mtp_layers = 1;
         let file = dir.join("mtp.safetensors");
-        let bytes: usize = nuvec::io::load_safetensors(&file)
+        let bytes: usize = nuvec_io::load_safetensors(&file)
             .unwrap()
             .tensors
             .values()
@@ -1677,7 +1764,7 @@ fn mtp_drafts_keep_the_greedy_output() {
     let bad =
         std::env::temp_dir().join(format!("nuvec-mtp-bad-{}.safetensors", std::process::id()));
     let fc = nuvec::ops::zeros([64, 100], nuvec::DType::F32);
-    nuvec::io::save_safetensors(&bad, &[("mtp.fc.weight", &fc)], &[]).unwrap();
+    nuvec_io::save_safetensors(&bad, &[("mtp.fc.weight", &fc)], &[]).unwrap();
     let err = model.attach_mtp(&bad).unwrap_err().to_string();
     assert!(err.contains("mtp.") || err.contains("fc"), "{err}");
     let _ = std::fs::remove_file(&bad);
@@ -1710,7 +1797,7 @@ fn sampled_speculation_keeps_the_sampling_distribution() {
     };
     let options = |seed| GenerateOptions {
         max_tokens: 3,
-        sampler,
+        sampler: sampler.clone(),
         seed: Some(seed),
         ..Default::default()
     };
@@ -1837,7 +1924,7 @@ fn sampled_speculation_passes_a_chi_square_test() {
     };
     let options = |seed| GenerateOptions {
         max_tokens: 3,
-        sampler,
+        sampler: sampler.clone(),
         seed: Some(seed),
         ..Default::default()
     };
@@ -1991,7 +2078,7 @@ fn generation_stops_at_either_files_end_of_sequence_ids() {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/eos");
     let config = Config::from_file(dir.join("config.json")).unwrap();
     let expected =
-        nuvec::io::json::parse(&std::fs::read(dir.join("expected.json")).unwrap()).unwrap();
+        nuvec_io::json::parse(&std::fs::read(dir.join("expected.json")).unwrap()).unwrap();
     let want: Vec<u32> = expected
         .get("eos_token_ids")
         .and_then(|i| i.as_array())
@@ -2146,7 +2233,7 @@ fn sampler_settings_are_checked_and_filters_chain_as_mlx_lm() {
     for sampler in invalid {
         let options = GenerateOptions {
             max_tokens: 4,
-            sampler,
+            sampler: sampler.clone(),
             ..Default::default()
         };
         assert!(sampler.validate().is_err(), "{sampler:?}");
@@ -2189,7 +2276,7 @@ fn sampler_settings_are_checked_and_filters_chain_as_mlx_lm() {
     // Chained: top-p 0.9, min-p 0.05, then top-k 20 keep exactly mlx-lm's tokens.
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/samplers_chained.safetensors");
-    let fixtures = nuvec::io::load_safetensors(path).unwrap().tensors;
+    let fixtures = nuvec_io::load_safetensors(path).unwrap().tensors;
     let logprobs = &fixtures["logprobs"];
     let chained = apply_top_k(
         &apply_min_p(&apply_top_p(logprobs, 0.9).unwrap(), 0.05, 1).unwrap(),
@@ -2237,7 +2324,7 @@ fn sampler_settings_are_checked_and_filters_chain_as_mlx_lm() {
 #[test]
 fn malformed_configs_are_errors_and_tying_is_inferred() {
     use nuvec_lm::Config;
-    let parse = |text: &str| Config::from_json(&nuvec::io::json::parse(text.as_bytes()).unwrap());
+    let parse = |text: &str| Config::from_json(&nuvec_io::json::parse(text.as_bytes()).unwrap());
     let base = r#""model_type": "qwen3", "hidden_size": 64, "num_hidden_layers": 2,
         "intermediate_size": 128, "num_key_value_heads": 2, "vocab_size": 128"#;
     assert!(parse(&format!("{{{base}, \"num_attention_heads\": 4}}")).is_ok());
@@ -2413,7 +2500,7 @@ fn byte_level_tokenizer(
         vocab.join(","),
         merges.join(",")
     );
-    nuvec_lm::Tokenizer::from_json(&nuvec::io::json::parse(text.as_bytes()).unwrap()).unwrap()
+    nuvec_lm::Tokenizer::from_json(&nuvec_io::json::parse(text.as_bytes()).unwrap()).unwrap()
 }
 
 /// The calling thread's CPU time, in seconds.
@@ -2637,7 +2724,7 @@ fn parameter_lists_equal_the_checkpoints() {
             let path = entry.unwrap().path();
             let file_name = path.file_name().unwrap().to_str().unwrap().to_owned();
             if file_name.starts_with("model") && file_name.ends_with(".safetensors") {
-                file.extend(nuvec::io::load_safetensors(&path).unwrap().tensors);
+                file.extend(nuvec_io::load_safetensors(&path).unwrap().tensors);
             }
         }
         // mlx-lm's sanitize drops the multimodal wrapper's prefix and rotary frequencies.
@@ -2747,7 +2834,7 @@ mod lora {
                 std::process::id()
             ));
             model.save_trainable(&path).unwrap();
-            let file = nuvec::io::load_safetensors(&path).unwrap();
+            let file = nuvec_io::load_safetensors(&path).unwrap();
             let mut saved: Vec<&String> = file.tensors.keys().collect();
             saved.sort();
             let mut want: Vec<&String> = trainable.iter().collect();
@@ -2797,7 +2884,7 @@ mod lora {
                 scratch.join("adapter_config.json"),
             )
             .unwrap();
-            let weights = nuvec::io::load_safetensors(source.join("adapters.safetensors"))
+            let weights = nuvec_io::load_safetensors(source.join("adapters.safetensors"))
                 .unwrap()
                 .tensors;
             let name = weights.keys().find(|k| k.ends_with(".lora_a")).unwrap();
@@ -2811,7 +2898,7 @@ mod lora {
                     broken.remove(name);
                 }
                 let refs: Vec<_> = broken.iter().map(|(k, v)| (k.as_str(), v)).collect();
-                nuvec::io::save_safetensors(scratch.join("adapters.safetensors"), &refs, &[])
+                nuvec_io::save_safetensors(scratch.join("adapters.safetensors"), &refs, &[])
                     .unwrap();
                 let error = lora::load_adapters(&scratch, &mut model)
                     .unwrap_err()
@@ -2833,7 +2920,7 @@ mod lora {
         let (dir, prompt, ..) = fixture("qwen3_moe_f32");
         let parent = dir.parent().unwrap();
         let source = parent.join("adapters_qwen3_moe");
-        let read = |p| nuvec::io::load_safetensors(p).unwrap().tensors;
+        let read = |p| nuvec_io::load_safetensors(p).unwrap().tensors;
         let expected = read(source.join("expected.safetensors"));
         let original = read(source.join("adapters.safetensors"));
         let scratch = std::env::temp_dir().join(format!("nuvec-126-{}", std::process::id()));
@@ -2874,7 +2961,7 @@ mod lora {
                 assert_eq!(logits(&replay, &prompt), adapted);
 
                 let (name, factor) = original.first_key_value().unwrap();
-                nuvec::io::save_safetensors(
+                nuvec_io::save_safetensors(
                     scratch.join("adapters.safetensors"),
                     &[(name.as_str(), factor)],
                     &[],
@@ -2899,7 +2986,7 @@ mod lora {
                     .into_iter()
                     .find(|(k, _)| k == frozen)
                     .unwrap();
-                nuvec::io::save_safetensors(&partial, &[(frozen, &weight.zeros_like())], &[])
+                nuvec_io::save_safetensors(&partial, &[(frozen, &weight.zeros_like())], &[])
                     .unwrap();
                 assert!(lora::load_weights(&partial, &mut model).is_err());
                 for corrupt in [factor.astype(DType::U32), factor.reshape([-1])] {
@@ -2907,7 +2994,7 @@ mod lora {
                         .iter()
                         .map(|(k, v)| (k.as_str(), if k == name { &corrupt } else { v }))
                         .collect();
-                    nuvec::io::save_safetensors(&partial, &tensors, &[]).unwrap();
+                    nuvec_io::save_safetensors(&partial, &tensors, &[]).unwrap();
                     assert!(lora::load_adapters(&scratch, &mut base).is_err());
                     assert!(lora::load_weights(&partial, &mut model).is_err());
                 }
@@ -3005,7 +3092,7 @@ mod lora {
                 "load_model leaves the model in eval mode"
             );
             let file =
-                nuvec::io::load_safetensors(adapter_dir.join("adapters.safetensors")).unwrap();
+                nuvec_io::load_safetensors(adapter_dir.join("adapters.safetensors")).unwrap();
             assert_eq!(file.tensors.len(), n);
             let params: std::collections::BTreeMap<String, Array> =
                 model.parameters().into_iter().collect();
@@ -3017,7 +3104,7 @@ mod lora {
                     "{adapters}: {name}"
                 );
             }
-            let expected = nuvec::io::load_safetensors(adapter_dir.join("expected.safetensors"))
+            let expected = nuvec_io::load_safetensors(adapter_dir.join("expected.safetensors"))
                 .unwrap()
                 .tensors;
             let want = expected["logits"].to_vec::<f32>().unwrap();
@@ -3034,15 +3121,15 @@ mod lora {
             let out =
                 std::env::temp_dir().join(format!("nuvec-lm-{}-{adapters}", std::process::id()));
             lora::save_adapters(&out, &model, &config).unwrap();
-            let ours = nuvec::io::load_safetensors(out.join("adapters.safetensors")).unwrap();
+            let ours = nuvec_io::load_safetensors(out.join("adapters.safetensors")).unwrap();
             assert_eq!(
                 ours.tensors.keys().collect::<Vec<_>>(),
                 file.tensors.keys().collect::<Vec<_>>()
             );
             let written =
-                nuvec::io::json::parse(&std::fs::read(out.join("adapter_config.json")).unwrap())
+                nuvec_io::json::parse(&std::fs::read(out.join("adapter_config.json")).unwrap())
                     .unwrap();
-            let original = nuvec::io::json::parse(
+            let original = nuvec_io::json::parse(
                 &std::fs::read(adapter_dir.join("adapter_config.json")).unwrap(),
             )
             .unwrap();
@@ -3120,7 +3207,7 @@ fn cpu_verify_rows_equal_serial_decoding() {
 #[test]
 fn ssm_update_equals_mlx_lm() {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ssm.safetensors");
-    let f = nuvec::io::load_safetensors(path).unwrap().tensors;
+    let f = nuvec_io::load_safetensors(path).unwrap().tensors;
     let bits = |a: &Array| {
         a.astype(DType::F32)
             .view(DType::U32)
@@ -3261,7 +3348,7 @@ fn prompt_caches_load_mlx_lm_files_and_round_trip() {
     ] {
         let (path, prompt, ..) = fixture(name);
         let model = load_model(&path).unwrap();
-        let next = nuvec::io::load_safetensors(path.join("prompt_cache_next.safetensors"))
+        let next = nuvec_io::load_safetensors(path.join("prompt_cache_next.safetensors"))
             .unwrap()
             .tensors;
         let token = &next["token"];
@@ -3383,7 +3470,7 @@ fn kv_quant_equals_mlx_lm() {
             .collect::<nuvec::Result<_>>()
             .unwrap();
         let agree = same.iter().zip(&greedy).take_while(|(a, b)| a == b).count();
-        let want = nuvec::io::load_safetensors(dir.join("kv_quant.safetensors"))
+        let want = nuvec_io::load_safetensors(dir.join("kv_quant.safetensors"))
             .unwrap()
             .tensors;
         // mlx-lm's `generate_step`: the prompt but its last token, then one token per step.
@@ -3586,7 +3673,7 @@ fn kv_quant_prompt_cache_round_trips() {
     }
     let (path, prompt, ..) = fixture("qwen3_5_f32");
     let model = load_model(&path).unwrap();
-    let next = nuvec::io::load_safetensors(path.join("prompt_cache_q8_next.safetensors"))
+    let next = nuvec_io::load_safetensors(path.join("prompt_cache_q8_next.safetensors"))
         .unwrap()
         .tensors;
     let token = &next["token"];
@@ -3668,7 +3755,7 @@ fn dflash_matches_the_reference() {
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures")
             .join(drafter_name);
-        let expected = nuvec::io::load_safetensors(dir.join("expected.safetensors"))
+        let expected = nuvec_io::load_safetensors(dir.join("expected.safetensors"))
             .unwrap()
             .tensors;
         let mut drafter = DFlashDrafter::load(&dir, &model).unwrap();

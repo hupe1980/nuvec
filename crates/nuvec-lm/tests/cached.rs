@@ -30,7 +30,7 @@ fn setup(repo: &str) -> Option<(PathBuf, Fixture)> {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/cached")
         .join(format!("{name}.safetensors"));
-    let Ok(file) = nuvec::io::load_safetensors(&path) else {
+    let Ok(file) = nuvec_io::load_safetensors(&path) else {
         eprintln!(
             "skipped: no fixture {} (scripts/fixtures/lm_fixtures.py --cached)",
             path.display()
@@ -165,7 +165,7 @@ fn gemma_4_26b_a4b_agrees_with_mlx_lm() {
 #[test]
 #[ignore = "needs the tokenizers in the Hugging Face cache and their fixture"]
 fn sentencepiece_tokenizers_agree_with_tokenizers() {
-    use nuvec::io::json::{self, Json};
+    use nuvec_io::json::{self, Json};
     use nuvec_lm::{StreamDecoder, Tokenizer};
     let path =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/cached/spm_tokenizers.json");

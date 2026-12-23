@@ -167,6 +167,7 @@ impl Device {
             class,
             recommended_working_set: device.recommendedMaxWorkingSetSize(),
             max_threads_per_threadgroup: device.maxThreadsPerThreadgroup().width,
+            max_buffer_length: device.maxBufferLength(),
             physical_memory: objc2_foundation::NSProcessInfo::processInfo().physicalMemory(),
         };
         let ram = info.physical_memory;

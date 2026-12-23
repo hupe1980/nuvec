@@ -232,6 +232,13 @@ fn derivatives_equal_finite_differences() {
     check("pinv", |x| vec![linalg::pinv(x)], &tall, false);
     check("det", |x| vec![linalg::det(x)], &a, false);
     check(
+        "lu_factor",
+        |x| vec![linalg::lu_factor(x)[0].clone()],
+        &a,
+        false,
+    );
+    check("lu", |x| linalg::lu(x)[1..].to_vec(), &a, false);
+    check(
         "slogdet",
         |x| vec![linalg::slogdet(x)[1].clone()],
         &a,
@@ -281,4 +288,96 @@ fn no_derivative_is_an_error() {
     assert!(g.is_err() || g.unwrap().eval().is_err());
     let g = grad(|x: &Array| Ok(linalg::qr(x)[1].sum(..)))(&mat(3, 5, 4, DType::F64));
     assert!(g.is_err() || g.unwrap().eval().is_err());
+}
+
+fn complex_mat(rows: usize, cols: usize, seed: u64) -> Array {
+    let v: Vec<Complex64> = (0..rows * cols)
+        .map(|k| {
+            let t = (k as f32 + 1.0) * (seed as f32 + 0.37);
+            Complex64::new(t.sin(), (1.7 * t).cos())
+        })
+        .collect();
+    Array::from_slice(&v, [rows, cols])
+}
+
+/// The conjugate transpose.
+fn ct(a: &Array) -> Array {
+    ops::conj(&mt(a))
+}
+
+#[test]
+fn complex_svd_and_eigendecompositions_reconstruct_their_input() {
+    let tol = 1e-4;
+    for (m, n) in [(4, 4), (5, 3), (3, 5)] {
+        let a = complex_mat(m, n, 1);
+        let [u, s, vt] = linalg::svd(&a);
+        assert_eq!(
+            (u.dtype(), s.dtype(), vt.dtype()),
+            (DType::Complex64, DType::F32, DType::Complex64)
+        );
+        let k = m.min(n) as i32;
+        let us = u
+            .i((.., ..k))
+            .multiply(s.expand_dims(0).astype(DType::Complex64));
+        let rec = us.matmul(&vt.i((..k, ..)));
+        assert!(max_abs(&rec.subtract(&a)) < tol, "svd {m}×{n}");
+        assert!(max_abs(&linalg::svd_values(&a).subtract(&s)) < tol);
+    }
+    let a = complex_mat(4, 4, 2);
+    let h = a.add(ct(&a));
+    for upper in [false, true] {
+        // Only the triangle read matters.
+        let t = if upper {
+            ops::triu(&h, 0)
+        } else {
+            ops::tril(&h, 0)
+        };
+        let [w, v] = linalg::eigh(&t, upper);
+        assert_eq!((w.dtype(), v.dtype()), (DType::F32, DType::Complex64));
+        let rec = v
+            .multiply(w.expand_dims(0).astype(DType::Complex64))
+            .matmul(&ct(&v));
+        assert!(max_abs(&rec.subtract(&h)) < tol, "eigh upper={upper}");
+        assert!(max_abs(&linalg::eigvalsh(&t, upper).subtract(&w)) < tol);
+    }
+    let [w, v] = linalg::eig(&a);
+    let av = a.matmul(&v);
+    assert!(
+        max_abs(&av.subtract(v.multiply(w.expand_dims(0)))) < tol,
+        "eig"
+    );
+    let wv = linalg::eigvals(&a);
+    assert_eq!(wv.shape(), [4]);
+    // Complex inputs have no derivative; pinv stays real, as MLX's.
+    let g = grad(|x: &Array| Ok(linalg::svd_values(x).sum(..)))(&a);
+    assert!(g.is_err() || g.unwrap().eval().is_err());
+    assert!(linalg::pinv(&a).eval().is_err());
+}
+
+#[test]
+fn determinants_follow_mlx_dtypes() {
+    let ints = Array::from_slice(&[1i32, 2, 3, 4], [2, 2]);
+    let d = linalg::det(&ints);
+    assert_eq!(d.dtype(), DType::F32);
+    assert!((d.item::<f32>().unwrap() + 2.0).abs() < 1e-5);
+    let half = ints.astype(DType::F16);
+    assert_eq!(linalg::det(&half).dtype(), DType::F16);
+    let [sign, logabs] = linalg::slogdet(&half);
+    assert_eq!((sign.dtype(), logabs.dtype()), (DType::F16, DType::F16));
+    assert_eq!(sign.astype(DType::F32).item::<f32>().unwrap(), -1.0);
+}
+
+#[test]
+fn only_a_one_dimensional_right_hand_side_is_a_vector() {
+    let a = ops::eye(3, None, 0, DType::F32)
+        .multiply(2.0)
+        .expand_dims(0)
+        .broadcast_to([2, 3, 3]);
+    let v = linalg::solve(&a.i(0), &Array::from_slice(&[2.0f32, 4.0, 6.0], [3]));
+    assert_eq!(v.shape(), [3]);
+    assert_eq!(v.to_vec::<f32>().unwrap(), [1.0, 2.0, 3.0]);
+    // [2, 3] is a 2×3 matrix: its 2 rows do not match the 3 columns.
+    assert!(linalg::solve(&a, &mat(2, 3, 1, DType::F32)).eval().is_err());
+    let b = mat(3, 2, 1, DType::F32).expand_dims(0);
+    assert_eq!(linalg::solve(&a, &b).shape(), [2, 3, 2]);
 }

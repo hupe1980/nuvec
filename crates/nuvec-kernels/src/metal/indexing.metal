@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //
 // Indexing kernels: gather and scatter along an axis (`take_along_axis`, `put_along_axis`,
-// scatter-add), and a strided copy into a region of the output (`concatenate`).
+// scatter-add, -prod, -max and -min), and a strided copy into a region of the output
+// (`concatenate`).
 //
 // Indices are any integer type. Negative indices count from the end of the axis;
 // out-of-range indices are clamped (the CPU backend's rule). Elements are moved by size,
-// except for scatter-add, which adds atomically (float16 and bfloat16 through a
-// compare-and-swap loop on the containing 32-bit word, as MLX).
+// except for the reducing scatters, which combine atomically: natively where Metal has the
+// atomic (float and integer add, integer max and min), otherwise through a
+// compare-and-swap loop on the containing 32-bit word (as MLX).
 
 #include "common.h"
 
@@ -87,34 +89,73 @@ template <typename T, typename I>
     out[long(p.y) * row + p.x] = src[src_off + j * src_stride + p.x];
 }
 
-// Atomic `*p += v`: native for 32-bit types; 16-bit floats through a compare-and-swap on
-// the containing 32-bit word (adding in float and rounding once, as `op_add`).
-inline void atomic_add(device float* p, float v) {
-    atomic_fetch_add_explicit((device atomic_float*)p, v, memory_order_relaxed);
+// Atomic `*p = Op(*p, v)` through a compare-and-swap loop: on the 32-bit word itself, or
+// for 16-bit floats on the containing word (combining in float and rounding once).
+template <typename Op, typename T> inline void atomic_cas(device T* p, T v) {
+    device atomic_uint* word = (device atomic_uint*)p;
+    uint old = atomic_load_explicit(word, memory_order_relaxed);
+    while (!atomic_compare_exchange_weak_explicit(word, &old,
+        as_type<uint>(Op::apply(as_type<T>(old), v)), memory_order_relaxed,
+        memory_order_relaxed)) {
+    }
 }
-inline void atomic_add(device int* p, int v) {
-    atomic_fetch_add_explicit((device atomic_int*)p, v, memory_order_relaxed);
-}
-inline void atomic_add(device uint* p, uint v) {
-    atomic_fetch_add_explicit((device atomic_uint*)p, v, memory_order_relaxed);
-}
-template <typename T> inline void atomic_add_16(device T* p, T v) {
+template <typename Op, typename T> inline void atomic_cas_16(device T* p, T v) {
     ulong address = ulong(p);
     uint shift = (address & 2) ? 16 : 0;
     device atomic_uint* word = (device atomic_uint*)(address & ~ulong(3));
     uint old = atomic_load_explicit(word, memory_order_relaxed);
     while (true) {
         T current = as_type<T>(ushort(old >> shift));
-        T sum = op_add(current, v);
-        uint next = (old & ~(0xFFFFu << shift)) | (uint(as_type<ushort>(sum)) << shift);
+        T next = Op::apply(current, v);
+        uint w = (old & ~(0xFFFFu << shift)) | (uint(as_type<ushort>(next)) << shift);
         if (atomic_compare_exchange_weak_explicit(
-                word, &old, next, memory_order_relaxed, memory_order_relaxed)) {
+                word, &old, w, memory_order_relaxed, memory_order_relaxed)) {
             return;
         }
     }
 }
-inline void atomic_add(device half* p, half v) { atomic_add_16(p, v); }
-inline void atomic_add(device bfloat* p, bfloat v) { atomic_add_16(p, v); }
+template <typename Op> inline void atomic_cas(device half* p, half v) { atomic_cas_16<Op>(p, v); }
+template <typename Op> inline void atomic_cas(device bfloat* p, bfloat v) {
+    atomic_cas_16<Op>(p, v);
+}
+
+struct ScatterSum {
+    template <typename T> static T apply(T a, T b) { return op_add(a, b); }
+    template <typename T> static void atomic(device T* p, T v) { atomic_cas<ScatterSum>(p, v); }
+    static void atomic(device float* p, float v) {
+        atomic_fetch_add_explicit((device atomic_float*)p, v, memory_order_relaxed);
+    }
+    static void atomic(device int* p, int v) {
+        atomic_fetch_add_explicit((device atomic_int*)p, v, memory_order_relaxed);
+    }
+    static void atomic(device uint* p, uint v) {
+        atomic_fetch_add_explicit((device atomic_uint*)p, v, memory_order_relaxed);
+    }
+};
+struct ScatterProd {
+    template <typename T> static T apply(T a, T b) { return op_mul(a, b); }
+    template <typename T> static void atomic(device T* p, T v) { atomic_cas<ScatterProd>(p, v); }
+};
+struct ScatterMax {
+    template <typename T> static T apply(T a, T b) { return op_max(a, b); }
+    template <typename T> static void atomic(device T* p, T v) { atomic_cas<ScatterMax>(p, v); }
+    static void atomic(device int* p, int v) {
+        atomic_fetch_max_explicit((device atomic_int*)p, v, memory_order_relaxed);
+    }
+    static void atomic(device uint* p, uint v) {
+        atomic_fetch_max_explicit((device atomic_uint*)p, v, memory_order_relaxed);
+    }
+};
+struct ScatterMin {
+    template <typename T> static T apply(T a, T b) { return op_min(a, b); }
+    template <typename T> static void atomic(device T* p, T v) { atomic_cas<ScatterMin>(p, v); }
+    static void atomic(device int* p, int v) {
+        atomic_fetch_min_explicit((device atomic_int*)p, v, memory_order_relaxed);
+    }
+    static void atomic(device uint* p, uint v) {
+        atomic_fetch_min_explicit((device atomic_uint*)p, v, memory_order_relaxed);
+    }
+};
 
 // Where update `i` lands in `out` (row-contiguous strides `out_strides`), and where it and
 // its index are read.
@@ -167,9 +208,9 @@ template <typename T, typename I>
     out[o + j * out_strides[axis]] = upd[upd_off + u];
 }
 
-// Adds each update to `out` at its index, atomically.
-template <typename T, typename I>
-[[kernel]] void scatter_add_axis(
+// Combines each update with `out` at its index by `Op`, atomically.
+template <typename T, typename I, typename Op>
+[[kernel]] void scatter_reduce_axis(
     device const T* upd [[buffer(0)]],
     device const I* ind [[buffer(1)]],
     device T* out [[buffer(2)]],
@@ -186,7 +227,7 @@ template <typename T, typename I>
     long u, k, o;
     scatter_offsets(i, shape, upd_strides, ind_strides, out_strides, ndim, axis, u, k, o);
     long j = axis_index(ind[ind_off + k], axis_len);
-    atomic_add(out + o + j * out_strides[axis], upd[upd_off + u]);
+    Op::atomic(out + o + j * out_strides[axis], upd[upd_off + u]);
 }
 
 // Copies an operand into a region of the output: `out[out_off + loc(i, out_strides)]`.
@@ -249,12 +290,18 @@ template <typename T>
         constant int*, constant long*, constant long*, constant long*, constant int&,           \
         constant int&, constant long&, uint);
 
-#define NUVEC_SCATTER_ADD(dname, T, iname, I)                                                  \
-    template [[host_name("nuvec_scatter_add_" #dname "_" #iname)]] [[kernel]] void            \
-    scatter_add_axis<T, I>(                                                                     \
+#define NUVEC_SCATTER_REDUCE(op, Op, dname, T, iname, I)                                      \
+    template [[host_name("nuvec_scatter_" #op "_" #dname "_" #iname)]] [[kernel]] void        \
+    scatter_reduce_axis<T, I, Op>(                                                              \
         device const T*, device const I*, device T*, constant long&, constant long&,            \
         constant int*, constant long*, constant long*, constant long*, constant int&,           \
         constant int&, constant long&, uint);
+
+#define NUVEC_SCATTER_ADD(dname, T, iname, I)                                                  \
+    NUVEC_SCATTER_REDUCE(add, ScatterSum, dname, T, iname, I)                                   \
+    NUVEC_SCATTER_REDUCE(prod, ScatterProd, dname, T, iname, I)                                 \
+    NUVEC_SCATTER_REDUCE(max, ScatterMax, dname, T, iname, I)                                   \
+    NUVEC_SCATTER_REDUCE(min, ScatterMin, dname, T, iname, I)
 
 #define NUVEC_INDEXING(iname, I)                       \
     NUVEC_GATHER(8, uchar, iname, I)                   \

@@ -52,8 +52,14 @@ pub extern "C" fn tokenize(max_tokens: usize) -> usize {
             };
             let ids = t.encode(text);
             // The final output token is returned without another cache append.
-            if ids.is_empty() || ids.len() > 512 - (max_tokens - 1) {
+            if ids.is_empty() {
                 return 0;
+            }
+            if ids.len() > 512 - (max_tokens - 1) {
+                // A negative length reports the token count without exporting IDs.
+                data.clear();
+                data.extend_from_slice(&(-(ids.len() as i32)).to_le_bytes());
+                return data.as_ptr() as usize;
             }
             result(data, bytemuck::cast_slice(&ids))
         })
@@ -198,15 +204,25 @@ mod tests {
     #[test]
     #[ignore = "requires NUVEC_QWEN_DIR with the pinned Qwen3-0.6B-4bit files"]
     fn pinned_ranges_and_tokenizer() {
+        check_snapshot("NUVEC_QWEN_DIR", 78_296, 335_450_584);
+    }
+
+    #[test]
+    #[ignore = "requires NUVEC_QWEN_BASE_DIR with the pinned Qwen3-0.6B-Base-4bit files"]
+    fn pinned_base_ranges_and_tokenizer() {
+        check_snapshot("NUVEC_QWEN_BASE_DIR", 78_260, 335_450_548);
+    }
+
+    fn check_snapshot(variable: &str, header_len: usize, file_len: usize) {
         use std::{io::Read, path::PathBuf};
-        let dir = PathBuf::from(std::env::var_os("NUVEC_QWEN_DIR").unwrap());
-        let mut header = vec![0; 78_296];
+        let dir = PathBuf::from(std::env::var_os(variable).unwrap());
+        let mut header = vec![0; header_len];
         std::fs::File::open(dir.join("model.safetensors"))
             .unwrap()
             .read_exact(&mut header)
             .unwrap();
-        assert!(layout(&header, 335_450_583).is_none());
-        let mut ranges = layout(&header, 335_450_584).unwrap();
+        assert!(layout(&header, file_len - 1).is_none());
+        let mut ranges = layout(&header, file_len).unwrap();
         assert_eq!(ranges.remove(0), [28, 151936, 16, 8, 128, 0]);
         assert_eq!(ranges.len(), 704);
         let mut cursor = header.len() as u32;
@@ -216,7 +232,7 @@ mod tests {
             assert!(dst + bytes / unit <= words);
             cursor += bytes;
         }
-        assert_eq!(cursor, 335_450_584);
+        assert_eq!(cursor as usize, file_len);
         DATA.set(std::fs::read(dir.join("tokenizer.json")).unwrap());
         assert!(load_tokenizer());
         DATA.set(b"The capital of France is".to_vec());
@@ -245,11 +261,14 @@ mod tests {
         }
         DATA.set(vec![b'1'; 481]);
         assert_ne!(tokenize(32), 0);
-        DATA.set(vec![b'1'; 482]);
-        assert_eq!(tokenize(32), 0);
+        for (n, requested) in [(482, 32), (513, 1), (2, 512), (4096, 32)] {
+            DATA.set(vec![b'1'; n]);
+            assert_ne!(tokenize(requested), 0);
+            DATA.with_borrow(|buf| assert_eq!(buf.as_slice(), &(-(n as i32)).to_le_bytes()));
+        }
         DATA.set(vec![b'1'; 512]);
         assert_ne!(tokenize(1), 0);
-        DATA.set(vec![b'1'; 513]);
+        DATA.set(vec![b'1'; 4097]);
         assert_eq!(tokenize(1), 0);
     }
 }
@@ -306,6 +325,20 @@ pub extern "C" fn decoder_block(heads: u32, kv: u32, width: u32, start: u32, row
         return 0;
     }
     block.as_ptr() as usize
+}
+
+#[test]
+fn intermediate_prefix_can_stop_at_the_last_value_copy() {
+    for block in [&WIDE, &SMALL] {
+        let steps = &block[1..];
+        let mut attention = steps.iter().enumerate().filter(|(_, s)| s[0] == ATTEND);
+        let (i, step) = attention.next().unwrap();
+        assert!(attention.next().is_none());
+        let prefix = &steps[..i];
+        assert!(prefix.iter().any(|s| s[0] == RMS_ROPE && s[3] == 1));
+        assert!(prefix.iter().any(|s| s[0] == LINEAR && s[3] == step[2]));
+        assert!(steps[i..].iter().all(|s| !matches!(s[3], 1 | 2)));
+    }
 }
 
 #[test]

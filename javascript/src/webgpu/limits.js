@@ -12,7 +12,6 @@ export const minimum = {
   maxComputeWorkgroupStorageSize: 2048,
 };
 export const guard = 32;
-// threatspec: verifies 272-webgpu-session/SR-001
 export function checkShape(shape, limits, norm = false, attention, affine = false, softmax = false) {
   if (!Array.isArray(shape) || shape.length !== 3) throw fail("shape");
   const [m, k, n] = shape;
@@ -217,7 +216,7 @@ export function checkCache({ slot, dims, start, capacity }, limits) {
   return { rows, scale, output, reserved };
 }
 
-// Evict in upload order on both sides.
+// Refresh execution hits on both sides. An upload donor stays tied to the last upload.
 export class PlanPool {
   #entries = new Map();
   #gates = new WeakMap();
@@ -231,6 +230,16 @@ export class PlanPool {
   }
   #bytes = 0;
   #last;
+  #recent;
+  use(slot) {
+    const entry = this.#entries.get(slot);
+    if (entry && slot !== this.#recent) {
+      this.#entries.delete(slot);
+      this.#entries.set(slot, entry);
+      this.#recent = slot;
+    }
+    return entry?.plan;
+  }
   get(slot) { return this.#entries.get(slot)?.plan; }
   source(slot) { return this.get(slot) ?? this.get(this.#last); }
   #drop(slot, keep) {
@@ -250,7 +259,7 @@ export class PlanPool {
     while (this.#entries.size >= 32 || this.#bytes + bytes > 2 ** 26)
       this.#drop(this.#entries.keys().next().value);
     this.#bytes += bytes;
-    this.#last = slot;
+    this.#recent = this.#last = slot;
     this.#entries.set(slot, { plan, bytes });
   }
 }

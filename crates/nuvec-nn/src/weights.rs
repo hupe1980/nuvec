@@ -15,7 +15,7 @@ pub trait WeightSource {
 }
 
 fn from_file(path: &Path) -> Result<Vec<(String, Array)>> {
-    Ok(nuvec::io::load_safetensors(path)?
+    Ok(nuvec_io::load_safetensors(path)?
         .tensors
         .into_iter()
         .collect())
@@ -137,5 +137,5 @@ pub(crate) fn save<T: Leaves + ?Sized>(tree: &T, path: &Path, trainable_only: bo
         )));
     }
     let tensors: Vec<(&str, &Array)> = named.iter().map(|(p, a)| (p.as_str(), a)).collect();
-    nuvec::io::save_safetensors(path, &tensors, &[("format", "mlx")])
+    nuvec_io::save_safetensors(path, &tensors, &[("format", "mlx")])
 }

@@ -3,9 +3,9 @@
 
 use std::path::Path;
 
-use nuvec::io::json::{self, Json};
 use nuvec::tree::{Visit, VisitMut};
 use nuvec::{Array, Error, Result, Tree};
+use nuvec_io::json::{self, Json};
 use nuvec_nn::optim::{Adafactor, Adam, AdamW, LearningRate, Muon, Optimizer, Sgd, schedules};
 
 /// One of `mlx_lm.lora`'s optimizers (`--optimizer`), built by [`build_optimizer`].

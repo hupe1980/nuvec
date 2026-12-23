@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["mlx==0.32.5", "mlx-lm==0.32.2"]
+# dependencies = ["mlx==0.33.0", "mlx-lm==0.32.2"]
 # ///
 """Text generation: nuvec-lm vs mlx-lm on the same machine and model.
 
@@ -54,7 +54,7 @@ def mlx(prompt: str) -> tuple[int, float, float] | None:
 
 def nuvec(prompt: str) -> tuple[int, float, float] | None:
     out = subprocess.run(
-        ["cargo", "run", "-q", "--release", "-p", "nuvec-lm", "--example", "generate", "--",
+        ["cargo", "run", "-q", "--release", "-p", "nuvec", "--example", "generate", "--",
          "--model", MODEL, "--prompt", prompt, "--max-tokens", MAX_TOKENS,
          "--ignore-chat-template", *KV],
         cwd=ROOT, capture_output=True, text=True, check=True)

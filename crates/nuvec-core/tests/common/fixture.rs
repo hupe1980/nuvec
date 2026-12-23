@@ -511,6 +511,21 @@ pub fn run(case: &Case) -> Result<Vec<Array>> {
         }
         op if op.starts_with("linalg_") => linalg_case(&op[7..], case, &xs),
         "divmod" => Ok(ops::divmod(&xs[0], &xs[1]).to_vec()),
+        "gated_delta" => {
+            let (y, s) = match p("state_at") {
+                "" => fast::gated_delta(&xs[0], &xs[1], &xs[2], &xs[3], &xs[4], &xs[5]),
+                at => fast::gated_delta_at(
+                    &xs[0],
+                    &xs[1],
+                    &xs[2],
+                    &xs[3],
+                    &xs[4],
+                    &xs[5],
+                    at.parse().unwrap(),
+                ),
+            };
+            Ok(vec![y, s])
+        }
         "unstack" => Ok(ops::unstack(&xs[0], p("axis").parse().unwrap())),
         "broadcast_arrays" => Ok(ops::broadcast_arrays(&xs)),
         "meshgrid" => Ok(ops::meshgrid(&xs, p("sparse") == "1", p("indexing"))),
@@ -675,6 +690,7 @@ fn apply(case: &Case, op: &str, mut xs: Vec<Array>) -> Result<Array> {
         "isfinite" => Some(ops::isfinite),
         "isposinf" => Some(ops::isposinf),
         "isneginf" => Some(ops::isneginf),
+        "signbit" => Some(ops::signbit),
         _ => None,
     };
     if let Some(f) = composed {
@@ -824,7 +840,21 @@ fn apply(case: &Case, op: &str, mut xs: Vec<Array>) -> Result<Array> {
                 v => Some(v.parse().unwrap()),
             },
         ),
-        "diff" => ops::diff(&xs[0], p("n").parse().unwrap(), p("axis").parse().unwrap()),
+        "diff" => {
+            let ends = p("ends");
+            ops::diff_with(
+                &xs[0],
+                p("n").parse().unwrap(),
+                p("axis").parse().unwrap(),
+                ends.contains("pre").then(|| &xs[1]),
+                ends.contains("app").then(|| &xs[xs.len() - 1]),
+            )
+        }
+        "lu_packed" => linalg::lu_factor(&xs[0])[0].clone(),
+        "lu_product" => {
+            let [_, l, u] = linalg::lu(&xs[0]);
+            l.matmul(&u)
+        }
         "median" => ops::median(&xs[0], axes("axes").as_deref(), p("keepdims") == "1"),
         "searchsorted" => ops::searchsorted(&xs[0], &xs[1], p("side") == "right"),
         "flatten" => ops::flatten(
@@ -1163,7 +1193,7 @@ fn tolerance(case: &Case, expected: &Tensor, op: &str, input_scale: f64, e: f64)
         // Windows: float32 cosines of MLX's (its zeros are 1e-15-sized).
         "hanning" | "hamming" | "blackman" | "bartlett" => 4.0 * eps,
         // Butterflies: each level's rounding is relative to that level's magnitude, at most
-        // `n · max|x|` (before the scale); MLX rounds half types after every radix pass.
+        // `n · max|x|` (before the scale), in float32 before MLX rounds half types once.
         "hadamard_transform" => {
             let x = &case.inputs[0];
             let n = *x.shape.last().unwrap_or(&1) as f64;
@@ -1226,6 +1256,11 @@ fn tolerance(case: &Case, expected: &Tensor, op: &str, input_scale: f64, e: f64)
         "sdpa" => {
             let k = case.inputs[1].shape[2] as f64;
             4.0 * (k + 8.0) * eps * e.abs().max(1.0)
+        }
+        // A float32 recurrence over T steps, each a Dk-long product.
+        "gated_delta" => {
+            let (t, dk) = (case.inputs[0].shape[1], case.inputs[0].shape[3]);
+            4.0 * (t * dk) as f64 * eps * e.abs().max(1.0)
         }
         // A float32 loss that MLX's fallback computes in the logits' (half) type.
         "cross_entropy" => 16.0 * epsilon(case.inputs[0].dtype) * e.abs().max(1.0),
@@ -1298,6 +1333,15 @@ fn tolerance(case: &Case, expected: &Tensor, op: &str, input_scale: f64, e: f64)
             2.0 * eps
                 * (bound(&case.inputs[1]) * f64::from((1 << bits) - 1) + bound(&case.inputs[2]))
         }
+        // Half-type products with pinned rounding: MLX's CPU dequantizes and accumulates in
+        // float32 and rounds once, so one ulp plus float32 accumulation-order error.
+        "quantized_matmul" if pinned(case) => {
+            let bound = |t: &Tensor| values(t).iter().fold(1.0f64, |m, &(re, _)| m.max(re.abs()));
+            let bits: i32 = case.params["bits"].parse().unwrap();
+            let k = case.inputs[0].shape.last().copied().unwrap_or(1) as f64;
+            let w = bound(&case.inputs[2]) * f64::from((1 << bits) - 1) + bound(&case.inputs[3]);
+            eps * e.abs() + (k + 1.0) * f64::from(f32::EPSILON) * bound(&case.inputs[0]) * w
+        }
         // Bounded by K · max|x| · max|dequantized w|, with codes up to 2^bits - 1.
         "quantized_matmul" => {
             let bound = |t: &Tensor| values(t).iter().fold(1.0f64, |m, &(re, _)| m.max(re.abs()));
@@ -1342,6 +1386,13 @@ pub fn check(case: &Case) -> Option<String> {
     got.iter()
         .zip(&case.outputs)
         .find_map(|(g, e)| compare(case, g, e).err())
+}
+
+/// A case whose rounding nuvec's CPU must match (`pin=1`). MLX's tiled Metal products round
+/// dequantized weights to the input type first, so its GPU disagrees with its CPU; the GPU
+/// fixtures pin those kernels' bits instead.
+fn pinned(case: &Case) -> bool {
+    case.params.get("pin").is_some_and(|v| v == "1") && default_stream().device == Device::cpu()
 }
 
 /// Compares nuvec's output with MLX's; `Err` describes the first mismatch.
@@ -1394,7 +1445,8 @@ pub fn compare(case: &Case, got: &Tensor, expected: &Tensor) -> std::result::Res
             | "conv_transpose2d"
             | "conv_transpose3d"
             | "convolve"
-    ) || (op == "einsum" && case.inputs.len() > 2);
+    ) && !pinned(case)
+        || (op == "einsum" && case.inputs.len() > 2);
     let evaluate = |e| tolerance(case, expected, op, input_scale, e);
     let fixed = input_only.then(|| evaluate(0.0));
     let tol = |e| fixed.unwrap_or_else(|| evaluate(e));

@@ -275,6 +275,14 @@ fn scale_bias_grads(
     Ok([ds, db])
 }
 
+/// Scatters that multiply have no derivative (MLX).
+fn no_scatter_derivative(reduce: ScatterReduce) -> Error {
+    Error::InvalidArgument(format!(
+        "{}: there is no derivative (put, add, max and min scatters have one)",
+        reduce.name()
+    ))
+}
+
 fn no_weight_gradient(op: &str) -> Error {
     Error::InvalidArgument(format!(
         "{op}: there is no gradient with respect to the packed (quantized) weights"
@@ -294,6 +302,36 @@ fn isize_shape(shape: &[usize]) -> Vec<isize> {
 }
 
 /// `a` with its last two axes swapped.
+/// Cotangents of `a·b` for `g`. An operand that is the transpose of its last two axes (a
+/// `W.T`) receives the transpose of a product with swapped operands: the same values, and
+/// the cotangent reaching `W` is contiguous.
+fn product_grads(a: &Array, b: &Array, g: &Array, wanted: [bool; 2]) -> Result<[Option<Array>; 2]> {
+    let da = match wanted[0] {
+        false => None,
+        true if swaps_last(a) => Some(swap_last(&matmul(&conjugate(b)?, &swap_last(g)?)?)?),
+        true => Some(matmul(g, &conjugate(&swap_last(b)?)?)?),
+    };
+    let db = match wanted[1] {
+        false => None,
+        true if swaps_last(b) => Some(swap_last(&matmul(&swap_last(g)?, &conjugate(a)?)?)?),
+        true => Some(matmul(&conjugate(&swap_last(a)?)?, g)?),
+    };
+    Ok([da, db])
+}
+
+/// Whether `a` is pending as the transpose of its last two axes.
+fn swaps_last(a: &Array) -> bool {
+    let n = a.ndim();
+    let Some(Primitive::Transpose(axes)) = crate::graph::primitive(a) else {
+        return false;
+    };
+    let mut swapped: Vec<usize> = (0..n).collect();
+    if n >= 2 {
+        swapped.swap(n - 2, n - 1);
+    }
+    n >= 2 && axes[..] == swapped[..]
+}
+
 fn swap_last(a: &Array) -> Result<Array> {
     let n = a.ndim();
     let mut axes: Vec<usize> = (0..n).collect();
@@ -637,7 +675,31 @@ impl Primitive {
                 Ok(vec![src, None])
             }
             Self::ScatterAxis { axis, reduce } => {
-                let (indices, updates) = (&inputs[1], &inputs[2]);
+                let (x, indices, updates) = (&inputs[0], &inputs[1], &inputs[2]);
+                let gather = |a: &Array| {
+                    record(
+                        Self::GatherAxis { axis: *axis },
+                        vec![a.clone(), indices.clone()],
+                    )
+                };
+                match reduce {
+                    ScatterReduce::Prod => return Err(no_scatter_derivative(*reduce)),
+                    // The kept value and every update equal to it share the cotangent
+                    // (ties all receive it, as MLX).
+                    ScatterReduce::Max | ScatterReduce::Min => {
+                        let out = &outputs[0];
+                        let dst = match wanted[0] {
+                            true => Some(where_(equal(out, x)?, g, 0)?),
+                            false => None,
+                        };
+                        let upd = match wanted[2] {
+                            true => Some(where_(equal(gather(out)?, updates)?, gather(g)?, 0)?),
+                            false => None,
+                        };
+                        return Ok(vec![dst, None, upd]);
+                    }
+                    ScatterReduce::None | ScatterReduce::Sum => {}
+                }
                 let dst = match (wanted[0], reduce) {
                     (false, _) => None,
                     // Overwritten positions get no gradient.
@@ -648,10 +710,7 @@ impl Primitive {
                     (true, _) => Some(g.clone()),
                 };
                 let gathered = match wanted[2] {
-                    true => Some(record(
-                        Self::GatherAxis { axis: *axis },
-                        vec![g.clone(), indices.clone()],
-                    )?),
+                    true => Some(gather(g)?),
                     false => None,
                 };
                 Ok(vec![dst, None, gathered])
@@ -699,6 +758,7 @@ impl Primitive {
             Self::StopGradient
             | Self::ArgReduce { .. }
             | Self::RandomBits { .. }
+            | Self::Arange { .. }
             | Self::SortedOffsets { .. } => Ok(vec![None]),
             Self::View(_) | Self::ToFp8 | Self::FromFp8(_) => match wanted[0] {
                 true => Err(Error::InvalidArgument(format!(
@@ -720,28 +780,13 @@ impl Primitive {
             },
             Self::Matmul => {
                 let (a, b) = (&inputs[0], &inputs[1]);
-                let da = match wanted[0] {
-                    true => Some(matmul(g, &conjugate(&swap_last(b)?)?)?),
-                    false => None,
-                };
-                let db = match wanted[1] {
-                    true => Some(matmul(&conjugate(&swap_last(a)?)?, g)?),
-                    false => None,
-                };
-                Ok(vec![da, db])
+                Ok(product_grads(a, b, g, [wanted[0], wanted[1]])?.to_vec())
             }
             Self::AddMM { .. } => {
                 let (alpha, beta) = self.addmm_factors();
                 let (a, b) = (&inputs[0], &inputs[1]);
                 let scaled = multiply(g, f64::from(alpha))?;
-                let da = match wanted[0] {
-                    true => Some(matmul(&scaled, &conjugate(&swap_last(b)?)?)?),
-                    false => None,
-                };
-                let db = match wanted[1] {
-                    true => Some(matmul(&conjugate(&swap_last(a)?)?, &scaled)?),
-                    false => None,
-                };
+                let [da, db] = product_grads(a, b, &scaled, [wanted[0], wanted[1]])?;
                 let dc = match wanted[2] {
                     true => Some(multiply(g, f64::from(beta))?),
                     false => None,
@@ -961,10 +1006,31 @@ impl Primitive {
                 *reverse,
                 *inclusive,
             )),
-            Self::ScatterAxis { .. } => one(record(
-                self.clone(),
-                vec![tangent(0)?, inputs[1].clone(), tangent(2)?],
-            )),
+            Self::ScatterAxis { axis, reduce } => match reduce {
+                ScatterReduce::None | ScatterReduce::Sum => one(record(
+                    self.clone(),
+                    vec![tangent(0)?, inputs[1].clone(), tangent(2)?],
+                )),
+                ScatterReduce::Prod => Err(no_scatter_derivative(*reduce)),
+                // The transpose of the reverse mode: the kept value's tangent, plus that of
+                // every update equal to it.
+                ScatterReduce::Max | ScatterReduce::Min => {
+                    let (x, indices, updates) = (&inputs[0], &inputs[1], &inputs[2]);
+                    let kept = record(
+                        Self::GatherAxis { axis: *axis },
+                        vec![out.clone(), indices.clone()],
+                    )?;
+                    let from_updates = where_(equal(&kept, updates)?, tangent(2)?, 0)?;
+                    let sum = Self::ScatterAxis {
+                        axis: *axis,
+                        reduce: ScatterReduce::Sum,
+                    };
+                    one(add(
+                        where_(equal(out, x)?, tangent(0)?, 0)?,
+                        record(sum, vec![zeros_like(out)?, indices.clone(), from_updates])?,
+                    ))
+                }
+            },
             Self::Concatenate { .. } => one(record(
                 self.clone(),
                 (0..inputs.len()).map(tangent).collect::<Result<_>>()?,
@@ -972,6 +1038,7 @@ impl Primitive {
             Self::StopGradient
             | Self::ArgReduce { .. }
             | Self::RandomBits { .. }
+            | Self::Arange { .. }
             | Self::SortedOffsets { .. } => {
                 one(zeros_like(out))
             }

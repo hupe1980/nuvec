@@ -13,10 +13,14 @@
 //! - Layers ([`layers`]): [`Linear`], [`QuantizedLinear`], [`Embedding`],
 //!   [`QuantizedEmbedding`], [`RmsNorm`], [`LayerNorm`], [`Rope`], [`LoraLinear`] and
 //!   [`Dropout`]; activations [`relu`], [`silu`], [`gelu_approx`] and [`gelu_fast_approx`].
+//!   Also MLX's convolution, pooling, normalisation ([`GroupNorm`], [`BatchNorm`],
+//!   [`InstanceNorm`]), attention ([`MultiHeadAttention`], [`Transformer`]), recurrent
+//!   ([`Rnn`], [`Gru`], [`Lstm`]), [`Upsample`] and positional-encoding layers.
 //!   Initialize with `Linear::new(784, 32)` or load existing arrays with
 //!   [`Linear::from_weights`] and [`QuantizedLinear::from_weights`].
-//! - [`losses::cross_entropy`] and [`optim`]: SGD, Adam, AdamW, Lion and Muon with
-//!   learning-rate schedules, parameter groups ([`optim::MultiOptimizer`]) and gradient
+//!   Select a named checkpoint layer with [`Linear::from_state`] or [`QuantizedLinear::from_state`].
+//! - [`losses`] (MLX's `nn.losses`) and [`optim`]: SGD, Adam, AdamW, Adamax, Adafactor,
+//!   RMSprop, Adagrad, AdaDelta, Lion and Muon with learning-rate schedules, parameter groups ([`optim::MultiOptimizer`]) and gradient
 //!   clipping; the optimizer state is a tree keyed by parameter path.
 //!
 //! Layers' `forward`s, activations and losses return an [`Array`], as every nuvec op: an
@@ -87,26 +91,25 @@ mod weights;
 pub use attention_cache::AttentionCache;
 pub use display::{ModuleDisplay, Summary, SummaryRow};
 pub use layers::{
+    Activation, Alibi, BatchNorm, Bilinear, Dropout2d, Dropout3d, GroupNorm, Gru, Identity,
+    InstanceNorm, Lstm, MultiHeadAttention, MultiHeadAttentionOptions, Rnn,
+    SinusoidalPositionalEncoding, Transformer, TransformerDecoder, TransformerDecoderLayer,
+    TransformerEncoder, TransformerEncoderLayer, TransformerOptions, Upsample, UpsampleMode,
+    upsample_cubic, upsample_linear, upsample_nearest,
+};
+pub use layers::{
     AvgPool1d, AvgPool2d, AvgPool3d, Conv1d, Conv2d, Conv3d, ConvTranspose1d, ConvTranspose2d,
     ConvTranspose3d, Dropout, Embedding, LayerNorm, Linear, LoraBase, LoraLinear, MaxPool1d,
     MaxPool2d, MaxPool3d, QuantizedEmbedding, QuantizedLinear, RmsNorm, Rope,
 };
+/// The array crate, so one dependency is enough.
+pub use nuvec;
 /// Derives a model's [`Tree`] impl, with a check against bare `Array` fields (see the
 /// crate documentation). Every tree is a [`Module`] (a blanket impl).
 pub use nuvec::macros::Module;
 pub use nuvec::{Param, Tree};
 pub use rope_scaling::{Llama3, LongRope, RopeScaling, Yarn};
 pub use weights::WeightSource;
-
-/// The Rust snippets of the user guide's neural-network and distributed pages, run as
-/// doctests.
-#[cfg(doctest)]
-mod site_doctests {
-    #[doc = include_str!("../../../site/content/docs/neural-networks.md")]
-    pub struct NeuralNetworks;
-    #[doc = include_str!("../../../site/content/docs/distributed.md")]
-    pub struct Distributed;
-}
 
 /// The version of this crate.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -512,7 +515,7 @@ fn weak(value: f32, like: &Array) -> Array {
 #[track_caller]
 pub fn swiglu(gate: &Array, x: &Array) -> Array {
     static F: std::sync::LazyLock<Compiled<(Array, Array)>> = std::sync::LazyLock::new(|| {
-        Box::new(nuvec::compile(|(g, x): &(Array, Array)| {
+        Box::new(nuvec_compile::compile(|(g, x): &(Array, Array)| {
             silu(g).multiply(x)
         }))
     });
@@ -570,7 +573,7 @@ pub fn swiglu_oai(gate: &Array, x: &Array, alpha: f32, limit: f32) -> Array {
     }
     static F: std::sync::LazyLock<Compiled<(Array, Array, Array, Array)>> =
         std::sync::LazyLock::new(|| {
-            Box::new(nuvec::compile(
+            Box::new(nuvec_compile::compile(
                 |(g, x, a, l): &(Array, Array, Array, Array)| graph(g, x, a, l),
             ))
         });
@@ -582,7 +585,7 @@ pub fn swiglu_oai(gate: &Array, x: &Array, alpha: f32, limit: f32) -> Array {
 #[track_caller]
 pub fn geglu(gate: &Array, x: &Array) -> Array {
     static F: std::sync::LazyLock<Compiled<(Array, Array)>> = std::sync::LazyLock::new(|| {
-        Box::new(nuvec::compile(|(g, x): &(Array, Array)| {
+        Box::new(nuvec_compile::compile(|(g, x): &(Array, Array)| {
             gelu_approx(g).multiply(x)
         }))
     });
@@ -620,7 +623,9 @@ pub fn logit_softcap(x: &Array, cap: f32) -> Array {
         x.divide(cap).tanh().multiply(cap)
     }
     static F: std::sync::LazyLock<Compiled<(Array, Array)>> = std::sync::LazyLock::new(|| {
-        Box::new(nuvec::compile(|(x, c): &(Array, Array)| graph(x, c)))
+        Box::new(nuvec_compile::compile(|(x, c): &(Array, Array)| {
+            graph(x, c)
+        }))
     });
     let c = weak(cap, x);
     F(&(x.clone(), c.clone())).unwrap_or_else(|_| graph(x, &c))

@@ -84,14 +84,14 @@ fn qualified_cpu_ledger() {
     if profile_qualified(&profile, required).unwrap() {
         assert_eq!(
             LEDGER.lines().next(),
-            Some("# MLX 0.32.5, Apple M4 Pro, macOS 27.2.1 build 26B131.")
+            Some("# MLX 0.33.0, Apple M4 Pro, macOS 27.2.1 build 26B131.")
         );
         let expected = parse_ledger(LEDGER).unwrap();
         validate(&compare_fixture("cpu"), &expected).unwrap();
     }
 }
 
-/// 117-cpu-parity/SR-001 and 117-cpu-parity/SR-002: an incomplete or misattributed run cannot qualify.
+/// An incomplete or misattributed run cannot qualify.
 #[test]
 fn invalid_or_stale_ledger_fails() {
     let expected = parse_ledger("float16 sigmoid\nfloat16 exp 0 1").unwrap();
@@ -137,7 +137,7 @@ fn half_activations_on_views() {
         assert_eq!(
             lines.next(),
             Some(
-                "# MLX CPU 0.32.5: dtype op layout size start step left-bits right-bits expected-bits"
+                "# MLX CPU 0.33.0: dtype op layout size start step left-bits right-bits expected-bits"
             )
         );
         let mut seen = std::collections::BTreeSet::new();

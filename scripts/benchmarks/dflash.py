@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["mlx==0.32.5", "mlx-lm==0.32.2", "dflash-mlx==0.1.8"]
+# dependencies = ["mlx==0.33.0", "mlx-lm==0.32.2", "dflash-mlx==0.1.8"]
 # ///
 """DFlash speculative decoding against MLX on the same machine: Qwen3-8B 4-bit with
 z-lab/Qwen3-8B-DFlash-b16 (4-bit drafter, group 64), the GSM8K "Natalia" problem in Qwen3's
@@ -81,7 +81,7 @@ def mlx_dflash(prompt: str, max_tokens: int) -> tuple[float, float]:
 
 def nuvec(prompt_file: Path, max_tokens: int, runs: int, extra: list[str]) -> dict:
     cmd = [
-        "cargo", "run", "--release", "-q", "-p", "nuvec-lm", "--example", "bench", "--",
+        "cargo", "run", "--release", "-q", "-p", "nuvec", "--example", "bench", "--",
         "--model", MODEL, "--repeats", "1", "--runs", str(runs),
         "--max-tokens", str(max_tokens), "--text-file", str(prompt_file), *extra,
     ]

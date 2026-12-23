@@ -215,7 +215,7 @@ type Differences<'a> = BTreeMap<(&'a str, &'a str), Vec<usize>>;
 
 fn compare_fixture(device: &str) -> Differences<'static> {
     let mut lines = FIXTURE.lines();
-    assert_eq!(lines.next(), Some("# mlx=0.32.5 chunks=16"));
+    assert_eq!(lines.next(), Some("# mlx=0.33.0 chunks=16"));
     let on = if device == "gpu" {
         Device::gpu(0)
     } else {

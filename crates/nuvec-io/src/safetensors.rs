@@ -3,7 +3,7 @@
 //!
 //! The default loader maps the file without a copy (see [`MappedFile`]): every tensor is a view of the
 //! mapped bytes, read from disk (or the page cache) when first used. Files whose tensors are
-//! not aligned to their element sizes (MLX writes headers without padding) are not mapped:
+//! not aligned to their element sizes (MLX before 0.33 wrote headers without padding) are not mapped:
 //! their tensors are read once, with parallel positioned reads, into one buffer per file
 //! where each starts at a multiple of 256 bytes ([`MappedFile::read_ranges`]).
 
@@ -344,7 +344,7 @@ pub struct Footprint {
     /// file, header included, when every tensor is kept).
     pub mapped: u64,
     /// Read into allocator memory: the size-class-rounded tensors of files whose tensors are
-    /// not aligned (as MLX writes them; mlx-community checkpoints). Such files are not
+    /// not aligned (as MLX before 0.33 wrote them; mlx-community checkpoints). Such files are not
     /// mapped.
     pub copied: u64,
     /// The peak of `mapped + copied` while loading: `mapped + copied` (no file is mapped
@@ -568,7 +568,7 @@ pub fn safetensors_layout(
 }
 
 /// Loads a safetensors file. The tensors are views of the memory-mapped file or, if they
-/// are not aligned to their element sizes (MLX writes headers without padding), of one
+/// are not aligned to their element sizes (MLX before 0.33 wrote headers without padding), of one
 /// buffer they are read into with parallel positioned reads (the file is then not mapped).
 ///
 /// Validation follows the reference implementation: a header of at most 100 MB, an
@@ -696,7 +696,7 @@ fn restore(file: &MappedFile, header: Header) -> Result<SafeTensors> {
 }
 
 /// [`load_safetensors`], returning only the tensors whose names `keep` accepts. In files
-/// that are read rather than mapped (misaligned ones, as MLX writes them), the others are
+/// that are read rather than mapped (misaligned ones, as MLX before 0.33 wrote them), the others are
 /// not read at all: loading a language model from a multimodal checkpoint, say, skips the
 /// vision weights.
 ///
@@ -732,13 +732,15 @@ pub fn load_safetensors_filtered(
     {
         return Err(Error::Io(format!(
             "{}: out of memory: loading needs {need} bytes (mapped or read), {room} \
-             are left under the memory limit",
+             are left under the memory limit; raise it with set_memory_limit, free memory \
+             or choose a smaller quantization",
             path.display()
         )));
     }
     let oom = |e| match e {
         Error::OutOfMemory(n) => Error::Io(format!(
-            "{}: out of memory: {n} bytes pass the memory limit",
+            "{}: out of memory: {n} bytes pass the memory limit; raise it with \
+             set_memory_limit, free memory or choose a smaller quantization",
             path.display()
         )),
         e => e,
@@ -835,25 +837,31 @@ pub(crate) fn array_bytes(a: &Array) -> Result<Vec<u8>> {
     })
 }
 
-/// The file's bytes for `tensors` (evaluating them) and `metadata`.
+/// The file's bytes for `tensors` (evaluating them) and `metadata`, byte for byte as MLX
+/// 0.33's `save_safetensors` writes them: the data ordered by descending element size, then
+/// by name (each tensor aligned to its element size in the file), the header's keys sorted,
+/// `"__metadata__":null` without metadata, and the header padded with spaces to a multiple
+/// of 8 bytes.
 pub fn encode_safetensors(
     tensors: &[(&str, &Array)],
     metadata: &[(&str, &str)],
 ) -> Result<Vec<u8>> {
     let mut sorted: Vec<&(&str, &Array)> = tensors.iter().collect();
     sorted.sort_by(|(ln, la), (rn, ra)| ra.dtype().size().cmp(&la.dtype().size()).then(ln.cmp(rn)));
-    let mut header = Vec::new();
-    if !metadata.is_empty() {
-        let map: BTreeMap<String, String> = metadata
-            .iter()
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-            .collect();
-        header.push(format!("\"__metadata__\":{}", json::object(&map)));
-    }
-    let mut names = BTreeSet::new();
+    let mut entries: BTreeMap<&str, String> = BTreeMap::new();
+    let map: BTreeMap<String, String> = metadata
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    let meta = if map.is_empty() {
+        "null".to_owned()
+    } else {
+        json::object(&map)
+    };
+    entries.insert("__metadata__", meta);
     let mut len = 0usize;
     for &(name, a) in &sorted {
-        if *name == "__metadata__" || name.starts_with(PAD) || !names.insert(name) {
+        if *name == "__metadata__" || name.starts_with(PAD) || entries.contains_key(name) {
             return Err(invalid(format!(
                 "reserved or duplicate tensor name `{name}`"
             )));
@@ -862,16 +870,20 @@ pub fn encode_safetensors(
             .checked_add(a.nbytes())
             .ok_or_else(|| invalid("payload too large"))?;
         let shape: Vec<String> = a.shape().iter().map(i32::to_string).collect();
-        header.push(format!(
-            "{}:{{\"dtype\":\"{}\",\"shape\":[{}],\"data_offsets\":[{},{}]}}",
-            json::quote(name),
-            name_of(a.dtype()),
-            shape.join(","),
-            len,
-            end
-        ));
+        entries.insert(
+            name,
+            format!(
+                "{{\"data_offsets\":[{len},{end}],\"dtype\":\"{}\",\"shape\":[{}]}}",
+                name_of(a.dtype()),
+                shape.join(",")
+            ),
+        );
         len = end;
     }
+    let header: Vec<String> = entries
+        .iter()
+        .map(|(k, v)| format!("{}:{v}", json::quote(k)))
+        .collect();
     let mut header = format!("{{{}}}", header.join(",")).into_bytes();
     header.resize(header.len().next_multiple_of(8), b' ');
     if header.len() > MAX_HEADER {
@@ -1030,7 +1042,7 @@ pub fn load_safetensors_cached(
 }
 
 /// Writes `bytes` to `path` atomically: to `path.tmp`, renamed over `path` on success.
-fn write_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
     let io = |e: std::io::Error| Error::Io(format!("{}: {e}", path.display()));
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
@@ -1269,7 +1281,7 @@ mod tests {
 
     #[test]
     fn read_tensors_start_at_multiples_of_tensor_align() {
-        // As MLX writes them: an unpadded header (data at an odd offset), tensors back to
+        // As MLX before 0.33 wrote them: an unpadded header (data at an odd offset), tensors back to
         // back. `a` (300 bytes) ends off the alignment; `b` follows it; `skip` is rejected;
         // `c` (256 bytes) is followed by `d`, which then lands aligned and continues `c`.
         let json = br#"{"a":{"dtype":"U32","shape":[75],"data_offsets":[0,300]},

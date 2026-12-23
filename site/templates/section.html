@@ -28,21 +28,31 @@
 
 {% block content %}
 <div class="wrap docs-index">
-  <p class="eyebrow">Guides and reference</p>
-  <h1>{{ section.title }}</h1>
-  <div class="prose wide">{{ section.content | safe }}</div>
-  <div class="guide-search">{% include "partials/search.html" %}</div>
+  <div class="guide-intro">
+    <div>
+      <h1>{{ section.title }}</h1>
+      {{ section.content | safe }}
+    </div>
+    <div class="guide-search">{% include "partials/search.html" %}</div>
+  </div>
+  <nav class="guide-links" aria-label="Popular guides">
+    <a href="{{ get_url(path='@/docs/first-prediction.md') }}">Run a classifier</a>
+    <a href="{{ get_url(path='@/docs/javascript.md') }}#run-qwen3-in-a-browser">Try Qwen3 in a browser</a>
+    <a href="{{ get_url(path='@/docs/gpu.md') }}#which-package-should-i-install">Choose a GPU</a>
+    <a href="{{ get_url(path='@/docs/llm.md') }}#fine-tuning">Fine-tune a model</a>
+  </nav>
   {%- set group = "" %}
   {%- for p in section.pages %}
   {%- if p.extra.group and p.extra.group != group %}
   {%- if group != "" %}</div>{% endif %}
   {% set_global group = p.extra.group %}
-  <h2 class="group-title">{% if group == "Start" %}Choose your language{% else %}{{ group }}{% endif %}</h2>
+  <h2 class="group-title" id="{{ group | slugify }}">{% if group == "Start" %}Choose your language{% else %}{{ group }}{% endif %}</h2>
   <div class="cards">
   {%- endif %}
     <a class="card card-link" href="{{ p.permalink }}">
       <h3>{{ p.title }}</h3>
       <p>{{ p.description }}</p>
+      {% if p.extra.install %}<code>{{ p.extra.install }}</code>{% endif %}
     </a>
   {%- endfor %}
   </div>

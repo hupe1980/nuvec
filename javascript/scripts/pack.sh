@@ -83,6 +83,12 @@ function binary(name,exports,limit){
   assert(gzipSync(bytes).length<=limit,name+" exceeds gzip budget");
   return bytes;
 }
+// Keep source line numbers for stack traces. Only strip standalone comments
+// from the facade, which has no multiline templates or embedded shader code.
+const facade = read("core.js");
+assert(!facade.split("\n").some(line => line.split("`").length % 2 === 0),
+       "Review multiline template before stripping facade comments");
+write("core.js", facade.replace(/^[ \t]*\/\/ .+$/gm, ""));
 const planner=binary("planner",["memory","reserve_steps","lower_dense","reserve_header","inspect_header"],45000);
 replace("wasm/planner.js","NUVEC_PLANNER_BYTES",planner.toString("hex"));
 const language=binary("language",["memory","decoder_block","load_tokenizer","decoder_layout","reserve_data","tokenize","decode_token"],180000);

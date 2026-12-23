@@ -1,7 +1,7 @@
 import { PlanPool } from "./webgpu/limits.js";
 import { host } from "./host.js";
 import { createRequire } from "node:module";
-import { createAPI, sameLayers, packProjection } from "./core.js";
+import { createAPI, sameLayers, packProjection, writeSteps } from "./core.js";
 
 const require = createRequire(import.meta.url);
 let addon;
@@ -41,7 +41,7 @@ function openGPU() {
   function prepare(layers, slot = plans.layerSlot(layers)) {
     const old = plans.get(slot);
     // Only positive slots use Cache.project, which validates the live row count.
-    if (sameLayers(old?.layers, layers, slot > 0)) return old.model;
+    if (sameLayers(old?.layers, layers, slot > 0)) return plans.use(slot).model;
     const packed = layers.map(packProjection);
     const bytes = packed.reduce((sum, l) =>
       sum + (l.weights?.byteLength ?? 0) + (l.bias?.byteLength ?? 0), 0);
@@ -69,6 +69,7 @@ function openGPU() {
 
 export const {
   ready,
+  doctor,
   array,
   grad,
   valueAndGrad,
@@ -79,4 +80,15 @@ export const {
   rope,
   scaledDotProductAttention,
   swiglu,
-} = createAPI(openGPU, host, (steps) => binding().lowerDense(steps));
+} = createAPI(
+  openGPU,
+  host,
+  steps => binding().lowerDense(writeSteps(steps, new Uint32Array(steps.length * 4))),
+  async () => {
+    try {
+      return { status: "ready", action: "", name: binding().BACKEND };
+    } catch (e) {
+      return { status: "driver_error", action: `The native addon failed to load: ${e.message}` };
+    }
+  },
+);

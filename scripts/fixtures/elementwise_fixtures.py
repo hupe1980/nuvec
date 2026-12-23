@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["mlx==0.32.5", "numpy"]
+# dependencies = ["mlx==0.33.0", "numpy"]
 # ///
 """Element-wise fixtures from MLX: every half-precision value, 2^20 float32 patterns.
 

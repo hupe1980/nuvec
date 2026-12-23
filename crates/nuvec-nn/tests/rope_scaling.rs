@@ -15,7 +15,7 @@ fn fixtures() -> &'static BTreeMap<String, Array> {
             env!("CARGO_MANIFEST_DIR"),
             "/tests/fixtures/mlx_lm_ops.safetensors"
         );
-        nuvec::io::load_safetensors(path)
+        nuvec_io::load_safetensors(path)
             .unwrap()
             .tensors
             .into_iter()

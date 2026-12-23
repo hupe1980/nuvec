@@ -224,7 +224,8 @@ template <typename T, int D, int V = D, bool W = false>
   }
 }
 
-template <typename T, int D, int V = D, int TK = 4, bool W = false>
+// MLX 0.33 (mlx#4941): two keys per step past D + V = 512, where four spill registers.
+template <typename T, int D, int V = D, int TK = (D + V > 512 ? 2 : 4), bool W = false>
 [[kernel, max_total_threads_per_threadgroup(1024)]] void sdpa_vector_2pass_1(
     const device T* queries [[buffer(0)]],
     const device T* keys [[buffer(1)]],
@@ -444,6 +445,13 @@ template <typename T, int D, int V = D, int TK = 4, bool W = false>
     maxs[0] = max_score;
   }
 
+  // Half partials are stored as block means to keep them in range (MLX 0.33).
+  if constexpr (metal::is_same_v<T, half>) {
+    U inv = sum_exp_score > 0 ? 1.0f / sum_exp_score : 0.0f;
+    for (int i = 0; i < v_per_thread; i++) {
+      o[i] *= inv;
+    }
+  }
   for (int i = 0; i < v_per_thread; i++) {
     out[i] = static_cast<T>(o[i]);
   }
@@ -584,6 +592,12 @@ template <typename T, int D, int V, int G, int HPT>
   const int o_offset = base_head + g;
   device T* op =
       out + o_offset * sv_blocks * V + block_idx * V + simd_lid * v_per_thread;
+  if constexpr (metal::is_same_v<T, half>) {
+    U inv = denom > 0 ? 1.0f / denom : 0.0f;
+    for (int i = 0; i < v_per_thread; i++) {
+      acc[i] *= inv;
+    }
+  }
   for (int i = 0; i < v_per_thread; i++) {
     op[i] = static_cast<T>(acc[i]);
   }
@@ -642,6 +656,9 @@ template <typename T, int D>
   // Reduce the sum exp and partials
   for (int b = 0; b < sv_blocks / BN; ++b) {
     U factor = fast::exp(maxs[simd_gid] - max_score);
+    if constexpr (metal::is_same_v<T, half>) {
+      factor *= sums[simd_gid];
+    }
 
     // Update the output accumulator
     for (int i = 0; i < elem_per_thread; i++) {
@@ -1355,7 +1372,7 @@ template [[host_name("nuvec_sdpa_vector_2pass_1_float32_256_256_w")]] [[kernel]]
 template [[host_name("nuvec_sdpa_vector_float32_512_512")]] [[kernel]] decltype(mlx::sdpa_vec::sdpa_vector<float, 512, 512>) mlx::sdpa_vec::sdpa_vector<float, 512, 512>;
 template [[host_name("nuvec_sdpa_vector_float32_512_512_w")]] [[kernel]] decltype(mlx::sdpa_vec::sdpa_vector<float, 512, 512, true>) mlx::sdpa_vec::sdpa_vector<float, 512, 512, true>;
 template [[host_name("nuvec_sdpa_vector_2pass_1_float32_512_512")]] [[kernel]] decltype(mlx::sdpa_vec::sdpa_vector_2pass_1<float, 512, 512>) mlx::sdpa_vec::sdpa_vector_2pass_1<float, 512, 512>;
-template [[host_name("nuvec_sdpa_vector_2pass_1_float32_512_512_w")]] [[kernel]] decltype(mlx::sdpa_vec::sdpa_vector_2pass_1<float, 512, 512, 4, true>) mlx::sdpa_vec::sdpa_vector_2pass_1<float, 512, 512, 4, true>;
+template [[host_name("nuvec_sdpa_vector_2pass_1_float32_512_512_w")]] [[kernel]] decltype(mlx::sdpa_vec::sdpa_vector_2pass_1<float, 512, 512, 2, true>) mlx::sdpa_vec::sdpa_vector_2pass_1<float, 512, 512, 2, true>;
 template [[host_name("nuvec_sdpa_vector_2pass_1_gqa_8_float32_64_64")]] [[kernel]] decltype(mlx::sdpa_vec::sdpa_vector_2pass_1_gqa<float, 64, 64, 8, 8>) mlx::sdpa_vec::sdpa_vector_2pass_1_gqa<float, 64, 64, 8, 8>;
 template [[host_name("nuvec_sdpa_vector_2pass_1_gqa_8_float32_128_128")]] [[kernel]] decltype(mlx::sdpa_vec::sdpa_vector_2pass_1_gqa<float, 128, 128, 8, 4>) mlx::sdpa_vec::sdpa_vector_2pass_1_gqa<float, 128, 128, 8, 4>;
 template [[host_name("nuvec_sdpa_vector_2pass_1_gqa_12_float32_128_128")]] [[kernel]] decltype(mlx::sdpa_vec::sdpa_vector_2pass_1_gqa<float, 128, 128, 12, 4>) mlx::sdpa_vec::sdpa_vector_2pass_1_gqa<float, 128, 128, 12, 4>;
@@ -1397,7 +1414,7 @@ template [[host_name("nuvec_sdpa_vector_2pass_1_bfloat16_256_256_w")]] [[kernel]
 template [[host_name("nuvec_sdpa_vector_bfloat16_512_512")]] [[kernel]] decltype(mlx::sdpa_vec::sdpa_vector<bfloat16_t, 512, 512>) mlx::sdpa_vec::sdpa_vector<bfloat16_t, 512, 512>;
 template [[host_name("nuvec_sdpa_vector_bfloat16_512_512_w")]] [[kernel]] decltype(mlx::sdpa_vec::sdpa_vector<bfloat16_t, 512, 512, true>) mlx::sdpa_vec::sdpa_vector<bfloat16_t, 512, 512, true>;
 template [[host_name("nuvec_sdpa_vector_2pass_1_bfloat16_512_512")]] [[kernel]] decltype(mlx::sdpa_vec::sdpa_vector_2pass_1<bfloat16_t, 512, 512>) mlx::sdpa_vec::sdpa_vector_2pass_1<bfloat16_t, 512, 512>;
-template [[host_name("nuvec_sdpa_vector_2pass_1_bfloat16_512_512_w")]] [[kernel]] decltype(mlx::sdpa_vec::sdpa_vector_2pass_1<bfloat16_t, 512, 512, 4, true>) mlx::sdpa_vec::sdpa_vector_2pass_1<bfloat16_t, 512, 512, 4, true>;
+template [[host_name("nuvec_sdpa_vector_2pass_1_bfloat16_512_512_w")]] [[kernel]] decltype(mlx::sdpa_vec::sdpa_vector_2pass_1<bfloat16_t, 512, 512, 2, true>) mlx::sdpa_vec::sdpa_vector_2pass_1<bfloat16_t, 512, 512, 2, true>;
 template [[host_name("nuvec_sdpa_vector_2pass_1_gqa_8_bfloat16_64_64")]] [[kernel]] decltype(mlx::sdpa_vec::sdpa_vector_2pass_1_gqa<bfloat16_t, 64, 64, 8, 8>) mlx::sdpa_vec::sdpa_vector_2pass_1_gqa<bfloat16_t, 64, 64, 8, 8>;
 template [[host_name("nuvec_sdpa_vector_2pass_1_gqa_8_bfloat16_128_128")]] [[kernel]] decltype(mlx::sdpa_vec::sdpa_vector_2pass_1_gqa<bfloat16_t, 128, 128, 8, 4>) mlx::sdpa_vec::sdpa_vector_2pass_1_gqa<bfloat16_t, 128, 128, 8, 4>;
 template [[host_name("nuvec_sdpa_vector_2pass_1_gqa_12_bfloat16_128_128")]] [[kernel]] decltype(mlx::sdpa_vec::sdpa_vector_2pass_1_gqa<bfloat16_t, 128, 128, 12, 4>) mlx::sdpa_vec::sdpa_vector_2pass_1_gqa<bfloat16_t, 128, 128, 12, 4>;
@@ -1439,7 +1456,7 @@ template [[host_name("nuvec_sdpa_vector_2pass_1_float16_256_256_w")]] [[kernel]]
 template [[host_name("nuvec_sdpa_vector_float16_512_512")]] [[kernel]] decltype(mlx::sdpa_vec::sdpa_vector<half, 512, 512>) mlx::sdpa_vec::sdpa_vector<half, 512, 512>;
 template [[host_name("nuvec_sdpa_vector_float16_512_512_w")]] [[kernel]] decltype(mlx::sdpa_vec::sdpa_vector<half, 512, 512, true>) mlx::sdpa_vec::sdpa_vector<half, 512, 512, true>;
 template [[host_name("nuvec_sdpa_vector_2pass_1_float16_512_512")]] [[kernel]] decltype(mlx::sdpa_vec::sdpa_vector_2pass_1<half, 512, 512>) mlx::sdpa_vec::sdpa_vector_2pass_1<half, 512, 512>;
-template [[host_name("nuvec_sdpa_vector_2pass_1_float16_512_512_w")]] [[kernel]] decltype(mlx::sdpa_vec::sdpa_vector_2pass_1<half, 512, 512, 4, true>) mlx::sdpa_vec::sdpa_vector_2pass_1<half, 512, 512, 4, true>;
+template [[host_name("nuvec_sdpa_vector_2pass_1_float16_512_512_w")]] [[kernel]] decltype(mlx::sdpa_vec::sdpa_vector_2pass_1<half, 512, 512, 2, true>) mlx::sdpa_vec::sdpa_vector_2pass_1<half, 512, 512, 2, true>;
 template [[host_name("nuvec_sdpa_vector_2pass_1_gqa_8_float16_64_64")]] [[kernel]] decltype(mlx::sdpa_vec::sdpa_vector_2pass_1_gqa<half, 64, 64, 8, 8>) mlx::sdpa_vec::sdpa_vector_2pass_1_gqa<half, 64, 64, 8, 8>;
 template [[host_name("nuvec_sdpa_vector_2pass_1_gqa_8_float16_128_128")]] [[kernel]] decltype(mlx::sdpa_vec::sdpa_vector_2pass_1_gqa<half, 128, 128, 8, 4>) mlx::sdpa_vec::sdpa_vector_2pass_1_gqa<half, 128, 128, 8, 4>;
 template [[host_name("nuvec_sdpa_vector_2pass_1_gqa_12_float16_128_128")]] [[kernel]] decltype(mlx::sdpa_vec::sdpa_vector_2pass_1_gqa<half, 128, 128, 12, 4>) mlx::sdpa_vec::sdpa_vector_2pass_1_gqa<half, 128, 128, 12, 4>;

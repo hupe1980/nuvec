@@ -1,5 +1,5 @@
 use super::*;
-use nuvec_nn::{self as nn, MaxPool2d};
+use nuvec::nn::{self, MaxPool2d};
 use safetensors::{Dtype, SafeTensors};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;

@@ -1,4 +1,8 @@
-import { withDevice, nn, array, rope, swiglu } from "nuvec";
+import { withDevice, nn, array, rope, swiglu, doctor } from "nuvec";
+
+const report = await doctor();
+const gpu: "ready" | "not_built" | "no_device" | "driver_error" = report.devices[1].status;
+void gpu;
 
 const format = { bits: 4, groupSize: 64 } as const;
 const bytes = nn.QuantizedLinear.loadMany(new Uint8Array(), format);
@@ -16,7 +20,10 @@ import { loadDecoder } from "nuvec/lm";
 declare const checkpoint: import("nuvec/lm").Checkpoint;
 const controller = new AbortController();
 const model = await loadDecoder({ checkpoint, weights: new Blob(), tokenizer: new Blob(), signal: controller.signal });
-const completion: string = (await model.generate("Hello", { maxTokens: 1, signal: controller.signal, onText: chunk => chunk.toUpperCase() })).text;
+const reply = await model.generate("Hello", { maxTokens: 1, signal: controller.signal, onText: chunk => chunk.toUpperCase() });
+const completion: string = reply.text;
+const reason: "length" | "eos" = reply.finishReason;
+const promptTokens: number = reply.promptTokens;
 // @ts-expect-error Raw completions require a string.
 await model.generate([12]);
 model.dispose();

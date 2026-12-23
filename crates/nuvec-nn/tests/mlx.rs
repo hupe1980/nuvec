@@ -1,15 +1,19 @@
-//! `nuvec-nn` against `mlx.nn` and `mlx.optimizers` 0.32.5: inputs and expected outputs
+//! `nuvec-nn` against `mlx.nn` and `mlx.optimizers` 0.33.0: inputs and expected outputs
 //! recorded by `scripts/fixtures/nn_fixtures.py` (`just nn-fixtures`) on MLX's CPU device.
 
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
-use nuvec::io::json::{self, Json};
 use nuvec::{Array, DType, Param, Tree, array, random};
+use nuvec_io::json::{self, Json};
 use nuvec_nn::layers::LoraBase;
+use nuvec_nn::losses::{
+    self, CrossEntropyOptions, Reduction, TripletOptions, binary_cross_entropy, cross_entropy,
+    cross_entropy_with,
+};
 use nuvec_nn::optim::{
-    Adam, AdamW, LearningRate, Lion, MultiOptimizer, Muon, Optimizer, Sgd, clip_grad_norm,
-    schedules,
+    AdaDelta, Adagrad, Adam, AdamW, Adamax, LearningRate, Lion, MultiOptimizer, Muon, Optimizer,
+    RmsProp, Sgd, clip_grad_norm, schedules,
 };
 use nuvec_nn::{
     Embedding, LayerNorm, Linear, LoraLinear, Module, QuantizedEmbedding, QuantizedLinear, RmsNorm,
@@ -23,7 +27,7 @@ fn fixtures() -> &'static BTreeMap<String, Array> {
             env!("CARGO_MANIFEST_DIR"),
             "/tests/fixtures/mlx_nn.safetensors"
         );
-        nuvec::io::load_safetensors(path).unwrap().tensors
+        nuvec_io::load_safetensors(path).unwrap().tensors
     })
 }
 
@@ -395,6 +399,14 @@ fn clip_grad_norm_equals_mlx() {
     close(&c0, "clip.c0", 1e-6);
     assert_eq!(c1.dtype(), DType::F16);
     close(&c1, "clip.c1", 1e-3);
+    // bfloat16 gradients: the norm and the scaling in float32 (MLX 0.33).
+    let grads = (get("clip_bf16.g0"), get("clip_bf16.g1"));
+    let ((c0, c1), norm) = clip_grad_norm(&grads, 2.0);
+    assert_eq!(norm.dtype(), DType::F32);
+    close(&norm, "clip_bf16.norm", 1e-6);
+    assert_eq!(c0.dtype(), DType::BF16);
+    close(&c0, "clip_bf16.c0", 0.0);
+    close(&c1, "clip_bf16.c1", 1e-6);
     let (_, bad) = clip_grad_norm(&grads, -1.0);
     assert!(
         bad.check().is_err(),
@@ -450,7 +462,7 @@ fn names(m: &impl Module) -> Vec<String> {
     m.parameters().into_iter().map(|(n, _)| n).collect()
 }
 
-/// Every layer's parameter names equal MLX 0.32.5's `tree_flatten` names.
+/// Every layer's parameter names equal MLX 0.33.0's `tree_flatten` names.
 #[test]
 fn parameter_names_equal_mlx() {
     random::seed(0);
@@ -550,7 +562,7 @@ fn mlx_file() -> std::path::PathBuf {
 /// values.
 #[test]
 fn save_weights_round_trips_with_mlx() {
-    let mlx = nuvec::io::load_safetensors(mlx_file()).unwrap();
+    let mlx = nuvec_io::load_safetensors(mlx_file()).unwrap();
     let mut model = small();
     model.load_weights(mlx_file()).unwrap();
     for (name, a) in model.parameters() {
@@ -560,7 +572,7 @@ fn save_weights_round_trips_with_mlx() {
     let path =
         std::env::temp_dir().join(format!("nuvec-nn-{}-small.safetensors", std::process::id()));
     model.save_weights(&path).unwrap();
-    let ours = nuvec::io::load_safetensors(&path).unwrap();
+    let ours = nuvec_io::load_safetensors(&path).unwrap();
     assert_eq!(
         ours.tensors.keys().collect::<Vec<_>>(),
         mlx.tensors.keys().collect::<Vec<_>>()
@@ -890,4 +902,336 @@ fn convolution_and_pooling_layers_equal_mlx() {
         fixture_names("ConvTranspose1d")
     );
     assert_eq!(names(&MaxPool2d::new(2)), fixture_names("MaxPool2d"));
+}
+
+/// A loss of the logits fixture `x` (`[4, 5]`) as recorded by MLX, without reduction.
+type LossCase = (&'static str, Box<dyn Fn(&Array) -> Array>);
+
+fn loss_cases() -> Vec<LossCase> {
+    fn input(k: &str) -> Array {
+        get(&format!("loss_in.{k}"))
+    }
+    fn top(x: &Array) -> Array {
+        x.i((..3, ..4))
+    }
+    let none = Reduction::None;
+    let smoothed = move |weights: Option<Array>, label_smoothing| CrossEntropyOptions {
+        weights,
+        label_smoothing,
+        ..Default::default()
+    };
+    macro_rules! case {
+        ($name:literal, |$x:ident| $body:expr) => {
+            (
+                $name,
+                Box::new(move |$x: &Array| $body) as Box<dyn Fn(&Array) -> Array>,
+            )
+        };
+    }
+    vec![
+        case!("ce_index", |x| cross_entropy(x, &input("labels"), none)),
+        case!("ce_probs", |x| cross_entropy(x, &input("probs"), none)),
+        case!("ce_weighted_smoothed", |x| {
+            cross_entropy_with(
+                x,
+                &input("labels"),
+                &smoothed(Some(input("class_weights")), 0.1),
+                none,
+            )
+        }),
+        case!("ce_probs_smoothed", |x| {
+            cross_entropy_with(x, &input("probs"), &smoothed(None, 0.2), none)
+        }),
+        case!("ce_axis0", |x| {
+            let options = CrossEntropyOptions {
+                axis: 0,
+                ..Default::default()
+            };
+            cross_entropy_with(&x.t(), &input("labels"), &options, none)
+        }),
+        case!("nll", |x| losses::nll_loss(
+            &nuvec_nn::log_softmax(x, -1),
+            &input("labels"),
+            -1,
+            none
+        )),
+        case!("bce_logits", |x| binary_cross_entropy(
+            &top(x),
+            &input("bits"),
+            None,
+            true,
+            none
+        )),
+        case!("bce_logits_weighted", |x| binary_cross_entropy(
+            &top(x),
+            &input("bits"),
+            Some(&input("var")),
+            true,
+            none
+        )),
+        case!("bce_probs", |x| binary_cross_entropy(
+            &top(x).sigmoid(),
+            &input("bits"),
+            None,
+            false,
+            none
+        )),
+        case!("l1", |x| losses::l1_loss(&top(x), &input("target"), none)),
+        case!("gaussian_nll", |x| losses::gaussian_nll_loss(
+            &top(x),
+            &input("target"),
+            &input("var"),
+            false,
+            1e-6,
+            none
+        )),
+        case!("gaussian_nll_full", |x| losses::gaussian_nll_loss(
+            &top(x),
+            &input("target"),
+            &input("var"),
+            true,
+            1e-6,
+            none
+        )),
+        case!("kl_div", |x| losses::kl_div_loss(
+            &top(&nuvec_nn::log_softmax(x, -1)),
+            &input("logq"),
+            -1,
+            none
+        )),
+        case!("smooth_l1", |x| losses::smooth_l1_loss(
+            &top(x),
+            &input("target"),
+            0.5,
+            none
+        )),
+        case!("triplet", |x| losses::triplet_loss(
+            &top(x),
+            &input("positives"),
+            &input("negatives"),
+            TripletOptions::default(),
+            none
+        )),
+        case!("triplet_p1", |x| {
+            let options = TripletOptions {
+                p: 1.0,
+                margin: 0.5,
+                ..Default::default()
+            };
+            losses::triplet_loss(
+                &top(x),
+                &input("positives"),
+                &input("negatives"),
+                options,
+                none,
+            )
+        }),
+        case!("hinge", |x| losses::hinge_loss(
+            &top(x),
+            &input("signs"),
+            none
+        )),
+        case!("huber", |x| losses::huber_loss(
+            &top(x),
+            &input("target"),
+            0.7,
+            none
+        )),
+        case!("log_cosh", |x| losses::log_cosh_loss(
+            &top(x),
+            &input("target"),
+            none
+        )),
+        case!("cosine", |x| losses::cosine_similarity_loss(
+            &top(x),
+            &input("target"),
+            1,
+            1e-8,
+            none
+        )),
+        case!("cosine_axis0", |x| losses::cosine_similarity_loss(
+            &top(x),
+            &input("target"),
+            0,
+            1e-8,
+            none
+        )),
+        case!("margin_ranking", |x| losses::margin_ranking_loss(
+            &x.i(0),
+            &input("s2"),
+            &input("rank"),
+            0.3,
+            none
+        )),
+    ]
+}
+
+#[test]
+fn losses_and_their_gradients_equal_mlx() {
+    let x = get("loss_in.logits");
+    for (name, loss) in loss_cases() {
+        close(&loss(&x), &format!("loss_{name}.value"), 1e-5);
+        let grad = nuvec::grad(|x: &Array| loss(x).mean(..))(&x).unwrap();
+        close(&grad, &format!("loss_{name}.grad"), 1e-5);
+    }
+    let mse = |x: &Array| {
+        losses::mse_loss(
+            &x.i((..3, ..4)),
+            &get("loss_in.target"),
+            losses::Reduction::Mean,
+        )
+    };
+    let mean = get("loss_mse.value").mean(..);
+    assert!((mse(&x).item::<f32>().unwrap() - mean.item::<f32>().unwrap()).abs() < 1e-6);
+    close(&nuvec::grad(mse)(&x).unwrap(), "loss_mse.grad", 1e-5);
+}
+
+/// Every loss's gradient against central differences in float64 on the CPU.
+#[test]
+fn loss_gradients_equal_finite_differences() {
+    nuvec::with_stream(nuvec::Device::cpu(), || {
+        let x = get("loss_in.logits").astype(DType::F64);
+        let n = x.size();
+        let h = 1e-5;
+        for (name, loss) in loss_cases() {
+            let mean = |x: &Array| loss(x).mean(..);
+            let grad = f32s(&nuvec::grad(mean)(&x).unwrap());
+            for i in 0..n {
+                let mut e = vec![0.0f64; n];
+                e[i] = h;
+                let e = Array::from_slice(&e, x.shape());
+                let at = |a: Array| mean(&a).item::<f64>().unwrap();
+                let fd = (at(x.add(&e)) - at(x.subtract(&e))) / (2.0 * h);
+                assert!(
+                    (grad[i] as f64 - fd).abs() <= 1e-4 * fd.abs().max(1.0),
+                    "{name}[{i}]: {} vs finite difference {fd}",
+                    grad[i]
+                );
+            }
+        }
+    });
+}
+
+#[test]
+fn losses_reject_mismatched_shapes_and_options() {
+    let (a, b) = (array![[1.0f32, 2.0]], array![1.0f32, 2.0]);
+    assert!(losses::l1_loss(&a, &b, Reduction::Mean).check().is_err());
+    assert!(
+        binary_cross_entropy(&a, &b, None, true, Reduction::Mean)
+            .check()
+            .is_err()
+    );
+    assert!(
+        binary_cross_entropy(&b, &b, Some(&a), true, Reduction::Mean)
+            .check()
+            .is_err()
+    );
+    assert!(
+        losses::smooth_l1_loss(&a, &b, 1.0, Reduction::Mean)
+            .check()
+            .is_err()
+    );
+    assert!(
+        losses::gaussian_nll_loss(&b, &b, &a, false, 1e-6, Reduction::Mean)
+            .check()
+            .is_err()
+    );
+    assert!(
+        losses::margin_ranking_loss(&b, &b, &a, 0.0, Reduction::Mean)
+            .check()
+            .is_err()
+    );
+    let logits = array![[2.0f32, -1.0], [-1.0, 2.0]];
+    let labels = array![0u32, 1];
+    let smoothing = |label_smoothing| CrossEntropyOptions {
+        label_smoothing,
+        ..Default::default()
+    };
+    for bad in [smoothing(1.0), smoothing(-0.1)] {
+        assert!(
+            cross_entropy_with(&logits, &labels, &bad, Reduction::None)
+                .check()
+                .is_err()
+        );
+    }
+    let axis = CrossEntropyOptions {
+        axis: 2,
+        ..Default::default()
+    };
+    assert!(
+        cross_entropy_with(&logits, &labels, &axis, Reduction::None)
+            .check()
+            .is_err()
+    );
+    let weights = CrossEntropyOptions {
+        weights: Some(array![1.0f32, 2.0, 3.0]),
+        ..Default::default()
+    };
+    assert!(
+        cross_entropy_with(&logits, &labels, &weights, Reduction::None)
+            .check()
+            .is_err()
+    );
+    // Probability targets must have the logits' shape.
+    assert!(
+        cross_entropy(&logits, &array![[1.0f32, 0.0]], Reduction::None)
+            .check()
+            .is_err()
+    );
+}
+
+#[test]
+fn rmsprop_adagrad_adadelta_adamax_equal_mlx() {
+    run_optimizer("rmsprop", RmsProp::new(0.01), 1e-6);
+    run_optimizer(
+        "rmsprop_alpha",
+        RmsProp::new(schedules::exponential_decay(0.05, 0.9))
+            .alpha(0.9)
+            .eps(1e-6),
+        1e-6,
+    );
+    run_optimizer("adagrad", Adagrad::new(0.1), 1e-6);
+    run_optimizer("adadelta", AdaDelta::new(1.0), 1e-6);
+    run_optimizer("adadelta_rho", AdaDelta::new(0.5).rho(0.5).eps(1e-4), 1e-6);
+    run_optimizer("adamax", Adamax::new(0.1), 1e-6);
+    run_optimizer(
+        "adamax_betas",
+        Adamax::new(0.05).betas(0.8, 0.9).eps(1e-6),
+        1e-6,
+    );
+}
+
+#[test]
+fn optimizers_reject_invalid_hyperparameters() {
+    let (mut params, grads) = optim_tree();
+    assert!(
+        RmsProp::new(0.1)
+            .alpha(-1.0)
+            .update(&mut params, &grads[0])
+            .is_err()
+    );
+    assert!(
+        RmsProp::new(0.1)
+            .eps(0.0)
+            .update(&mut params, &grads[0])
+            .is_err()
+    );
+    assert!(
+        Adagrad::new(0.1)
+            .eps(0.0)
+            .update(&mut params, &grads[0])
+            .is_err()
+    );
+    assert!(
+        AdaDelta::new(0.1)
+            .rho(-0.5)
+            .update(&mut params, &grads[0])
+            .is_err()
+    );
+    assert!(
+        AdaDelta::new(0.1)
+            .eps(-1.0)
+            .update(&mut params, &grads[0])
+            .is_err()
+    );
 }

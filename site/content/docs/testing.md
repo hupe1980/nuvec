@@ -1,12 +1,12 @@
 +++
-title = "Testing against MLX"
-description = "Replay MLX results for array layouts, dtypes and gradients. Check language model outputs and run Rust memory safety tests with Miri."
+title = "Testing nuvec against MLX"
+description = "How nuvec checks its results against recorded MLX outputs, and how to run the version, memory, WebGPU and model parity checks yourself."
 weight = 130
 [extra]
 group = "Project"
 +++
 
-Run `just ci` for formatting, lint, workspace tests, documentation, Miri and Metal checks. The Rust tests read checked-in reference data. Regenerating the fixtures requires Python and the pinned MLX environment.
+Nuvec's tests compare every operation with outputs recorded from MLX across dtypes, strides and gradients, and compare greedy tokens with mlx-lm on reference models. Run `just ci` for formatting, lint, workspace tests, documentation, Miri and Metal checks. The Rust tests read checked-in reference data; regenerating it requires Python and the pinned MLX environment (`just fixtures`).
 
 ## How do I check package versions?
 

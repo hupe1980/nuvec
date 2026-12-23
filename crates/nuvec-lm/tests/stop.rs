@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use nuvec::{Array, Device, Stream, set_default_stream};
 use nuvec_lm::{
-    Batcher, BatcherOptions, DraftPolicy, Event, FinishReason, GenerateOptions, Model,
+    Batcher, BatcherOptions, DraftPolicy, Event, FinishReason, GenerateOptions, Model, Penalties,
     PromptLookup, Stop, Stopped, Tokenizer, generate, load_model, speculative_generate,
 };
 
@@ -42,7 +42,7 @@ fn fixtures() -> PathBuf {
 
 fn fixture(name: &str) -> (Model, Vec<u32>) {
     let dir = fixtures().join(name);
-    let expected = nuvec::io::load_safetensors(dir.join("expected.safetensors"))
+    let expected = nuvec_io::load_safetensors(dir.join("expected.safetensors"))
         .unwrap()
         .tensors;
     (
@@ -294,12 +294,56 @@ fn stop_tokens_eos_ignore_eos_and_min_tokens() {
         assert!(run.tokens.len() >= min, "{name}: {run:?}");
         assert!(!run.tokens[..min].contains(&token), "{name}: {run:?}");
         assert_eq!(run.tokens[..j], free.tokens[..j], "{name}");
+        // Exactly the tokens before it: the end-of-sequence token may come next (the
+        // batcher's lookahead counts the step it feeds on).
+        let options = GenerateOptions {
+            min_tokens: j,
+            ..plain(16)
+        };
+        let run = all_paths(name, &model, &prompt, &options);
+        assert_eq!(run.tokens, free.tokens[..j], "{name}");
+        assert_eq!(run.reason, FinishReason::EndOfSequence, "{name}");
         // Out of range.
         let options = GenerateOptions {
             min_tokens: 17,
             ..plain(16)
         };
         assert!(generate(&model, &prompt, options).is_err());
+    }
+}
+
+/// Penalties and logit bias give the same tokens alone, speculative and batched (alone and
+/// next to a request without them).
+#[test]
+fn penalties_agree_across_paths() {
+    if !gpu() {
+        return;
+    }
+    for name in FIXTURES {
+        let (model, prompt) = fixture(name);
+        let free = solo(&model, &prompt, &plain(16));
+        let options = GenerateOptions {
+            penalties: Penalties {
+                logit_bias: vec![(free.tokens[2], -4.0)],
+                repetition_penalty: 1.3,
+                presence_penalty: 0.4,
+                frequency_penalty: 0.2,
+                repetition_context_size: 6,
+                ..Default::default()
+            },
+            ..plain(16)
+        };
+        let run = all_paths(name, &model, &prompt, &options);
+        assert_ne!(
+            run.tokens, free.tokens,
+            "{name}: the penalties change the output"
+        );
+        let (runs, _) = batched(
+            &model,
+            &[(prompt.clone(), plain(16)), (prompt.clone(), options)],
+            256,
+        );
+        assert_eq!(runs, [free, run], "{name}: mixed batch");
     }
 }
 

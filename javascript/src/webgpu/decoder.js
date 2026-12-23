@@ -176,6 +176,8 @@ export async function decoder(wasm, weights, layout, model) {
             } else if (op === 4) {
               pass.end();
               encoder.copyBufferToBuffer(slots[b], 0, slots[2], at * cacheBytes, rows * cacheBytes);
+              // Later chunks need only K and V from the last layer.
+              if (prefill && layer === layers.at(-1)) break;
               pass = encoder.beginComputePass();
               args = [src, slots[1], slots[2], dst, uniform, zeros];
               cols = rows * heads;
@@ -202,9 +204,7 @@ export async function decoder(wasm, weights, layout, model) {
           }
         }
         if (prefill) {
-          // Ordered writes and dispatches let the next chunk reuse scratch.
-          // Only the final prompt row needs logits or a host synchronization.
-          pass.end();
+          // The last pass ended at the value-cache copy.
           queue.submit([encoder.finish()]);
           position += rows;
           return;

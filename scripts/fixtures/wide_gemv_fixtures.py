@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["mlx==0.32.5", "numpy==2.5.4"]
+# dependencies = ["mlx==0.33.0", "numpy==2.5.4"]
 # ///
 """Record layout-sensitive dense product bits on the reference M4 Pro."""
 from pathlib import Path

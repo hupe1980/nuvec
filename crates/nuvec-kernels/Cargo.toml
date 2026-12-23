@@ -9,9 +9,10 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 homepage.workspace = true
+documentation = "https://docs.rs/nuvec-kernels"
 readme.workspace = true
-keywords.workspace = true
-categories.workspace = true
+keywords = ["mlx", "metal", "cuda", "metallib", "gpu"]
+categories = ["science", "hardware-support"]
 
 [features]
 default = ["metal"]

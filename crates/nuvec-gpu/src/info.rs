@@ -19,6 +19,8 @@ pub struct DeviceInfo {
     pub recommended_working_set: u64,
     /// Maximum threads per threadgroup along one dimension.
     pub max_threads_per_threadgroup: usize,
+    /// The largest single buffer, in bytes (MLX's `device_info()["max_buffer_length"]`).
+    pub max_buffer_length: usize,
     /// The machine's physical memory in bytes (unified memory: shared by the CPU and the
     /// GPU; `hw.memsize`, MLX's `device_info()["memory_size"]`).
     pub physical_memory: u64,

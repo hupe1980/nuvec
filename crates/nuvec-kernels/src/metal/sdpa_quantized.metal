@@ -274,8 +274,17 @@ template <typename T, int D, int BITS, int GS, int G, bool SINKS>
   if (stripe == 0) {
     for (int j = 0; j < G; j++) {
       const int row = (head0 + j) * blocks + block;
+      // Half partials as block means, as `sdpa_vector_2pass_2` reads them (MLX 0.33).
+      U inv = 1;
+      if constexpr (metal::is_same_v<T, half>) {
+        U s = 0;
+        for (int k = 0; k < SG; k++) {
+          s += max_sh[j][k];
+        }
+        inv = s > 0 ? 1.0f / s : 0.0f;
+      }
       for (int c = 0; c < PACK; c++) {
-        out[row * D + vword * PACK + c] = static_cast<T>(o[j][c]);
+        out[row * D + vword * PACK + c] = static_cast<T>(o[j][c] * inv);
       }
     }
   }

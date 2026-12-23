@@ -32,6 +32,19 @@ fn output<T: Pod>(size: usize) -> Result<Buffer> {
     Buffer::try_alloc(size * size_of::<T>())
 }
 
+/// `start + i·step` for `i` in `0..len`, computed in float64 and rounded once to `dtype`.
+pub(crate) fn arange(start: f64, step: f64, len: usize, dtype: DType) -> Result<Buffer> {
+    let mut buffer = Buffer::try_alloc(len * dtype.size())?;
+    with_type!(dtype, T => {
+        for (i, x) in buffer.typed_mut::<T>().iter_mut().enumerate() {
+            // `i * step` would be NaN for i = 0 and an infinite step.
+            let v = if i == 0 { start } else { start + i as f64 * step };
+            *x = T::from_canon(Canon::Float(v));
+        }
+    });
+    Ok(buffer)
+}
+
 /// The operand's elements, gathered into a row-contiguous buffer.
 pub(crate) fn contiguous(meta: &Output, data: &Data) -> Result<Buffer> {
     fn copy<T: Pod>(a: Operand<'_>) -> Result<Buffer> {
@@ -162,7 +175,7 @@ pub(crate) fn gather_axis(src: Operand<'_>, ind: Operand<'_>, axis: usize) -> Re
     }
 }
 
-/// A row-contiguous copy of `dst` with `updates` placed (or, for `Sum`, added) at `ind`
+/// A row-contiguous copy of `dst` with `updates` placed (or combined by `reduce`) at `ind`
 /// along `axis`, in row-major order of the updates.
 pub(crate) fn scatter_axis(
     dst: Operand<'_>,
@@ -184,6 +197,9 @@ pub(crate) fn scatter_axis(
             dst[at] = match reduce {
                 ScatterReduce::None => src[i],
                 ScatterReduce::Sum => dst[at].add_(src[i]),
+                ScatterReduce::Prod => dst[at].mul_(src[i]),
+                ScatterReduce::Max => dst[at].max_(src[i]),
+                ScatterReduce::Min => dst[at].min_(src[i]),
             };
         });
     });
@@ -490,6 +506,16 @@ pub(crate) fn unary(op: UnaryOp, a: Operand<'_>) -> Result<Buffer> {
         );
         return Ok(out);
     }
+    if (op, a.0.dtype) == (UnaryOp::Exp, DType::F32) {
+        let mut out = output::<f32>(a.0.size)?;
+        map1(
+            &a.0.shape,
+            view::<f32>(a),
+            out.typed_mut::<f32>(),
+            mlx_cpu_exp,
+        );
+        return Ok(out);
+    }
     with_type!(a.0.dtype, T => {
         let mut out = output::<T>(a.0.size)?;
         let (shape, va, dst) = (&a.0.shape, view::<T>(a), out.typed_mut::<T>());
@@ -629,6 +655,23 @@ fn lane_sum<T: Scalar>(xs: &[T]) -> f64 {
     ((acc[0] + acc[4]) + (acc[1] + acc[5])) + ((acc[2] + acc[6]) + (acc[3] + acc[7]))
 }
 
+/// The extreme of non-empty `xs` under `pick` (`max_` or `min_`, NaN-propagating) over 8
+/// independent lanes: vectorisable, and exact in any order.
+fn lane_extreme<T: Num>(xs: &[T], pick: impl Fn(T, T) -> T) -> T {
+    let mut acc = [xs[0]; 8];
+    let (chunks, rest) = xs.as_chunks::<8>();
+    for chunk in chunks {
+        for (a, &x) in acc.iter_mut().zip(chunk) {
+            *a = pick(*a, x);
+        }
+    }
+    for (a, &x) in acc.iter_mut().zip(rest) {
+        *a = pick(*a, x);
+    }
+    let [a, b, c, d, e, f, g, h] = acc;
+    pick(pick(pick(a, e), pick(b, f)), pick(pick(c, g), pick(d, h)))
+}
+
 /// A reduction over `axes`. The output keeps the input dtype (the ops layer casts first);
 /// half and single precision sums and products accumulate in f64.
 pub(crate) fn reduce(op: ReduceOp, a: Operand<'_>, axes: &[usize]) -> Result<Buffer> {
@@ -662,11 +705,16 @@ pub(crate) fn reduce(op: ReduceOp, a: Operand<'_>, axes: &[usize]) -> Result<Buf
         }),
         ReduceOp::Max | ReduceOp::Min => with_type!(a.0.dtype, T => {
             let mut best: Vec<Option<T>> = vec![None; size];
-            if op == ReduceOp::Max {
-                fold::<T, Option<T>>(a, axes, &mut best, None, |b, x, _| Some(b.map_or(x, |b| b.max_(x))));
-            } else {
-                fold::<T, Option<T>>(a, axes, &mut best, None, |b, x, _| Some(b.map_or(x, |b| b.min_(x))));
-            }
+            let pick = |b: T, x: T| if op == ReduceOp::Max { b.max_(x) } else { b.min_(x) };
+            let f = |b: Option<T>, x: T, _| Some(b.map_or(x, |b| pick(b, x)));
+            let block = |b: Option<T>, xs: &[T]| match xs {
+                [] => b,
+                _ => {
+                    let e = lane_extreme(xs, pick);
+                    Some(b.map_or(e, |b| pick(b, e)))
+                }
+            };
+            fold_with::<T, Option<T>>(a, axes, &mut best, None, f, block);
             let mut out = output::<T>(size)?;
             for (o, b) in out.typed_mut::<T>().iter_mut().zip(best) {
                 *o = b.unwrap_or_else(|| T::from_canon(Canon::Int(0)));
@@ -840,6 +888,27 @@ pub(crate) fn quantize(
 
 /// `code · scale + bias` per value, each operation rounded to the scales' type (as MLX's
 /// graph of `multiply` and `add`), row-contiguous with `values_per_row` values per row.
+/// Affine weights restored to f32 as MLX's quantized products read them: `scale · code +
+/// bias` in f32, without rounding to the scales' dtype.
+fn dequantize_f32(
+    w: Operand<'_>,
+    scales: Operand<'_>,
+    biases: Operand<'_>,
+    group_size: usize,
+    bits: usize,
+) -> Result<Buffer> {
+    let codes = contiguous(w.0, w.1)?;
+    let codes = codes.bytes();
+    let (s, b) = (cast(scales, DType::F32)?, cast(biases, DType::F32)?);
+    let (s, b) = (s.typed::<f32>(), b.typed::<f32>());
+    let mut out = output::<f32>(w.0.size * 32 / bits)?;
+    for (i, o) in out.typed_mut::<f32>().iter_mut().enumerate() {
+        let g = i / group_size;
+        *o = s[g] * code(codes, i, bits) as f32 + b[g];
+    }
+    Ok(out)
+}
+
 pub(crate) fn dequantize(
     w: Operand<'_>,
     scales: Operand<'_>,
@@ -1105,10 +1174,8 @@ fn row_slice<T: Pod>((meta, data): Operand<'_>) -> Result<&[T]> {
 }
 
 /// `x · dequantize(w)ᵀ` (`transpose`) or `x · dequantize(w)`: eligible four-bit rows decode
-/// directly. Other weights are restored before multiplication with the GEMM
-/// (accumulating in f32 for half types). The floating-point
-/// modes decode, multiply and accumulate in f32 (as MLX's kernels) and round once to `x`'s
-/// dtype.
+/// directly. Other weights are restored to f32 (`scale · code + bias`) before the GEMM. Every mode decodes, multiplies and accumulates in f32 (as MLX's CPU and Metal
+/// kernels) and rounds once to `x`'s dtype.
 pub(crate) fn quantized_matmul(
     operands: &[Operand<'_>],
     quant: crate::Quant,
@@ -1160,7 +1227,7 @@ pub(crate) fn quantized_matmul(
         return Ok(out);
     }
     let dense = match fp {
-        false => dequantize(w, operands[2], operands[3], group_size, bits)?,
+        false => dequantize_f32(w, operands[2], operands[3], group_size, bits)?,
         true => {
             // A floating-point mode's fourth operand is an NVFP4 global scale.
             let g = operands.get(3).map(|&g| scalar_f32(g)).transpose()?;
@@ -1187,9 +1254,8 @@ pub(crate) fn quantized_matmul(
     };
     shape.extend([k, n]);
     strides.extend([sk, sn]);
-    if !fp {
-        let meta = strided(x.0.dtype, &shape, &strides);
-        return matmul(x, (&meta, &dense));
+    if x.0.dtype == DType::F32 {
+        return matmul(x, (&strided(DType::F32, &shape, &strides), &dense));
     }
     let row_major =
         |shape: &[usize]| strided(DType::F32, shape, &shape::row_contiguous_strides(shape));
@@ -1566,25 +1632,22 @@ mod num_like {
     }
 }
 
-/// MLX CPU's Cephes-derived `simd::exp` (Apple, MIT). It reduces to 2^n times
-/// a polynomial, and saturates beyond ±88 even for bfloat16 subnormal inputs.
-fn mlx_cpu_exp(value: f32) -> f32 {
-    if !(-88.0..=88.0).contains(&value) {
-        return if value.is_nan() {
-            value
-        } else if value > 0.0 {
-            f32::INFINITY
-        } else {
-            0.0
-        };
-    }
-    let scaled = value * std::f32::consts::LOG2_E;
-    let exponent = (scaled + 0.5).floor();
-    let fraction = scaled - exponent;
+/// MLX CPU's Cephes-derived `simd::exp` (Apple, MIT), which MLX's CPU backend uses for
+/// float32 and the half types. It reduces to 2^n times a polynomial, and saturates beyond
+/// ±88 even for bfloat16 subnormal inputs. Branch-free, so loops over it vectorize.
+#[inline(always)]
+pub(crate) fn mlx_cpu_exp(value: f32) -> f32 {
+    // Inputs beyond ±88 (and NaN) take the selects at the end; no clamp needed.
+    let x = value;
+    let exponent = (x * std::f32::consts::LOG2_E + 0.5).floor();
+    // MLX 0.33 (mlx#4987): `x · log2(e) - n` without the product's rounding error, with
+    // log2(e) split into the nearest float32 and the rest.
+    let fraction = x.mul_add(std::f32::consts::LOG2_E, -exponent);
+    let fraction = x.mul_add(1.925_963e-8, fraction);
     let mut poly = 1.535_336_2e-4_f32;
     for coefficient in [
         1.339_887_4e-3,
-        9.618_438e-3,
+        9.618_437e-3,
         5.550_332_4e-2,
         2.402_264_8e-1,
         std::f32::consts::LN_2,
@@ -1592,7 +1655,10 @@ fn mlx_cpu_exp(value: f32) -> f32 {
     ] {
         poly = poly.mul_add(fraction, coefficient);
     }
-    f32::from_bits(((exponent as i32 + 127) as u32) << 23) * poly
+    let result = f32::from_bits(((exponent as i32).wrapping_add(127) as u32) << 23) * poly;
+    let result = if value > 88.0 { f32::INFINITY } else { result };
+    let result = if value < -88.0 { 0.0 } else { result };
+    if value.is_nan() { value } else { result }
 }
 
 macro_rules! half_num {
@@ -1775,5 +1841,37 @@ mod packed_row_tests {
             data.offset = offset;
             assert!(row_slice::<f32>((x.out(), &data)).is_err());
         }
+    }
+}
+
+#[cfg(test)]
+mod exp_tests {
+    use super::mlx_cpu_exp;
+
+    #[test]
+    fn exp_saturates_and_passes_nan_without_overflow() {
+        for (x, want) in [
+            (89.0, f32::INFINITY),
+            (1e30, f32::INFINITY),
+            (f32::INFINITY, f32::INFINITY),
+            (f32::MAX, f32::INFINITY),
+            (-89.0, 0.0),
+            (-1e30, 0.0),
+            (f32::NEG_INFINITY, 0.0),
+            (f32::MIN, 0.0),
+            (0.0, 1.0),
+        ] {
+            assert_eq!(mlx_cpu_exp(x), want, "exp({x})");
+        }
+        assert!(mlx_cpu_exp(f32::NAN).is_nan());
+        let at = mlx_cpu_exp(88.0);
+        assert!((at / 88f32.exp() - 1.0).abs() < 1e-6, "exp(88) = {at}");
+        // As MLX's: 2^n is built from exponent bits, so subnormal results flush to zero.
+        assert_eq!(mlx_cpu_exp(-88.0), 0.0);
+        let small = mlx_cpu_exp(-80.0);
+        assert!(
+            (small / (-80f32).exp() - 1.0).abs() < 1e-6,
+            "exp(-80) = {small}"
+        );
     }
 }

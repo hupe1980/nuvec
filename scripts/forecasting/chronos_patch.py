@@ -12,6 +12,29 @@ from time import perf_counter_ns
 import numpy as np
 from chronos2 import DIGESTS, REVISION, inputs
 
+
+def evaluated(nv, *arrays):
+    """Evaluate `arrays` now; return the one array, or all of them."""
+    nv.eval(*arrays)
+    return arrays[0] if len(arrays) == 1 else arrays
+
+
+def use(nv, device):
+    """A stream on `device` (cpu, metal or cuda), refusing a backend that is not ready."""
+    report = next(r for r in nv.device_report() if r.backend == device)
+    if not report.is_ready:
+        raise RuntimeError(f"{device}: {report.status}; {report.action}")
+    return nv.stream(nv.cpu if device == "cpu" else nv.gpu)
+
+
+def relu(nv, x):
+    return nv.maximum(x, 0.0)
+
+
+def rms_norm(nv, x, weight):
+    return nv.fast.rms_norm(x, weight, 1e-6)
+
+
 # Exact stage-specific extracts of the public checkpoint for isolated hosts.
 PATCH_SHA256 = "c8565ec4482bbcb9a2792ba9be392e07bce55e9a9a33db13da16479172e43242"
 ENCODER_SHA256 = "c601299ee64956c1740b08fee4a89c5b1ccfc403d9fc69d4109cf047e7438ee0"
@@ -145,14 +168,14 @@ def restore(outputs):
 def products(nv, batch, weights):
     """Probe the three resident matrix products separately after request timing."""
     a, b, c, _, e, _ = weights
-    x = nv.array(batch).eval()
-    h = nv.relu(x @ a + b).eval()
+    x = evaluated(nv, nv.array(batch))
+    h = evaluated(nv, relu(nv, x @ a + b))
     result = {"rows": len(batch)}
     for name, lhs, rhs in (("hidden", x, a), ("output", h, c), ("residual", x, e)):
         times = []
         for _ in range(18):
             start = perf_counter_ns()
-            y = (lhs @ rhs).eval()
+            y = evaluated(nv, lhs @ rhs)
             times.append(perf_counter_ns() - start)
             del y
         result[name + "_ns"] = median(times[3:])
@@ -205,13 +228,13 @@ def finish_block(nv, rows, weights):
     scale, wq, wk, wv, wo, ff_scale, wi, out = weights
     # Each timestamp in each group is a separate two-token sequence.
     pairs = rows.reshape(2, 2, 53, 768).swapaxes(1, 2).reshape(106, 2, 768)
-    h = nv.rms_norm(pairs, scale).reshape(-1, 768)
+    h = rms_norm(nv, pairs, scale).reshape(-1, 768)
     q, k, v = ((h @ w).reshape(106, 2, 12, 64).swapaxes(1, 2) for w in (wq, wk, wv))
-    mixed = nv.scaled_dot_product_attention(q, k, v, scale=1.0)
+    mixed = nv.fast.scaled_dot_product_attention(q, k, v, scale=1.0)
     projected = mixed.swapaxes(1, 2).reshape(-1, 768) @ wo
     x = pairs + projected.reshape(106, 2, 768)
-    h = nv.rms_norm(x, ff_scale).reshape(-1, 768)
-    x = x + (nv.relu(h @ wi) @ out).reshape(106, 2, 768)
+    h = rms_norm(nv, x, ff_scale).reshape(-1, 768)
+    x = x + (relu(nv, h @ wi) @ out).reshape(106, 2, 768)
     return x.reshape(2, 53, 2, 768).swapaxes(1, 2).reshape(4, 53, 768)
 
 
@@ -226,10 +249,15 @@ def isolation(baseline, changed):
 
 def rotary_tables(nv):
     angles = np.outer(np.arange(53), 10000.0 ** (-np.arange(32) / 32))
-    return [
-        nv.array(a.astype(np.float32)).eval()
-        for a in (np.cos(angles), np.sin(angles), -np.sin(angles))
-    ]
+    return list(
+        evaluated(
+            nv,
+            *(
+                nv.array(a.astype(np.float32))
+                for a in (np.cos(angles), np.sin(angles), -np.sin(angles))
+            ),
+        )
+    )
 
 
 def insert_register(nv, embedded, token):
@@ -240,7 +268,7 @@ def insert_register(nv, embedded, token):
 
 def encoder_layer(nv, rows, weights, tables, mode="block"):
     scale, *matrices = weights
-    h = nv.rms_norm(rows, scale).reshape(-1, 768)
+    h = rms_norm(nv, rows, scale).reshape(-1, 768)
     results = [(h @ matrix).reshape(4, 53, 768) for matrix in matrices[:3]]
     if tables is not None:
         cos, sin, neg_sin = tables
@@ -252,7 +280,7 @@ def encoder_layer(nv, rows, weights, tables, mode="block"):
             )
 
         q, k, v = (x.reshape(4, 53, 12, 64).swapaxes(1, 2) for x in results)
-        mixed = nv.scaled_dot_product_attention(rotate(q), rotate(k), v, scale=1.0)
+        mixed = nv.fast.scaled_dot_product_attention(rotate(q), rotate(k), v, scale=1.0)
         projected = mixed.swapaxes(1, 2).reshape(-1, 768) @ matrices[3]
         residual = rows + projected.reshape(4, 53, 768)
         results = [
@@ -281,13 +309,13 @@ def run(device, path, mode="joint"):
     qkv = mode == "qkv"
     attention = mode in ("attention", "block")
     records = []
-    with nv.device(device), nv.guard_host_reads():
-        a, b, c, d, e, f = (nv.array(v).eval() for v in host[:6])
-        extra = [nv.array(v).eval() for v in host[6:]]
+    with use(nv, device):
+        a, b, c, d, e, f = evaluated(nv, *(nv.array(v) for v in host[:6]))
+        extra = [evaluated(nv, nv.array(v)) for v in host[6:]]
         tables = rotary_tables(nv) if attention else None
 
         def forward(x):
-            embedding = nv.relu(x @ a + b) @ c + d + (x @ e + f)
+            embedding = relu(nv, x @ a + b) @ c + d + (x @ e + f)
             if qkv or attention:
                 return encoder_layer(
                     nv,
@@ -296,7 +324,7 @@ def run(device, path, mode="joint"):
                     tables,
                     mode,
                 )
-            return [embedding.eval()]
+            return [evaluated(nv, embedding)]
 
         before = nv.cuda_stats()
         if device == "cuda" and before is None:
@@ -307,19 +335,17 @@ def run(device, path, mode="joint"):
             start = perf_counter_ns()
             for part in parts:
                 begin = perf_counter_ns()
-                x = nv.array(part).eval()
+                x = evaluated(nv, nv.array(part))
                 placed = perf_counter_ns()
                 y = forward(x)
                 done = perf_counter_ns()
                 outputs.append(
-                    np.stack([v.numpy() for v in y]) if qkv else y[0].numpy()
+                    np.stack([np.array(v) for v in y]) if qkv else np.array(y[0])
                 )
                 end = perf_counter_ns()
                 placement += placed - begin
                 execution += done - placed
                 export += end - done
-                if any(v.device != device for v in y):
-                    raise ValueError("unexpected backend")
                 del x, y
             result = restore(outputs)
             total = perf_counter_ns() - start
@@ -345,7 +371,7 @@ def run(device, path, mode="joint"):
         control = None
         if mode == "block":
             changed = patches("weather")
-            actual = forward(nv.array(changed).eval())[0].numpy()
+            actual = np.array(forward(evaluated(nv, nv.array(changed)))[0])
             np.testing.assert_allclose(
                 actual, reference(changed, host, mode), atol=1e-4, rtol=1e-4
             )

@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["mlx==0.32.5"]
+# dependencies = ["mlx==0.33.0"]
 # ///
 """Checkpoint loading: nuvec (memory-mapped, no copy) vs MLX (pread into new buffers).
 

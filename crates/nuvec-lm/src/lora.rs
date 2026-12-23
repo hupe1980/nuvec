@@ -20,8 +20,8 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use nuvec::io::json::{self, Json};
 use nuvec::{Array, Error, Param, Result};
+use nuvec_io::json::{self, Json};
 use nuvec_nn::{Linear, LoraBase, LoraLinear, Module};
 
 use crate::model::{Model, Projection, RoutedLora, SwitchProjection};
@@ -362,7 +362,7 @@ pub fn save_weights(path: impl AsRef<Path>, model: &Model) -> Result<()> {
     }
     let trained = model.trainable_parameters();
     let tensors: Vec<(&str, &Array)> = trained.iter().map(|(p, a)| (p.as_str(), a)).collect();
-    nuvec::io::save_safetensors(path, &tensors, &[])
+    nuvec_io::save_safetensors(path, &tensors, &[])
 }
 
 /// Loads a safetensors file of trained weights onto `model` (mlx-lm's
@@ -370,7 +370,7 @@ pub fn save_weights(path: impl AsRef<Path>, model: &Model) -> Result<()> {
 /// parameter of the model with its shape.
 pub fn load_weights(path: impl AsRef<Path>, model: &mut Model) -> Result<()> {
     let path = path.as_ref();
-    let weights = nuvec::io::load_safetensors(path)?.tensors;
+    let weights = nuvec_io::load_safetensors(path)?.tensors;
     let shapes: std::collections::HashMap<String, Vec<i32>> = model
         .parameters()
         .into_iter()
@@ -549,7 +549,7 @@ pub fn load_adapters(dir: impl AsRef<Path>, model: &mut Model) -> Result<Adapter
         params,
     };
     let file = dir.join("adapters.safetensors");
-    let weights = nuvec::io::load_safetensors(&file)?.tensors;
+    let weights = nuvec_io::load_safetensors(&file)?.tensors;
     let mut adapted = model.clone();
     let mut experts = Vec::new();
     if kind != FineTuneType::Full {

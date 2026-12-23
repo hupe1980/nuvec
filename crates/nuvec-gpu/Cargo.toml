@@ -9,9 +9,10 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 homepage.workspace = true
+documentation = "https://docs.rs/nuvec-gpu"
 readme.workspace = true
-keywords.workspace = true
-categories.workspace = true
+keywords = ["mlx", "metal", "cuda", "gpu", "apple-silicon"]
+categories = ["science", "hardware-support"]
 
 [dependencies]
 nuvec-kernels.workspace = true

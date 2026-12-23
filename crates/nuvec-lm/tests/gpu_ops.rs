@@ -38,7 +38,7 @@ fn check(name: &str) -> (f32, String) {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures")
         .join(name);
-    let prompt = nuvec::io::load_safetensors(dir.join("expected.safetensors"))
+    let prompt = nuvec_io::load_safetensors(dir.join("expected.safetensors"))
         .unwrap()
         .tensors["prompt"]
         .to_vec::<u32>()

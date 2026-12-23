@@ -13,7 +13,7 @@ language = ["dep:nuvec-lm"]
 [dependencies]
 bytemuck = "1"
 nuvec-cpu = {path = "../../../crates/nuvec-cpu"}
-nuvec = {path = "../../../crates/nuvec"}
+nuvec = {path = "../../../crates/nuvec", default-features = false, features = ["metal"]}
 nuvec-nn = {path = "../../../crates/nuvec-nn"}
 nuvec-lm = {path = "../../../crates/nuvec-lm", default-features = false, optional = true}
 [profile.release]

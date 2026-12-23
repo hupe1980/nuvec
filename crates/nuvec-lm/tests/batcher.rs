@@ -27,7 +27,7 @@ fn fixture(name: &str) -> (Model, Vec<u32>) {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures")
         .join(name);
-    let expected = nuvec::io::load_safetensors(dir.join("expected.safetensors"))
+    let expected = nuvec_io::load_safetensors(dir.join("expected.safetensors"))
         .unwrap()
         .tensors;
     (

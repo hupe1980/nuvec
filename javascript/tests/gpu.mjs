@@ -1,6 +1,7 @@
 // Run against the installed Node package or a browser module on localhost.
 export async function checkGpu(nv, backend = "webgpu") {
   const full = backend !== "cuda";
+  await checkProbabilities(nv);
   await checkNorms(nv, full);
   if (full) {
     await checkAttention(nv);
@@ -11,7 +12,38 @@ export async function checkGpu(nv, backend = "webgpu") {
   await checkGelu(nv, false);
   await checkProjectedCache(nv);
   await checkLayerReuse(nv);
+  await checkCacheReuse(nv);
   return checkAttentionCache(nv);
+}
+
+async function checkProbabilities(nv) {
+  await nv.withDevice("gpu", async device => {
+    for (const width of [1, 10, 33, 1024]) {
+      const values = Float32Array.from({ length: 3 * width }, (_, i) =>
+        i < width ? 10000 : i < 2 * width ? -10000 + i % 7 : i % 2 ? 10000 : -10000);
+      const scores = nv.array(values, [3, width]);
+      const y = new nv.nn.Softmax().forward(scores);
+      const expected = y.evalSync();
+      const actual = await y.eval({ device });
+      if (actual.length !== expected.length) throw Error("wrong probability count");
+      for (let i = 0; i < actual.length; i += width) {
+        let sum = 0;
+        for (let j = i; j < i + width; j++) {
+          const p = actual[j];
+          if (!(p >= 0 && p <= 1 && Math.abs(p - expected[j]) < 2e-5))
+            throw Error("invalid probability at " + j);
+          sum += p;
+        }
+        if (Math.abs(sum - 1) > 2e-5) throw Error("probabilities must sum to one");
+      }
+    }
+    const y = new nv.nn.Linear([[2, 1], [1, -2]], [1, -1])
+      .forward(nv.array([[1, 2], [-3, 4]])).softmax();
+    const expected = y.evalSync();
+    const actual = await y.eval({ device });
+    if (actual.length !== 4 || !actual.every((p, i) => Math.abs(p - expected[i]) < 2e-5))
+      throw Error("dense softmax mismatch");
+  });
 }
 
 async function checkNorms(nv, metalOrBrowser) {
@@ -349,6 +381,36 @@ async function checkGelu(nv, center) {
   return error;
 }
 
+async function checkCacheReuse(nv) {
+  const [zero, one] = [0, 1].map(v => nv.array(new Float32Array(512).fill(v), [1, 8, 1, 64]));
+  async function check(cache, value, expected) {
+    const y = await cache.attend(one, one, value);
+    if (!y.evalSync().every(v => v === expected)) throw Error("stale cache history");
+  }
+  await nv.withDevice("gpu", async device => {
+    const cache = new nv.nn.AttentionCache(2048, device);
+    for (let i = 0; i < 100; i++) {
+      cache.clear();
+      await check(cache, i % 2 ? one : zero, i % 2);
+    }
+    for (let i = 1; i < 8; i++) {
+      const other = new nv.nn.AttentionCache(2048, device);
+      await check(other, zero, 0);
+      other.clear();
+    }
+    const extra = new nv.nn.AttentionCache(2048, device);
+    try {
+      await extra.attend(one, one, one);
+      throw Error("missing scope limit");
+    } catch (e) {
+      if (!(e instanceof RangeError) || !/8388608 requested.*0 available/.test(e.message)) throw e;
+    }
+    await check(cache, zero, 0.5);
+  });
+  await nv.withDevice("gpu", device =>
+    check(new nv.nn.AttentionCache(2048, device), one, 1));
+}
+
 async function checkAttentionCache(nv) {
   let cache;
   await nv.withDevice("gpu", async (device) => {
@@ -673,7 +735,11 @@ async function checkLayerReuse(nv) {
       await append(1, weights[1]);
     }
     await append(0, weights[2]);
-    for (let i = 2; i < caches.length; i++) await append(i, weights[i % 3]);
+    for (let i = 2; i < caches.length; i++) {
+      if (i === 32) await append(0, weights[2]);
+      await append(i, weights[i % 3]);
+    }
+    await append(0, weights[2]);
     await append(1, weights[0]);
     await append(0, weights[1]);
   });

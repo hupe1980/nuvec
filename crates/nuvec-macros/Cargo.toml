@@ -9,9 +9,10 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 homepage.workspace = true
+documentation = "https://docs.rs/nuvec-macros"
 readme.workspace = true
-keywords.workspace = true
-categories.workspace = true
+keywords = ["mlx", "derive", "pytree", "module", "nuvec"]
+categories = ["development-tools::procedural-macro-helpers"]
 
 [lib]
 proc-macro = true

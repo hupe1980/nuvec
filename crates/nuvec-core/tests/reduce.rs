@@ -909,6 +909,18 @@ fn mlx_api_reduce_fixtures() {
 }
 
 #[test]
+fn diff_with_ends_gradients() {
+    common::on_cpu();
+    api::check_grad(
+        "diff prepend append",
+        &|xs| ops::diff_with(&xs[0], 2, 1, Some(&xs[1]), Some(&xs[2])),
+        &[&[3, 4], &[3, 1], &[3, 2]],
+        -1.0,
+        1.0,
+    );
+}
+
+#[test]
 fn var_std_gradients() {
     common::on_cpu();
     let opts = |ddof, keepdims| VarOptions { ddof, keepdims };
@@ -944,4 +956,37 @@ fn var_std_gradients() {
         -1.0,
         1.0,
     );
+}
+
+/// Long contiguous rows reduce in lanes: a NaN anywhere in the row (any lane, the tail,
+/// the first element) wins, and without one the extremes are exact, on the CPU.
+#[test]
+fn max_and_min_propagate_nan_from_any_position() {
+    with_stream(Device::cpu(), || {
+        for n in [1usize, 7, 8, 9, 64, 1003] {
+            let base: Vec<f32> = (0..n).map(|i| ((i * 37) % 101) as f32 - 50.0).collect();
+            let x = Array::from_slice(&base, [n]);
+            let (hi, lo) = base
+                .iter()
+                .fold((f32::MIN, f32::MAX), |(h, l), &v| (h.max(v), l.min(v)));
+            assert_eq!(x.max(..).item::<f32>().unwrap(), hi, "max n={n}");
+            assert_eq!(x.min(..).item::<f32>().unwrap(), lo, "min n={n}");
+            for at in [0, n / 2, n - 1] {
+                let mut v = base.clone();
+                v[at] = f32::NAN;
+                let x = Array::from_slice(&v, [n]);
+                assert!(
+                    x.max(..).item::<f32>().unwrap().is_nan(),
+                    "max n={n} at={at}"
+                );
+                assert!(
+                    x.min(..).item::<f32>().unwrap().is_nan(),
+                    "min n={n} at={at}"
+                );
+                let rows = Array::from_slice(&[v.clone(), base.clone()].concat(), [2, n]);
+                let r = rows.max(1).to_vec::<f32>().unwrap();
+                assert!(r[0].is_nan() && r[1] == hi, "row max n={n} at={at}");
+            }
+        }
+    });
 }

@@ -5,19 +5,29 @@ build-backend = "maturin"
 [project]
 name = "nuvec"
 dynamic = ["version", "readme"]
-description = "Lazy arrays, automatic differentiation and local inference for Python with NumPy, CPU and Apple Metal support"
-keywords = ["arrays", "autodiff", "numpy", "metal", "machine learning"]
+description = "The MLX Python API in pure Rust: lazy arrays, automatic differentiation, neural networks and mlx-lm-style LLM inference on Apple Metal, CUDA and CPU"
+keywords = ["mlx", "mlx-lm", "apple-silicon", "metal", "cuda", "autodiff", "arrays", "machine-learning", "llm"]
 requires-python = ">=3.11"
-dependencies = ["numpy>=1.26"]
+dependencies = []
 license = "MIT OR Apache-2.0"
 license-files = ["licenses/*"]
 authors = [{ name = "hupe1980" }]
 classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
     "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: Free Threading :: 2 - Beta",
     "Programming Language :: Rust",
     "Topic :: Scientific/Engineering",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
     "Typing :: Typed",
 ]
+
+[project.scripts]
+nuvec = "nuvec._cli:main"
 
 [project.optional-dependencies]
 bf16 = ["ml-dtypes>=0.5"]
@@ -27,6 +37,7 @@ Homepage = "https://hupe1980.github.io/nuvec/"
 Documentation = "https://hupe1980.github.io/nuvec/docs/python/"
 Repository = "https://github.com/hupe1980/nuvec"
 Issues = "https://github.com/hupe1980/nuvec/issues"
+Changelog = "https://github.com/hupe1980/nuvec/blob/main/CHANGELOG.md"
 
 [tool.maturin]
 module-name = "nuvec._native"
@@ -44,6 +55,38 @@ addopts = "--strict-markers --strict-config"
 
 [tool.ruff]
 line-length = 100
+# Ported from MLX unchanged except for imports (see LICENSE-MLX), to keep upstream syncs a diff.
+extend-exclude = [
+    "nuvec/_native/*.pyi",
+    "nuvec/nn/__init__.py",
+    "nuvec/nn/init.py",
+    "nuvec/nn/losses.py",
+    "nuvec/nn/utils.py",
+    "nuvec/nn/layers",
+    "nuvec/optimizers",
+    "nuvec/utils.py",
+]
 
 [tool.mypy]
 strict = true
+
+# The extension's stubs are generated; tree arguments stay untyped there.
+[[tool.mypy.overrides]]
+module = ["nuvec._native", "nuvec._native.*"]
+disallow_untyped_defs = false
+disallow_incomplete_defs = false
+disallow_any_generics = false
+disable_error_code = ["misc"]
+
+# Ported from MLX (see the ruff exclusions); typed as upstream.
+[[tool.mypy.overrides]]
+module = [
+    "nuvec.nn",
+    "nuvec.nn.init",
+    "nuvec.nn.losses",
+    "nuvec.nn.utils",
+    "nuvec.nn.layers.*",
+    "nuvec.optimizers.*",
+    "nuvec.utils",
+]
+ignore_errors = true

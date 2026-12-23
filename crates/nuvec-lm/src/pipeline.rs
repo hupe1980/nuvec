@@ -446,7 +446,7 @@ pub fn load_model_pipelined(dir: impl AsRef<Path>, group: &Group, split: Split) 
     if group.size() == 1 {
         return crate::load_model(dir);
     }
-    let plan = |config: &crate::Config, index: &[nuvec::io::TensorInfo]| {
+    let plan = |config: &crate::Config, index: &[nuvec_io::TensorInfo]| {
         let tensors = index.iter().map(|t| (t.name.clone(), t.bytes as u64));
         let sizes = sizes_of(
             config.num_hidden_layers,

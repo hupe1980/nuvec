@@ -28,7 +28,6 @@ class LayerTraceTests(unittest.TestCase):
             self.assertGreater(summary["binary64_margin_second_minus_first"][engine], 0)
 
     def test_rejects_mismatched_or_incomplete_capture(self):
-        # 134-decode-layer-trace/SR-001
         def nonfinite(capture):
             data = bytearray(base64.b64decode(capture["observations"]["mlx_lm"]["head"]))
             data[:2] = b"\x80\x7f"

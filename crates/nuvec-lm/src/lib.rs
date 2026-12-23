@@ -22,14 +22,18 @@
 //!   [`lora`] replaces projections by path with LoRA layers and reads and writes mlx-lm's
 //!   adapter directories; [`tuner`] trains on mlx-lm's text, chat and completion data.
 //!
+//! - **Hub:** [`hub::download`] fetches a model at a pinned commit into the Hugging Face
+//!   cache shared with mlx-lm, verified, over parallel ranges, resumable.
+//!
+//! One dependency is enough: this crate re-exports the array crate as [`nuvec`].
 //! Use [inspect] to diagnose a partial checkpoint before loading its weights. For
 //! individual tokens and KV cache access, use [generate()] directly.
 //!
 //! ```no_run
 //! use nuvec_lm::{GenerateOptions, LocalModel, Prompt};
 //!
-//! # fn main() -> nuvec::Result<()> {
-//! let model = LocalModel::open("mlx-community/Qwen3-8B-4bit")?;
+//! # fn main() -> nuvec_lm::nuvec::Result<()> {
+//! let model = LocalModel::from_hub("mlx-community/Qwen3-0.6B-4bit")?;
 //! let options = GenerateOptions { max_tokens: 8, ..Default::default() };
 //! let answer = model.generate_text(Prompt::Raw("The capital of France is"), options)?;
 //! println!("{}", answer.text);
@@ -60,6 +64,8 @@
 
 #![forbid(unsafe_code)]
 
+pub use nuvec;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -72,9 +78,13 @@ pub mod chat;
 pub mod config;
 mod inspection;
 pub use inspection::{CheckpointReport, Finding, Readiness, Selection, Shard, inspect};
+mod footprint;
+pub use footprint::{MemoryFootprint, footprint, footprint_with};
 pub mod deepseek_v41;
 pub mod dflash;
 pub mod generate;
+#[cfg(unix)]
+pub mod hub;
 pub mod lora;
 pub mod model;
 pub mod paged;
@@ -100,7 +110,7 @@ pub use generate::{FinishReason, GenerateOptions, Generation, WiredLimit, genera
 pub use model::{KvCache, KvQuant, Model, load_prompt_cache, save_prompt_cache};
 pub use paged::{PagedCache, SeqId, decode_batch};
 pub use pipeline::{Split, Stage, load_model_pipelined, load_model_sharded};
-pub use sample::Sampler;
+pub use sample::{Penalties, Sampler};
 pub use speculative::{
     Auto, Candidates, Draft, DraftPolicy, Drafter, MtpDrafter, PromptLookup, SpeculativeGeneration,
     SpeculativeStats, SuffixDecoding, speculative_generate, verify_rows,
@@ -108,20 +118,6 @@ pub use speculative::{
 pub use stop::{Stop, Stopped, TextStream};
 pub use tokenizer::{StreamDecoder, Tokenizer};
 pub use tokenizer_config::TokenizerConfig;
-
-/// The Rust snippets of the README and of the user guide's pages that use the LLM runtime,
-/// run as doctests.
-#[cfg(doctest)]
-mod site_doctests {
-    #[doc = include_str!("../../../README.md")]
-    pub struct Readme;
-    #[doc = include_str!("../../../site/content/docs/getting-started.md")]
-    pub struct GettingStarted;
-    #[doc = include_str!("../../../site/content/docs/llm.md")]
-    pub struct Llm;
-    #[doc = include_str!("../../../site/content/docs/speculative-decoding.md")]
-    pub struct SpeculativeDecoding;
-}
 
 /// The version of this crate.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -484,7 +480,7 @@ pub fn load_model(dir: impl AsRef<Path>) -> Result<Model> {
 /// Decides a pipeline stage from the configuration and the checkpoint's tensors (names and
 /// sizes from the headers) before any weight is read.
 pub(crate) type StagePlan<'a> =
-    &'a dyn Fn(&Config, &[nuvec::io::TensorInfo]) -> Result<pipeline::Stage>;
+    &'a dyn Fn(&Config, &[nuvec_io::TensorInfo]) -> Result<pipeline::Stage>;
 
 /// [`load_model`], or with `stage`, only that stage's tensors (the others stay unloaded).
 pub(crate) fn load_model_with(dir: &Path, stage: Option<StagePlan<'_>>) -> Result<Model> {
@@ -502,7 +498,7 @@ pub(crate) fn load_model_with(dir: &Path, stage: Option<StagePlan<'_>>) -> Resul
         Some(plan) => {
             let mut index = Vec::new();
             for file in &files {
-                index.extend(nuvec::io::safetensors_tensors(file)?);
+                index.extend(nuvec_io::safetensors_tensors(file)?);
             }
             index.retain(|t| !dropped(&t.name, &config));
             has_head = Some(index.iter().any(|t| t.name == "lm_head.weight"));
@@ -526,8 +522,8 @@ pub(crate) fn load_model_with(dir: &Path, stage: Option<StagePlan<'_>>) -> Resul
     for file in &files {
         // Weights `sanitize` drops are not read (mlx-lm never evaluates them either).
         let loaded = match &cache {
-            Some(dir) => nuvec::io::load_safetensors_cached(file, dir, keep)?,
-            None => nuvec::io::load_safetensors_filtered(file, keep)?,
+            Some(dir) => nuvec_io::load_safetensors_cached(file, dir, keep)?,
+            None => nuvec_io::load_safetensors_filtered(file, keep)?,
         };
         weights.extend(loaded.tensors);
     }

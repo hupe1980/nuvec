@@ -15,7 +15,7 @@ cuda = ["nuvec/cuda"]
 
 [dependencies]
 nuvec-nn = { path = "../../../crates/nuvec-nn" }
-nuvec = { path = "../../../crates/nuvec" }
+nuvec = { path = "../../../crates/nuvec", default-features = false, features = ["metal", "accelerate"] }
 napi = { version = "3", default-features = false, features = ["napi8"] }
 napi-derive = "3"
 

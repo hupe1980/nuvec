@@ -1,6 +1,6 @@
 [package]
 name = "nuvec-nn"
-description = "Neural-network modules, layers and optimizers for nuvec"
+description = "Neural-network layers, losses and optimizers for nuvec, ported from mlx.nn"
 exclude.workspace = true
 version.workspace = true
 edition.workspace = true
@@ -9,16 +9,19 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 homepage.workspace = true
+documentation = "https://docs.rs/nuvec-nn"
 readme.workspace = true
-keywords.workspace = true
+keywords = ["mlx", "neural-network", "deep-learning", "optimizer", "machine-learning"]
 categories.workspace = true
 
 [dependencies]
-nuvec.workspace = true
+nuvec = { package = "nuvec-core", path = "../nuvec-core", version = "0.26.0", default-features = false }
+nuvec-compile.workspace = true
+nuvec-io.workspace = true
 
 [features]
 default = ["metal"]
-metal = ["nuvec/metal"]
+metal = ["nuvec/metal", "nuvec-compile/metal", "nuvec-io/metal"]
 cuda = ["nuvec/cuda"]
 accelerate = ["nuvec/accelerate"]
 

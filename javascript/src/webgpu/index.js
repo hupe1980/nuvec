@@ -11,6 +11,7 @@ const remedies = {
   allocation: "Reduce the batch size or choose cpu.",
   mapping: "Retry the read in a new GPU scope or choose cpu.",
   validation: "Check the model layout and tensor dimensions.",
+  tail: "GPU output failed its bounds check. Discard the scope and retry on cpu.",
   timeout: "Reduce the workload or choose cpu.",
   disposed: "Open a new GPU scope.",
   stale: "Reload the model in a new GPU scope.",
@@ -77,7 +78,6 @@ export async function createSession({ backend, signal } = {}) {
     pending,
     reason;
   const plans = new PlanPool();
-  // threatspec: verifies 272-webgpu-session/SR-002
   function close(code) {
     if (reason) return;
     reason = code;
@@ -213,6 +213,7 @@ export async function createSession({ backend, signal } = {}) {
       );
       if (upload) plans.put(slot, plan.bytes, layers,
         upload.some(l => l.weights === null || l.bias === null));
+      else plans.use(slot);
       return values;
     },
     dispose: () => close("disposed"),

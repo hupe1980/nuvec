@@ -1,5 +1,7 @@
 //! Token sampling, as mlx-lm's `sample_utils`: filters on log-probabilities (top-p,
-//! min-p, top-k; masked tokens get `-inf`) and categorical sampling at a temperature.
+//! min-p, XTC, top-k; masked tokens get `-inf`), categorical sampling at a temperature,
+//! and the logit processors ([`Penalties`]: logit bias, repetition, presence and frequency
+//! penalties).
 
 use std::sync::LazyLock;
 
@@ -67,6 +69,43 @@ pub fn apply_top_k(logprobs: &Array, top_k: usize) -> Result<Array> {
     logprobs.put_along_axis(&masked, &inf, -1).check()
 }
 
+/// Exclude Top Choices (XTC): with probability `probability`, every token more likely than
+/// `threshold` except the least likely of them is removed, sparing `special` tokens
+/// (mlx-lm's `apply_xtc`). `key` draws the coin, or the next key of this thread's
+/// sequence without.
+pub fn apply_xtc(
+    logits: &Array,
+    probability: f32,
+    threshold: f32,
+    special: &[u32],
+    key: Option<&Array>,
+) -> Result<Array> {
+    if !(0.0..=0.5).contains(&threshold) {
+        return Err(invalid(format!(
+            "xtc_threshold must be in [0, 0.5], got {threshold}"
+        )));
+    }
+    if !(0.0..=1.0).contains(&probability) {
+        return Err(invalid(format!(
+            "xtc_probability must be in [0, 1], got {probability}"
+        )));
+    }
+    let probs = nuvec::ops::softmax(logits, -1);
+    let least = probs
+        .greater(f64::from(threshold))
+        .select(&probs, f64::INFINITY)
+        .min_keepdims(-1);
+    let mut mask = probs.greater(&least);
+    if !special.is_empty() {
+        let ids = Array::from_slice(special, [special.len() as i32]);
+        mask = mask.at((nuvec::Ellipsis, ids)).set(false);
+    }
+    let coin = random::uniform(0.0, 1.0, [0i32; 0], DType::F32, key);
+    coin.greater(f64::from(probability))
+        .select(logits, mask.select(f64::NEG_INFINITY, logits))
+        .check()
+}
+
 /// A compiled draw: `(key, logits, 1 / temperature)` to the token.
 type Compiled = Box<dyn Fn(&(Array, Array, Array)) -> Result<Array> + Send + Sync>;
 
@@ -80,7 +119,7 @@ pub fn categorical(logits: &Array, temperature: f32) -> Result<Array> {
 /// [`categorical`] with `key`, or the next key of this thread's sequence without.
 pub fn categorical_with(logits: &Array, temperature: f32, key: Option<&Array>) -> Result<Array> {
     static DRAW: LazyLock<Compiled> = LazyLock::new(|| {
-        Box::new(nuvec::compile(
+        Box::new(nuvec_compile::compile(
             |(key, logits, inverse): &(Array, Array, Array)| {
                 let u = random::uniform(1e-30, 1.0, logits.shape(), DType::F32, key);
                 let gumbel = u.log().negative().log().negative();
@@ -99,7 +138,7 @@ pub fn categorical_with(logits: &Array, temperature: f32, key: Option<&Array>) -
 }
 
 /// How the next token is chosen (mlx-lm's `make_sampler`).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Sampler {
     /// At least 0 and finite; 0 picks the most likely token (the filters are then
     /// unused).
@@ -114,6 +153,13 @@ pub struct Sampler {
     pub min_tokens_to_keep: usize,
     /// Keep only this many most likely tokens (0, or the vocabulary size or more, is off).
     pub top_k: usize,
+    /// How often XTC removes the top choices, in [0, 1] (0 is off).
+    pub xtc_probability: f32,
+    /// The probability above which XTC counts a token as a top choice, in [0, 0.5].
+    pub xtc_threshold: f32,
+    /// Tokens XTC never removes (mlx-lm's command line passes the newline and
+    /// end-of-sequence tokens).
+    pub xtc_special_tokens: Vec<u32>,
 }
 
 impl Default for Sampler {
@@ -124,6 +170,9 @@ impl Default for Sampler {
             min_p: 0.0,
             min_tokens_to_keep: 1,
             top_k: 0,
+            xtc_probability: 0.0,
+            xtc_threshold: 0.1,
+            xtc_special_tokens: Vec::new(),
         }
     }
 }
@@ -157,11 +206,23 @@ impl Sampler {
                 "sampler: min_tokens_to_keep must be at least 1".into(),
             ));
         }
+        if !(0.0..=1.0).contains(&self.xtc_probability) {
+            return Err(invalid(format!(
+                "sampler: xtc_probability must be in [0, 1], got {}",
+                self.xtc_probability
+            )));
+        }
+        if !(0.0..=0.5).contains(&self.xtc_threshold) {
+            return Err(invalid(format!(
+                "sampler: xtc_threshold must be in [0, 0.5], got {}",
+                self.xtc_threshold
+            )));
+        }
         Ok(())
     }
 
     /// The next token for log-probabilities `[1, vocab]`: the filters in mlx-lm's order
-    /// (top-p, min-p, top-k, as `make_sampler` chains them), then a categorical draw;
+    /// (top-p, min-p, XTC, top-k, as `make_sampler` chains them), then a categorical draw;
     /// greedy at temperature 0.
     pub fn sample(&self, logprobs: &Array) -> Result<Array> {
         self.sample_with(logprobs, None)
@@ -174,23 +235,20 @@ impl Sampler {
         if self.temperature == 0.0 {
             return logprobs.argmax(-1).check();
         }
-        let mut lp = logprobs.clone();
-        if 0.0 < self.top_p && self.top_p < 1.0 {
-            lp = apply_top_p(&lp, self.top_p)?;
-        }
-        if self.min_p != 0.0 {
-            lp = apply_min_p(&lp, self.min_p, self.min_tokens_to_keep)?;
-        }
-        let vocab = logprobs.shape().last().map_or(0, |&v| v as usize);
-        // Keeping the whole vocabulary (or more) filters nothing.
-        if self.top_k > 0 && self.top_k < vocab {
-            lp = apply_top_k(&lp, self.top_k)?;
-        }
-        categorical_with(&lp, self.temperature, key)
+        // XTC's coin and the draw use separate keys.
+        let (xtc_key, key) = match (self.xtc_probability > 0.0, key) {
+            (true, Some(k)) => {
+                let [a, b] = random::split_n::<2>(k);
+                (Some(a), Some(b))
+            }
+            (_, k) => (None, k.cloned()),
+        };
+        let lp = self.filter(logprobs, xtc_key.as_ref())?;
+        categorical_with(&lp, self.temperature, key.as_ref())
     }
 
     /// The distribution [`Sampler::sample`] draws from, `[..., vocab]` float32: the
-    /// filters (top-p, min-p, top-k, in mlx-lm's order), then the softmax at the
+    /// filters (top-p, min-p, XTC, top-k, in mlx-lm's order; XTC's coin is drawn), then the softmax at the
     /// temperature (a one-hot argmax at temperature 0). Speculative decoding verifies
     /// against it.
     pub fn probabilities(&self, logprobs: &Array) -> Result<Array> {
@@ -203,6 +261,13 @@ impl Sampler {
                 .astype(DType::F32)
                 .check();
         }
+        let lp = self.filter(logprobs, None)?;
+        let inverse = (1.0 / f64::from(self.temperature)) as f32;
+        nuvec::ops::softmax(&lp.astype(DType::F32).multiply(inverse), -1).check()
+    }
+
+    /// The filters in mlx-lm's order: top-p, min-p, XTC, top-k.
+    fn filter(&self, logprobs: &Array, xtc_key: Option<&Array>) -> Result<Array> {
         let mut lp = logprobs.clone();
         if 0.0 < self.top_p && self.top_p < 1.0 {
             lp = apply_top_p(&lp, self.top_p)?;
@@ -210,10 +275,190 @@ impl Sampler {
         if self.min_p != 0.0 {
             lp = apply_min_p(&lp, self.min_p, self.min_tokens_to_keep)?;
         }
-        if self.top_k > 0 && self.top_k < vocab as usize {
+        if self.xtc_probability > 0.0 {
+            lp = apply_xtc(
+                &lp,
+                self.xtc_probability,
+                self.xtc_threshold,
+                &self.xtc_special_tokens,
+                xtc_key,
+            )?;
+        }
+        let vocab = logprobs.shape().last().map_or(0, |&v| v as usize);
+        // Keeping the whole vocabulary (or more) filters nothing.
+        if self.top_k > 0 && self.top_k < vocab {
             lp = apply_top_k(&lp, self.top_k)?;
         }
-        let inverse = (1.0 / f64::from(self.temperature)) as f32;
-        nuvec::ops::softmax(&lp.astype(DType::F32).multiply(inverse), -1).check()
+        Ok(lp)
+    }
+}
+
+/// Logit processors applied before sampling, in mlx-lm's order (`make_logits_processors`):
+/// the bias, then the repetition, presence and frequency penalties over the last tokens
+/// (the prompt's included). None by default.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Penalties {
+    /// Added to the logits of these tokens.
+    pub logit_bias: Vec<(u32, f32)>,
+    /// Divides the positive and multiplies the negative logits of recent tokens, at least 0
+    /// (0 is off; 1 changes nothing).
+    pub repetition_penalty: f32,
+    /// The tokens the repetition penalty looks back over (mlx-lm's 20).
+    pub repetition_context_size: usize,
+    /// Subtracted once from the logit of each recent token (0 is off).
+    pub presence_penalty: f32,
+    /// The tokens the presence penalty looks back over (mlx-lm's 20).
+    pub presence_context_size: usize,
+    /// Subtracted from the logit of a recent token once per occurrence (0 is off).
+    pub frequency_penalty: f32,
+    /// The tokens the frequency penalty looks back over (mlx-lm's 20).
+    pub frequency_context_size: usize,
+}
+
+impl Default for Penalties {
+    fn default() -> Self {
+        Self {
+            logit_bias: Vec::new(),
+            repetition_penalty: 0.0,
+            repetition_context_size: 20,
+            presence_penalty: 0.0,
+            presence_context_size: 20,
+            frequency_penalty: 0.0,
+            frequency_context_size: 20,
+        }
+    }
+}
+
+impl Penalties {
+    /// Checks the settings: finite values, and a repetition penalty of at least 0.
+    pub fn validate(&self) -> Result<()> {
+        if !(self.repetition_penalty.is_finite() && self.repetition_penalty >= 0.0) {
+            return Err(invalid(format!(
+                "penalties: repetition_penalty must be finite and at least 0, got {}",
+                self.repetition_penalty
+            )));
+        }
+        let finite = [self.presence_penalty, self.frequency_penalty]
+            .into_iter()
+            .chain(self.logit_bias.iter().map(|&(_, b)| b))
+            .all(f32::is_finite);
+        if !finite {
+            return Err(invalid(
+                "penalties: presence, frequency and bias values must be finite".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether nothing is applied.
+    pub fn is_empty(&self) -> bool {
+        self.logit_bias.is_empty() && self.window() == 0
+    }
+
+    /// How many recent tokens the active penalties look back over.
+    pub(crate) fn window(&self) -> usize {
+        [
+            (self.repetition_penalty, self.repetition_context_size),
+            (self.presence_penalty, self.presence_context_size),
+            (self.frequency_penalty, self.frequency_context_size),
+        ]
+        .into_iter()
+        .filter(|&(p, _)| p != 0.0)
+        .map(|(_, n)| n)
+        .max()
+        .unwrap_or(0)
+    }
+
+    /// `logits` (`[1, vocab]`) after the processors, given the token history (`[n]`,
+    /// oldest first).
+    pub fn apply(&self, history: &Array, logits: &Array) -> Result<Array> {
+        let mut logits = logits.clone();
+        if !self.logit_bias.is_empty() {
+            let (ids, bias): (Vec<u32>, Vec<f32>) = self.logit_bias.iter().copied().unzip();
+            let vocab = logits.shape().last().copied().unwrap_or(0);
+            if let Some(id) = ids.iter().find(|&&id| i64::from(id) >= i64::from(vocab)) {
+                return Err(invalid(format!(
+                    "penalties: logit_bias names token {id}, outside the vocabulary of {vocab}"
+                )));
+            }
+            let n = ids.len() as i32;
+            let ids = Array::from_slice(&ids, [1, n]);
+            let bias = Array::from_slice(&bias, [1, n]).astype(logits.dtype());
+            logits = logits.scatter_add_along_axis(&ids, &bias, -1);
+        }
+        let len = history.shape().first().copied().unwrap_or(0);
+        let recent = |size: usize| {
+            let size = i32::try_from(size).unwrap_or(i32::MAX).min(len);
+            history.i(len - size..).reshape([1, -1])
+        };
+        if len > 0 && self.repetition_penalty != 0.0 {
+            let ids = recent(self.repetition_context_size);
+            let picked = logits.take_along_axis(&ids, -1);
+            let p = f64::from(self.repetition_penalty);
+            let penalized = picked
+                .less(0.0)
+                .select(picked.multiply(p), picked.divide(p));
+            logits = logits.put_along_axis(&ids, &penalized, -1);
+        }
+        if len > 0 && self.presence_penalty != 0.0 {
+            let ids = recent(self.presence_context_size);
+            let picked = logits.take_along_axis(&ids, -1);
+            let penalized = picked.subtract(f64::from(self.presence_penalty));
+            logits = logits.put_along_axis(&ids, &penalized, -1);
+        }
+        if len > 0 && self.frequency_penalty != 0.0 {
+            let ids = recent(self.frequency_context_size);
+            let minus = Array::from(-self.frequency_penalty)
+                .astype(logits.dtype())
+                .broadcast_to(ids.shape());
+            logits = logits.scatter_add_along_axis(&ids, &minus, -1);
+        }
+        logits.check()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Expected values from mlx-lm 0.32.2's `make_logits_processors` and `apply_xtc`.
+    #[test]
+    fn penalties_match_mlx_lm() {
+        let logits = Array::from_slice(&[1.0f32, -2.0, 3.0, 0.5, -1.0, 2.0], [1, 6]);
+        let history = Array::from_slice(&[5u32, 0, 1, 1, 4], [5]);
+        let penalties = Penalties {
+            logit_bias: vec![(2, 1.0), (3, -0.5)],
+            repetition_penalty: 2.0,
+            repetition_context_size: 4,
+            presence_penalty: 0.5,
+            presence_context_size: 3,
+            frequency_penalty: 0.25,
+            frequency_context_size: 20,
+        };
+        assert_eq!(penalties.window(), 20);
+        let out = penalties.apply(&history, &logits).unwrap();
+        assert_eq!(
+            out.to_vec::<f32>().unwrap(),
+            [0.25, -5.0, 4.0, 0.0, -2.75, 1.75]
+        );
+        assert!(Penalties::default().is_empty());
+        let bad = Penalties {
+            repetition_penalty: -1.0,
+            ..Default::default()
+        };
+        assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn xtc_matches_mlx_lm() {
+        let lp = Array::from_slice(&[0.0f32, -0.5, -1.0, -3.0, -4.0], [1, 5]);
+        let inf = f32::NEG_INFINITY;
+        let out = apply_xtc(&lp, 1.0, 0.1, &[], None).unwrap();
+        assert_eq!(out.to_vec::<f32>().unwrap(), [inf, inf, -1.0, -3.0, -4.0]);
+        let out = apply_xtc(&lp, 1.0, 0.1, &[0], None).unwrap();
+        assert_eq!(out.to_vec::<f32>().unwrap(), [0.0, inf, -1.0, -3.0, -4.0]);
+        let out = apply_xtc(&lp, 0.0, 0.1, &[], None).unwrap();
+        assert_eq!(out.to_vec::<f32>().unwrap(), [0.0, -0.5, -1.0, -3.0, -4.0]);
+        assert!(apply_xtc(&lp, 1.0, 0.6, &[], None).is_err());
     }
 }

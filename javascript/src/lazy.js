@@ -7,6 +7,7 @@ async function openGPU(signal) {
 
 export const {
   ready,
+  doctor,
   array,
   grad,
   valueAndGrad,

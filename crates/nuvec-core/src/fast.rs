@@ -42,7 +42,7 @@ use smallvec::SmallVec;
 
 use crate::{Array, DType};
 
-pub use crate::kernel::{KernelCall, KernelConfig, MetalKernel, TemplateArg};
+pub use crate::kernel::{KernelCall, KernelConfig, MathMode, MetalKernel, TemplateArg};
 pub use imp::{AttentionMask, FastOp, Rotation};
 
 /// The arrays among required and optional operands, for failure reporting.
@@ -870,8 +870,9 @@ pub fn weighted_sum(x: &Array, w: &Array) -> Array {
 /// `S ← g_t · S`, then `S ← S + β_t (v_t − S k_t) k_tᵀ`, and `y_t = S q_t`.
 ///
 /// Shapes: `q` and `k` are `[B, T, Hk, Dk]`, `v` is `[B, T, Hv, Dv]` (value head `h` reads
-/// key head `h / (Hv / Hk)`), `g` and `beta` are `[B, T, Hv]` and `state` is
-/// `[B, Hv, Dv, Dk]`. Returns `y` (`[B, T, Hv, Dv]`, in `q`'s dtype) and the final state
+/// key head `h / (Hv / Hk)`), `g` is `[B, T, Hv]` (or `[B, T, Hv, Dk]`, a gate per key
+/// dimension, which scales the state's columns), `beta` is `[B, T, Hv]` and `state` is
+/// `[B, Hv, Dv, Dk]`. [`gated_delta_update`] adds MLX's options (a mask, zero state). Returns `y` (`[B, T, Hv, Dv]`, in `q`'s dtype) and the final state
 /// (in `state`'s dtype); the recurrence runs in float32. On the GPU it is one kernel
 /// (mlx-lm's, for `Dk` a multiple of 32), else the steps as ordinary operations, which also
 /// define the derivatives.
@@ -904,6 +905,137 @@ pub fn gated_delta(
         &[q, k, v, g, beta, state],
         || {
             let (y, s) = imp::gated_delta(q, k, v, g, beta, state)?;
+            Ok([y, s])
+        },
+    );
+    (y, s)
+}
+
+/// [`gated_delta`] that also keeps the state after the first `state_at` steps (MLX 0.33's
+/// `gated_delta_update(..., state_at=c)`): returns `y` and the float32 states `[2, B, Hv,
+/// Dv, Dk]`, the state after `state_at` steps first and the final state second. `state_at`
+/// must lie in `1..T`. `y` and the final state equal [`gated_delta`]'s on a float32 state.
+///
+/// ```
+/// use nuvec_core::{DType, fast, ops::{ones, zeros}};
+///
+/// let q = ones([1, 3, 1, 32], DType::F32);
+/// let v = ones([1, 3, 1, 4], DType::F32);
+/// let (g, beta) = (ones([1, 3, 1], DType::F32), ones([1, 3, 1], DType::F32));
+/// let state = zeros([1, 1, 4, 32], DType::F32);
+/// let (y, states) = fast::gated_delta_at(&q, &(&q * 0.125), &v, &g, &beta, &state, 1);
+/// assert_eq!((y.shape(), states.shape()), (&[1, 3, 1, 4][..], &[2, 1, 1, 4, 32][..]));
+/// ```
+#[track_caller]
+pub fn gated_delta_at(
+    q: &Array,
+    k: &Array,
+    v: &Array,
+    g: &Array,
+    beta: &Array,
+    state: &Array,
+    state_at: usize,
+) -> (Array, Array) {
+    let [y, s] = Array::sticky_n(
+        "gated_delta",
+        Location::caller(),
+        &[q, k, v, g, beta, state],
+        || {
+            let (y, s) = imp::gated_delta_at(q, k, v, g, beta, state, state_at)?;
+            Ok([y, s])
+        },
+    );
+    (y, s)
+}
+
+/// The states [`gated_delta_update`] returns.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum DeltaStates {
+    /// The final state, `[B, Hv, Dv, Dk]`.
+    #[default]
+    Final,
+    /// The states after `c` and after `T` steps, `[2, B, Hv, Dv, Dk]` (`0 < c < T`).
+    At(usize),
+    /// The state after every step, `[T, B, Hv, Dv, Dk]`.
+    Every,
+}
+
+/// Options of [`gated_delta_update`].
+#[derive(Debug, Clone, Copy, Default)]
+#[non_exhaustive]
+pub struct GatedDeltaOptions<'a> {
+    /// The state before the first step, `[B, Hv, Dv, Dk]` (default: zeros).
+    pub state: Option<&'a Array>,
+    /// `[B, T]` booleans: a false step keeps the state and outputs zeros.
+    pub mask: Option<&'a Array>,
+    /// The states returned.
+    pub states: DeltaStates,
+}
+
+impl<'a> GatedDeltaOptions<'a> {
+    /// Starts from `state`.
+    pub fn state(mut self, state: &'a Array) -> Self {
+        self.state = Some(state);
+        self
+    }
+
+    /// Skips the steps where `mask` (`[B, T]`) is false.
+    pub fn mask(mut self, mask: &'a Array) -> Self {
+        self.mask = Some(mask);
+        self
+    }
+
+    /// Returns the states after `c` and after `T` steps.
+    pub fn state_at(mut self, c: usize) -> Self {
+        self.states = DeltaStates::At(c);
+        self
+    }
+
+    /// Returns the state after every step.
+    pub fn every_state(mut self) -> Self {
+        self.states = DeltaStates::Every;
+        self
+    }
+}
+
+/// MLX's `fast.gated_delta_update`: [`gated_delta`] with MLX's types and options. `q`, `k`
+/// and `v` compute in their promoted floating dtype (`y`'s), `g` (`[B, T, Hv]`, or
+/// `[B, T, Hv, Dk]` for a gate per key dimension) and `beta` in float32, and the states
+/// are float32. A masked step leaves the state as it is (gate 1, write strength 0) and
+/// outputs zeros.
+///
+/// ```
+/// use nuvec_core::{Array, DType, fast, ops::ones};
+///
+/// let q = ones([1, 2, 1, 32], DType::F32);
+/// let v = ones([1, 2, 1, 4], DType::F32);
+/// let (g, beta) = (ones([1, 2, 1, 32], DType::F32), ones([1, 2, 1], DType::F32));
+/// let mask = Array::from_slice(&[true, false], [1, 2]);
+/// let options = fast::GatedDeltaOptions::default().mask(&mask).every_state();
+/// let (y, states) = fast::gated_delta_update(&q, &(&q * 0.125), &v, &g, &beta, &options);
+/// assert_eq!(y.to_vec::<f32>().unwrap()[4..], [0.0; 4]);
+/// assert_eq!(states.shape(), [2, 1, 1, 4, 32]);
+/// ```
+#[track_caller]
+pub fn gated_delta_update(
+    q: &Array,
+    k: &Array,
+    v: &Array,
+    g: &Array,
+    beta: &Array,
+    options: &GatedDeltaOptions<'_>,
+) -> (Array, Array) {
+    let [y, s] = Array::sticky_n(
+        "gated_delta",
+        Location::caller(),
+        &operands(&[q, k, v, g, beta], &[options.state, options.mask]),
+        || {
+            let (y, s) = imp::gated_delta_update(
+                (q, k, v, g, beta),
+                options.state,
+                options.mask,
+                options.states,
+            )?;
             Ok([y, s])
         },
     );

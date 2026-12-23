@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["mlx==0.32.5", "numpy==2.5.4"]
+# dependencies = ["mlx==0.33.0", "numpy==2.5.4"]
 # ///
 """Records MLX outputs as test fixtures for nuvec.
 
@@ -219,7 +219,7 @@ def apply(op: str, p: dict[str, str], xs: list[mx.array]) -> mx.array:
         "square": mx.square, "reciprocal": mx.reciprocal, "degrees": mx.degrees,
         "radians": mx.radians, "trunc": mx.trunc, "real": mx.real, "imag": mx.imag,
         "logical_not": mx.logical_not, "isnan": mx.isnan, "isinf": mx.isinf,
-        "isfinite": mx.isfinite, "isposinf": mx.isposinf, "isneginf": mx.isneginf,
+        "isfinite": mx.isfinite, "isposinf": mx.isposinf, "isneginf": mx.isneginf, "signbit": mx.signbit,
     }
     if op in composed:
         return composed[op](xs[0])
@@ -227,6 +227,14 @@ def apply(op: str, p: dict[str, str], xs: list[mx.array]) -> mx.array:
         return getattr(mx, op)(xs[0], xs[1])
     if op == "divmod":
         return list(mx.divmod(xs[0], xs[1]))
+    if op == "lu_packed":
+        return mx.linalg.lu_factor(xs[0])[0]
+    if op == "lu_product":
+        _, lo, up = mx.linalg.lu(xs[0])
+        return lo @ up
+    if op == "gated_delta":
+        at = int(p["state_at"]) if "state_at" in p else None
+        return list(mx.fast.gated_delta_update(*xs[:5], initial_state=xs[5], state_at=at))
     if op == "round_decimals":
         return mx.round(xs[0], decimals=int(p["decimals"]))
     if op == "nan_to_num":
@@ -285,7 +293,9 @@ def apply(op: str, p: dict[str, str], xs: list[mx.array]) -> mx.array:
         "gather_qqmm": lambda: qq(p, xs),
         "hadamard_transform": lambda: mx.hadamard_transform(
             xs[0], scale=None if p.get("scale", "none") == "none" else float(p["scale"])),
-        "diff": lambda: mx.diff(xs[0], n=int(p["n"]), axis=int(p["axis"])),
+        "diff": lambda: mx.diff(xs[0], n=int(p["n"]), axis=int(p["axis"]),
+                                prepend=xs[1] if "pre" in p.get("ends", "") else None,
+                                append=xs[-1] if "app" in p.get("ends", "") else None),
         "median": lambda: mx.median(xs[0], axis=None if p["axes"] == "all" else nums(p["axes"]),
                                     keepdims=p["keepdims"] == "1"),
         "searchsorted": lambda: mx.searchsorted(xs[0], xs[1], side=p["side"]),
@@ -1233,6 +1243,53 @@ for dt in ["float32", "int32"]:
                 api_case("reduce", f"mx.{fn}(x, axis=-1, reverse={rev}, inclusive={inc})", [x])
         api_case("reduce", f"mx.{fn}(x, reverse=True)", [x], "t")
 
+# MLX 0.33 (mlx#5134): integers next to index arrays are advanced indices, as in NumPy;
+# slice-separated advanced indices put their dimensions first in reads and writes alike.
+SEPARATED = [
+    "1, 0:2, a1",
+    "-1, :, a2",
+    "0:2, a1, :, 1",
+    "0:2, 1, None, a2",
+    "a2, :, 1, None",
+    "None, a1, :, -2",
+    "a1, ::2, 1",
+    "1, ::-1, a1, 2",
+    "a1, 1:, a2",
+    "a1, 0:2, 0, :",
+    "1, :, a1, 1:3",
+    "a1, :, a2, :",
+    "1, a1, :",
+    ":, 1, a1",
+    "a1, 1, ::2",
+    "a1, None, :",
+    "0:2, a1, None",
+]
+A1, A2 = mx.array([0, 2], dtype=mx.int32), mx.array([[1], [3]], dtype=mx.int32)
+for dt in ["float32", "int32"]:
+    for body in SEPARATED:
+        x = api_make(dt, (4, 5, 6, 7))
+        api_case("index", f"x[{body}]", [x, A1, A2])
+        shape = api_eval("index", f"x[{body}]", [x, A1, A2], None).shape
+        v = api_make(dt, shape)
+        api_case("set", f"x[{body}]=v", [x, A1, A2, v])
+        api_case("add", f"x.at[{body}].add(v)", [x, A1, A2, v])
+
+# The other accumulating updates: repeated positions combine (MLX's scatter_prod, _max,
+# _min; subtract adds the negation, divide multiplies by the reciprocal).
+AT_FORMS = [
+    ("x.at[a1].{op}(v)", [(7,)], (7, 5, 6)), ("x.at[a1, a2].{op}(v)", [(6,), (6,)], (6, 6)),
+    ("x.at[:, a1].{op}(v)", [(4,)], (4, 4, 6)), ("x.at[1:3].{op}(v)", [], (5, 6)),
+]
+for dt in ["float32", "float16", "int32", "bool"]:
+    for op in ["subtract", "multiply", "divide", "maximum", "minimum"]:
+        # Integer reciprocals are 0 or a division by zero; booleans neither negate nor divide.
+        if (dt == "int32" and op == "divide") or (dt == "bool" and op in ("subtract", "divide")):
+            continue
+        for form, idx_shapes, vshape in AT_FORMS:
+            x = api_make(dt, (4, 5, 6))
+            idx = [api_ints(s, -4, 4) for s in idx_shapes]
+            api_case("at", form.format(op=op), [x] + idx + [api_make(dt, vshape)])
+
 # ── GPU cases: floating-point quantization ──────────────────────────────────
 #
 # MLX's Metal kernels are the reference for the microscaling modes (its CPU writes +0 where
@@ -1679,7 +1736,7 @@ for w in ["hanning", "hamming", "blackman", "bartlett"]:
 case("tensordot-axes", "tensordot", [x234, make("float32", (4, 3, 5))], axes_a="1,2", axes_b="1,0")
 case("tensordot-n", "tensordot_n", [x234, make("float32", (3, 4, 2))], n=2)
 case("inner", "inner", [make("float32", (2, 3)), make("float32", (4, 3))])
-case("outer", "outer", [make("float32", (3,)), make("float32", (2, 2))])
+case("outer", "outer", [make("float32", (3,)), make("float32", (4,))])
 case("kron", "kron", [make("float32", (2, 3)), make("float32", (2, 1, 2))])
 case("vecdot", "vecdot", [make("float32", (3, 4)), make("float32", (3, 4))], axis=0)
 case("vecdot-complex", "vecdot", [make("complex64", (4,)), make("complex64", (4,))], axis=-1)
@@ -2008,6 +2065,67 @@ with mx.stream(mx.gpu):
     mx.eval(grads)
 gpu_cases.append(("vjp-qqmm-nvfp4-gs", "vjp|fn=qqmm|mode=nvfp4|q=0|gs=1|consts=2",
                   [xg, wg, gx, gw, cg], list(grads)))
+
+
+# MLX 0.33 (mlx#4982, mlx#4989): rows whose keys are all masked out are zero, on every
+# route nuvec picks (vector, tiled, composed; boolean and additive masks).
+def masked_rows(lq: int, lk: int, dead: list[int]) -> np.ndarray:
+    m = np.arange(lq * lk).reshape(lq, lk) % 3 != 0
+    m[dead] = False
+    return m
+
+
+for dt in ["float32", "float16", "bfloat16"]:
+    for (hq, hkv, lq, lk, d) in [(2, 2, 4, 6, 8), (4, 2, 1, 40, 128), (2, 1, 33, 45, 64), (2, 2, 12, 20, 80)]:
+        sc = round(1 / (16 * d ** 0.5), 6)
+        q, k, v = make(dt, (1, hq, lq, d)), make(dt, (1, hkv, lk, d)), make(dt, (1, hkv, lk, d))
+        m = masked_rows(lq, lk, [0] if lq == 1 else [0, lq // 2, lq - 1])
+        case(f"sdpa-dead-bool-{dt}-{lq}x{lk}x{d}", "sdpa", [q, k, v, mx.array(m)], scale=sc,
+             mask="array")
+        additive = mx.array(np.where(m, 0.0, -np.inf).astype(np.float32)).astype(MX[dt])
+        case(f"sdpa-dead-additive-{dt}-{lq}x{lk}x{d}", "sdpa", [q, k, v, additive], scale=sc,
+             mask="array")
+
+
+# MLX 0.33 additions: signbit, diff's prepend/append, LU's derivative, gated_delta's
+# state_at.
+for dt in ["float32", "float16", "bfloat16", "float64", "int32", "uint8", "bool"]:
+    x = make(dt, (3, 7), edge=dt in FLOATS)
+    case(f"signbit-{dt}", "signbit", [x])
+case("signbit-negative-nan", "signbit", [mx.array([-float("nan"), float("nan"), -0.0, 0.0])])
+case("signbit-strided", "signbit", [make("float32", (4, 6))], pre="t")
+x45 = make("float32", (4, 5))
+for n, ax, ends, extra in [(1, 0, "pre", [make("float32", (1, 5))]),
+                           (1, 1, "app", [make("float32", (4, 2))]),
+                           (2, 1, "pre,app", [make("float32", (4, 1)), make("float32", (4, 3))]),
+                           (1, 0, "pre,app", [make("float16", (2, 5)), make("int32", (1, 5))])]:
+    case(f"diff-{n}-{ax}-{ends}", "diff", [x45] + extra, n=n, axis=ax, ends=ends)
+derivative("vjp", "vjp-diff-pre-app", "diff", [x45, make("float32", (4, 1)), make("float32", (4, 2))],
+           n=1, axis=1, ends="pre,app")
+for nm, shape in [("4", (4, 4)), ("batch", (2, 5, 5))]:
+    a = make("float32", shape) + 3 * mx.eye(shape[-1])
+    derivative("vjp", f"vjp-lu-packed-{nm}", "lu_packed", [a])
+    derivative("vjp", f"vjp-lu-product-{nm}", "lu_product", [a])
+for (b, t, hk, hv, dk, dv) in [(1, 5, 1, 2, 32, 16), (2, 7, 2, 2, 64, 8)]:
+    qd, kd = make("float32", (b, t, hk, dk)), make("float32", (b, t, hk, dk)) * 0.125
+    vd = make("float32", (b, t, hv, dv))
+    gd = mx.sigmoid(make("float32", (b, t, hv)))
+    bd = mx.sigmoid(make("float32", (b, t, hv)))
+    sd = make("float32", (b, hv, dv, dk)) * 0.1
+    nm = f"{b}x{t}x{hk}x{hv}x{dk}x{dv}"
+    case(f"gated_delta-{nm}", "gated_delta", [qd, kd, vd, gd, bd, sd])
+    for at in [1, t // 2, t - 1]:
+        case(f"gated_delta-at{at}-{nm}", "gated_delta", [qd, kd, vd, gd, bd, sd], state_at=at)
+
+# Half-type affine products round once (MLX's CPU dequantizes and accumulates in float32):
+# `pin` holds nuvec to one ulp plus float32 accumulation error.
+for dt in ["bfloat16", "float16"]:
+    for (rows, k, n, gs, bits, t) in [(16, 512, 512, 64, 4, 1), (3, 1024, 96, 32, 8, 1),
+                                      (1, 512, 128, 128, 4, 1), (5, 256, 128, 64, 4, 0)]:
+        ws = (n, k) if t else (k, n)
+        case(f"qmm-pin-{dt}-{rows}x{k}x{n}-g{gs}-b{bits}-t{t}", "quantized_matmul",
+             [make(dt, (rows, k))] + quantized(dt, ws, gs, bits), transpose=t, group_size=gs,
+             bits=bits, pin=1)
 
 
 def main() -> None:

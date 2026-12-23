@@ -1662,7 +1662,7 @@ fn gated_norm_graph(n: &Array, z: &Array) -> Array {
 #[track_caller]
 fn gated_norm(x: &Array, z: &Array, norm: &RmsNorm) -> Array {
     static GATE: LazyLock<Compiled2> = LazyLock::new(|| {
-        Box::new(nuvec::compile(|(n, z): &(Array, Array)| {
+        Box::new(nuvec_compile::compile(|(n, z): &(Array, Array)| {
             gated_norm_graph(n, z)
         }))
     });
@@ -1684,9 +1684,9 @@ fn decay_graph(a: &Array, dt_bias: &Array, a_log: &Array) -> Array {
 #[track_caller]
 fn decay(a: &Array, dt_bias: &Array, a_log: &Array) -> Array {
     static DECAY: LazyLock<Compiled3> = LazyLock::new(|| {
-        Box::new(nuvec::compile(|(a, dt, log): &(Array, Array, Array)| {
-            decay_graph(a, dt, log)
-        }))
+        Box::new(nuvec_compile::compile(
+            |(a, dt, log): &(Array, Array, Array)| decay_graph(a, dt, log),
+        ))
     });
     DECAY(&(a.clone(), dt_bias.clone(), a_log.clone()))
         .unwrap_or_else(|_| decay_graph(a, dt_bias, a_log))
@@ -3778,7 +3778,7 @@ pub(crate) mod tests {
             nuvec::metal::device_info().is_some_and(|d| d.architecture == "applegpu_g16s");
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/kv_quant_attention.safetensors");
-        let t = nuvec::io::load_safetensors(path).unwrap().tensors;
+        let t = nuvec_io::load_safetensors(path).unwrap().tensors;
         for dt in ["f32", "bf16"] {
             for bits in [8, 4] {
                 for l in [1, 6] {

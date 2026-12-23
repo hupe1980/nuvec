@@ -281,6 +281,13 @@ template <typename T, int D, int TK = 4, bool W = false>
     sums[0] = sum_exp_score;
     maxs[0] = max_score;
   }
+  // Half partials as block means, as `sdpa_vector_2pass_2` reads them (MLX 0.33).
+  if constexpr (metal::is_same_v<T, half>) {
+    U inv = sum_exp_score > 0 ? 1.0f / sum_exp_score : 0.0f;
+    for (int j = 0; j < v_per_thread; j++) {
+      o[j] *= inv;
+    }
+  }
   for (int j = 0; j < v_per_thread; j++) {
     out[j] = static_cast<T>(o[j]);
   }

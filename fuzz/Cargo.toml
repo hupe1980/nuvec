@@ -1,0 +1,67 @@
+# Fuzz targets for the parsers that read untrusted files.
+# Development tooling only: never published, outside the workspace, built with
+# `cargo +nightly fuzz` (libFuzzer): `just fuzz <target> [seconds]`.
+[package]
+name = "nuvec-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "MIT OR Apache-2.0"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+# CPU only: the parsers are device-independent and the fuzz job runs on Linux.
+nuvec-io = { path = "../crates/nuvec-io", default-features = false }
+nuvec-lm = { path = "../crates/nuvec-lm", default-features = false, features = ["chat"] }
+
+# Its own workspace, so the main workspace never builds libFuzzer.
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "safetensors"
+path = "fuzz_targets/safetensors.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tokenizer"
+path = "fuzz_targets/tokenizer.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "chat_template"
+path = "fuzz_targets/chat_template.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "prompt_cache"
+path = "fuzz_targets/prompt_cache.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "adapters"
+path = "fuzz_targets/adapters.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "gguf"
+path = "fuzz_targets/gguf.rs"
+test = false
+doc = false
+bench = false

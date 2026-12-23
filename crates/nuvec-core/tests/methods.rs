@@ -63,7 +63,7 @@ fn table() -> Vec<(&'static str, Op, Op)> {
         reshape([2, -1]); transpose([1, 0]); broadcast_to([2, 3, 4]); expand_dims([0, -1]);
         squeeze(..); repeat(2, 0);
         take(&c.idx, 1); take_along_axis(&c.idx2, 1); put_along_axis(&c.idx2, 5.0, 1);
-        scatter_add_along_axis(&c.idx2, &c.y, 1);
+        scatter_add_along_axis(&c.idx2, &c.y, 1); scatter_along_axis(&c.idx2, &c.y, 1, ScatterReduce::Max);
         zeros_like(); ones_like(); full_like(7);
     };
     // Operations with other result types or operands: compared through one array.

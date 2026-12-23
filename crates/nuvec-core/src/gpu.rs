@@ -619,6 +619,8 @@ mod metal {
         hold: bool,
         /// The device's system allocations when the open command buffer began.
         made: u64,
+        /// The last element-wise pipeline (name, in-place slot): chains repeat it.
+        last_elementwise: Option<(String, Option<usize>, nuvec_gpu::Pipeline)>,
     }
 
     fn backend(e: nuvec_gpu::GpuError) -> Error {
@@ -1280,6 +1282,60 @@ mod metal {
         }
     }
 
+    /// The `nuvec_arange_*` kernel's `start` and `step` bytes, if its arithmetic is exact:
+    /// then the GPU writes nuvec's CPU values (float64, rounded once). Floats: both bounds
+    /// are integers in units of some `2^-k` and every value stays below 2^24 units, so float32
+    /// holds each product and sum exactly. Integers: integral bounds with every value in the
+    /// dtype's range (and float64's exact integers).
+    fn arange_args(primitive: &Primitive) -> Option<(Vec<u8>, Vec<u8>)> {
+        let Primitive::Arange {
+            start,
+            step,
+            len,
+            dtype,
+        } = primitive
+        else {
+            return None;
+        };
+        let (start, step) = (f64::from_bits(*start), f64::from_bits(*step));
+        let last = len.checked_sub(1)? as f64;
+        if !start.is_finite() || !step.is_finite() {
+            return None;
+        }
+        const EXACT: f64 = (1u64 << 24) as f64;
+        if matches!(dtype, DType::F32 | DType::F16 | DType::BF16) {
+            let scale = (0..64)
+                .map(|k| 2f64.powi(k))
+                .find(|s| (start * s).fract() == 0.0 && (step * s).fract() == 0.0)?;
+            let reach = (start * scale).abs() + last * (step * scale).abs();
+            return (reach < EXACT).then(|| {
+                (
+                    (start as f32).to_ne_bytes().to_vec(),
+                    (step as f32).to_ne_bytes().to_vec(),
+                )
+            });
+        }
+        let end = start + last * step;
+        let (lo, hi) = match dtype {
+            DType::I8 => (i8::MIN as f64, i8::MAX as f64),
+            DType::I16 => (i16::MIN as f64, i16::MAX as f64),
+            DType::I32 => (i32::MIN as f64, i32::MAX as f64),
+            DType::I64 => (i64::MIN as f64, i64::MAX as f64),
+            DType::U8 => (0.0, u8::MAX as f64),
+            DType::U16 => (0.0, u16::MAX as f64),
+            DType::U32 => (0.0, u32::MAX as f64),
+            DType::U64 => (0.0, u64::MAX as f64),
+            _ => return None,
+        };
+        let fits = |v: f64| v.fract() == 0.0 && v.abs() < 2f64.powi(53) && v >= lo && v <= hi;
+        (step.fract() == 0.0 && fits(start) && fits(end)).then(|| {
+            (
+                (start as i64).to_ne_bytes().to_vec(),
+                (step as i64).to_ne_bytes().to_vec(),
+            )
+        })
+    }
+
     /// Metal's name of a kernel dtype.
     fn msl_type(dtype: DType) -> &'static str {
         match dtype {
@@ -1471,6 +1527,26 @@ mod metal {
         "auto o_state = state_out + ((b_idx * T * Hv + hv_idx) * Dv + dv_idx) * Dk + lane_in_row * values_per_lane;",
     );
 
+    /// A generic gated delta kernel body with a gate per head and key dimension (`g` is
+    /// `[B, T, Hv, Dk]`), as MLX's sequential kernel reads vector gates.
+    fn vector_gates(body: &str) -> String {
+        let edits = [
+            (
+                "auto g_ = g + b_idx * T * Hv;",
+                "auto g_ = g + b_idx * T * Hv * Dk;",
+            ),
+            ("g_[hv_idx]", "g_[hv_idx * Dk + s_idx]"),
+            ("g_ += Hv;", "g_ += Hv * Dk;"),
+        ];
+        edits.iter().fold(body.to_owned(), |body, (from, to)| {
+            assert!(
+                body.matches(from).count() == 1,
+                "gated delta kernel source changed"
+            );
+            body.replace(from, to)
+        })
+    }
+
     /// The state handling of a gated delta kernel.
     #[derive(Clone, Copy)]
     enum DeltaMode {
@@ -1635,6 +1711,7 @@ mod metal {
                 signal: None,
                 hold: false,
                 made: 0,
+                last_elementwise: None,
             }
         }
 
@@ -1743,6 +1820,9 @@ mod metal {
                 }
                 (Primitive::Dequantize { .. }, _) => outputs[0].size > 0,
                 (Primitive::RandomBits { .. }, _) => outputs[0].size > 0,
+                (Primitive::Arange { .. }, _) => {
+                    outputs[0].size > 0 && arange_args(primitive).is_some()
+                }
                 (Primitive::QuantizedMatmul { .. }, Some(d)) => {
                     is_float(d) && operands[0].0.size > 0 && outputs[0].size > 0
                 }
@@ -1821,6 +1901,12 @@ mod metal {
                 Primitive::RandomBits { shape, width } => {
                     let per_key = shape.iter().product::<usize>() * usize::from(*width);
                     self.random_bits(operands[0], per_key, &mut buffer)?;
+                }
+                Primitive::Arange { len, dtype, .. } => {
+                    let (start, step) = arange_args(primitive).expect("supported");
+                    let out = buffer.metal_mut().expect("device storage");
+                    let args = [Arg::bytes(&start), Arg::bytes(&step), Arg::write(out)];
+                    self.dispatch(&format!("nuvec_arange_{}", dtype.name()), &args, *len)?;
                 }
                 Primitive::SliceUpdate { .. } => {
                     self.copy(operands[0], &mut buffer)?;
@@ -1973,12 +2059,11 @@ mod metal {
                 consts.push(shape_bytes(&shape));
                 consts.extend(collapsed.iter().map(|s| strides_bytes(s)));
                 consts.push(bytes(&(shape.len() as i32)));
-                let suffix = match (small, fits32) {
-                    (true, true) => "3s",
-                    (true, false) => "3",
-                    (false, _) => "",
-                };
-                format!("{base}_g{suffix}")
+                match (small, fits32) {
+                    (true, true) => "_g3s",
+                    (true, false) => "_g3",
+                    (false, _) => "_g",
+                }
             } else {
                 let flags: u32 = modes
                     .iter()
@@ -1986,7 +2071,7 @@ mod metal {
                     .map(|(i, m)| u32::from(matches!(m, Mode::Scalar)) << i)
                     .sum();
                 consts.push(bytes(&flags));
-                format!("{base}_c")
+                "_c"
             };
             // From 2^16 elements a flat kernel computes `8 / itemsize` of them per thread
             // (MLX's work per thread), bounded by a size argument. The last operand holds
@@ -1995,22 +2080,14 @@ mod metal {
                 Some(m) if !general && out.size >= 1 << 16 => (8 / m.dtype.size()).max(1),
                 _ => 1,
             };
-            let name = if per_thread > 1 {
+            let variant = if per_thread > 1 {
                 consts.push(Vec::new());
-                format!("{name}n")
+                "_cn"
             } else {
                 name
             };
-            let pipeline = if let Some(slot) = datas.iter().position(Option::is_none) {
-                let device = self
-                    .device()
-                    .ok_or(Error::UnsupportedDevice(Device::gpu(0)))?;
-                device
-                    .pipeline_with_constants(&name, &[(450, nuvec_gpu::Constant::Int(slot as i32))])
-                    .map_err(backend)?
-            } else {
-                self.pipeline(&name)?
-            };
+            let slot = datas.iter().position(Option::is_none);
+            let pipeline = self.elementwise_pipeline(base, variant, slot)?;
             // The flat kernels index with 32 bits: 2^32 elements and more run in chunks of
             // 2^31, the output (and an in-place operand) bound at the chunk's first element
             // and every other flat operand offset to it (MLX's `_v2` kernels, without them).
@@ -2047,6 +2124,35 @@ mod metal {
                 start += n;
             }
             Ok(())
+        }
+
+        /// The pipeline of kernel `{base}{variant}`, specialised for an in-place operand in
+        /// `slot`; the last one is kept, so a chain of one operation looks it up once.
+        fn elementwise_pipeline(
+            &mut self,
+            base: &str,
+            variant: &str,
+            slot: Option<usize>,
+        ) -> Result<nuvec_gpu::Pipeline> {
+            if let Some((name, last, pipeline)) = &self.last_elementwise
+                && *last == slot
+                && name.len() == base.len() + variant.len()
+                && name.starts_with(base)
+                && name.ends_with(variant)
+            {
+                return Ok(pipeline.clone());
+            }
+            let name = format!("{base}{variant}");
+            let pipeline = match slot {
+                Some(slot) => self
+                    .device()
+                    .ok_or(Error::UnsupportedDevice(Device::gpu(0)))?
+                    .pipeline_with_constants(&name, &[(450, nuvec_gpu::Constant::Int(slot as i32))])
+                    .map_err(backend)?,
+                None => self.pipeline(&name)?,
+            };
+            self.last_elementwise = Some((name, slot, pipeline.clone()));
+            Ok(pipeline)
         }
 
         /// One thread per position of a 3-D grid (`[x, y, z]`, x innermost).
@@ -2087,7 +2193,8 @@ mod metal {
                     }
                 })
                 .collect();
-            let per_thread = if strided.is_empty() && out.size >= 1 << 16 {
+            // With several destinations, keep adjacent stores on adjacent threads.
+            let per_thread = if outputs.len() == 1 && strided.is_empty() && out.size >= 1 << 16 {
                 (8 / out.dtype.size()).max(1)
             } else {
                 1
@@ -2190,7 +2297,7 @@ mod metal {
             self.dispatch(&name, &args, ind.size)
         }
 
-        /// `put_along_axis` or scatter-add into `buffer`, which already holds the
+        /// `put_along_axis` or a reducing scatter into `buffer`, which already holds the
         /// destination (row-contiguous): one thread per update.
         fn scatter(
             &mut self,
@@ -2207,8 +2314,14 @@ mod metal {
                     bits(dst.dtype.size()),
                     ind.dtype.name()
                 ),
-                _ => format!(
-                    "nuvec_scatter_add_{}_{}",
+                op => format!(
+                    "nuvec_scatter_{}_{}_{}",
+                    match op {
+                        crate::graph::ScatterReduce::Prod => "prod",
+                        crate::graph::ScatterReduce::Max => "max",
+                        crate::graph::ScatterReduce::Min => "min",
+                        _ => "add",
+                    },
                     dst.dtype.name(),
                     ind.dtype.name()
                 ),
@@ -2865,6 +2978,9 @@ mod metal {
                     let (bm, bn) = nax_tile(m, n);
                     (bm, bn, 64, 0, 0)
                 }
+                // MLX 0.33: a few rows take a 32 × 32 tile, which holds them all and gives
+                // more threadgroups.
+                false if m <= 32 && batch * k * n >= 1 << 18 => (32, 32, 16, 2, 2),
                 false => gemm_tiles(
                     class,
                     out.dtype,
@@ -4959,6 +5075,9 @@ mod metal {
                 }
             }
             let (name, source) = call.source(&layouts);
+            if call.verbose {
+                println!("Generated source code for `{name}`:\n```\n{source}\n```");
+            }
             let device = self
                 .device()
                 .ok_or(Error::UnsupportedDevice(Device::gpu(0)))?;
@@ -5846,15 +5965,18 @@ mod metal {
             let (q, v, g, st) = (metas[0], metas[2], metas[3], metas[5]);
             let (b, t, hk, dk) = (q.shape[0], q.shape[1], q.shape[2], q.shape[3]);
             let (hv, dv) = (v.shape[2], v.shape[3]);
+            let vector = g.shape.len() == 4;
             let packed = dk == 128
                 && dv % 8 == 0
+                && !vector
                 && g.dtype == DType::F32
                 && st.dtype == DType::F32
                 && gdn_packed_enabled();
             let types: Vec<&str> = metas.iter().map(|m| msl_type(m.dtype)).collect();
             let name = format!(
-                "nuvec_gated_delta{}{}_{}_{}_{}_{}_dk{dk}_dv{dv}_hk{hk}_hv{hv}",
+                "nuvec_gated_delta{}{}{}_{}_{}_{}_{}_dk{dk}_dv{dv}_hk{hk}_hv{hv}",
                 if packed { "_packed" } else { "" },
+                if vector { "_vecg" } else { "" },
                 match mode {
                     DeltaMode::Final => "",
                     DeltaMode::Steps => "_steps",
@@ -5869,14 +5991,15 @@ mod metal {
                 .device()
                 .ok_or(Error::UnsupportedDevice(Device::gpu(0)))?;
             let source = || {
-                let (base, store, state_ptr) = match packed {
-                    true => (GATED_DELTA_PACKED, PACKED_STORE, PACKED_STATE),
-                    false => (GATED_DELTA, GENERIC_STORE, GENERIC_STATE),
+                let (base, store, state_ptr) = match (packed, vector) {
+                    (true, _) => (GATED_DELTA_PACKED.to_owned(), PACKED_STORE, PACKED_STATE),
+                    (false, false) => (GATED_DELTA.to_owned(), GENERIC_STORE, GENERIC_STATE),
+                    (false, true) => (vector_gates(GATED_DELTA), GENERIC_STORE, GENERIC_STATE),
                 };
                 let body = match mode {
-                    DeltaMode::Final => base.to_owned(),
-                    DeltaMode::Steps => every_step(base, store, state_ptr),
-                    DeltaMode::Slots => at_slots(base).replace("state_in +", "state_out +"),
+                    DeltaMode::Final => base,
+                    DeltaMode::Steps => every_step(&base, store, state_ptr),
+                    DeltaMode::Slots => at_slots(&base).replace("state_in +", "state_out +"),
                 };
                 let state_param = match mode {
                     DeltaMode::Slots => String::new(),
@@ -6732,7 +6855,8 @@ mod metal {
             if let Some(&g) = operands.get(3) {
                 // An NVFP4 global scale (transposed, one batch: the recording's condition):
                 // MLX's `QQMatmul` routing, `qmm_t` for bf16 quantized weights from the
-                // vector limit, else `dispatch_qmv` without `qmv_quad` and `qmv_wide`.
+                // vector limit, else `dispatch_qmv` without `qmv_quad`: `qmv_wide` from
+                // two rows, the scale applied to the float32 sums (MLX 0.33).
                 let g = self.packed(g, true)?;
                 let fast = k % (32 / bits * 2 * 32) == 0;
                 let matrix = !vector_rows
@@ -6747,6 +6871,14 @@ mod metal {
                     let name = format!("nuvec_{mode}_qmm_t_{dtype}_al{al}_batch0_hgs");
                     let grid = [n.div_ceil(32), m.div_ceil(32), 1];
                     return self.dispatch_groups(&name, &args, grid, [32, 2, 2]);
+                }
+                if m >= 2 {
+                    let tiles = m.div_ceil(5);
+                    let vecs = m.div_ceil(tiles);
+                    args.push(Arg::bytes(&mb));
+                    let name = format!("nuvec_{mode}_qmv_wide_{dtype}_nv{vecs}_batch0_hgs");
+                    let grid = [m.div_ceil(vecs), n.div_ceil(4), 1];
+                    return self.dispatch_groups(&name, &args, grid, [32, 2, 1]);
                 }
                 let name = match fast {
                     true => format!(
@@ -6848,7 +6980,8 @@ mod metal {
                     // decoded once for them.
                     let tiles = m.div_ceil(5);
                     let vecs = m.div_ceil(tiles);
-                    let mut args = vec![w.arg(), s.arg(), x.arg(), Arg::write(output)];
+                    // The global-scale slot is not read: the scales again.
+                    let mut args = vec![w.arg(), s.arg(), s.arg(), x.arg(), Arg::write(output)];
                     args.extend([Arg::bytes(&kb), Arg::bytes(&nb), Arg::bytes(&mb)]);
                     if batched {
                         args.extend(batch_info.iter().map(|v| Arg::bytes(v)));

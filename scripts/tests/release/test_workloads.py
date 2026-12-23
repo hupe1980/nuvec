@@ -23,11 +23,11 @@ class WorkloadGuide(unittest.TestCase):
                 self.assertIn(f"{device} {label} passed", template)
                 self.assertEqual(template.count(f'data-answer="{work}-{device}"'), 1)
         self.assertEqual(commands, expected)
-        for key in ("cuda", "speech", "unknown"):
+        for key in ("cuda", "unknown"):
             self.assertEqual(template.count(f'data-answer="{key}"'), 1)
         self.assertIn("nuvec[bf16]", template)
         self.assertIn('role="status"', template)
-        self.assertIn("No built-in transcription", template)
+        self.assertNotIn("Whisper", template)
 
     def test_guide_script(self):
         script = (ROOT / "site/static/workloads.js").read_bytes()

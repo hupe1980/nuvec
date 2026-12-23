@@ -11,6 +11,7 @@ from pathlib import Path
 ROOT = Path("Cargo.toml")
 NPM = Path("javascript/package.json")
 NOTES = Path("CHANGELOG.md")
+SITE = Path("site/config.toml")
 MANIFESTS = (
     ROOT,
     Path("javascript/rust/native/Cargo.toml"),
@@ -18,6 +19,13 @@ MANIFESTS = (
     Path("examples/yolo/Cargo.toml"),
 )
 LOCKS = tuple(path.with_suffix(".lock") for path in MANIFESTS)
+# Member crates whose renamed path dependencies (`nuvec = { package = "nuvec-core", … }`)
+# cannot inherit the workspace entry and carry the version themselves.
+def members():
+    return sorted(Path("crates").glob("*/Cargo.toml"))
+
+
+RENAMED = r'^(nuvec[\w-]* = \{ package = "nuvec[\w-]*", path = "[^"]+", version = )'
 
 
 def number(version):
@@ -37,7 +45,20 @@ def check():
             and dependency.get("version") != version
         ):
             raise SystemExit(f"{name} must use workspace version {version}")
-    versions = {NPM: json.loads(NPM.read_text())["version"]}
+    for path in members():
+        manifest = tomllib.loads(path.read_text())
+        for name, dependency in manifest.get("dependencies", {}).items():
+            if (
+                isinstance(dependency, dict)
+                and "path" in dependency
+                and "version" in dependency
+                and dependency["version"] != version
+            ):
+                raise SystemExit(f"{path}: {name} must use workspace version {version}")
+    versions = {
+        NPM: json.loads(NPM.read_text())["version"],
+        SITE: tomllib.loads(SITE.read_text())["extra"]["version"],
+    }
     for path in MANIFESTS[1:]:
         versions[path] = tomllib.loads(path.read_text())["package"]["version"]
     for path, actual in versions.items():
@@ -97,10 +118,12 @@ def prepare(current, target):
     if number(target) <= number(current):
         raise SystemExit(f"release version must be newer than {current}")
     updates = {NOTES: release_notes(current, target)}
-    for path in (*MANIFESTS, NPM):
+    for path in (*MANIFESTS, NPM, SITE):
         prefix = (
             r'^  "version": '
             if path == NPM
+            else r"^version = "
+            if path == SITE
             else r'^(?:version = |nuvec[\w-]* = \{ path = "crates/[^"]+", version = )'
         )
         updates[path] = re.sub(
@@ -109,6 +132,11 @@ def prepare(current, target):
             path.read_text(),
             flags=re.MULTILINE,
         )
+    for path in members():
+        text = path.read_text()
+        renamed = re.sub(f'{RENAMED}"{re.escape(current)}"', rf'\g<1>"{target}"', text, flags=re.MULTILINE)
+        if renamed != text:
+            updates[path] = renamed
     originals = {path: path.read_bytes() for path in (*updates, *LOCKS)}
     try:
         for path, text in updates.items():

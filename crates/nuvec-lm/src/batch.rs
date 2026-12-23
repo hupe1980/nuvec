@@ -652,7 +652,7 @@ impl<'a> Batcher<'a> {
             )
         };
         let mut finished: Vec<(RequestId, FinishReason)> = Vec::new();
-        let flight = match self.launch(&all, &tokens(self, &all)) {
+        let flight = match self.launch(&all, &tokens(self, &all), false) {
             Ok(f) => Some(f),
             Err(Failed::Sample(e)) => {
                 finished.extend(
@@ -664,7 +664,7 @@ impl<'a> Batcher<'a> {
             Err(Failed::Forward(_)) => {
                 let mut parts: Vec<InFlight> = Vec::new();
                 for i in all {
-                    match self.launch(&[i], &tokens(self, &[i])) {
+                    match self.launch(&[i], &tokens(self, &[i]), false) {
                         Ok(f) => parts.push(f),
                         Err(Failed::Forward(e) | Failed::Sample(e)) => finished
                             .push((self.running[i].request.id, FinishReason::Error(e.clone()))),
@@ -714,7 +714,7 @@ impl<'a> Batcher<'a> {
         } else {
             ops::take(&flight.tokens, &Array::from(positions), 0)
         };
-        match self.launch(&rows, &tokens) {
+        match self.launch(&rows, &tokens, true) {
             Ok(next) => Some(next),
             // The next step runs without lookahead and isolates the failure.
             Err(Failed::Forward(_)) => None,
@@ -802,7 +802,14 @@ impl<'a> Batcher<'a> {
 
     /// Submits a step for running requests `rows` fed with `tokens` (`[rows]`): reserves
     /// a position for each, runs the forward pass, samples on the GPU and commits.
-    fn launch(&mut self, rows: &[usize], tokens: &Array) -> std::result::Result<InFlight, Failed> {
+    /// `fresh`: `tokens` were sampled by a step not read yet (lookahead), so the requests'
+    /// tokens lack them.
+    fn launch(
+        &mut self,
+        rows: &[usize],
+        tokens: &Array,
+        fresh: bool,
+    ) -> std::result::Result<InFlight, Failed> {
         let ids: Vec<SeqId> = rows.iter().map(|&i| self.running[i].sequence).collect();
         let reservation = self.cache.reserve(&ids).map_err(Failed::Forward)?;
         let logits = match self.forward(rows, tokens, &reservation) {
@@ -814,7 +821,7 @@ impl<'a> Batcher<'a> {
         };
         self.cache.commit(reservation);
         let tokens = self
-            .sample(rows, &logits)
+            .sample(rows, &logits, tokens, fresh)
             .and_then(|t| async_eval(std::slice::from_ref(&t)).map(|()| t))
             .map_err(Failed::Sample)?;
         Ok(InFlight {
@@ -847,8 +854,14 @@ impl<'a> Batcher<'a> {
     /// (`[rows, vocab]`), as one array `[rows]`, not evaluated: one argmax for greedy rows,
     /// each other row's sampler with its own keys (as `generate` samples alone, so a seeded
     /// request gets the same tokens).
-    fn sample(&mut self, rows: &[usize], logits: &Array) -> Result<Array> {
-        let logits = &self.masked(rows, logits);
+    fn sample(
+        &mut self,
+        rows: &[usize],
+        logits: &Array,
+        input: &Array,
+        fresh: bool,
+    ) -> Result<Array> {
+        let logits = &self.masked(rows, &self.penalized(rows, logits, input, fresh)?, fresh);
         let greedy = logits.argmax(-1);
         let sampled = |i: usize| self.running[i].request.options.sampler.temperature != 0.0;
         if !rows.iter().any(|&i| sampled(i)) {
@@ -884,15 +897,53 @@ impl<'a> Batcher<'a> {
             .check()
     }
 
+    /// `logits` (`[rows, vocab]`) after each row's penalties and logit bias
+    /// ([`GenerateOptions::penalties`]), given its tokens and, when `fresh`, its token in
+    /// `input`.
+    fn penalized(
+        &self,
+        rows: &[usize],
+        logits: &Array,
+        input: &Array,
+        fresh: bool,
+    ) -> Result<Array> {
+        let penalties = |i: usize| &self.running[i].request.options.penalties;
+        if rows.iter().all(|&i| penalties(i).is_empty()) {
+            return Ok(logits.clone());
+        }
+        let parts = rows
+            .iter()
+            .enumerate()
+            .map(|(j, &i)| {
+                let j = j as i32;
+                let row = logits.i(j..j + 1);
+                let p = penalties(i);
+                if p.is_empty() {
+                    return Ok(row);
+                }
+                let tokens = &self.running[i].request.tokens;
+                let tail = &tokens[tokens.len().saturating_sub(p.window())..];
+                let mut history = Array::from_slice(tail, [tail.len() as i32]);
+                if fresh {
+                    let fed = input.i(j..j + 1).astype(nuvec::DType::U32);
+                    history = ops::concatenate(&[history, fed], 0);
+                }
+                p.apply(&history, &row)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(ops::concatenate(&parts, 0))
+    }
+
     /// `logits` with each row's end tokens masked while the token it samples is within
     /// the request's `min_tokens` ([`GenerateOptions::min_tokens`]).
-    fn masked(&self, rows: &[usize], logits: &Array) -> Array {
+    fn masked(&self, rows: &[usize], logits: &Array, fresh: bool) -> Array {
         let eos = &self.model.config.eos_token_ids;
-        // The token a row samples now: those read, those in flight, then this one.
+        // The token a row samples now: those read, those in flight (the one fed in when
+        // `fresh`), then this one.
         let n = |i: usize| {
             let r = &self.running[i].request;
             let pending = self.in_flight.iter().filter(|f| f.rows.contains(&r.id));
-            r.produced + pending.count() + 1
+            r.produced + pending.count() + usize::from(fresh) + 1
         };
         if !rows
             .iter()

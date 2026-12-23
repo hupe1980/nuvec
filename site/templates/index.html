@@ -3,6 +3,7 @@
 {% block body_class %}home{% endblock body_class %}
 
 {% block structured_data %}
+{% set faq = load_data(path="data/faq.toml") %}
 <script type="application/ld+json">
 {
   "@context": "https://schema.org",
@@ -14,57 +15,34 @@
       "description": {{ config.description | json_encode | safe }}
     },
     {
-      "@type": "SoftwareSourceCode",
+      "@type": ["SoftwareSourceCode", "SoftwareApplication"],
       "name": "nuvec",
+      "alternateName": "Nuvec",
+      "version": "{{ config.extra.version }}",
+      "softwareVersion": "{{ config.extra.version }}",
+      "applicationCategory": "DeveloperApplication",
+      "operatingSystem": ["macOS", "Linux"],
+      "keywords": ["machine learning", "MLX", "Rust", "autodiff", "LLM inference", "Metal", "CUDA", "WebGPU", "WebAssembly"],
       "description": {{ config.description | json_encode | safe }},
       "url": "{{ config.base_url }}/",
       "codeRepository": "{{ config.extra.repo }}",
-      "documentation": "{{ get_url(path='@/docs/_index.md') }}",
+      "subjectOf": { "@type": "CollectionPage", "url": "{{ get_url(path='@/docs/_index.md') }}" },
       "sameAs": ["https://crates.io/crates/nuvec", "https://pypi.org/project/nuvec/", "https://www.npmjs.com/package/nuvec"],
       "programmingLanguage": ["Rust", "Python", "JavaScript"],
       "runtimePlatform": ["macOS 15+ on Apple Silicon", "Linux CPU", "Linux x86-64 CUDA on A40 and L4", "Node.js 24+", "WebAssembly SIMD browsers"],
-      "softwareRequirements": "Rust 1.97+, CPython 3.11+ with NumPy 1.26+, Node.js 24+ or a browser with WebAssembly SIMD",
-      "license": ["https://opensource.org/licenses/MIT", "https://www.apache.org/licenses/LICENSE-2.0"],
-      "keywords": "Rust, Python, JavaScript, WebGPU, WebAssembly, NumPy, MLX, Metal, Apple Silicon, machine learning, autodiff, LLM inference, CUDA, Qwen3, GPU arrays"
+      "softwareRequirements": "Rust 1.97+, CPython 3.11+, Node.js 24+ or a browser with WebAssembly SIMD",
+      "license": ["https://opensource.org/licenses/MIT", "https://www.apache.org/licenses/LICENSE-2.0"]
     },
     {
       "@type": "FAQPage",
       "mainEntity": [
+        {% for item in faq.questions %}
         {
           "@type": "Question",
-          "name": "How do I install nuvec?",
-          "acceptedAnswer": { "@type": "Answer", "text": "Run cargo add nuvec for Rust or python -m pip install nuvec for Python. For JavaScript, run npm install nuvec." }
-        },
-        {
-          "@type": "Question",
-          "name": "Can I run a Rust-trained model in the browser?",
-          "acceptedAnswer": { "@type": "Answer", "text": "Yes. Export the weights as Safetensors and load them with nuvec in JavaScript. The handwriting demo runs the same classifier weights on WebAssembly or WebGPU." }
-        },
-        {
-          "@type": "Question",
-          "name": "Is nuvec a binding to MLX?",
-          "acceptedAnswer": { "@type": "Answer", "text": "No. Nuvec implements lazy arrays and transforms in Rust. It compiles its own Metal kernels, including ports from MLX." }
-        },
-        {
-          "@type": "Question",
-          "name": "How fast is nuvec compared to MLX?",
-          "acceptedAnswer": { "@type": "Answer", "text": "Throughput depends on the model, prompt length and batch size. The benchmark archive includes matched runs on Apple Silicon." }
-        },
-        {
-          "@type": "Question",
-          "name": "How do I reuse attention keys and values?",
-          "acceptedAnswer": { "@type": "Answer", "text": "Create one attention cache per layer. Process the prompt once, then append only new tokens. Rust, Python and JavaScript support cached attention." }
-        },
-        {
-          "@type": "Question",
-          "name": "Can I check a graph before running it?",
-          "acceptedAnswer": { "@type": "Answer", "text": "Yes. Scheduled::validate() in Rust and nv.validate() in Python check recorded errors and pending CUDA constraints without starting execution." }
-        },
-        {
-          "@type": "Question",
-          "name": "Which hardware does nuvec support?",
-          "acceptedAnswer": { "@type": "Answer", "text": "Rust and Python run on CPU or on Apple Silicon with Metal and macOS 15+. On Linux x86-64, CUDA builds support selected operations and four-bit Qwen3 inference. Browsers use WebAssembly on CPU and WebGPU for inference." }
-        }
+          "name": {{ item.question | json_encode | safe }},
+          "acceptedAnswer": { "@type": "Answer", "text": {{ item.answer | replace(from="`", to="") | json_encode | safe }} }
+        }{% if not loop.last %},{% endif %}
+        {% endfor %}
       ]
     }
   ]
@@ -77,15 +55,14 @@
   <div class="hero-glow" aria-hidden="true"></div>
   <div class="wrap hero-grid">
     <div>
-      <p class="eyebrow">Machine learning in Rust, Python and JavaScript</p>
-      <h1>Lazy arrays and <span class="gradient">autodiff</span></h1>
-      <p class="lead">Train in Rust or Python. Run the same Safetensors weights in a browser with JavaScript and WebGPU.</p>
+      <p class="eyebrow">Rust · Python · JavaScript · <a href="https://github.com/hupe1980/nuvec/releases">v{{ config.extra.version }}</a></p>
+      <h1>Embeddable machine learning for <span class="gradient">local AI</span></h1>
+      <p class="lead">Nuvec reimplements Apple MLX in pure Rust and embeds in native apps and browsers. Train on CPU and Metal, run language models on Metal and CUDA, and run inference in the browser with WebGPU. Python follows MLX's API.</p>
       <div class="cta">
-        <a class="button primary" href="{{ get_url(path='@/docs/_index.md') }}">Get started</a>
-        <a class="button ghost" href="{{ get_url(path='@/docs/architecture.md') }}">How it works</a>
-        <a class="button ghost" href="#adapter">Test handwriting recognition</a>
+        <a class="button primary" href="{{ get_url(path='@/docs/_index.md') }}">Get started →</a>
+        <a class="button ghost" href="#adapter">Draw a digit</a>
       </div>
-      <p class="runtime-note">Native CPU and Metal · <a href="{{ get_url(path='@/docs/gpu.md') }}#does-nuvec-support-cuda">CUDA support</a> · Browser Wasm and WebGPU</p>
+      <p class="runtime-note"><a href="{{ get_url(path='@/docs/gpu.md') }}#which-package-should-i-install">CPU, Metal and CUDA</a> · <a href="{{ get_url(path='@/docs/javascript.md') }}">Wasm and WebGPU</a></p>
     </div>
     {% include "partials/gradient.html" %}
   </div>
@@ -95,151 +72,48 @@
 
 <section class="section">
   <div class="wrap">
-    <h2 class="section-title">Arrays, training and inference</h2>
-    <p class="section-lead">Learn <a href="{{ get_url(path='@/docs/arrays.md') }}">array operations</a>, <a href="{{ get_url(path='@/docs/io.md') }}#how-do-i-batch-training-arrays">batch training data in Rust</a> or <a href="{{ get_url(path='@/docs/python.md') }}#how-do-i-reuse-packed-weights">reuse four-bit weights in Python</a>.</p>
+    <p class="eyebrow">From code to predictions</p>
+    <h2 class="section-title">How does Nuvec work?</h2>
     <div class="cards">
-      <article class="card">
-        <h3>Lazy evaluation</h3>
-        <p>Record operations as a graph. Check the graph before execution, then evaluate only the outputs you need.</p>
-      </article>
-      <article class="card">
-        <h3>Gradients and batching</h3>
-        <p>Differentiate with <code>grad</code>, batch examples with <code>vmap</code> and compile repeated computations with <code>compile</code>.</p>
-      </article>
-      <article class="card">
-        <h3>Metal kernels for Apple Silicon</h3>
-        <p>Python wheels for macOS include precompiled Metal shaders. Use tiled matrix products, quantized weights and fused attention, or supply your own Metal kernel.</p>
-      </article>
-      <article class="card">
-        <h3>Run and adapt language models</h3>
-        <p>Stream four-bit Qwen3 on Metal, CUDA or <a href="{{ get_url(path='@/docs/javascript.md') }}#run-qwen3-in-a-browser">WebGPU in a browser</a>. <a href="{{ get_url(path='@/docs/llm.md') }}#fine-tuning">Fine-tune an adapter</a> on your own text.</p>
-      </article>
-      <article class="card">
-        <h3>Memory-mapped weights</h3>
-        <p>Load aligned safetensors weights into Metal buffers without copying. Other layouts can require a copy at load time.</p>
-      </article>
-      <article class="card">
-        <h3>Verified against MLX</h3>
-        <p>Check array operations and gradients against MLX and compare model outputs with mlx-lm.</p>
-      </article>
+      <a class="card card-link" href="{{ get_url(path='@/docs/arrays.md') }}">
+        <h3>Build a lazy graph</h3>
+        <p>Array operations record the work and infer shapes. Reading a result runs the operations it depends on.</p>
+      </a>
+      <a class="card card-link" href="{{ get_url(path='@/docs/transforms.md') }}">
+        <h3>Compute gradients</h3>
+        <p>Use <code>grad</code> to differentiate a loss. In the example above, the derivative of each square is twice its input.</p>
+      </a>
+      <a class="card card-link" href="{{ get_url(path='@/docs/first-prediction.md') }}">
+        <h3>Run a trained model</h3>
+        <p>Load the same four-bit Safetensors classifier in Rust, Python or JavaScript. Check the scores against three known digits.</p>
+      </a>
+      <a class="card card-link" href="{{ get_url(path='@/docs/llm.md') }}#command-line">
+        <h3>Chat with a local model</h3>
+        <p><code>nuvec run mlx-community/Qwen3-0.6B-4bit</code> downloads an MLX checkpoint from the Hugging Face Hub and chats in the terminal.</p>
+      </a>
     </div>
-  </div>
-</section>
-
-<section class="section alt">
-  <div class="wrap">
-    <h2 class="section-title">Rust examples</h2>
-    <div class="tabs">
-      <input type="radio" name="tab" id="tab-arrays" checked>
-      <label for="tab-arrays">Arrays</label>
-      <input type="radio" name="tab" id="tab-grad">
-      <label for="tab-grad">Autodiff</label>
-      <input type="radio" name="tab" id="tab-lm">
-      <label for="tab-lm">LLM</label>
-      <input type="radio" name="tab" id="tab-kernel">
-      <label for="tab-kernel">Custom kernel</label>
-      <div class="tab-panel" id="panel-arrays">
-<pre><code><span class="k">use</span> nuvec::ops <span class="k">as</span> mx;
-
-<span class="k">let</span> x = mx::arange(<span class="n">0.0</span>, <span class="n">6.0</span>, <span class="n">1.0</span>).reshape([<span class="n">2</span>, <span class="n">3</span>]);
-<span class="k">let</span> w = x.t();                       <span class="c">// a zero-copy view</span>
-<span class="k">let</span> p = x.matmul(&amp;w).softmax(-<span class="n">1</span>); <span class="c">// pending until evaluated</span>
-println!(<span class="s">"{:?}"</span>, p.to_vec::&lt;f32&gt;()?);  <span class="c">// evaluates p</span></code></pre>
-      </div>
-      <div class="tab-panel" id="panel-grad">
-<pre><code><span class="k">use</span> nuvec::{prelude::*, grad, vmap};
-
-<span class="k">let</span> f = |x: &amp;Array| x.sin().multiply(x).sum(..);
-<span class="k">let</span> df  = grad(f);                                  <span class="c">// d/dx</span>
-<span class="k">let</span> d2f = grad(|x: &amp;Array| Ok(grad(f)(x)?.sum(..))); <span class="c">// d²/dx²</span>
-
-<span class="k">let</span> xs = array![[1.0, 2.0], [3.0, 4.0]];
-<span class="k">let</span> ys = vmap(|x: &amp;Array| x.sin()).call(&amp;xs)?;
-println!(<span class="s">"{:?}"</span>, (df(&amp;xs)?, d2f(&amp;xs)?, ys));</code></pre>
-      </div>
-      <div class="tab-panel" id="panel-lm">
-<pre><code><span class="k">use</span> nuvec_lm::{generate, load, GenerateOptions, Sampler};
-
-<span class="k">let</span> (model, tokenizer) = load(<span class="s">"mlx-community/Qwen3-8B-4bit"</span>)?;
-<span class="k">let</span> prompt = tokenizer.encode(<span class="s">"Explain unified memory in one sentence."</span>);
-<span class="k">let</span> options = GenerateOptions {
-    max_tokens: <span class="n">64</span>,
-    sampler: Sampler { temperature: <span class="n">0.7</span>, top_p: <span class="n">0.9</span>, ..Default::default() },
-    ..Default::default()
-};
-<span class="k">let</span> ids = generate(&amp;model, &amp;prompt, options)?
-    .collect::&lt;nuvec::Result&lt;Vec&lt;_&gt;&gt;&gt;()?;
-println!(<span class="s">"{}"</span>, tokenizer.decode(&amp;ids));</code></pre>
-      </div>
-      <div class="tab-panel" id="panel-kernel">
-<pre><code><span class="k">use</span> nuvec::{DType, ops, fast::{KernelConfig, MetalKernel}};
-
-<span class="k">let</span> n = <span class="n">1024</span>;
-<span class="k">let</span> x = ops::ones([n], DType::F32);
-
-<span class="k">let</span> exp = MetalKernel::new(<span class="s">"myexp"</span>, &amp;[<span class="s">"inp"</span>], &amp;[<span class="s">"out"</span>],
-    <span class="s">"uint i = thread_position_in_grid.x; out[i] = metal::exp(inp[i]);"</span>);
-<span class="k">let</span> config = KernelConfig { grid: [n <span class="k">as</span> usize, <span class="n">1</span>, <span class="n">1</span>], threadgroup: [<span class="n">256</span>, <span class="n">1</span>, <span class="n">1</span>], ..Default::default() };
-<span class="k">let</span> y = exp.call(&amp;[x], &amp;[(&amp;[n], DType::F32)], &amp;config).remove(<span class="n">0</span>);
-println!(<span class="s">"{}"</span>, y.to_vec::&lt;f32&gt;()?[0]);</code></pre>
-      </div>
-    </div>
+    <p><a class="link-arrow" href="{{ get_url(path='@/docs/architecture.md') }}">Explore the Rust engine</a></p>
   </div>
 </section>
 
 {% include "partials/workloads.html" %}
 
 <section class="section alt">
-  <div class="wrap">
-    <h2 class="section-title">How a computation runs</h2>
-    <ol class="pipeline">
-      <li><span>1</span><strong>Record</strong><p>Operations record a graph and determine shapes and data types.</p></li>
-      <li><span>2</span><strong>Transform</strong><p><code>grad</code>, <code>vmap</code> and <code>compile</code> rewrite the graph — derivative rules, batching rules, fused kernels.</p></li>
-      <li><span>3</span><strong>Schedule</strong><p>The scheduler groups independent operations for execution.</p></li>
-      <li><span>4</span><strong>Encode</strong><p>Metal submits kernels asynchronously in command buffers.</p></li>
-      <li><span>5</span><strong>Reuse</strong><p>The runtime reuses buffers once their previous contents are no longer needed.</p></li>
-    </ol>
-    <a class="link-arrow" href="{{ get_url(path='@/docs/architecture.md') }}">Read the architecture overview</a>
-  </div>
-</section>
-
-<section class="section">
-  <div class="wrap">
-    <h2 class="section-title">Pick the layer you need</h2>
-    <div class="crates">
-      <a class="crate" href="{{ get_url(path='@/docs/arrays.md') }}"><strong>nuvec</strong><span>Arrays, gradients, kernels and file I/O</span></a>
-      <a class="crate" href="{{ get_url(path='@/docs/neural-networks.md') }}"><strong>nuvec-nn</strong><span>Modules, layers, LoRA and DoRA, optimizers</span></a>
-      <a class="crate" href="{{ get_url(path='@/docs/llm.md') }}"><strong>nuvec-lm</strong><span>Text generation, embeddings and fine-tuning</span></a>
-      <a class="crate" href="{{ get_url(path='@/docs/compile.md') }}"><strong>nuvec-compile</strong><span>Tracing, simplification, kernel fusion</span></a>
-      <a class="crate" href="{{ get_url(path='@/docs/gpu.md') }}"><strong>nuvec::memory, metal</strong><span>Memory limits, wired memory, profiler, GPU captures</span></a>
-      <a class="crate" href="{{ get_url(path='@/docs/io.md') }}"><strong>nuvec-io</strong><span>safetensors, npy and IDX, memory-mapped</span></a>
-    </div>
-  </div>
-</section>
-
-<section class="section alt">
   <div class="wrap faq-short">
     <h2 class="section-title">Common questions about nuvec</h2>
-    <details><summary>How do I install nuvec?</summary><p>Run <code>cargo add nuvec</code> for Rust or <code>python -m pip install nuvec</code> for Python. For JavaScript, run <code>npm install nuvec</code>.</p></details>
-    <details><summary>Can I run a Rust-trained model in the browser?</summary><p>Yes. Export the weights as Safetensors and load them with nuvec in JavaScript. The handwriting demo runs the same classifier weights on WebAssembly or WebGPU. <a href="#adapter">Try the classifier</a>.</p></details>
-    <details><summary>Is nuvec a binding to MLX?</summary><p>No. Nuvec implements lazy arrays and transforms in Rust. It compiles its own Metal kernels, including ports from MLX.</p></details>
-    <details><summary>How fast is nuvec compared to MLX?</summary><p>Throughput depends on the model, prompt length and batch size. The benchmark archive includes matched runs on Apple Silicon. See <a href="{{ get_url(path='@/docs/benchmarks.md') }}">benchmarks</a>.</p></details>
-    <details><summary>How do I reuse attention keys and values?</summary><p>Create one attention cache per layer. Process the prompt once, then append only new tokens. Rust, Python and JavaScript support cached attention. <a href="{{ get_url(path='@/docs/neural-networks.md') }}#how-do-i-cache-attention-keys-and-values">See cache examples</a>.</p></details>
-    <details><summary>Can I check a graph before running it?</summary><p>Yes. Scheduled::validate() in Rust and nv.validate() in Python check recorded errors and pending CUDA constraints without starting execution. <a href="{{ get_url(path='@/docs/python.md') }}#how-can-i-check-a-graph-without-running-it">See an example</a>.</p></details>
-    <details><summary>Which hardware does nuvec support?</summary><p>Rust and Python run on CPU or on Apple Silicon with Metal and macOS 15+. On Linux x86-64, CUDA builds support selected operations and four-bit Qwen3 inference. Browsers use WebAssembly on CPU and WebGPU for inference. <a href="{{ get_url(path='@/docs/gpu.md') }}#does-nuvec-support-cuda">Check CUDA requirements</a>.</p></details>
+    {% set faq = load_data(path="data/faq.toml") %}
+    {% for item in faq.questions %}
+    <details>
+      <summary>{{ item.question }}</summary>
+      <p>{{ item.answer | markdown(inline=true) | safe }}
+        {% if item.link %}<a href="{% if item.page %}{{ get_url(path='@/docs/' ~ item.page) }}{% endif %}{{ item.anchor | default(value='') }}">{{ item.link }}</a>{% endif %}
+      </p>
+    </details>
+    {% endfor %}
     <a class="link-arrow" href="{{ get_url(path='@/docs/faq.md') }}">All questions</a>
   </div>
 </section>
 
-<section class="section">
-  <div class="wrap final-cta">
-    <h2>Build your first computation</h2>
-    <div class="cta">
-      <a class="button primary" href="{{ get_url(path='@/docs/_index.md') }}">Read the docs</a>
-      <a class="button ghost" href="{{ config.extra.repo }}" rel="noopener">View on GitHub</a>
-    </div>
-  </div>
-</section>
 {% endblock content %}
 
 {% block scripts %}

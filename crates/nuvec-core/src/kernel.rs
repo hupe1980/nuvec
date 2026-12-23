@@ -32,6 +32,19 @@ pub enum TemplateArg {
     DType(DType),
 }
 
+/// How a [`MetalKernel`]'s floating-point math is compiled (MLX's `math_mode`
+/// compile option).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum MathMode {
+    /// IEEE behaviour for special values, such as `exp(-inf) == 0` (the default).
+    #[default]
+    Safe,
+    /// Assumes no NaN or infinity, keeping IEEE rounding.
+    Relaxed,
+    /// The fastest math, with no guarantees for special values.
+    Fast,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct KernelSpec {
     name: String,
@@ -41,6 +54,7 @@ pub(crate) struct KernelSpec {
     header: String,
     ensure_row_contiguous: bool,
     atomic_outputs: bool,
+    math_mode: MathMode,
 }
 
 /// A Metal kernel built from source, as MLX's `mx.fast.metal_kernel`: a name, the names
@@ -101,6 +115,8 @@ pub struct KernelConfig {
     pub template: Vec<(String, TemplateArg)>,
     /// A value every output holds before the kernel runs (else they are uninitialised).
     pub init_value: Option<f64>,
+    /// Prints the generated source when the kernel runs (MLX's `verbose`).
+    pub verbose: bool,
 }
 
 /// A recorded call of a custom kernel.
@@ -113,6 +129,8 @@ pub struct KernelCall {
     pub(crate) outputs: Vec<(DType, Vec<usize>)>,
     /// The outputs' initial values are the last inputs.
     pub(crate) initialised: bool,
+    /// Prints the generated source when it runs.
+    pub(crate) verbose: bool,
 }
 
 impl PartialEq for KernelCall {
@@ -157,6 +175,7 @@ impl MetalKernel {
                 header: String::new(),
                 ensure_row_contiguous: true,
                 atomic_outputs: false,
+                math_mode: MathMode::Safe,
             },
         }
     }
@@ -177,6 +196,12 @@ impl MetalKernel {
     /// Whether outputs are `device atomic<T>*` (to be updated with `atomic_*` functions).
     pub fn atomic_outputs(mut self, yes: bool) -> Self {
         self.spec.atomic_outputs = yes;
+        self
+    }
+
+    /// How floating-point math is compiled ([`MathMode::Safe`] by default).
+    pub fn math_mode(mut self, mode: MathMode) -> Self {
+        self.spec.math_mode = mode;
         self
     }
 
@@ -275,20 +300,13 @@ impl MetalKernel {
             }
         }
         let call = KernelCall {
-            spec: Arc::new(KernelSpec {
-                name: spec.name.clone(),
-                inputs: spec.inputs.clone(),
-                outputs: spec.outputs.clone(),
-                source: spec.source.clone(),
-                header: spec.header.clone(),
-                ensure_row_contiguous: spec.ensure_row_contiguous,
-                atomic_outputs: spec.atomic_outputs,
-            }),
+            spec: Arc::new(spec.clone()),
             template: config.template.clone(),
             grid: config.grid,
             threadgroup: config.threadgroup,
             outputs: outputs.iter().map(|&(s, d)| (d, s.to_vec())).collect(),
             initialised: config.init_value.is_some(),
+            verbose: config.verbose,
         };
         Array::from_op(Primitive::MetalKernel(call), operands)
     }
@@ -455,8 +473,13 @@ impl KernelCall {
                 TemplateArg::DType(d) => format!("  typedef {} {name};\n", ty(*d)),
             })
             .collect();
+        let math = match spec.math_mode {
+            MathMode::Safe => "",
+            MathMode::Relaxed => "#pragma METAL fp math_mode(relaxed)\n",
+            MathMode::Fast => "#pragma METAL fp math_mode(fast)\n",
+        };
         let body = format!(
-            "{PRELUDE}{}\n[[kernel]] void KERNEL_NAME(\n  {}) {{\n{template}{}\n}}\n",
+            "{math}{PRELUDE}{}\n[[kernel]] void KERNEL_NAME(\n  {}) {{\n{template}{}\n}}\n",
             spec.header,
             params.join(",\n  "),
             spec.source

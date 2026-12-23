@@ -4,7 +4,7 @@
 //! to [`lstsq`]. The caller handles batching and wraps error messages.
 
 use faer::linalg::solvers::{DenseSolveCore, Solve};
-use faer::{Mat, MatRef, Par, Side};
+use faer::{Mat, MatRef, Par, Side, c32};
 
 #[cfg(all(feature = "accelerate", target_vendor = "apple"))]
 use crate::lapack;
@@ -217,6 +217,116 @@ pub fn eig<T: Real>(a: &[T], n: usize, w: &mut [T], v: Option<&mut [T]>) -> Resu
                     v[2 * (i * n + j) + 1] = u[(i, j)].im;
                 }
             }
+        }
+    }
+    Ok(())
+}
+
+/// Complex64 matrices: interleaved `re, im` pairs, row-major.
+fn complex_view(a: &[f32], m: usize, n: usize) -> Mat<c32> {
+    Mat::from_fn(m, n, |i, j| {
+        let k = 2 * (i * n + j);
+        c32::new(a[k], a[k + 1])
+    })
+}
+
+fn write_complex(src: MatRef<'_, c32>, out: &mut [f32]) {
+    let n = src.ncols();
+    for i in 0..src.nrows() {
+        for j in 0..n {
+            let z = src[(i, j)];
+            out[2 * (i * n + j)] = z.re;
+            out[2 * (i * n + j) + 1] = z.im;
+        }
+    }
+}
+
+/// [`svd`] of a complex64 matrix: real singular values, and with `uv` the full `U` and
+/// `Vᴴ` (complex).
+pub fn svd_complex(
+    a: &[f32],
+    m: usize,
+    n: usize,
+    uv: Option<(&mut [f32], &mut [f32])>,
+    s: &mut [f32],
+) -> Result<(), String> {
+    threads(m.max(n));
+    let a = complex_view(a, m, n);
+    match uv {
+        None => s.copy_from_slice(&a.singular_values().map_err(|e| format!("{e:?}"))?),
+        Some((u, vt)) => {
+            let f = a.svd().map_err(|e| format!("{e:?}"))?;
+            let d = f.S().column_vector();
+            for (i, x) in s.iter_mut().enumerate() {
+                *x = d[i].re;
+            }
+            write_complex(f.U(), u);
+            write_complex(f.V().adjoint().to_owned().as_ref(), vt);
+        }
+    }
+    Ok(())
+}
+
+/// [`eigh`] of a Hermitian complex64 matrix read from its `upper` or lower triangle: real
+/// eigenvalues and complex eigenvectors.
+pub fn eigh_complex(
+    a: &[f32],
+    n: usize,
+    upper: bool,
+    w: &mut [f32],
+    v: Option<&mut [f32]>,
+) -> Result<(), String> {
+    threads(n);
+    let a = complex_view(a, n, n);
+    let h = Mat::from_fn(n, n, |i, j| match i.cmp(&j) {
+        std::cmp::Ordering::Equal => c32::new(a[(i, i)].re, 0.0),
+        o if (o == std::cmp::Ordering::Less) == upper => a[(i, j)],
+        _ => a[(j, i)].conj(),
+    });
+    match v {
+        None => w.copy_from_slice(
+            &h.self_adjoint_eigenvalues(Side::Lower)
+                .map_err(|e| format!("{e:?}"))?,
+        ),
+        Some(v) => {
+            let f = h
+                .self_adjoint_eigen(Side::Lower)
+                .map_err(|e| format!("{e:?}"))?;
+            let d = f.S().column_vector();
+            for (i, x) in w.iter_mut().enumerate() {
+                *x = d[i].re;
+            }
+            write_complex(f.U(), v);
+        }
+    }
+    Ok(())
+}
+
+/// [`eig`] of a complex64 matrix, with interleaved complex outputs.
+pub fn eig_complex(
+    a: &[f32],
+    n: usize,
+    w: &mut [f32],
+    v: Option<&mut [f32]>,
+) -> Result<(), String> {
+    threads(n);
+    let a = complex_view(a, n, n);
+    match v {
+        None => {
+            let e = a.eigenvalues().map_err(|e| format!("{e:?}"))?;
+            for (i, z) in e.iter().enumerate() {
+                w[2 * i] = z.re;
+                w[2 * i + 1] = z.im;
+            }
+        }
+        Some(v) => {
+            let f = a.eigen().map_err(|e| format!("{e:?}"))?;
+            let d = f.S().column_vector();
+            for i in 0..n {
+                w[2 * i] = d[i].re;
+                w[2 * i + 1] = d[i].im;
+            }
+            write_complex(f.U(), v);
         }
     }
     Ok(())

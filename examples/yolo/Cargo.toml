@@ -8,8 +8,7 @@ rust-version = "1.97"
 publish = false
 
 [dependencies]
-nuvec = { path = "../../crates/nuvec" }
-nuvec-nn = { path = "../../crates/nuvec-nn" }
+nuvec = { path = "../../crates/nuvec", default-features = false, features = ["metal"] }
 image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png"] }
 safetensors = "0.8"
 sha2 = "0.11"

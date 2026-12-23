@@ -1,6 +1,7 @@
 //! Transport for the same lazy arrays, layers and reverse pass as native Nuvec.
 use nuvec::{Array, Error, Result, value_and_grad_flat};
-use nuvec_nn::{Linear, gelu, losses::mse_loss, relu};
+use nuvec_nn::losses::{Reduction, mse_loss};
+use nuvec_nn::{Linear, gelu, relu};
 use std::cell::RefCell;
 
 const MAX_VALUES: usize = 1 << 24;
@@ -269,7 +270,7 @@ impl Graph {
                     },
                 )?
                 .forward(at(a)?),
-                9 => mse_loss(at(a)?, at(b)?)?,
+                9 => mse_loss(at(a)?, at(b)?, Reduction::Mean).check()?,
                 10 => at(a)?.subtract(at(b)?),
                 11 => at(a)?.divide(at(b)?),
                 12 => at(a)?.mean(..),

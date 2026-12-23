@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["mlx==0.32.5", "mlx-lm==0.32.2"]
+# dependencies = ["mlx==0.33.0", "mlx-lm==0.32.2"]
 # ///
 """Pipeline- or tensor-parallel generation: nuvec against mlx-lm on the same machines.
 
@@ -67,7 +67,7 @@ def main() -> None:
     p.add_argument("--tensor", action="store_true", help="tensor parallelism instead")
     args = p.parse_args()
     subprocess.run(
-        ["cargo", "build", "-q", "--release", "-p", "nuvec-lm", "--example", "pipeline_generate"],
+        ["cargo", "build", "-q", "--release", "-p", "nuvec", "--example", "pipeline_generate"],
         cwd=ROOT, check=True,
     )
     exe = str(ROOT / "target/release/examples/pipeline_generate")

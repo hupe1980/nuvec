@@ -74,6 +74,7 @@ import json
 from importlib.metadata import version
 import sys
 import nuvec as nv
+from nuvec._device import _use
 assert nv.__version__ == version("nuvec") == sys.argv[3]
 assert nv.__version__.endswith("+cu13")
 reports = nv.device_report()
@@ -85,23 +86,21 @@ report = reports[2]
 print(report)
 assert report.array_support and report.status == sys.argv[1], report
 try:
-    with nv.device("cuda"):
+    with _use("cuda"):
         raise AssertionError("CUDA selected without a device")
 except RuntimeError as err:
     assert report.status in str(err) and report.action in str(err)
     assert "Still using 'cpu'." in str(err)
-assert nv.current_device() == "cpu"
+assert nv._native._current_backend() == "cpu"
 assert (nv.array([2.0]) * 3).item() == 6.0
 PY
-# Require both failure modes before installing the optional provider.
+# BF16 casts need no provider; NumPy export of BF16 uses the optional one.
 unset NUVEC_REQUIRE_GPU
-python -I -c 'from importlib.util import find_spec; assert find_spec("ml_dtypes") is None'
-bf16_cli=python/tests/test_bfloat16.py::test_installed_bfloat16_check
-CUDA_VISIBLE_DEVICES="" python -m pytest -p no:cacheprovider -q "$bf16_cli"
+CUDA_VISIBLE_DEVICES="" python -m nuvec --check cpu --workload bf16 --json
 python -m pip install -q --only-binary=:all: "${wheel}[bf16]"
 python -m pip check
 python -I -c 'import ml_dtypes, numpy, sys; print(sys.version, numpy.__version__, ml_dtypes.__version__)'
-CUDA_VISIBLE_DEVICES="" python -m pytest -p no:cacheprovider -q "$bf16_cli"
+CUDA_VISIBLE_DEVICES="" python -m pytest -p no:cacheprovider -q python/tests/test_array.py::test_bfloat16_to_numpy
 if [[ $mode == --no-driver ]]; then
     python -m pytest -p no:cacheprovider -q python/tests
     exit 0
@@ -109,17 +108,9 @@ fi
 python -m nuvec --check cuda --json
 python -m nuvec --check cuda --workload packed --json
 python -m nuvec --check cuda --workload bf16 --json
-NUVEC_REQUIRE_GPU=1 python -m pytest -p no:cacheprovider -q python/tests/test_cuda.py python/tests/test_cli.py::test_packed_check \
-    python/tests/test_bfloat16.py::test_bfloat16_projection \
-    python/tests/test_nuvec.py::test_device_report \
-    python/tests/test_nuvec.py::test_causal_gqa \
-    python/tests/test_nuvec.py::test_report_names_round_trip
-if [[ $mode != --driver-only ]]; then
-    NUVEC_REQUIRE_GPU=1 python -m pytest -p no:cacheprovider -q \
-        'python/tests/test_bfloat16.py::test_pending_device_scalar[cuda]' \
-        'python/tests/test_bfloat16.py::test_numpy_out_float[cuda]' \
-        python/tests/test_bfloat16.py::test_cuda_half_product
-fi
+NUVEC_REQUIRE_GPU=1 python -m pytest -p no:cacheprovider -q python/tests/test_cuda.py \
+    python/tests/test_cli.py::test_packed_check python/tests/test_runtime.py::test_device_report \
+    'python/tests/test_nn.py::test_attention_cache[cuda]'
 if [[ -n $destination ]]; then
     mkdir -- "$destination"
     cp "$wheel" "$destination/"

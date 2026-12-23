@@ -12,18 +12,29 @@ const bufferOf = Object.getOwnPropertyDescriptor(typedArray, "buffer").get;
 const offsetOf = Object.getOwnPropertyDescriptor(typedArray, "byteOffset").get;
 const bufferLength = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength").get;
 
+// Both GPU planners consume four words per graph instruction.
+export function writeSteps(steps, values) {
+  for (let i = 0; i < steps.length; i++) values.set(steps[i], 4 * i);
+  return values;
+}
+
 function lowerWasm(steps) {
   const wasm = planning();
   const base = wasm.reserve_steps(steps.length);
   if (!base) throw new RangeError("Cannot allocate GPU plan");
-  const values = new Uint32Array(wasm.memory.buffer, base, steps.length * 4);
-  for (let i = 0; i < steps.length; i++) values.set(steps[i], 4 * i);
+  writeSteps(steps, new Uint32Array(wasm.memory.buffer, base, steps.length * 4));
   const ptr = wasm.lower_dense();
   if (!ptr) return null;
   return new Uint32Array(wasm.memory.buffer, ptr);
 }
 
-export function createAPI(openGPU, host, lower = lowerWasm) {
+async function probeWebGPU() {
+  const gpu = globalThis.navigator?.gpu;
+  if (await gpu?.requestAdapter().catch(() => 0)) return { status: "ready", action: "" };
+  return { status: gpu ? "no_device" : "not_built", action: "No WebGPU adapter. Use the cpu device." };
+}
+
+export function createAPI(openGPU, host, lower = lowerWasm, probeGPU = probeWebGPU) {
   let compiled, runtime, loading;
   async function ready() {
     if (compiled) return;
@@ -36,6 +47,18 @@ export function createAPI(openGPU, host, lower = lowerWasm) {
     } finally {
       loading = undefined;
     }
+  }
+  async function doctor() {
+    const row = { backend: "cpu", status: "ready", action: "" };
+    try {
+      await ready();
+      cpu();
+    } catch (e) {
+      Object.assign(row, { status: "driver_error", action: e.message });
+    }
+    const p = globalThis.process;
+    const runtime = p?.versions?.node ? `node ${p.versions.node} ${p.platform} ${p.arch}` : navigator.userAgent;
+    return { runtime, devices: [row, { backend: "gpu", ...(await probeGPU()) }] };
   }
   function cpu() {
     if (!compiled) {
@@ -614,8 +637,8 @@ export function createAPI(openGPU, host, lower = lowerWasm) {
     const node = nodes.get(output);
     if (node.op === "softmax") {
       const [m, n] = output.shape;
-      if (host || output.shape.length !== 2 || !m || !n || n > 1024)
-        throw Object.assign(new TypeError("GPU softmax requires a WebGPU matrix with 1–1024 columns"), { code: "unsupported_graph" });
+      if (output.shape.length !== 2 || !m || !n || n > 1024)
+        throw Object.assign(new TypeError("GPU softmax requires a matrix with 1–1024 columns"), { code: "unsupported_graph" });
       if (packedInput(node.args[0])) {
         const plan = affinePlan(node.args[0], 2 ** 30, true);
         plan.layers.push({ shape: [m, n, n], flags: 4096 });
@@ -642,7 +665,7 @@ export function createAPI(openGPU, host, lower = lowerWasm) {
     const layers = [];
     for (let i = 1; i <= count; i++) {
       const offset = 13 * i;
-      const [weights, bias, flags, rows, k, n, bits] = plan.slice(
+      const [weights, bias, flags, rows, k, n, bits] = plan.subarray(
         offset,
         offset + 7,
       );
@@ -663,7 +686,7 @@ export function createAPI(openGPU, host, lower = lowerWasm) {
         continue;
       }
       const attention = plan[offset + 7]
-        ? Array.from(plan.slice(offset + 7, offset + 13))
+        ? Array.from(plan.subarray(offset + 7, offset + 13))
         : undefined;
       if (attention?.[5] & 16) {
         // Packed QKV reuses weight slots for RoPE.
@@ -1157,6 +1180,9 @@ export function createAPI(openGPU, host, lower = lowerWasm) {
       throw new RangeError("mseLoss expects equal shapes");
     return node([], "mse", [prediction, target]);
   }
+  const maxCacheElements = 2 ** 24; // 64 MiB of FP32 keys and values per scope
+  const maxTokens = device => device.backend === "webgpu" ? 2048 : 2 ** 24;
+
   class AttentionCache {
     #device;
     #capacity;
@@ -1168,9 +1194,8 @@ export function createAPI(openGPU, host, lower = lowerWasm) {
       const scope = scopes.get(device);
       if (!scope || device.name !== "gpu")
         throw new TypeError("Pass a live GPU scope from withDevice");
-      if (!Number.isSafeInteger(capacity) || capacity < 1 || capacity > 2 ** 24 ||
-          (device.backend === "webgpu" && capacity > 2048))
-        throw new RangeError("Invalid cache capacity (WebGPU supports 1–2048 tokens)");
+      if (!Number.isSafeInteger(capacity) || capacity < 1 || capacity > maxTokens(device))
+        throw new RangeError(`Invalid cache capacity. Choose 1–${maxTokens(device)} tokens`);
       this.#capacity = capacity;
       this.#device = device;
       this.#id = scope.nextCache++;
@@ -1198,14 +1223,26 @@ export function createAPI(openGPU, host, lower = lowerWasm) {
       const [b, h, n, d] = q.shape;
       const kv = k.shape[1];
       const layout = [b, h, kv, d].join();
-      if (h % kv || [k, v].some(t => t.shape.join() !== [b, kv, n, d].join()) ||
-          (this.#layout && layout !== this.#layout))
-        throw new RangeError("Incompatible attention cache layout");
+      if (h % kv || [k, v].some(t => t.shape.join() !== [b, kv, n, d].join()))
+        throw new RangeError("Match key and value shapes and use a whole number of query heads per KV head");
+      if (this.#layout && layout !== this.#layout)
+        throw new RangeError("Attention layout changed. Use a new cache for a different batch or head layout");
       const capacity = this.#capacity, start = this.#length;
-      if (start + n > capacity) throw new RangeError("Attention cache capacity exceeded");
+      if (n > capacity - start) {
+        const limit = maxTokens(this.#device);
+        const hint = start + n > limit
+          ? `This backend supports at most ${limit} tokens. Shorten the sequence`
+          : "For a longer sequence, replay the prefix in a larger cache";
+        throw new RangeError(`Token capacity exceeded (${n} requested, ${capacity - start} available). ${hint}`);
+      }
       const elements = 2 * b * kv * capacity * d;
-      if (!this.#layout && scope.cacheElements + elements > 2 ** 24)
-        throw new RangeError("GPU scope exceeds 64 MiB of cached keys and values");
+      if (!this.#layout && scope.cacheElements + elements > maxCacheElements) {
+        const available = (maxCacheElements - scope.cacheElements) * 4;
+        const hint = elements > maxCacheElements
+          ? "Reduce batch size or cache capacity"
+          : "For a new request, reuse a compatible cache with clear() or start a new scope";
+        throw new RangeError(`GPU scope exceeds 64 MiB of cached keys and values (${elements * 4} requested, ${available} available in bytes). ${hint}`);
+      }
       const cache = { slot: this.#id, capacity, start, dims: [b, h, kv, n, d] };
       let plan, shape = q.shape;
       if (feedForward !== undefined || output !== undefined || residual !== undefined || !inputs.every(Boolean)) {
@@ -1280,6 +1317,7 @@ export function createAPI(openGPU, host, lower = lowerWasm) {
   });
   return {
     ready,
+    doctor,
     array,
     grad,
     valueAndGrad,

@@ -1,7 +1,7 @@
 //! Node-API owns the JS boundary. Only owned buffers and Rust arrays enter a task.
 use napi::{
     Env, Error, Result, Task,
-    bindgen_prelude::{AsyncTask, Float32Array},
+    bindgen_prelude::{AsyncTask, Float32Array, Uint32Array},
 };
 use napi_derive::napi;
 use nuvec::{Array, Device, with_stream};
@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 #[path = "../../dense.rs"]
 mod dense;
-use dense::{DensePlan, GELU, SKIP, SWIGLU, dense_plan};
+use dense::{DensePlan, GELU, SKIP, SOFTMAX, SWIGLU, dense_plan};
 
 /// Compiled route only. Device discovery runs when the task executes.
 #[napi]
@@ -22,28 +22,21 @@ pub const BACKEND: &str = if cfg!(feature = "cuda") {
 // Compile the same planner directly into the add-on. GPU-only Node programs
 // need neither a Wasm instance nor an extra CPU copy of the input tensors.
 #[napi]
-pub fn lower_dense(steps: Vec<Vec<u32>>) -> Option<Vec<u32>> {
-    if steps.len() > 65536 {
+pub fn lower_dense(words: Uint32Array) -> Option<Uint32Array> {
+    let (rows, extra) = words.as_chunks::<4>();
+    if !extra.is_empty() || !(1..=65536).contains(&rows.len()) {
         return None;
     }
-    let steps = steps
-        .into_iter()
-        .map(|row| {
-            let row: [u32; 4] = row.try_into().ok()?;
-            Some(row.map(|v| v as usize))
-        })
-        .collect::<Option<Vec<_>>>()?;
+    let steps: Vec<_> = rows.iter().map(|row| row.map(|v| v as usize)).collect();
     let mut plan: DensePlan = [[0; 13]; 33];
     dense_plan(&steps, &mut plan)?;
-    if plan[plan[0][0]][2] == dense::SOFTMAX {
-        return None;
-    }
     Some(
         plan[..=plan[0][0]]
             .iter()
             .flatten()
             .map(|&v| v as u32)
-            .collect(),
+            .collect::<Vec<_>>()
+            .into(),
     )
 }
 
@@ -95,7 +88,9 @@ fn validate(stages: &[Stage]) -> Result<[usize; 2]> {
             .shape
             .iter()
             .all(|d| (1.0..=16777216.0).contains(d) && d.fract() == 0.)
-            || (!(0.0..=4095.0).contains(&stage.flags) && stage.flags != SWIGLU as f64)
+            || (!(0.0..=4095.0).contains(&stage.flags)
+                && stage.flags != SWIGLU as f64
+                && stage.flags != SOFTMAX as f64)
             || stage.flags.fract() != 0.
         {
             return Err(invalid());
@@ -123,7 +118,8 @@ fn validate(stages: &[Stage]) -> Result<[usize; 2]> {
             }
         }
         if let Some(fields) = &stage.attention {
-            if !matches!(fields.len(), 6 | 8)
+            if flags == SOFTMAX
+                || !matches!(fields.len(), 6 | 8)
                 || !fields
                     .iter()
                     .all(|v| (0.0..=u32::MAX as f64).contains(v) && v.fract() == 0.)
@@ -205,7 +201,18 @@ fn validate(stages: &[Stage]) -> Result<[usize; 2]> {
             previous = Some(m * n);
             continue;
         }
-        let weight_len = if let Some(eps) = stage.eps {
+        let weight_len = if flags == SOFTMAX {
+            if i + 1 != stages.len()
+                || k != n
+                || n > 1024
+                || stage.weights.is_some()
+                || stage.bias.is_some()
+                || stage.eps.is_some()
+            {
+                return Err(invalid());
+            }
+            0
+        } else if let Some(eps) = stage.eps {
             if k != n
                 || !(eps as f32).is_normal()
                 || eps < 0.
@@ -229,7 +236,9 @@ fn validate(stages: &[Stage]) -> Result<[usize; 2]> {
             || stage
                 .weights
                 .as_ref()
-                .map_or(stage.eps.is_none(), |v| v.len() as u64 != weight_len)
+                .map_or(flags != SOFTMAX && stage.eps.is_none(), |v| {
+                    v.len() as u64 != weight_len
+                })
             || stage
                 .bias
                 .as_ref()
@@ -242,7 +251,7 @@ fn validate(stages: &[Stage]) -> Result<[usize; 2]> {
             return Err(invalid());
         }
         // Both matrix areas are now bounded, so the product fits in u64.
-        work += if stage.eps.is_some() {
+        work += if flags == SOFTMAX || stage.eps.is_some() {
             m * n
         } else {
             m * k * n
@@ -483,7 +492,10 @@ impl Task for Inference {
                 if inputs.len() < retained {
                     inputs.push(x.clone());
                 }
-                x = if let Some([batch, heads, kv, _, bits, mode, position, base]) = layer.attention
+                x = if layer.flags == SOFTMAX {
+                    x.softmax(-1)
+                } else if let Some([batch, heads, kv, _, bits, mode, position, base]) =
+                    layer.attention
                 {
                     let packed = mode & 16 != 0;
                     let stride = if packed { heads + 2 * kv } else { heads };

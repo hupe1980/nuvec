@@ -1,7 +1,8 @@
 //! Reference values for dense networks and transformer layers shared across bindings.
 
 use nuvec::{Array, Result, array, grad, value_and_grad};
-use nuvec_nn::{Linear, losses::mse_loss, relu};
+use nuvec_nn::losses::{Reduction, mse_loss};
+use nuvec_nn::{Linear, relu};
 
 #[test]
 fn explicit_weights_match_binding_layout() -> Result<()> {
@@ -23,15 +24,18 @@ fn loss_has_one_mean_and_differentiates_weights() -> Result<()> {
     let target = array![[2.], [4.]];
     let loss = |w: &Array| {
         let y = Linear::from_weights(w.clone(), None)?.forward(&x);
-        mse_loss(&y, &target)
+        mse_loss(&y, &target, Reduction::Mean).check()
     };
     let w = array![[0.]];
     let (value, slope) = value_and_grad(loss)(&w)?;
     assert_eq!(value.item::<f32>()?, 10.);
     assert_eq!(slope.item::<f32>()?, -10.);
     assert_eq!(loss(&(&w - &slope * 0.2))?.item::<f32>()?, 0.);
-    assert!(mse_loss(&x, &array![2., 4.]).is_err());
-    assert!(mse_loss(&x, &array![[1i32], [2]]).is_err());
+    assert!(
+        mse_loss(&x, &array![2., 4.], Reduction::Mean)
+            .check()
+            .is_err()
+    );
     Ok(())
 }
 
@@ -41,7 +45,7 @@ fn weight_and_bias_in_one_pass() -> Result<()> {
     let target = array![[1.], [3.]];
     let loss = |args: &[Array]| {
         let layer = Linear::from_weights(args[0].clone(), Some(args[1].clone()))?;
-        mse_loss(&layer.forward(&x), &target)
+        mse_loss(&layer.forward(&x), &target, Reduction::Mean).check()
     };
     let w = array![[0.]];
     let b = array![0.];

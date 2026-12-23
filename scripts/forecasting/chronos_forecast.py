@@ -26,10 +26,14 @@ from chronos2 import (
 from chronos_patch import (
     block_weights,
     encoder_layer,
+    evaluated,
     insert_register,
     prepare,
     projection_weights,
+    relu,
+    rms_norm,
     rotary_tables,
+    use,
 )
 from numpy.typing import NDArray
 
@@ -48,20 +52,22 @@ def load(nv, path):
     from safetensors import safe_open
 
     def place(tensors):
-        return tuple(nv.array(t).eval() for t in tensors)
+        return evaluated(nv, *(nv.array(t) for t in tensors))
 
     with safe_open(path, framework="np") as model:
         embed = place(projection_weights(model, "input_patch_embedding"))
-        token = nv.array(model.get_tensor("shared.weight")[1]).eval()
+        token = evaluated(nv, nv.array(model.get_tensor("shared.weight")[1]))
         blocks = [place(block_weights(model, index)) for index in range(12)]
-        norm = nv.array(model.get_tensor("encoder.final_layer_norm.weight")).eval()
+        norm = evaluated(
+            nv, nv.array(model.get_tensor("encoder.final_layer_norm.weight"))
+        )
         head = place(projection_weights(model, "output_patch_embedding"))
     return embed, token, blocks, norm, head, rotary_tables(nv)
 
 
 def project(nv, x, weights):
     a, b, c, d, e, f = weights
-    return nv.relu(x @ a + b) @ c + d + (x @ e + f)
+    return relu(nv, x @ a + b) @ c + d + (x @ e + f)
 
 
 STEP = timedelta(minutes=15)
@@ -193,10 +199,10 @@ def _predict(model, prepared, trace=None, marker=None):
     for weights in blocks:
         (rows,) = encoder_layer(nv, rows, weights, tables)
         if trace is not None:
-            trace.append(rows.numpy())
+            trace.append(np.array(rows))
     # Skip weather rows, 42 context patches and the register. Keep the 56-step gap.
     future = rows.reshape(2, 2, 53, 768)[:, 0, 43:, :].reshape(20, 768)
-    logits = project(nv, nv.rms_norm(future, norm), head)
+    logits = project(nv, rms_norm(nv, future, norm), head)
     raw = (
         logits.reshape(2, 10, 21, 16)
         .swapaxes(1, 2)
@@ -204,12 +210,10 @@ def _predict(model, prepared, trace=None, marker=None):
     )
     # Invert arcsinh in f32 on all three devices using existing CUDA primitives.
     y = (nv.exp(raw) + nv.exp(raw * -1.0) * -1.0) * 0.5 * scale + mean
-    if y.device != nv.current_device():
-        raise ValueError("unexpected forecast device")
     if marker:
         marker.pop_range()
         marker.push_range("export")
-    return y.numpy()
+    return np.array(y)
 
 
 def run(device, path, out, iterations, trace=False, wheel=None, control=None):
@@ -228,7 +232,7 @@ def run(device, path, out, iterations, trace=False, wheel=None, control=None):
 
         run_id = uuid.uuid4().hex
         control_digest = ev.digest(ev.read(control / "wheel-cuda.process.json"))
-    with nv.device(device), nv.guard_host_reads():
+    with use(nv, device):
         model = load(nv, path)
         baseline = predict(nv, model, "baseline")
         validate(baseline)
