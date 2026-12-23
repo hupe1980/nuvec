@@ -1199,9 +1199,12 @@ def build(ref: str | None, skip: bool = False) -> tuple[Path, str]:
             ready = False
         if not ready:
             # The probe calls the tagged tokenizer. The timed benchmark source is untouched.
-            # Releases before 0.27 keep the examples in `nuvec-lm`.
+            # Releases before 0.27 keep the examples and the tokenizer in `nuvec-lm`.
             package = "nuvec" if (tree / src).exists() else "nuvec-lm"
-            shutil.copyfile(ROOT / src, tree / f"crates/{package}/examples/{probe}.rs")
+            code = (ROOT / src).read_text()
+            if package == "nuvec-lm":
+                code = code.replace("nuvec::lm::", "nuvec_lm::")
+            (tree / f"crates/{package}/examples/{probe}.rs").write_text(code)
             subprocess.run([*args[:6], package, *args[7:]], cwd=tree, check=True)
             write_atomic(metadata, {"inputs": inputs, "bench": digest(bench), "probe": digest(directory / probe)})
     return bench, f"@{sha[:12]}"
