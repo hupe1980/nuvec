@@ -30,7 +30,7 @@ const pkg = require("./javascript/package.json");
 assert.equal(pkg.name, "nuvec");
 assert.equal(pkg.repository.directory, "javascript");
 assert.deepEqual(pkg.publishConfig, { tag: "latest", access: "public" });
-const fields = new Set(["name", "version", "description", "keywords", "license", "repository", "homepage",
+const fields = new Set(["name", "version", "description", "keywords", "license", "repository", "homepage", "bugs",
   "type", "exports", "files", "publishConfig"]);
 for (const key of Object.keys(pkg)) {
   assert.ok(fields.has(key), `Unexpected package field: ${key}`);
