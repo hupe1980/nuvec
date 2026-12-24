@@ -1621,7 +1621,6 @@ mod metal {
         }
     }
 
-    /// MLX's `get_block_dims`: power-of-two threadgroup sides with at most 1024 threads.
     /// Pads `shape` and each of `strides` to at least three dimensions.
     fn pad3(shape: &mut Vec<usize>, strides: &mut [&mut Vec<isize>]) {
         while shape.len() < 3 {
@@ -1630,18 +1629,21 @@ mod metal {
         }
     }
 
-    fn block_dims(dims: [usize; 3]) -> [usize; 3] {
+    /// MLX's `get_block_dims`: power-of-two threadgroup sides with at most 1024 threads, or
+    /// `max` where the pipeline allows fewer.
+    fn block_dims(dims: [usize; 3], max: usize) -> [usize; 3] {
+        let most = max.max(1).ilog2().min(10);
         let mut pows = [0usize; 3];
         let mut sum = 0;
         loop {
             let before = sum;
             for i in 0..3 {
+                if sum == most {
+                    return pows.map(|p| 1 << p);
+                }
                 if dims[i] >= 1 << (pows[i] + 1) {
                     pows[i] += 1;
                     sum += 1;
-                }
-                if sum == 10 {
-                    return pows.map(|p| 1 << p);
                 }
             }
             if sum == before {
@@ -2138,7 +2140,7 @@ mod metal {
                 args.push(Arg::Write(buffer.metal_mut().expect("device storage"), at));
                 args.extend(consts.iter().map(|c| Arg::bytes(c)));
                 match grid {
-                    Some(grid) => self.encode_threads(&pipeline, &args, grid, block_dims(grid))?,
+                    Some(grid) => self.encode_grid(&pipeline, &args, grid)?,
                     None => self.encode_dispatch(&pipeline, &args, n.div_ceil(per_thread))?,
                 }
                 self.counted()?;
@@ -2182,8 +2184,7 @@ mod metal {
                 return Ok(());
             }
             let pipeline = self.pipeline(name)?;
-            let group = block_dims(grid);
-            self.encode_threads(&pipeline, args, grid, group)?;
+            self.encode_grid(&pipeline, args, grid)?;
             self.counted()
         }
 
@@ -4074,7 +4075,7 @@ mod metal {
             ];
             let grid = [cy as usize, wy as usize, hy as usize];
             let pipeline = self.pipeline(&format!("nuvec_conv_pad_{}", dtype.name()))?;
-            self.encode_threads(&pipeline, &args, grid, block_dims(grid))?;
+            self.encode_grid(&pipeline, &args, grid)?;
             self.counted()?;
             Ok(y)
         }
@@ -4533,7 +4534,7 @@ mod metal {
                 ];
                 let grid = [c_out, pixels, n];
                 let pipeline = self.pipeline(&format!("nuvec_depthwise_conv_{}", dtype.name()))?;
-                self.encode_threads(&pipeline, &args, grid, block_dims(grid))?;
+                self.encode_grid(&pipeline, &args, grid)?;
                 self.counted()?;
                 return Ok(vec![Data::new(out)]);
             }
@@ -4966,10 +4967,9 @@ mod metal {
                         offset.arg(),
                         Arg::bytes(&sc),
                     ];
-                    let (grid, group) = if single {
+                    let grid = if single {
                         args.push(Arg::bytes(&mat_b));
-                        let grid = [dims / 2, b * heads, 1];
-                        (grid, block_dims(grid))
+                        [dims / 2, b * heads, 1]
                     } else {
                         args.extend([
                             Arg::bytes(&strides),
@@ -4977,8 +4977,7 @@ mod metal {
                             Arg::bytes(&offset_stride),
                             Arg::bytes(&nh),
                         ]);
-                        let grid = [dims / 2, t, b * heads.div_ceil(4)];
-                        (grid, block_dims(grid))
+                        [dims / 2, t, b * heads.div_ceil(4)]
                     };
                     // Buffers 10 and 11: the frequencies (or the base) sit at fixed indices.
                     let unused = [0u8; 4];
@@ -4989,7 +4988,7 @@ mod metal {
                         Some(f) => args.extend([f.arg(), Arg::bytes(&freq_stride)]),
                         None => args.push(Arg::bytes(&log_base)),
                     }
-                    self.encode_threads(&pipeline, &args, grid, group)?;
+                    self.encode_grid(&pipeline, &args, grid)?;
                     self.counted()?;
                 }
                 FastOp::Attention { .. }
@@ -5611,7 +5610,7 @@ mod metal {
             let name = format!("nuvec_paged_write_{}", operands[0].0.dtype.name());
             let pipeline = self.pipeline(&name)?;
             let grid = [d, hkv, b * t];
-            self.encode_threads(&pipeline, &args, grid, block_dims(grid))?;
+            self.encode_grid(&pipeline, &args, grid)?;
             self.counted()
         }
 
@@ -5821,7 +5820,7 @@ mod metal {
             let name = format!("nuvec_causal_conv1d_slots_{}", operands[0].0.dtype.name());
             let pipeline = self.pipeline(&name)?;
             let grid = [c, b, 1];
-            self.encode_threads(&pipeline, &args, grid, block_dims(grid))?;
+            self.encode_grid(&pipeline, &args, grid)?;
             self.counted()?;
             Ok(Data::new(y))
         }
@@ -5848,7 +5847,7 @@ mod metal {
                 let name = format!("nuvec_weighted_sum_{}", out.dtype.name());
                 let pipeline = self.pipeline(&name)?;
                 let grid = [d, rows, 1];
-                self.encode_threads(&pipeline, &args, grid, block_dims(grid))?;
+                self.encode_grid(&pipeline, &args, grid)?;
                 self.counted()?;
             }
             Ok(vec![Data::new(buffer)])
@@ -8197,6 +8196,17 @@ mod metal {
             unsafe { cmd.dispatch_groups(pipeline, args, groups, threads) }.map_err(backend)
         }
 
+        /// [`encode_threads`](Self::encode_threads) in threadgroups the pipeline allows.
+        fn encode_grid(
+            &mut self,
+            pipeline: &nuvec_gpu::Pipeline,
+            args: &[Arg<'_>],
+            grid: [usize; 3],
+        ) -> Result<()> {
+            let group = block_dims(grid, pipeline.max_threads_per_threadgroup());
+            self.encode_threads(pipeline, args, grid, group)
+        }
+
         /// Encodes `pipeline` over exactly `grid` threads in threadgroups of `group`.
         #[allow(unsafe_code)]
         fn encode_threads(
@@ -8247,7 +8257,7 @@ mod metal {
             ];
             let grid = [words / 2 + words % 2, num_keys, 1];
             let pipeline = self.pipeline("nuvec_random_bits")?;
-            self.encode_threads(&pipeline, &args, grid, block_dims(grid))?;
+            self.encode_grid(&pipeline, &args, grid)?;
             self.counted()
         }
 
@@ -8848,6 +8858,23 @@ mod metal {
     mod tests {
         use super::*;
         use crate::Array;
+
+        #[test]
+        fn blocks_stay_within_the_pipelines_threads() {
+            assert_eq!(block_dims([64, 64, 64], 1024), [16, 8, 8]);
+            assert_eq!(block_dims([64, 64, 64], 896), [8, 8, 8]);
+            assert_eq!(block_dims([3, 1, 5], 1024), [2, 1, 4]);
+            for max in [1, 32, 448, 896, 1023, 1024, 2048] {
+                for grid in [[1, 1, 1], [4096, 1, 1], [7, 4096, 3], [1 << 20, 1 << 20, 2]] {
+                    let block = block_dims(grid, max);
+                    assert!(
+                        block.iter().product::<usize>() <= max.min(1024),
+                        "{block:?}"
+                    );
+                    assert!(block.iter().zip(grid).all(|(&b, g)| (1..=g).contains(&b)));
+                }
+            }
+        }
 
         /// Every row plan covers its rows in order, in groups the kernels are built for.
         #[test]
