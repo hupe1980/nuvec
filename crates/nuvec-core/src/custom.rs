@@ -178,7 +178,7 @@ impl CustomFunctionFlat {
             rules: self.rules.clone(),
             primals: inputs.len(),
         };
-        let all = inputs.iter().chain(&outputs).cloned().collect();
+        let all: Vec<Array> = inputs.iter().chain(&outputs).cloned().collect();
         Array::record(Primitive::Custom(call), all, trace)
     }
 }

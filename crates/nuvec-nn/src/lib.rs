@@ -509,8 +509,7 @@ fn weak(value: f32, like: &Array) -> Array {
     Array::from(value).astype(like.dtype())
 }
 
-/// Computes `silu(gate) · x`. Metal can fuse the forward pass. CUDA runs
-/// the operations separately. The backward pass recomputes the sigmoid
+/// Computes `silu(gate) · x`, in one kernel on a GPU. The backward pass recomputes the sigmoid
 /// from the gate, saving two activations per MLP.
 #[track_caller]
 pub fn swiglu(gate: &Array, x: &Array) -> Array {

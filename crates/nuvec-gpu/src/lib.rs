@@ -1,7 +1,7 @@
 //! Metal and Linux CUDA runtimes for nuvec.
 //!
-//! The Linux `cuda` feature provides managed storage, generated PTX and cuTile
-//! kernels. Use `nuvec::Device::cuda(0)` for array execution.
+//! The Linux `cuda` feature provides the NVIDIA driver interface, managed
+//! storage and PTX kernels. Use `nuvec::Device::cuda(0)` for array execution.
 //!
 //! ## Metal
 //!
@@ -65,9 +65,6 @@ mod stub;
 
 #[cfg(all(feature = "cuda", target_os = "linux"))]
 pub mod cuda;
-
-/// Whether this build includes the low-level Linux CUDA kernels.
-pub const CUDA_COMPILED: bool = cfg!(all(feature = "cuda", target_os = "linux"));
 
 #[cfg(not(all(feature = "metal", target_os = "macos")))]
 pub use stub::{Device, profile};

@@ -7,6 +7,7 @@ import math as _math
 import sys as _sys
 
 from . import _native as _native
+from ._array_api import ArrayNamespaceInfo as _ArrayNamespaceInfo
 from ._native import *
 from ._native import __version__ as __version__
 from ._native import array as array
@@ -49,6 +50,12 @@ inf = _math.inf
 nan = _math.nan
 euler_gamma = 0.5772156649015329
 newaxis = None
+__array_api_version__ = "2025.12"
+
+
+def __array_namespace_info__() -> _ArrayNamespaceInfo:
+    """What this Array API namespace supports."""
+    return _ArrayNamespaceInfo()
 
 
 class _PrintOptionsContext:
@@ -79,11 +86,6 @@ from ._device import device_report as device_report
 from ._io import load as load
 from ._io import savez as savez
 from ._io import savez_compressed as savez_compressed
-from ._results import CudaProfile as CudaProfile
-from ._results import CudaSupport as CudaSupport
-from ._results import cuda_profile as cuda_profile
-from ._results import cuda_support as cuda_support
-from ._results import eval_qualified_cuda as eval_qualified_cuda
 from ._results import validate as validate
 from ._transforms import checkpoint as checkpoint
 from ._transforms import compile as compile

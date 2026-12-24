@@ -17,7 +17,7 @@ Run `cargo add nuvec`: one crate gives you MLX-style lazy arrays, transforms, la
 - For Metal, use Apple Silicon with **macOS 15** or newer.
 - Optionally install Apple’s Metal toolchain (`xcodebuild -downloadComponent MetalToolchain`). It precompiles shaders during the build. Without it, the first GPU operation compiles the embedded shaders.
 
-Linux uses the CPU by default. Enable the [CUDA feature](@/docs/gpu.md#does-nuvec-support-cuda) for supported NVIDIA operations.
+On Linux, [CUDA](@/docs/gpu.md#does-nuvec-support-cuda) needs only the NVIDIA driver, 535 or later, and is then the default device.
 
 ## Install
 
@@ -27,7 +27,7 @@ cd first-array
 cargo add nuvec
 ```
 
-Default features are `metal`, `accelerate` (Apple's BLAS and LAPACK) and `lm` (`nuvec::lm` and the `nuvec` command); `cuda` and `jaccl` are opt-in. After the gradient check, [load a four-bit classifier and predict three digits](@/docs/first-prediction.md#rust).
+Default features are `metal`, `cuda`, `accelerate` (Apple's BLAS and LAPACK) and `lm` (`nuvec::lm` and the `nuvec` command); `jaccl` is opt-in. After the gradient check, [load a four-bit classifier and predict three digits](@/docs/first-prediction.md#rust).
 
 ## Your first computation
 
@@ -64,7 +64,7 @@ set_default_stream(Stream::default_for(Device::cpu())); // this thread now uses 
 assert!((y.item::<f32>().unwrap() - 30.192_875).abs() < 1e-4);
 ```
 
-`with_stream` runs a closure on another device and restores the previous default afterwards. The default stream is per thread. On Apple Silicon, CPU and Metal share memory. Some operations, including float64 arithmetic, use the CPU. Check [CUDA support](@/docs/gpu.md#does-nuvec-support-cuda) separately.
+`with_stream` runs a closure on another device and restores the previous default afterwards. The default stream is per thread. Operations without a GPU kernel, float64 arithmetic included, [use the CPU](@/docs/gpu.md#does-nuvec-support-cuda).
 
 ## Generate text
 

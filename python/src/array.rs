@@ -17,11 +17,12 @@ use crate::convert::{self, Operand};
 use crate::device::{StreamArg, on};
 use crate::dtype::{self, Dtype, DtypeArg};
 use crate::index;
+use crate::interop;
 use crate::ops::{AxesArg, axes, axis};
 use crate::{checked, error};
 
 /// An N-dimensional array. Operations record a lazy graph; reading values evaluates it.
-#[pyclass(frozen, name = "array", module = "nuvec")]
+#[pyclass(frozen, freelist = 128, name = "array", module = "nuvec")]
 pub struct PyArr(RwLock<Array>);
 
 impl From<Array> for PyArr {
@@ -196,7 +197,7 @@ impl<'py> IntoPyObject<'py> for Shape {
 }
 
 /// `*shape` or one sequence: MLX's `reshape(*shape)` and `transpose(*axes)`.
-fn variadic(args: &Bound<'_, PyTuple>) -> PyResult<Vec<i32>> {
+fn variadic(args: &Bound<'_, PyTuple>) -> PyResult<crate::ops::IntList> {
     if args.len() == 1 {
         return crate::ops::ints(&args.get_item(0)?);
     }
@@ -456,6 +457,55 @@ array_methods! {
     fn tolist(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         convert::tolist(py, &self.array())
     }
+    /// NumPy, `memoryview` and others read the elements in place, without a copy.
+    #[allow(unsafe_code)]
+    unsafe fn __getbuffer__(
+        slf: Bound<'_, Self>,
+        view: *mut pyo3::ffi::Py_buffer,
+        flags: std::ffi::c_int,
+    ) -> PyResult<()> {
+        // SAFETY: the interpreter's arguments, as `bf_getbuffer` receives them.
+        unsafe { interop::get_buffer(slf, view, flags) }
+    }
+    #[allow(unsafe_code)]
+    unsafe fn __releasebuffer__(&self, view: *mut pyo3::ffi::Py_buffer) {
+        // SAFETY: `__getbuffer__` filled `view`, and the interpreter releases it once.
+        unsafe { interop::release_buffer(view) };
+    }
+    /// The elements as a DLPack capsule, shared read-only with the CPU.
+    #[pyo3(signature = (*, stream = None, max_version = None, dl_device = None, copy = None))]
+    fn __dlpack__<'py>(
+        &self,
+        py: Python<'py>,
+        stream: Option<Bound<'py, PyAny>>,
+        max_version: Option<(u32, u32)>,
+        dl_device: Option<(i32, i32)>,
+        copy: Option<bool>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        // The CPU has no streams to wait on: the elements are complete.
+        let _ = stream;
+        interop::to_dlpack(py, self.array(), max_version, dl_device, copy)
+    }
+    fn __dlpack_device__(&self) -> (i32, i32) {
+        interop::DEVICE
+    }
+    /// The Array API namespace: the `nuvec` module.
+    #[pyo3(signature = (*, api_version = None))]
+    fn __array_namespace__<'py>(
+        &self,
+        py: Python<'py>,
+        api_version: Option<&str>,
+    ) -> PyResult<Bound<'py, PyModule>> {
+        let module = py.import("nuvec")?;
+        match api_version {
+            Some(v) if v > module.getattr("__array_api_version__")?.extract::<String>()?.as_str() => {
+                Err(PyValueError::new_err(format!(
+                    "the Array API version {v} is not supported"
+                )))
+            }
+            _ => Ok(module),
+        }
+    }
     #[pyo3(signature = (dtype = None, copy = None))]
     fn __array__<'py>(
         &self,
@@ -463,6 +513,7 @@ array_methods! {
         dtype: Option<&Bound<'py, PyAny>>,
         copy: Option<bool>,
     ) -> PyResult<Bound<'py, PyAny>> {
+        // NumPy asks here only where the buffer protocol does not apply (bfloat16, CUDA).
         if copy == Some(false) {
             return Err(PyValueError::new_err(
                 "Unable to avoid copy while creating an array as requested.",
@@ -687,7 +738,7 @@ array_methods! {
     fn reshape(&self, shape: &Bound<'_, PyTuple>, stream: Option<StreamArg>) -> PyResult<PyArr> {
         let shape = variadic(shape)?;
         let a = self.lock();
-        out(on(stream, || ops::reshape(&a, shape)))
+        out(on(stream, || ops::reshape(&a, &shape[..])))
     }
     /// See ``nuvec.transpose``.
     #[pyo3(signature = (*axes, stream = None))]
@@ -697,7 +748,7 @@ array_methods! {
             return out(on(stream, || ops::transpose(&a, ..)));
         }
         let axes = variadic(axes)?;
-        out(on(stream, || ops::transpose(&a, axes)))
+        out(on(stream, || ops::transpose(&a, &axes[..])))
     }
     /// See ``nuvec.flatten``.
     #[pyo3(signature = (start_axis = 0, end_axis = -1, *, stream = None), text_signature = "($self, start_axis=0, end_axis=-1, *, stream=None)")]

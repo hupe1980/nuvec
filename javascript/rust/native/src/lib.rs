@@ -4,20 +4,41 @@ use napi::{
     bindgen_prelude::{AsyncTask, Float32Array, Uint32Array},
 };
 use napi_derive::napi;
-use nuvec::{Array, Device, with_stream};
+use nuvec::{Array, Device, DeviceReport, with_stream};
 use std::sync::{Arc, Mutex, OnceLock};
 
 #[path = "../../dense.rs"]
 mod dense;
 use dense::{DensePlan, GELU, SKIP, SOFTMAX, SWIGLU, dense_plan};
 
+/// The GPU backend of this platform.
+const CUDA: bool = cfg!(target_os = "linux");
+
 /// Compiled route only. Device discovery runs when the task executes.
 #[napi]
-pub const BACKEND: &str = if cfg!(feature = "cuda") {
-    "cuda"
-} else {
-    "metal"
-};
+pub const BACKEND: &str = if CUDA { "cuda" } else { "metal" };
+
+/// Whether the GPU can run, and what to do if it cannot.
+#[napi(object, object_from_js = false)]
+pub struct Gpu {
+    pub status: &'static str,
+    pub action: &'static str,
+    pub name: &'static str,
+}
+
+#[napi]
+pub fn gpu() -> Gpu {
+    let report = if CUDA {
+        DeviceReport::cuda()
+    } else {
+        DeviceReport::metal()
+    };
+    Gpu {
+        status: report.status.code(),
+        action: report.action().unwrap_or_default(),
+        name: BACKEND,
+    }
+}
 
 // Compile the same planner directly into the add-on. GPU-only Node programs
 // need neither a Wasm instance nor an extra CPU copy of the input tensors.
@@ -164,7 +185,7 @@ fn validate(stages: &[Stage]) -> Result<[usize; 2]> {
                 return Err(invalid());
             }
             let length = m / batch / heads;
-            if cfg!(feature = "cuda")
+            if CUDA
                 && (k != n || !matches!(k, 64 | 128 | 256) || (mode & 1 != 0 && length > keys))
             {
                 return Err(Error::from_reason(
@@ -220,7 +241,7 @@ fn validate(stages: &[Stage]) -> Result<[usize; 2]> {
             {
                 return Err(invalid());
             }
-            if cfg!(feature = "cuda") && flags & 1 != 0 {
+            if CUDA && flags & 1 != 0 {
                 return Err(Error::from_reason(
                     "LayerNorm requires CPU or Metal in Node.js",
                 ));
@@ -350,7 +371,7 @@ impl Layer<Vec<f32>> {
             } else if self.transpose {
                 let t = Array::from_slice(&w, [n, k]).t();
                 // The CUDA product requires a dense right operand. Pack it once.
-                if cfg!(feature = "cuda") {
+                if CUDA {
                     t.contiguous()
                 } else {
                     t
@@ -578,7 +599,7 @@ impl Task for Inference {
                 } else {
                     let weight = layer.weight.as_ref().ok_or_else(invalid)?;
                     match &layer.bias {
-                        Some(b) if !cfg!(feature = "cuda") => b.addmm(&x, weight, 1., 1.),
+                        Some(b) if !CUDA => b.addmm(&x, weight, 1., 1.),
                         Some(b) => x.matmul(weight).add(b),
                         None => x.matmul(weight),
                     }

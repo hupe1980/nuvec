@@ -290,6 +290,23 @@ fn scalar_array(obj: &Bound<'_, PyAny>, dtype: Option<DType>) -> PyResult<Option
     Ok(Some(host.build(&[], dtype)))
 }
 
+/// A flat list that starts with a float, read straight into float32. `None` when it holds
+/// anything but floats and small integers, for the general walk to convert or refuse.
+fn float_list(list: &Bound<'_, PyList>) -> Option<Array> {
+    list.get_item(0).ok()?.cast_exact::<PyFloat>().ok()?;
+    let mut data = Vec::with_capacity(list.len());
+    for item in list.iter() {
+        data.push(match item.cast_exact::<PyFloat>() {
+            Ok(f) => f.value() as f32,
+            Err(_) if item.is_exact_instance_of::<PyInt>() => {
+                item.extract::<i64>().ok()? as f64 as f32
+            }
+            Err(_) => return None,
+        });
+    }
+    Some(Array::from_slice(&data, [data.len()]))
+}
+
 /// `obj` as an array: arrays (cast to `dtype`), Python scalars and nested sequences, NumPy
 /// arrays and scalars, and objects with `__array__`. Float64 NumPy data becomes float32
 /// unless `dtype` says otherwise, as in MLX.
@@ -302,6 +319,12 @@ pub(crate) fn to_array(obj: &Bound<'_, PyAny>, dtype: Option<DType>) -> PyResult
         });
     }
     if let Some(a) = scalar_array(obj, dtype)? {
+        return Ok(a);
+    }
+    if matches!(dtype, None | Some(DType::F32))
+        && let Ok(list) = obj.cast::<PyList>()
+        && let Some(a) = float_list(list)
+    {
         return Ok(a);
     }
     if obj.is_instance_of::<PyList>() || obj.is_instance_of::<PyTuple>() {
@@ -328,10 +351,25 @@ pub(crate) fn to_array(obj: &Bound<'_, PyAny>, dtype: Option<DType>) -> PyResult
             }
         };
     }
-    if numpy_loaded(obj.py()) {
+    let numpy = numpy_loaded(obj.py());
+    // Tensors of other libraries, bfloat16 included. NumPy's own arrays convert below.
+    if obj.hasattr("__dlpack__")? && !(numpy && is_numpy(obj)?) {
+        let a = crate::interop::import_object(obj)?;
+        return match dtype {
+            Some(d) if d != a.dtype() => crate::checked(a.astype(d)),
+            None if a.dtype() == DType::F64 => crate::checked(a.astype(DType::F32)),
+            _ => Ok(a),
+        };
+    }
+    if numpy {
         return from_numpy(obj, dtype);
     }
     Err(invalid_type(obj))
+}
+
+fn is_numpy(obj: &Bound<'_, PyAny>) -> PyResult<bool> {
+    let np = numpy_module(obj.py())?;
+    Ok(obj.is_instance(&np.getattr("ndarray")?)? || obj.is_instance(&np.getattr("generic")?)?)
 }
 
 fn from_numpy(obj: &Bound<'_, PyAny>, dtype: Option<DType>) -> PyResult<Array> {
@@ -473,6 +511,10 @@ pub(crate) fn weak(like: &Array, s: ScalarOrArray) -> ScalarOrArray {
         Scalar::Bool(b) => f64::from(u8::from(b)),
         _ => return s,
     };
+    // A CUDA operation takes only operands of its device, and a cached one would hold memory.
+    if like.device().backend() == "cuda" {
+        return s;
+    }
     let dtype = like.dtype();
     if !matches!(dtype, DType::F32 | DType::F16 | DType::BF16 | DType::F64) {
         return s;

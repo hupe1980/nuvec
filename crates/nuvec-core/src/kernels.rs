@@ -7,7 +7,7 @@
 mod activations;
 
 use bytemuck::Pod;
-use nuvec_cpu::{Gemm, MatView, View, map1, map2, map3};
+use nuvec_cpu::{Gemm, MatView, View, map1, map1_fma, map2, map3};
 
 use crate::array::{Data, Output};
 use crate::buffer::Buffer;
@@ -508,7 +508,7 @@ pub(crate) fn unary(op: UnaryOp, a: Operand<'_>) -> Result<Buffer> {
     }
     if (op, a.0.dtype) == (UnaryOp::Exp, DType::F32) {
         let mut out = output::<f32>(a.0.size)?;
-        map1(
+        map1_fma(
             &a.0.shape,
             view::<f32>(a),
             out.typed_mut::<f32>(),
@@ -886,8 +886,6 @@ pub(crate) fn quantize(
     Ok((packed, typed(scales)?, typed(biases)?))
 }
 
-/// `code · scale + bias` per value, each operation rounded to the scales' type (as MLX's
-/// graph of `multiply` and `add`), row-contiguous with `values_per_row` values per row.
 /// Affine weights restored to f32 as MLX's quantized products read them: `scale · code +
 /// bias` in f32, without rounding to the scales' dtype.
 fn dequantize_f32(
@@ -909,6 +907,8 @@ fn dequantize_f32(
     Ok(out)
 }
 
+/// `code · scale + bias` per value, each operation rounded to the scales' type (as MLX's
+/// graph of `multiply` and `add`), row-contiguous.
 pub(crate) fn dequantize(
     w: Operand<'_>,
     scales: Operand<'_>,
@@ -1173,58 +1173,113 @@ fn row_slice<T: Pod>((meta, data): Operand<'_>) -> Result<&[T]> {
         .ok_or_else(bad)
 }
 
-/// `x · dequantize(w)ᵀ` (`transpose`) or `x · dequantize(w)`: eligible four-bit rows decode
-/// directly. Other weights are restored to f32 (`scale · code + bias`) before the GEMM. Every mode decodes, multiplies and accumulates in f32 (as MLX's CPU and Metal
-/// kernels) and rounds once to `x`'s dtype.
+/// The scales or biases of affine weights, from `packed` when the view needed packing.
+fn factors<'a>(operand: Operand<'a>, packed: Option<&'a Buffer>) -> Result<nuvec_cpu::Factors<'a>> {
+    macro_rules! values {
+        ($variant:ident) => {
+            nuvec_cpu::Factors::$variant(match packed {
+                Some(b) => b.typed(),
+                None => row_slice(operand)?,
+            })
+        };
+    }
+    Ok(match operand.0.dtype {
+        DType::F32 => values!(F32),
+        DType::F16 => values!(F16),
+        DType::BF16 => values!(BF16),
+        d => return Err(crate::Error::InvalidArgument(format!("{d} scales"))),
+    })
+}
+
+/// `x · dequantize(w)ᵀ` for affine weights. Row-exact products keep each row's bits up to
+/// [`nuvec_cpu::EXACT_ROWS`] rows, and those of a batch's items beyond.
+fn affine_product(
+    operands: &[Operand<'_>],
+    group_size: usize,
+    bits: usize,
+    row_exact: bool,
+) -> Result<Buffer> {
+    let ((x, _), (w, _)) = (operands[0], operands[1]);
+    let dtype = x.dtype;
+    let (m, n) = (x.shape[x.shape.len() - 2], w.shape[w.shape.len() - 2]);
+    let k = x.shape[x.shape.len() - 1];
+    let exact = row_exact && m <= nuvec_cpu::EXACT_ROWS;
+    // Shared weights take every row of the batch in one product, unless a row's bits would then
+    // depend on the other items.
+    let shared = w.shape.len() == 2;
+    let items = x.shape[..x.shape.len() - 2].iter().product::<usize>();
+    let (products, rows) = match shared && (exact || !row_exact) {
+        true => (1, items * m),
+        false => (items, m),
+    };
+    let packed = |i: usize| -> Result<Option<Buffer>> {
+        let (meta, data) = operands[i];
+        (!meta.flags.row_contiguous)
+            .then(|| contiguous(meta, data))
+            .transpose()
+    };
+    let (codes, scales, biases) = (packed(1)?, packed(2)?, packed(3)?);
+    let codes: &[u8] = bytemuck::cast_slice(match &codes {
+        Some(b) => b.typed::<u32>(),
+        None => row_slice(operands[1])?,
+    });
+    let scales = factors(operands[2], scales.as_ref())?;
+    let biases = factors(operands[3], biases.as_ref())?;
+    let input = (dtype != DType::F32 || !x.flags.row_contiguous)
+        .then(|| cast(operands[0], DType::F32))
+        .transpose()?;
+    let input: &[f32] = match &input {
+        Some(b) => b.typed(),
+        None => row_slice(operands[0])?,
+    };
+    let mut out = output::<f32>(products * rows * n)?;
+    let share = |len: usize, i: usize| len / products * i..len / products * (i + 1);
+    let of_weights = |len: usize, i: usize| if shared { 0..len } else { share(len, i) };
+    let dst = out.typed_mut::<f32>();
+    let total = dst.len();
+    for i in 0..products {
+        let weights = nuvec_cpu::Affine {
+            codes: &codes[of_weights(codes.len(), i)],
+            scales: scales.slice(of_weights(scales.len(), i)),
+            biases: biases.slice(of_weights(biases.len(), i)),
+            group_size,
+            bits,
+        };
+        nuvec_cpu::affine_matmul(
+            (rows, n, k),
+            &input[share(input.len(), i)],
+            weights,
+            exact,
+            &mut dst[share(total, i)],
+        )
+        .map_err(|e| crate::Error::InvalidArgument(e.to_string()))?;
+    }
+    if dtype == DType::F32 {
+        return Ok(out);
+    }
+    let mut shape = x.shape.to_vec();
+    *shape.last_mut().expect("a matrix") = n;
+    let strides = shape::row_contiguous_strides(&shape);
+    let meta = strided(DType::F32, &shape, &strides);
+    cast((&meta, &Data::new(out)), dtype)
+}
+
+/// `x · dequantize(w)ᵀ` (`transpose`) or `x · dequantize(w)`. Every mode decodes, multiplies
+/// and accumulates in f32 (as MLX's CPU and Metal kernels) and rounds once to `x`'s dtype.
+/// Transposed affine weights are decoded a tile at a time; other products restore the whole
+/// matrix before the GEMM.
 pub(crate) fn quantized_matmul(
     operands: &[Operand<'_>],
     quant: crate::Quant,
     group_size: usize,
     bits: usize,
     transpose: bool,
+    row_exact: bool,
 ) -> Result<Buffer> {
     let (x, w) = (operands[0], operands[1]);
     let fp = quant.mode != crate::QuantMode::Affine;
-    if !fp
-        && transpose
-        && bits == 4
-        && group_size == 64
-        && matches!(x.0.dtype, DType::F32 | DType::BF16)
-        && matches!(x.0.shape.as_slice(), [batch @ .., 1, k] if *k > 0 && batch.iter().all(|&d| d == 1))
-        && w.0.shape.len() == 2
-        && operands.iter().all(|(m, _)| m.flags.row_contiguous)
-        && cfg!(target_endian = "little")
-    {
-        let mut out = output::<f32>(w.0.shape[0])?;
-        if x.0.dtype == DType::BF16 {
-            let input = cast(x, DType::F32)?;
-            nuvec_cpu::affine_row_bf16(
-                input.typed::<f32>(),
-                row_slice(w)?,
-                row_slice(operands[2])?,
-                row_slice(operands[3])?,
-                out.typed_mut::<f32>(),
-            )
-            .map_err(|e| crate::Error::InvalidArgument(e.to_string()))?;
-            let mut rounded = output::<bf16>(w.0.shape[0])?;
-            for (dst, &v) in rounded
-                .typed_mut::<bf16>()
-                .iter_mut()
-                .zip(out.typed::<f32>())
-            {
-                *dst = bf16::from_f32(v);
-            }
-            return Ok(rounded);
-        }
-        nuvec_cpu::affine_row(
-            row_slice(x)?,
-            row_slice(w)?,
-            row_slice(operands[2])?,
-            row_slice(operands[3])?,
-            out.typed_mut::<f32>(),
-        )
-        .map_err(|e| crate::Error::InvalidArgument(e.to_string()))?;
-        return Ok(out);
+    if !fp && transpose {
+        return affine_product(operands, group_size, bits, row_exact);
     }
     let dense = match fp {
         false => dequantize_f32(w, operands[2], operands[3], group_size, bits)?,

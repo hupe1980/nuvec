@@ -4,6 +4,10 @@ use nuvec::{DType, io};
 use nuvec_lm::{StreamDecoder, Tokenizer};
 use std::cell::RefCell;
 
+/// Positions a request can use, and the largest prompt in bytes.
+const CONTEXT: u32 = 4096;
+const PROMPT_BYTES: usize = 32_768;
+
 thread_local! {
     static DATA: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     static STREAM: RefCell<StreamDecoder> = RefCell::new(StreamDecoder::default());
@@ -44,7 +48,8 @@ pub extern "C" fn tokenize(max_tokens: usize) -> usize {
     TOKENIZER.with_borrow(|t| {
         DATA.with_borrow_mut(|data| {
             let Some(t) = t else { return 0 };
-            if !(1..=512).contains(&max_tokens) || data.len() > 4096 {
+            let context = CONTEXT as usize;
+            if !(1..=context).contains(&max_tokens) || data.len() > PROMPT_BYTES {
                 return 0;
             }
             let Ok(text) = std::str::from_utf8(data) else {
@@ -55,7 +60,7 @@ pub extern "C" fn tokenize(max_tokens: usize) -> usize {
             if ids.is_empty() {
                 return 0;
             }
-            if ids.len() > 512 - (max_tokens - 1) {
+            if ids.len() > context - (max_tokens - 1) {
                 // A negative length reports the token count without exporting IDs.
                 data.clear();
                 data.extend_from_slice(&(-(ids.len() as i32)).to_le_bytes());
@@ -255,20 +260,20 @@ mod tests {
             DATA.with_borrow(|buf| text.push_str(std::str::from_utf8(&buf[4..]).unwrap()));
         }
         assert_eq!(text, "🦦");
-        for max_tokens in [0, 513, usize::MAX] {
+        for max_tokens in [0, 4097, usize::MAX] {
             DATA.set(b"Hello".to_vec());
             assert_eq!(tokenize(max_tokens), 0);
         }
-        DATA.set(vec![b'1'; 481]);
+        DATA.set(vec![b'1'; 4065]);
         assert_ne!(tokenize(32), 0);
-        for (n, requested) in [(482, 32), (513, 1), (2, 512), (4096, 32)] {
+        for (n, requested) in [(4066, 32), (4097, 1), (2, 4096), (32_768, 32)] {
             DATA.set(vec![b'1'; n]);
             assert_ne!(tokenize(requested), 0);
             DATA.with_borrow(|buf| assert_eq!(buf.as_slice(), &(-(n as i32)).to_le_bytes()));
         }
-        DATA.set(vec![b'1'; 512]);
+        DATA.set(vec![b'1'; 4096]);
         assert_ne!(tokenize(1), 0);
-        DATA.set(vec![b'1'; 4097]);
+        DATA.set(vec![b'1'; 32_769]);
         assert_eq!(tokenize(1), 0);
     }
 }
@@ -290,7 +295,7 @@ const fn plan(heads: u32, keys: u32) -> [[u32; 6]; 15] {
     let q = heads * 128;
     let kv = keys * 128;
     [
-        [heads, keys, hidden, ff, 65, 512],
+        [heads, keys, hidden, ff, 256, CONTEXT],
         [RMS, 0, 0, 3, hidden, hidden],
         [LINEAR, 3, 1, 4, hidden, q],
         [LINEAR, 3, 2, 5, hidden, kv],
@@ -375,16 +380,16 @@ fn decoder_geometry_and_context_are_bounded() {
     }
     for (at, rows) in [
         (0, 1),
-        (0, 65),
+        (0, 256),
         (32, 1),
-        (64, 1),
-        (65, 65),
-        (447, 65),
-        (511, 1),
+        (256, 1),
+        (257, 256),
+        (3840, 256),
+        (4095, 1),
     ] {
         assert_ne!(decoder_block(16, 8, 128, at, rows), 0);
     }
-    for (at, rows) in [(0, 0), (0, 66), (448, 65), (512, 1), (u32::MAX, 1)] {
+    for (at, rows) in [(0, 0), (0, 257), (3841, 256), (4096, 1), (u32::MAX, 1)] {
         assert_eq!(decoder_block(16, 8, 128, at, rows), 0);
     }
     assert_ne!(decoder_block(4, 2, 128, 0, 3), 0);

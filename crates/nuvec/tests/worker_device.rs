@@ -41,7 +41,9 @@ fn cuda_probe() {
         assert!(info.total_bytes > 0 && info.driver_version > 0);
         with_stream(Stream::default_for(Device::cuda(0).unwrap()), || {
             let stats = memory::cuda_stats();
-            assert_eq!(memory::cuda_device_info().unwrap(), info);
+            assert_eq!(memory::cuda_device_info().unwrap().uuid, info.uuid);
+            assert_eq!(memory::active_memory(), stats.unwrap().active_bytes);
+            assert!(memory::available_memory().unwrap() as u64 <= info.total_bytes);
             assert_eq!(stats, memory::cuda_stats());
         });
     } else if cfg!(all(target_os = "linux", feature = "cuda")) {

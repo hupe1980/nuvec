@@ -33,7 +33,7 @@ fn diagnostics_do_not_allocate_tensors() {
     with_stream(Device::cpu(), || {
         for _ in 0..32 {
             let [cpu, metal, cuda] = device_report();
-            assert!(cpu.selected && cpu.array_support());
+            assert!(cpu.selected && cpu.compiled());
             assert_eq!(cpu.status, BackendStatus::Ready);
             assert!(!metal.selected && !cuda.selected);
             assert_eq!(
@@ -94,7 +94,6 @@ fn check_workloads(device: Device) -> nuvec::Result<()> {
         let y = &product + Array::from([0.0f32; 8]);
         let graph = schedule(std::slice::from_ref(&y));
         graph.validate()?;
-        assert_eq!(graph.cuda_profile()?.status, "candidate");
         assert_eq!(y.device(), device);
         assert_eq!(y.to_vec::<f32>()?, [64.; 16]);
 
@@ -114,56 +113,16 @@ fn check_workloads(device: Device) -> nuvec::Result<()> {
                 .is_err()
         );
         let quantized = row.quantized_matmul(&packed(8), true);
-        let profile = schedule(std::slice::from_ref(&quantized)).cuda_profile()?;
-        assert_eq!(profile.status, "experimental", "{profile:?}");
         assert_eq!(quantized.device(), device);
         assert_eq!(quantized.to_vec::<f32>()?, [64.; 8]);
-
-        let huge = [i32::MAX, 1, i32::MAX, 64];
-        let before = memory::stats();
-        let err = nuvec::fast::plan_cuda_attention(
-            &huge,
-            &huge,
-            &huge,
-            nuvec::DType::F32,
-            &nuvec::fast::AttentionOptions::causal(),
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("overflow") || err.to_string().contains("indexing"));
-        assert_eq!(memory::stats(), before);
 
         for width in [63, 64, 128, 256] {
             for keys in [1, 2, 3] {
                 let output = attention(width, keys);
                 let graph = schedule(std::slice::from_ref(&output));
                 let before = nuvec::__gpu_dispatches();
-                let validation = graph.validate();
-                let q = [1, 1, 2, width as i32];
-                let kv = [1, 1, keys as i32, width as i32];
-                let plan = nuvec::fast::plan_cuda_attention(
-                    &q,
-                    &kv,
-                    &kv,
-                    nuvec::DType::F32,
-                    &nuvec::fast::AttentionOptions::causal(),
-                );
+                graph.validate()?;
                 assert_eq!(nuvec::__gpu_dispatches(), before);
-                if keys == 1 || width == 63 {
-                    let reason = plan.unwrap_err().to_string();
-                    assert!(
-                        reason.contains("64/128/256") && reason.contains("Lq <= Lk"),
-                        "{reason}"
-                    );
-                    if device.backend() == "cuda" {
-                        let error = validation.unwrap_err();
-                        assert!(error.to_string().contains("CUDA attention"), "{error}");
-                        assert_eq!(output.eval().unwrap_err(), error);
-                        continue;
-                    }
-                } else {
-                    assert_eq!(plan?.kernel, nuvec::fast::AttentionKernel::Tiled);
-                }
-                validation?;
                 assert!(!output.is_evaluated());
                 assert_eq!(output.device(), device);
                 if keys == 2 {

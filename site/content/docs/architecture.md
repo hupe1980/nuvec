@@ -10,7 +10,7 @@ group = "Project"
 
 ![Rust, Python and JavaScript share Nuvec’s Rust core. Native targets use CPU, Metal or CUDA. Browsers use Wasm on CPU and WebGPU on GPU.](../../architecture.svg)
 
-The APIs share Rust libraries. Each binding exposes a subset of operations. Rust and Python use native execution. JavaScript uses Wasm for CPU work in both browsers and Node.js. Only native Node.js builds can access Metal or CUDA directly from JavaScript.
+The APIs share Rust libraries. Each binding exposes a subset of operations. Rust and Python use native execution. JavaScript uses Wasm for CPU work in both browsers and Node.js. In Node.js an add-on runs Metal or CUDA.
 
 ## How does JavaScript use Rust?
 
@@ -36,7 +36,7 @@ When three equal-width projections share an input and head layout, Rust combines
 
 WebGPU compiles a dense shader with GELU on first use. It applies the activation before writing the projection output, preserving the order of residual additions. Node uses the same Rust GELU as the CPU path.
 
-Native Node.js builds compile the same Rust planner into the add-on. Each batch runs as one asynchronous Rust task on Metal or CUDA. A device scope retains one set of prepared weights. Unsupported expressions fail explicitly.
+The Node.js add-on contains the same Rust planner. Each batch runs as one asynchronous Rust task on Metal or CUDA. A device scope retains one set of prepared weights. Unsupported expressions fail explicitly.
 
 ## Device selection
 
@@ -70,19 +70,17 @@ For example, adding a row vector to a matrix inserts a broadcast operation. The 
 
 The thread’s active stream selects the backend for new operations. Resolve a [backend name](@/docs/gpu.md#which-backend-is-selected) once per worker and use `with_stream` to restore the prior selection when the scope ends.
 
-[Explicit CUDA](@/docs/gpu.md#does-nuvec-support-cuda) checks pending operations before dispatch. A borrowed f32 slice uploads directly into managed storage on the device stream. Views share that storage. Matrix products and row sums pack noncontiguous inputs on the device when needed.
+On CUDA, arrays live in managed memory that the CPU and the GPU both address, and views share it. The kernels are PTX that Nuvec generates and the driver compiles. Inputs that a kernel cannot read in their layout are packed on the GPU first.
 
-Each CUDA compute node waits for completion before publishing its output, including during `async_eval`.
+Work runs on one stream. Nuvec submits a graph without waiting between nodes, and [repeated kernel sequences](@/docs/gpu.md#does-nuvec-fuse-kernels-on-cuda) overlap where their memory allows it. It waits when the host reads a value, when an evaluation ends and before returning memory to the driver.
 
-CUDA uses a dedicated [packed projection](@/docs/gpu.md#what-packed-weights-can-i-project) route. The graph checks the format and layout. The driver checks each buffer extent before launch. The kernel reads compressed words directly. General unsigned arithmetic remains outside the CUDA subset.
-
-A CUDA slice update uses the same layout calculation during validation and execution. If a completed base owns the entire contiguous allocation exclusively, Nuvec can write its patch directly. A shared base requires separate storage. In that case the copy and patch run on the same stream and complete before publication. A failed operation publishes an error. See the [cache checks](@/docs/gpu.md#can-i-run-a-quantized-decoder-on-cuda).
+[Packed weights](@/docs/gpu.md#what-packed-weights-can-i-project) are read as they are stored. An update of an array nothing else refers to, such as a key/value cache, writes in place.
 
 ## Evaluation
 
 1. **Schedule.** Nuvec walks back from the requested outputs and orders the dependencies. Use `schedule` to prepare this work ahead of time.
 2. **Execute.** A view shares storage. A computation runs on the selected backend. Independent work can overlap when the backend allows it.
-3. **Publish.** On Metal, subsequent GPU operations can consume pending results. A CPU read waits for completion. CUDA finishes each compute node before publishing its output.
+3. **Publish.** Subsequent GPU operations can consume pending results. A CPU read waits for completion.
 
 ## Memory
 

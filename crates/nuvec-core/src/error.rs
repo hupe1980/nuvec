@@ -27,7 +27,12 @@ pub enum Error {
         kind: OpErrorKind,
     },
     /// Memory for this many bytes could not be allocated (or exceeds the memory limit).
-    OutOfMemory(usize),
+    OutOfMemory {
+        /// Bytes asked for.
+        bytes: usize,
+        /// Bytes left under the memory limit, if known.
+        free: Option<usize>,
+    },
     /// The GPU backend failed (for example, a command buffer error).
     Backend(String),
     /// No backend is available for the device (the GPU without Metal).
@@ -89,7 +94,12 @@ pub enum OpErrorKind {
     /// An index is out of bounds or malformed.
     InvalidIndex(String),
     /// Host memory for this many bytes could not be allocated.
-    OutOfMemory(usize),
+    OutOfMemory {
+        /// Bytes asked for.
+        bytes: usize,
+        /// Bytes left under the memory limit, if known.
+        free: Option<usize>,
+    },
     /// An argument is invalid for another reason.
     InvalidArgument(String),
 }
@@ -162,10 +172,10 @@ impl Error {
                 at: Some(at),
                 kind: OpErrorKind::InvalidArgument(msg),
             },
-            Self::OutOfMemory(n) => Self::Op {
+            Self::OutOfMemory { bytes, free } => Self::Op {
                 op,
                 at: Some(at),
-                kind: OpErrorKind::OutOfMemory(n),
+                kind: OpErrorKind::OutOfMemory { bytes, free },
             },
             other => other,
         }
@@ -192,9 +202,9 @@ impl Error {
     pub fn is_oom(&self) -> bool {
         matches!(
             self,
-            Self::OutOfMemory(_)
+            Self::OutOfMemory { .. }
                 | Self::Op {
-                    kind: OpErrorKind::OutOfMemory(_),
+                    kind: OpErrorKind::OutOfMemory { .. },
                     ..
                 }
         )
@@ -249,7 +259,9 @@ impl fmt::Display for OpErrorKind {
                 mlx_shape(shape)
             ),
             Self::InvalidIndex(msg) => write!(f, "Invalid index: {msg}"),
-            Self::OutOfMemory(n) => write!(f, "Out of memory: cannot allocate {n} bytes."),
+            Self::OutOfMemory { bytes, free } => {
+                write!(f, "Out of memory: {}.", out_of_memory(*bytes, *free))
+            }
             Self::InvalidArgument(msg) => write!(f, "{msg}"),
         }
     }
@@ -270,7 +282,9 @@ impl fmt::Display for Error {
                 at.line(),
                 at.column()
             ),
-            Self::OutOfMemory(n) => write!(f, "Out of memory: cannot allocate {n} bytes."),
+            Self::OutOfMemory { bytes, free } => {
+                write!(f, "Out of memory: {}.", out_of_memory(*bytes, *free))
+            }
             Self::Backend(msg) => write!(f, "GPU backend error: {msg}"),
             Self::UnsupportedDevice(device) => write!(
                 f,
@@ -282,6 +296,12 @@ impl fmt::Display for Error {
             Self::InvalidArgument(msg) => write!(f, "{msg}"),
         }
     }
+}
+
+/// `bytes` do not fit in the `free` ones.
+fn out_of_memory(bytes: usize, free: Option<usize>) -> String {
+    let left = free.map_or(String::new(), |free| format!(", {free} are free"));
+    format!("cannot allocate {bytes} bytes{left}")
 }
 
 impl std::error::Error for Error {}
@@ -330,8 +350,21 @@ mod tests {
     #[test]
     fn out_of_memory_in_either_form() {
         let at = Location::caller();
-        assert!(Error::OutOfMemory(8).is_oom());
-        assert!(Error::OutOfMemory(8).locate("zeros", at).is_oom());
+        assert!(
+            Error::OutOfMemory {
+                bytes: 8,
+                free: None
+            }
+            .is_oom()
+        );
+        assert!(
+            Error::OutOfMemory {
+                bytes: 8,
+                free: None
+            }
+            .locate("zeros", at)
+            .is_oom()
+        );
         for e in [
             Error::Backend("x".into()),
             Error::Io("x".into()),

@@ -13,6 +13,7 @@ use crate::{DType, Error, Result};
 pub(crate) enum Target {
     /// No fused kernel: the composition.
     Cpu,
+    #[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
     Cuda,
     /// A Metal GPU of this class letter (`'g'` when unknown).
     Gpu {
@@ -517,48 +518,24 @@ pub(crate) fn plan(key: &RouteKey) -> Result<Plan> {
     let class = match key.target {
         Target::Gpu { class } => Some(class),
         Target::Cpu => None,
+        #[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
         Target::Cuda => {
-            if key.dtype != DType::F32
-                || !matches!(key.d, 64 | 128 | 256)
-                || key.dv != key.d
-                || key.hkv == 0
-                || key.hq == 0
-                || !key.hq.is_multiple_of(key.hkv)
-                || key.mask == MaskKind::Array
-                || (key.mask == MaskKind::Causal && key.lq > key.lk)
-                || key.sinks
-                || key.window.is_some()
-            {
-                return Err(Error::InvalidArgument(format!(
-                    "CUDA attention requires f32, matching widths 64/128/256, grouped heads, \
-                     no sinks or window and no mask or causal Lq <= Lk. Got {:?}, widths {}/{}, \
-                     heads {}/{}, mask {:?}, lengths {}/{}, sinks {}, window {:?}",
-                    key.dtype,
-                    key.d,
-                    key.dv,
-                    key.hq,
-                    key.hkv,
-                    key.mask,
-                    key.lq,
-                    key.lk,
-                    key.sinks,
-                    key.window
-                )));
+            let shapes = [
+                &[key.b, key.hq, key.lq, key.d],
+                &[key.b, key.hkv, key.lk, key.d],
+                &[key.b, key.hkv, key.lk, key.dv],
+            ];
+            let causal = key.mask == MaskKind::Causal;
+            let covered = causal || key.mask == MaskKind::None && key.window.is_none();
+            if covered && cuda_kernel(key.dtype, shapes, causal) {
+                return Ok(Plan {
+                    route: Route::Tiled,
+                    scratch: 0,
+                    max_intermediate: 0,
+                    capped: false,
+                });
             }
-            let fits = |heads: usize, len: usize| {
-                key.b.saturating_mul(heads).saturating_mul(len) <= i32::MAX as usize / key.d
-            };
-            if !fits(key.hq, key.lq) || !fits(key.hkv, key.lk) {
-                return Err(Error::InvalidArgument(
-                    "CUDA attention exceeds indexing limits".into(),
-                ));
-            }
-            return Ok(Plan {
-                route: Route::Tiled,
-                scratch: 0,
-                max_intermediate: 0,
-                capped: false,
-            });
+            None
         }
     };
     if let Some(class) = class
@@ -634,6 +611,32 @@ pub(crate) fn plan(key: &RouteKey) -> Result<Plan> {
     Ok(composed(rows, true))
 }
 
+/// Whether CUDA's attention kernels take `(q, k, v)` of these shapes, without a mask or causal.
+#[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
+pub(crate) fn cuda_kernel<S: AsRef<[usize]> + ?Sized>(
+    dtype: DType,
+    [q, k, v]: [&S; 3],
+    causal: bool,
+) -> bool {
+    let (&[b, hq, lq, d], &[_, hkv, lk, _], &[.., dv]) = (q.as_ref(), k.as_ref(), v.as_ref())
+    else {
+        return false;
+    };
+    // The kernels index with 32 bits.
+    let fits = |heads: usize, len: usize| {
+        b.saturating_mul(heads).saturating_mul(len) <= i32::MAX as usize / d
+    };
+    matches!(dtype, DType::F32 | DType::F16 | DType::BF16)
+        && matches!(d, 64 | 128 | 256)
+        && dv == d
+        && hkv > 0
+        && hq.is_multiple_of(hkv)
+        && lk > 0
+        && !(causal && lq > lk)
+        && fits(hq, lq)
+        && fits(hkv, lk)
+}
+
 #[test]
 fn cuda_attention_plan() {
     let key = RouteKey {
@@ -649,7 +652,7 @@ fn cuda_attention_plan() {
         bool_mask: false,
         sinks: false,
         window: None,
-        cap: Some(1),
+        cap: None,
         target: Target::Cuda,
     };
     let p = plan(&key).unwrap();
@@ -661,21 +664,13 @@ fn cuda_attention_plan() {
             dv: d,
             hkv: 3,
             lk: 127,
+            dtype: DType::F16,
             mask: MaskKind::Causal,
             ..key
         };
         assert_eq!(plan(&grouped).unwrap().route, Route::Tiled);
     }
-    let invalid = RouteKey {
-        dtype: DType::F16,
-        ..key
-    };
-    let message = plan(&invalid).err().unwrap().to_string();
-    assert!(
-        message.contains("F16") && message.contains("heads 12/12"),
-        "{message}"
-    );
-    for unsupported in [
+    for composed in [
         RouteKey { d: 32, ..key },
         RouteKey { dv: 32, ..key },
         RouteKey { hkv: 5, ..key },
@@ -688,16 +683,19 @@ fn cuda_attention_plan() {
             lk: 52,
             ..key
         },
-        RouteKey { sinks: true, ..key },
         RouteKey {
             lk: usize::MAX,
             ..key
         },
-        RouteKey {
-            dtype: DType::F16,
-            ..key
-        },
     ] {
-        assert!(plan(&unsupported).is_err());
+        let route = plan(&composed).unwrap().route;
+        assert_eq!(route, Route::Composed { rows: 53 });
     }
+    let windowed = RouteKey {
+        sinks: true,
+        window: Some(16),
+        mask: MaskKind::Causal,
+        ..key
+    };
+    assert_eq!(plan(&windowed).unwrap().route, Route::Tiled);
 }

@@ -7,9 +7,7 @@ from typing import Literal, NamedTuple, TypeAlias
 from . import _native
 
 BackendName: TypeAlias = Literal["cpu", "metal", "cuda"]
-BackendStatus: TypeAlias = Literal[
-    "ready", "not_built", "kernel_only", "no_device", "unsupported", "driver_error"
-]
+BackendStatus: TypeAlias = Literal["ready", "not_built", "no_device", "unsupported", "driver_error"]
 
 
 class CudaStats(NamedTuple):
@@ -33,7 +31,6 @@ class DeviceReport(NamedTuple):
 
     backend: BackendName
     compiled: bool
-    array_support: bool
     selected: bool
     status: BackendStatus
     action: str | None

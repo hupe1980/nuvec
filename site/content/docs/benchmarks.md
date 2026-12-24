@@ -8,6 +8,26 @@ group = "Project"
 
 Time a fresh result that you wait for, run each engine in its own process and alternate the order. Compare nuvec with MLX on the same machine, not with earlier nuvec builds alone. The recipes below cover single arrays, CPU and GPU projections, compiled steps and whole language models. For regression and forecasting workloads, see [Regression and forecasting](@/docs/forecasting.md).
 
+## How fast are language models on CUDA?
+
+On an NVIDIA A40 (driver 595.112.07), nuvec 0.28.0 and MLX 0.33.0 with four-bit checkpoints, in milliseconds:
+
+| Model | Prompt tokens | First token: nuvec | MLX | Each later token: nuvec | MLX |
+|---|---:|---:|---:|---:|---:|
+| Qwen3-0.6B | 5 | 4.9 | 7.1 | 2.7 | 4.6 |
+| Qwen3-0.6B | 128 | 5.5 | 10.4 | 2.8 | 4.5 |
+| Qwen3-0.6B | 512 | 11.8 | 15.2 | 3.0 | 6.3 |
+| Qwen3-8B | 5 | 23.1 | 46.8 | 10.4 | 15.4 |
+| Qwen3-8B | 128 | 37.0 | 49.6 | 10.6 | 15.7 |
+| Qwen3-8B | 512 | 101.9 | 102.7 | 10.8 | 16.2 |
+
+To compare on your own GPU, alternate the two commands:
+
+```sh
+nuvec bench mlx-community/Qwen3-8B-4bit -p 512 -g 128 -n 5
+mlx_lm.benchmark --model mlx-community/Qwen3-8B-4bit -p 512 -g 128 -n 5
+```
+
 ## How do I measure a completed prediction?
 
 Start with a prepared input. Stop when every score is readable on the host. For the [four-bit digit classifier](@/docs/javascript.md#run-a-four-bit-digit-classifier), that means ten scores per image. Keep the model and device scope open, create a fresh computation each time and check every row against the reference.

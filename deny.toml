@@ -41,13 +41,12 @@ wildcards = "deny"
 allow-wildcard-paths = true
 highlight = "all"
 # Constitution I (pure Rust, no bindings): crates that compile or link
-# third-party C/C++ code are not allowed anywhere in the graph, except beneath the opt-in
-# CUDA backend's cuda-rust: `wrappers` names the only parents.
+# third-party C/C++ code are not allowed anywhere in the graph.
 deny = [
-    { crate = "cc", reason = "compiles C/C++ (constitution I)", wrappers = ["psm", "stacker"] },
+    { crate = "cc", reason = "compiles C/C++ (constitution I)" },
     { crate = "cmake", reason = "drives a C/C++ build (constitution I)" },
-    { crate = "bindgen", reason = "generates bindings to C/C++ headers (constitution I)", wrappers = ["cuda-bindings"] },
-    { crate = "clang-sys", reason = "loads libclang for bindgen (constitution I)", wrappers = ["bindgen"] },
+    { crate = "bindgen", reason = "generates bindings to C/C++ headers (constitution I)" },
+    { crate = "clang-sys", reason = "loads libclang for bindgen (constitution I)" },
     { crate = "pkg-config", reason = "links native system libraries (constitution I)" },
     { crate = "vcpkg", reason = "links native libraries (constitution I)" },
     { crate = "openssl-sys", reason = "links OpenSSL (constitution I)" },
@@ -120,31 +119,6 @@ allow-build-scripts = [
     { crate = "syn" },
     # Metal access: Apple-target cfg probe only, no native code.
     { crate = "objc2" },
-    # The CUDA backend (feature `cuda` of nuvec-gpu and nuvec-kernels, Linux), via NVIDIA's
-    # cuda-rust:
-    # - `cuda-bindings`: bindgen over the CUDA toolkit's cuda.h/curand.h (the driver is
-    #   loaded at run time with dlopen); `bindgen` and `clang-sys` (finds libclang) with it.
-    { crate = "cuda-bindings" },
-    { crate = "bindgen" },
-    { crate = "clang-sys" },
-    # - `psm` (via `stacker`, cutile's compiler): compiles its stack-switching assembly with
-    #   `cc`; `stacker`'s script builds a C file on Windows only.
-    { crate = "psm" },
-    { crate = "stacker" },
-    # - Compiler version/cfg probes and build-time environment variables only, no native
-    #   code: `cuda-core` (a driver-symbol cfg), `cutile-compiler` (debug-info setting and the
-    #   toolkit version), `anyhow`, `getrandom`, `linkme`, `linkme-impl`, `object`,
-    #   `parking_lot_core`, `prettyplease`, `rustix`.
-    { crate = "cuda-core" },
-    { crate = "cutile-compiler" },
-    { crate = "anyhow" },
-    { crate = "getrandom" },
-    { crate = "linkme" },
-    { crate = "linkme-impl" },
-    { crate = "object" },
-    { crate = "parking_lot_core" },
-    { crate = "prettyplease" },
-    { crate = "rustix" },
 ]
 
 [sources]

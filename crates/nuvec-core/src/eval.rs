@@ -16,10 +16,9 @@ use crate::{Array, DeviceKind, Error, Result, view};
 /// model, or a borrowed view such as `&(&loss, &grads)`, which evaluates both without
 /// cloning either.
 ///
-/// Nodes on the Metal stream run as Metal kernels where one exists, and on the CPU (over the
-/// same unified memory) otherwise. Explicit CUDA rejects unsupported graphs. Errors are
-/// sticky: a failed array, and anything computed from it, fails with the same error on
-/// every later evaluation or readback.
+/// Nodes on a GPU stream run as Metal or CUDA kernels where one exists, and on the CPU (over
+/// the same memory) otherwise. Errors are sticky: a failed array, and anything computed from
+/// it, fails with the same error on every later evaluation or readback.
 ///
 /// A failed GPU command buffer fails the evaluation that encoded it (its outputs and those
 /// of its later command buffers) and every evaluation that read its results while they
@@ -101,59 +100,23 @@ impl std::fmt::Debug for Scheduled {
 }
 
 impl Scheduled {
-    /// Inspect pending operations for default CUDA eligibility without dispatch,
-    /// device discovery or transfers. CPU graphs can be inspected offline.
-    /// Already evaluated inputs are treated as leaves. Check before evaluation.
-    /// CPU attention can expand into different primitives. For CUDA attention shapes,
-    /// use [`crate::fast::plan_cuda_attention`] before constructing a graph.
-    pub fn cuda_profile(&self) -> Result<crate::CudaProfile> {
-        crate::cuda_check::profile(&self.arrays, &self.order)
-    }
-
-    /// Check graph eligibility first, then current CUDA availability and release
-    /// qualification. May initialize the backend. Never dispatches the graph.
-    pub fn cuda_support(&self) -> Result<crate::CudaSupport> {
-        Ok(crate::cuda_support::check(
-            self.cuda_profile()?,
-            &self.arrays,
-        ))
-    }
-
-    /// Evaluate only if CUDA support is qualified at submission time.
-    /// A refusal leaves pending work untouched.
-    pub fn eval_qualified_cuda(self) -> Result<()> {
-        let decision = self.cuda_support()?;
-        if decision.status != "qualified" {
-            return Err(Error::Backend(format!(
-                "CUDA {} [{}]: {}",
-                decision.operation, decision.code, decision.remedy
-            )));
-        }
-        self.eval()
-    }
-
     /// The scheduled arrays.
     pub fn arrays(&self) -> &[Array] {
         &self.arrays
     }
 
-    /// Checks recorded output errors and pending CUDA constraints without
-    /// executing the graph. CPU and Metal check recorded errors only.
-    /// Later allocation or execution can still fail.
+    /// The first error recorded in the arrays (a wrong shape or dtype, say), without
+    /// running the graph. Later allocation or execution can still fail.
     pub fn validate(&self) -> Result<()> {
-        if let Some(err) = self.arrays.iter().find_map(Array::slot_error) {
-            return Err(err);
+        match self.arrays.iter().find_map(Array::slot_error) {
+            Some(err) => Err(err),
+            None => Ok(()),
         }
-        #[cfg(all(feature = "cuda", target_os = "linux"))]
-        crate::cuda_check::validate(&self.order)?;
-        Ok(())
     }
 
     /// Starts evaluating the arrays without waiting for GPU work, as [`async_eval`].
     pub fn async_eval(self) -> Result<()> {
         let arrays = self.arrays.clone();
-        #[cfg(all(feature = "cuda", target_os = "linux"))]
-        self.validate()?;
         self.submit().commit();
         match arrays.iter().find_map(Array::slot_error) {
             Some(err) => Err(err),
@@ -164,8 +127,6 @@ impl Scheduled {
     /// Evaluates the arrays and waits for them, as [`eval`].
     pub fn eval(self) -> Result<()> {
         let arrays = self.arrays.clone();
-        #[cfg(all(feature = "cuda", target_os = "linux"))]
-        self.validate()?;
         let _ = self.submit().flush();
         wait(&arrays)
     }
@@ -173,14 +134,27 @@ impl Scheduled {
     /// Encodes or computes every node in order; the caller commits (or flushes) the GPU
     /// work.
     fn submit(self) -> GpuEval {
-        let mut gpu = GpuEval::new();
-        for node in self.order {
-            evaluate(&node, &mut gpu);
-            // `node` is released here, so intermediates are freed as soon as their last
-            // consumer has run (or, on the GPU, once their command buffer completes).
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        if (self.order.iter()).any(|n| n.stream.device.kind == DeviceKind::Cuda) {
+            let eval = run(crate::fusion::fuse(self.order, crate::fusion::recurs));
+            if let Ok(runtime) = crate::cuda::runtime() {
+                runtime.flush();
+            }
+            return eval;
         }
-        gpu
+        run(self.order)
     }
+}
+
+/// [`Scheduled::submit`] of `order`.
+pub(crate) fn run(order: Vec<Arc<Node>>) -> GpuEval {
+    let mut gpu = GpuEval::new();
+    for node in order {
+        evaluate(&node, &mut gpu);
+        // `node` is released here, so intermediates are freed as soon as their last
+        // consumer has run (or, on the GPU, once their command buffer completes).
+    }
+    gpu
 }
 
 /// Waits for `arrays`; the first error among them.
@@ -189,6 +163,12 @@ fn wait(arrays: &[Array]) -> Result<()> {
         if let Err(err) = array.out().slot.wait() {
             return Err(err.clone());
         }
+    }
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    if (arrays.iter()).any(|a| a.device().kind == DeviceKind::Cuda) {
+        crate::cuda::runtime()?
+            .settle()
+            .map_err(crate::cuda::error)?;
     }
     Ok(())
 }
@@ -204,7 +184,7 @@ const BFS_MAX_WIDTH: usize = 20;
 /// key and value projections of a layer, say) is then encoded side by side, so the GPU
 /// runs it concurrently without barriers between. Past [`BFS_MAX_WIDTH`] pending nodes the
 /// walk goes depth-first, which bounds how many intermediates are alive at once.
-fn topological_order(arrays: &[Array]) -> Vec<Arc<Node>> {
+pub(crate) fn topological_order(arrays: &[Array]) -> Vec<Arc<Node>> {
     // Unevaluated nodes with their unevaluated inputs, depth-first.
     let mut inputs: NodeMap<*const Node, Vec<Arc<Node>>> = NodeMap::default();
     let mut done = NodeSet::default();
@@ -416,7 +396,13 @@ fn donation(
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     if device.kind == DeviceKind::Cuda {
         return match primitive {
-            Primitive::SliceUpdate { .. } if donatable_size(inputs[0].size()) => {
+            Primitive::SliceUpdate { .. }
+            | Primitive::Fast(
+                crate::fast::imp::FastOp::NormRope { cache: true, .. }
+                | crate::fast::imp::FastOp::PagedWrite,
+            ) if donatable_size(inputs[0].size())
+                && crate::cuda::supports(primitive, inputs, &node.outputs) =>
+            {
                 owned_for_update(&mut inputs[0], |b| b.cuda().is_ok()).map(|data| (0, data))
             }
             _ => None,
@@ -556,7 +542,7 @@ fn owned(input: &mut Array, gpu: &mut GpuEval) -> Option<Data> {
     // The in-flight cell is locked first: publishing locks it before it upgrades the node
     // and drops the upgraded handle before it unlocks, so the count below is the node's real
     // handles.
-    let cell = base.outputs.get(at)?.inflight.clone();
+    let cell = base.outputs.get(at)?.inflight().clone();
     let mut state = cell.lock();
     if Arc::strong_count(base) != 1 {
         return None;
@@ -605,7 +591,7 @@ fn owned_for_update(
     let at = input.output as usize;
     let base = Arc::get_mut(&mut input.node)?;
     let out = base.outputs.get_mut(at)?;
-    if out.inflight.get().is_some() {
+    if out.inflight_data().is_some() {
         return None;
     }
     let (size, dtype, contiguous) = (out.size, out.dtype, out.flags.row_contiguous);
@@ -634,6 +620,12 @@ fn in_place(
             false => Some(input_data(a, gpu, &mut pending, &mut foreign)?),
         });
     }
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    if node.stream.device.kind == DeviceKind::Cuda {
+        for (input, data) in inputs.iter().zip(&mut rest) {
+            data.as_mut().map_or(Ok(()), |data| place(input, data))?;
+        }
+    }
     let out = &node.outputs[0];
     if let Primitive::Collective { op, group } = primitive {
         let outputs = gpu.collective(op, *group, inputs, Vec::new(), out, Some(base))?;
@@ -652,7 +644,14 @@ fn in_place(
         let mut base = base;
         let buffer = Arc::get_mut(&mut base.buffer)
             .ok_or_else(|| Error::Backend("CUDA update lost exclusive storage".into()))?;
-        crate::cuda::update(primitive, out, buffer.cuda_mut()?, None, operands(1)[0])?;
+        let buffer = buffer.cuda_mut()?;
+        match primitive {
+            Primitive::Fast(crate::fast::imp::FastOp::PagedWrite) => {
+                crate::cuda::paged_write(out, buffer, &operands(1))?;
+            }
+            Primitive::Fast(op) => crate::cuda::norm_rope(op, out, buffer, &operands(1))?,
+            _ => crate::cuda::update(primitive, out, buffer, operands(1)[0])?,
+        }
         return Ok((vec![base], false));
     }
     if let Primitive::Fast(crate::fast::imp::FastOp::GatedDeltaSlots) = primitive {
@@ -718,7 +717,7 @@ fn input_data<'a>(
         Ok(d)
     } else if let Some(result) = input.out().slot.get() {
         result.clone()
-    } else if let Some(d) = input.out().inflight.get() {
+    } else if let Some(d) = input.out().inflight_data() {
         // Committed by another evaluation on the device timeline: GPU work encoded now
         // runs after it, so it may read the data at once.
         *pending = true;
@@ -734,7 +733,7 @@ fn input_data<'a>(
         if let Some(result) = input.out().slot.get() {
             return result.clone();
         }
-        if let Some(d) = input.out().inflight.get() {
+        if let Some(d) = input.out().inflight_data() {
             *pending = true;
             foreign.push(input);
             gpu.read_in_flight(input);
@@ -744,6 +743,16 @@ fn input_data<'a>(
         // anything and at the end of its evaluation.
         input.out().slot.wait().clone()
     }
+}
+
+/// Moves an input of a CUDA node to the GPU, for its later uses too.
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+fn place(input: &Array, data: &mut Data) -> Result<()> {
+    if !data.buffer.is_cuda() {
+        *data = crate::cuda::place(data, input.out())?;
+        input.out().slot.moved(data);
+    }
+    Ok(())
 }
 
 /// Computes a node's outputs. The flag is true if they depend on GPU work that has not
@@ -760,6 +769,16 @@ fn compute(
     let mut foreign = Vec::new();
     for input in inputs {
         data.push(input_data(input, gpu, &mut pending, &mut foreign)?);
+    }
+    let device = node.stream.device;
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    let on_cuda =
+        device.kind == DeviceKind::Cuda && crate::cuda::supports(primitive, inputs, &node.outputs);
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    if on_cuda {
+        for (input, data) in inputs.iter().zip(&mut data) {
+            place(input, data)?;
+        }
     }
     let operands: Vec<Operand<'_>> = inputs
         .iter()
@@ -786,13 +805,17 @@ fn compute(
         gpu.depend_on(&foreign);
         return Ok((views, pending));
     }
-    let device = node.stream.device;
     #[cfg(all(feature = "cuda", target_os = "linux"))]
-    if device.kind == DeviceKind::Cuda {
-        return crate::cuda::compute(primitive, &operands, &node.outputs[0])
-            .map(|data| (vec![data], false));
+    if on_cuda {
+        if device.index != 0 {
+            return Err(Error::UnsupportedDevice(device));
+        }
+        return Ok((
+            crate::cuda::compute(primitive, &operands, &node.outputs)?,
+            false,
+        ));
     }
-    if device.kind != DeviceKind::Cpu {
+    if device.kind == DeviceKind::Gpu {
         if !gpu.available(device) {
             return Err(Error::UnsupportedDevice(device));
         }
@@ -815,6 +838,12 @@ fn compute(
     await_foreign()?;
     if pending {
         gpu.flush()?;
+    }
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    if operands.iter().any(|(_, data)| data.buffer.is_cuda()) {
+        crate::cuda::runtime()?
+            .settle()
+            .map_err(crate::cuda::error)?;
     }
     Ok((cpu(primitive, &operands)?, false))
 }
@@ -976,11 +1005,19 @@ fn cpu(primitive: &Primitive, operands: &[Operand<'_>]) -> Result<Vec<Data>> {
             })
         }
         Primitive::QuantizedMatmul {
-            quant, transpose, ..
+            quant,
+            transpose,
+            row_exact,
+            ..
         } => {
             let (group_size, bits) = quant.checked("quantized_matmul")?;
             new(kernels::quantized_matmul(
-                operands, *quant, group_size, bits, *transpose,
+                operands,
+                *quant,
+                group_size,
+                bits,
+                *transpose,
+                *row_exact || crate::row_exact(),
             )?)
         }
         Primitive::SliceUpdate { .. } => new(kernels::slice_update(
@@ -1132,6 +1169,8 @@ mod tests {
 
     #[test]
     fn multi_output_once() {
+        let _stream =
+            crate::device::StreamGuard::set(crate::Stream::default_for(crate::Device::cpu()));
         let a = Array::from_slice(&[2i32, 3], [2]);
         let b = Array::from_slice(&[5i32, 7], [2]);
         let mut outs = Array::from_op(Primitive::AddMultiply, vec![a, b]).unwrap();
@@ -1266,6 +1305,8 @@ mod tests {
 
     #[test]
     fn wide_and_shared_graphs_are_ordered() {
+        let _stream =
+            crate::device::StreamGuard::set(crate::Stream::default_for(crate::Device::cpu()));
         let x = Array::from_slice(&[1i32], [1]);
         let one = Array::from_slice(&[1i32], [1]);
         let shared = &x + &x;

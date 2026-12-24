@@ -59,7 +59,7 @@ use crate::{
 // ── Helpers ─────────────────────────────────────────────────────────────────
 
 /// Axes in the `isize` form of the implementation functions.
-fn isize_axes(axes: &[usize]) -> Vec<isize> {
+fn isize_axes(axes: &[usize]) -> SmallVec<[isize; 4]> {
     axes.iter().map(|&a| a as isize).collect()
 }
 

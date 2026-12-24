@@ -15,7 +15,10 @@ fn random(rng: &mut Rng, shape: &[usize], dtype: DType) -> Array {
 }
 
 fn values(a: &Array) -> Vec<f64> {
-    a.astype(DType::F64).to_vec::<f64>().unwrap()
+    nuvec_core::with_stream(nuvec_core::Device::cpu(), || {
+        a.astype(DType::F64).to_vec::<f64>()
+    })
+    .unwrap()
 }
 
 fn assert_close(name: &str, got: &Array, want: &Array, tol: f64) {

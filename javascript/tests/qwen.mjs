@@ -1,5 +1,5 @@
-import { checkpoints, identify } from "./checkpoint.js";
-import { loadDecoder } from "./package/lm.js";
+import { checkpoints } from "./checkpoint.js";
+import { deleteModel, listModels, loadDecoder } from "./package/lm.js";
 
 async function rejects(fn, code) {
   try { await fn(); } catch (e) {
@@ -13,7 +13,7 @@ export async function trial() {
   const blob = async path => (await fetch(path)).blob();
   const weights = await blob("model.safetensors");
   const tokenizer = await blob("tokenizer.json");
-  const checkpoint = identify(weights);
+  const checkpoint = checkpoints.find(known => known.bytes === weights.size);
   const expected = (await (await fetch("qwen.json")).json())[checkpoint.id];
   const files = { weights, tokenizer, checkpoint };
   const wrong = checkpoints.find(other => other !== checkpoint);
@@ -51,20 +51,20 @@ export async function trial() {
   const load = performance.now() - begin;
   const samples = [];
   try {
-    for (const [count, maxTokens] of [[482, 32], [513, 1], [2, 512]]) {
+    for (const [count, maxTokens] of [[4066, 32], [4097, 1], [2, 4096]]) {
       const error = await rejects(() => model.generate("1".repeat(count), { maxTokens }), "context");
       if (error.promptTokens !== count || error.maxPromptTokens !== count - 1 ||
           error.maxTokens !== maxTokens) throw Error("wrong prompt budget");
     }
-    const expanded = await rejects(() => model.generate("\u0344".repeat(400)), "context");
-    if (expanded.promptTokens <= 800 || expanded.maxPromptTokens !== 497)
+    const expanded = await rejects(() => model.generate("\u0344".repeat(3200)), "context");
+    if (expanded.promptTokens <= 6400 || expanded.maxPromptTokens !== 4081)
       throw Error("NFC expansion lost the prompt budget");
-    const bytes = await rejects(() => model.generate("a".repeat(4097)), "context");
+    const bytes = await rejects(() => model.generate("a".repeat(32769)), "context");
     if ("promptTokens" in bytes) throw Error("byte limit cannot predict token count");
     await rejects(() => model.generate("a", { maxTokens: 0 }), "context");
-    await rejects(() => model.generate("🙂".repeat(1025)), "context");
-    await rejects(() => model.generate("The capital of France is", { maxTokens: 509 }), "context");
-    await rejects(() => model.generate("a", { maxTokens: 513 }), "context");
+    await rejects(() => model.generate("🙂".repeat(8193)), "context");
+    await rejects(() => model.generate("The capital of France is", { maxTokens: 4093 }), "context");
+    await rejects(() => model.generate("a", { maxTokens: 4097 }), "context");
     for (const [prompt, ids] of Object.entries(expected)) {
       if (/^\d+$/.test(prompt)) continue;
       const t = performance.now();
@@ -81,7 +81,7 @@ export async function trial() {
     for (const [length, ids] of Object.entries(expected)) {
       if (!/^\d+$/.test(length)) continue;
       const n = Number(length);
-      const prompt = "314159265358979".repeat(35).slice(0, n - 5) + " The capital of France is";
+      const prompt = "314159265358979".repeat(300).slice(0, n - 5) + " The capital of France is";
       const t = performance.now();
       let first, streamed = "";
       const result = await model.generate(prompt, {
@@ -97,7 +97,7 @@ export async function trial() {
         throw Error("prefix mismatch at " + n + " tokens: " + result.tokens);
       lengths.push([n, first, performance.now() - t]);
     }
-    await rejects(() => model.generate("1".repeat(512), { maxTokens: 2 }), "context");
+    await rejects(() => model.generate("1".repeat(4096), { maxTokens: 2 }), "context");
     // Reuse the model after the largest cache and a rejected request.
     const repeat = await model.generate("Hello");
     if (String(repeat.tokens) !== String(expected.Hello)) throw Error("history leaked");
@@ -130,6 +130,55 @@ export async function trial() {
     await rejects(() => loadDecoder({ checkpoint, weights: damaged, tokenizer }), "checkpoint");
     const intact = await model.generate("Hello", { maxTokens: 1 });
     if (intact.tokens[0] !== expected.Hello[0]) throw Error("failed open affected live model");
-    return { load, samples, lengths, resident: model.residentBytes };
+    return { load, samples, lengths, resident: model.residentBytes, stored: await storage(checkpoint, weights, expected) };
   } finally { model.dispose(); }
+}
+
+// Files given by URL are downloaded once, survive damage and can be deleted.
+async function storage(checkpoint, original, expected) {
+  const { chunksSHA256 } = checkpoint;
+  const files = { checkpoint, weights: "model.safetensors", tokenizer: new URL("tokenizer.json", location.href) };
+  const size = original.size + (await (await fetch("tokenizer.json")).blob()).size;
+  const request = globalThis.fetch;
+  let requests = 0, progress;
+  globalThis.fetch = (...args) => { requests++; return request(...args); };
+  const onProgress = p => { progress = p; };
+  async function works(count) {
+    requests = 0;
+    const start = performance.now();
+    const model = await loadDecoder({ ...files, onProgress });
+    const elapsed = performance.now() - start;
+    try {
+      const { tokens } = await model.generate("Hello", { maxTokens: 1 });
+      if (tokens[0] !== expected.Hello[0]) throw Error("stored model");
+    } finally { model.dispose(); }
+    if (requests !== count) throw Error(`${requests} requests instead of ${count}`);
+    return elapsed;
+  }
+  const kept = async () => (await listModels()).find(m => m.chunksSHA256 === chunksSHA256)?.bytes;
+  try {
+    await deleteModel(chunksSHA256);
+    await rejects(() => loadDecoder({ ...files, weights: "missing" }), "download");
+    await rejects(() => loadDecoder({ ...files, weights: "" }), "checkpoint");
+    const controller = new AbortController();
+    await rejects(() => loadDecoder({ ...files, signal: controller.signal, onProgress: () => controller.abort() }), "cancelled");
+    await deleteModel(chunksSHA256);
+    const first = await works(2);
+    if (progress.loaded !== original.size || progress.total !== original.size) throw Error("progress");
+    if (await kept() !== size) throw Error("listing");
+    const second = await works(0);
+    const root = await (await navigator.storage.getDirectory()).getDirectoryHandle("nuvec");
+    const handle = await (await root.getDirectoryHandle(chunksSHA256)).getFileHandle("model.safetensors");
+    const writer = await handle.createWritable({ keepExistingData: true });
+    await writer.write({ type: "write", position: original.size - 1, data: new Uint8Array(1).fill(
+      new Uint8Array(await original.slice(-1).arrayBuffer())[0] ^ 1) });
+    await writer.close();
+    await rejects(() => loadDecoder(files), "checkpoint");
+    if (await kept() !== undefined) throw Error("damaged model kept");
+    await works(2);
+    await deleteModel(chunksSHA256);
+    await deleteModel(chunksSHA256);
+    if (await kept() !== undefined) throw Error("deletion");
+    return { first, second };
+  } finally { globalThis.fetch = request; }
 }

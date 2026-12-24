@@ -9,6 +9,10 @@ use std::path::PathBuf;
 use nuvec::{Array, DType, Device, Stream, set_default_stream};
 use nuvec_lm::{GenerateOptions, generate, load_model};
 
+#[path = "common/fixture.rs"]
+mod fixtures;
+use fixtures::fixture;
+
 /// `options` with tokens equal to `generate`'s, bit for bit ([`GenerateOptions::row_exact`]).
 fn exact(options: GenerateOptions) -> GenerateOptions {
     GenerateOptions {
@@ -29,23 +33,6 @@ fn gpu() -> bool {
         eprintln!("skipped: no Metal device");
     }
     ok
-}
-
-fn fixture(name: &str) -> (PathBuf, Vec<u32>, Vec<f32>, Vec<i32>, Vec<u32>) {
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures")
-        .join(name);
-    let expected = nuvec_io::load_safetensors(dir.join("expected.safetensors"))
-        .unwrap()
-        .tensors;
-    let logits = &expected["logits"];
-    (
-        dir,
-        expected["prompt"].to_vec::<u32>().unwrap(),
-        logits.to_vec::<f32>().unwrap(),
-        logits.shape().to_vec(),
-        expected["greedy"].to_vec::<u32>().unwrap(),
-    )
 }
 
 /// The model's logits equal mlx-lm's (within `tol` of the largest logit), and greedy

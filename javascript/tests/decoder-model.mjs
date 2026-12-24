@@ -69,7 +69,7 @@ export async function trial() {
   try {
     let result;
     for (const [letter, length] of [["a", 1], ["b", 1], ["b", 32], ["b", 33],
-      ["b", 65], ["a", 66], ["b", 512], ["a", 1]]) {
+      ["b", 65], ["a", 66], ["b", 4096], ["a", 1]]) {
       result = await model.generate(letter.repeat(length), { maxTokens: 1 });
       const { tokens, text } = result;
       if (tokens.length !== 1 || tokens[0] !== 65 || text !== "b")

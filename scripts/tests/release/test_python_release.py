@@ -130,7 +130,7 @@ class Inventory(unittest.TestCase):
 
     def test_identity(self):
         for kwargs in (
-            {"version": "0.18.0+cu13"},
+            {"version": "0.18.0+local"},
             {"tags": "cp311-abi3-linux_x86_64"},
             {"extra": "Version: 0.18.0\n"},
             {"member": "../bad"},
@@ -276,7 +276,7 @@ class Inventory(unittest.TestCase):
             self.verify()
 
     def test_tag_and_producer(self):
-        for tag in ("v0.18.1", "v0.18.0-rc.1", "v0.18.0+cu13", "0.18.0"):
+        for tag in ("v0.18.1", "v0.18.0-rc.1", "v0.18.0+local", "0.18.0"):
             with self.subTest(tag=tag), self.assertRaises(ValueError):
                 release.inventory(tag, self.inputs)
         extra = self.path.parent / "private.whl"

@@ -71,7 +71,7 @@ The solver applies QR reflectors to the responses and factors only the small tri
 
 ## Forecast with Chronos-2
 
-The fixed example runs all 12 encoder blocks and predicts 21 quantiles. Use Rust or the Python wheel on CPU or Metal; CUDA needs a locally built CUDA wheel.
+The fixed example runs all 12 encoder blocks and predicts 21 quantiles. Use Rust or the Python wheel on CPU, Metal or CUDA.
 
 On the CPU, float32 projections with more than 16 rows and K and N of at least 128 use Accelerate's BLAS for contiguous `x @ w` (`[K, N]` weights) and `x @ w.T` (`[N, K]` weights) alike, so keep the checkpoint's orientation.
 

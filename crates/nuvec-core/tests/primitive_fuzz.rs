@@ -24,17 +24,20 @@ fn rejected(primitive: Primitive, inputs: Vec<Array>) {
 
 #[test]
 fn reshape_must_keep_the_element_count() {
-    rejected(Primitive::Reshape(vec![100]), vec![f32s(&[6])]);
-    rejected(Primitive::Reshape(vec![usize::MAX, 2]), vec![f32s(&[6])]);
+    rejected(Primitive::Reshape(vec![100].into()), vec![f32s(&[6])]);
+    rejected(
+        Primitive::Reshape(vec![usize::MAX, 2].into()),
+        vec![f32s(&[6])],
+    );
 }
 
 #[test]
 fn unit_axes_must_be_sorted_in_range_and_of_size_one() {
-    rejected(Primitive::Squeeze(vec![0]), vec![f32s(&[2, 1])]);
-    rejected(Primitive::Squeeze(vec![2]), vec![f32s(&[2, 1])]);
-    rejected(Primitive::Squeeze(vec![1, 1]), vec![f32s(&[2, 1])]);
-    rejected(Primitive::ExpandDims(vec![3]), vec![f32s(&[2])]);
-    rejected(Primitive::ExpandDims(vec![1, 0]), vec![f32s(&[2])]);
+    rejected(Primitive::Squeeze(vec![0].into()), vec![f32s(&[2, 1])]);
+    rejected(Primitive::Squeeze(vec![2].into()), vec![f32s(&[2, 1])]);
+    rejected(Primitive::Squeeze(vec![1, 1].into()), vec![f32s(&[2, 1])]);
+    rejected(Primitive::ExpandDims(vec![3].into()), vec![f32s(&[2])]);
+    rejected(Primitive::ExpandDims(vec![1, 0].into()), vec![f32s(&[2])]);
 }
 
 #[test]
@@ -335,8 +338,8 @@ fn case(rng: &mut SplitMix64) -> (Primitive, Vec<Array>) {
         1 => (Primitive::Binary(binary[rng.below(binary.len())]), 2),
         2 => (Primitive::Select, 3),
         3 => (Primitive::AsType(rng.dtype()), 1),
-        4 => (Primitive::Reshape(rng.sizes(ndim)), 1),
-        5 => (Primitive::Transpose(rng.sizes(ndim)), 1),
+        4 => (Primitive::Reshape(rng.sizes(ndim).into()), 1),
+        5 => (Primitive::Transpose(rng.sizes(ndim).into()), 1),
         6 | 7 => {
             let p = Primitive::Slice {
                 start: rng.sizes(ndim),
@@ -345,7 +348,7 @@ fn case(rng: &mut SplitMix64) -> (Primitive, Vec<Array>) {
             };
             (p, 1)
         }
-        8 => (Primitive::Broadcast(rng.sizes(ndim)), 1),
+        8 => (Primitive::Broadcast(rng.sizes(ndim).into()), 1),
         9 => (Primitive::StopGradient, 1),
         10 | 11 => {
             let p = Primitive::SliceUpdate {
@@ -359,7 +362,7 @@ fn case(rng: &mut SplitMix64) -> (Primitive, Vec<Array>) {
             let n = rng.below(4);
             let p = Primitive::Reduce {
                 op: reduce[rng.below(reduce.len())],
-                axes: rng.sizes(n),
+                axes: rng.sizes(n).into(),
             };
             (p, 1)
         }
@@ -459,11 +462,11 @@ fn case(rng: &mut SplitMix64) -> (Primitive, Vec<Array>) {
         }
         28 => {
             let n = rng.below(3);
-            (Primitive::Squeeze(rng.sizes(n)), 1)
+            (Primitive::Squeeze(rng.sizes(n).into()), 1)
         }
         29 => {
             let n = rng.below(3);
-            (Primitive::ExpandDims(rng.sizes(n)), 1)
+            (Primitive::ExpandDims(rng.sizes(n).into()), 1)
         }
         _ => {
             let (op, arity) = fast_op(rng, float);

@@ -10,7 +10,7 @@ pub enum DeviceKind {
     Cpu,
     /// The Metal GPU.
     Gpu,
-    /// An explicitly selected Linux CUDA array device.
+    /// An NVIDIA GPU on Linux.
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     Cuda,
 }
@@ -36,8 +36,7 @@ impl Device {
     }
 
     /// Resolve a backend name from [`device_report`] without changing the current stream.
-    /// Checks availability only for the requested backend at index zero. A ready
-    /// device may still reject an unsupported operation during graph validation.
+    /// Checks availability only for the requested backend at index zero.
     ///
     /// ```
     /// let cpu = nuvec_core::Device::from_backend("cpu")?;
@@ -133,8 +132,6 @@ pub enum BackendStatus {
     Ready,
     /// The backend is absent from this build.
     NotBuilt,
-    /// Low-level kernels are compiled without array dispatch.
-    KernelOnly,
     /// No device is visible.
     NoDevice,
     /// The device lacks a required capability.
@@ -149,7 +146,6 @@ impl BackendStatus {
         match self {
             Self::Ready => "ready",
             Self::NotBuilt => "not_built",
-            Self::KernelOnly => "kernel_only",
             Self::NoDevice => "no_device",
             Self::Unsupported => "unsupported",
             Self::DriverError => "driver_error",
@@ -175,14 +171,9 @@ impl DeviceReport {
         matches!(self.status, BackendStatus::Ready)
     }
 
-    /// Whether this build includes the backend, even if only kernels.
+    /// Whether this build includes the backend, independent of hardware.
     pub const fn compiled(self) -> bool {
         !matches!(self.status, BackendStatus::NotBuilt)
-    }
-
-    /// Whether this build includes array dispatch, independent of hardware.
-    pub const fn array_support(self) -> bool {
-        self.compiled() && !matches!(self.status, BackendStatus::KernelOnly)
     }
 
     /// A suggested next step for unavailable backends.
@@ -196,10 +187,12 @@ impl DeviceReport {
                 "Use CPU or a macOS build on Apple Silicon."
             }
             BackendStatus::NotBuilt if cfg!(all(feature = "metal", target_os = "macos")) => {
-                "This build lacks CUDA. Use Metal if ready or CPU."
+                "CUDA needs Linux. Use Metal if ready or CPU."
             }
-            BackendStatus::NotBuilt => "This build lacks CUDA. Use CPU or a CUDA build.",
-            BackendStatus::KernelOnly => "Use CPU for arrays. CUDA is limited to kernel tests.",
+            BackendStatus::NotBuilt => "CUDA needs Linux and the 'cuda' feature. Use CPU.",
+            BackendStatus::NoDevice if self.backend == "cuda" => {
+                "Install the NVIDIA driver, check CUDA_VISIBLE_DEVICES or use CPU."
+            }
             BackendStatus::NoDevice => "Check device visibility or use CPU.",
             BackendStatus::Unsupported => "Select a supported GPU or use CPU.",
             BackendStatus::DriverError => {
@@ -257,11 +250,7 @@ impl DeviceReport {
         #[cfg(all(feature = "cuda", target_os = "linux"))]
         let cuda = crate::cuda::status();
         #[cfg(not(all(feature = "cuda", target_os = "linux")))]
-        let cuda = if nuvec_gpu::CUDA_COMPILED {
-            BackendStatus::KernelOnly
-        } else {
-            BackendStatus::NotBuilt
-        };
+        let cuda = BackendStatus::NotBuilt;
         Self::new("cuda", cuda)
     }
 }
@@ -286,13 +275,14 @@ thread_local! {
     static DEFAULT_STREAM: Cell<Option<Stream>> = const { Cell::new(None) };
 }
 
-/// The initial device, Metal when available and CPU otherwise.
+/// The initial device: Metal or CUDA when available and the CPU otherwise. On Linux, the first
+/// call opens the NVIDIA driver.
 /// Inside [`with_stream`], use [`default_stream`]`().device` for current placement.
 pub fn default_device() -> Device {
     if crate::gpu::available() {
         Device::gpu(0)
     } else {
-        Device::cpu()
+        Device::cuda(0).unwrap_or(Device::cpu())
     }
 }
 
@@ -385,7 +375,6 @@ mod tests {
             for (status, code) in [
                 (BackendStatus::Ready, "ready"),
                 (BackendStatus::NotBuilt, "not_built"),
-                (BackendStatus::KernelOnly, "kernel_only"),
                 (BackendStatus::NoDevice, "no_device"),
                 (BackendStatus::Unsupported, "unsupported"),
                 (BackendStatus::DriverError, "driver_error"),
@@ -409,17 +398,16 @@ mod tests {
             cpu.selected,
             default_stream().device.kind == DeviceKind::Cpu
         );
-        assert_eq!(metal.selected, !cpu.selected);
         assert_eq!(
             metal.status == BackendStatus::Ready,
             crate::gpu::available()
         );
-        assert!(!cuda.selected);
+        let selected = [cpu, metal, cuda].map(|r| r.selected);
+        assert_eq!(selected.iter().filter(|&&s| s).count(), 1);
         assert_eq!(
-            cuda.array_support(),
+            cuda.compiled(),
             cfg!(all(feature = "cuda", target_os = "linux"))
         );
-        assert_eq!(cuda.compiled(), nuvec_gpu::CUDA_COMPILED);
     }
 
     #[test]
@@ -430,7 +418,7 @@ mod tests {
         {
             Device::gpu(0)
         } else {
-            Device::cpu()
+            Device::cuda(0).unwrap_or(Device::cpu())
         };
         assert_eq!(default_device(), expected);
         set_default_stream(Stream::default_for(Device::cpu()));

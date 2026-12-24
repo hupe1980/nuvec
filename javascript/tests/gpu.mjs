@@ -1,6 +1,9 @@
 // Run against the installed Node package or a browser module on localhost.
+// From nine rows, CUDA attention rounds its factors to TF32 (10 mantissa bits).
+let tolerance = 2e-5;
 export async function checkGpu(nv, backend = "webgpu") {
   const full = backend !== "cuda";
+  if (!full) tolerance = 4e-3;
   await checkProbabilities(nv);
   await checkNorms(nv, full);
   if (full) {
@@ -138,7 +141,7 @@ async function checkAttention(nv) {
       actual.forEach((v, i) => {
         error = Math.max(error, Math.abs(v - reference[i]));
       });
-      if (!(error < 2e-5)) throw Error("attention error " + error);
+      if (!(error < tolerance)) throw Error("attention error " + error);
     };
     const q = tensor([2, 4, 3, 5]);
     for (const length of [2, 3, 65, 257]) {
@@ -219,7 +222,7 @@ async function checkProjections(nv) {
       actual.forEach((v, i) => {
         error = Math.max(error, Math.abs(v - reference[i]));
       });
-      if (!(error < 2e-5)) throw Error("projection mismatch " + error);
+      if (!(error < tolerance)) throw Error("projection mismatch " + error);
     };
     await check(block(x, v, bias));
     await check(block(tensor(x.shape, 1), v, bias));
@@ -257,7 +260,7 @@ async function checkGroupedProjections(nv) {
       const actual = await z.eval({ device });
       if (actual.length !== expected.length) throw Error("grouped output shape");
       actual.forEach((v, j) => { error = Math.max(error, Math.abs(v - expected[j])); });
-      if (!(error < 2e-5)) throw Error("grouped projection mismatch " + error);
+      if (!(error < tolerance)) throw Error("grouped projection mismatch " + error);
     };
     for (const weight of [up, tensor([16, 35], 12), up])
       await check(nv.swiglu(gate.forward(x), x.matmul(weight)));
@@ -332,7 +335,7 @@ async function checkGelu(nv, center) {
       actual.forEach((v, i) => {
         error = Math.max(error, Math.abs(v - reference[i]));
       });
-      if (!(error < 2e-5)) throw Error("GELU mismatch " + error);
+      if (!(error < tolerance)) throw Error("GELU mismatch " + error);
     };
     const inputs = Array.from({ length: 1025 }, (_, i) => (i - 512) / 64);
     const cut = Math.SQRT2 * 0.9277344;
@@ -432,7 +435,7 @@ async function checkAttentionCache(nv) {
       ).evalSync();
       const actual = (await pending).evalSync();
       if (target.length !== end || actual.length !== expected.length ||
-          !actual.every((v, i) => Math.abs(v - expected[i]) < 2e-5))
+          !actual.every((v, i) => Math.abs(v - expected[i]) < tolerance))
         throw Error("cached attention differs from the full prefix");
     }
     await append(cache, 30);
@@ -492,7 +495,7 @@ async function checkProjectedCache(nv) {
         const expected = nv.scaledDotProductAttention(q, keys, values, { causal: true }).evalSync();
         const actual = (await cache.attend(q, k, v)).evalSync();
         if (cache.length !== start + n || actual.length !== expected.length ||
-            !actual.every((x, j) => Math.abs(x - expected[j]) < 2e-5))
+            !actual.every((x, j) => Math.abs(x - expected[j]) < tolerance))
           throw Error("cached projections disagree at " + start);
       }
       cache.truncate(3);
@@ -504,7 +507,7 @@ async function checkProjectedCache(nv) {
       const [, keys, values] = project(0, 4, traditional);
       const expected = nv.scaledDotProductAttention(q, keys, values, { causal: true }).evalSync();
       const replay = (await cache.attend(q, k, v)).evalSync();
-      if (!replay.every((x, j) => Math.abs(x - expected[j]) < 2e-5))
+      if (!replay.every((x, j) => Math.abs(x - expected[j]) < tolerance))
         throw Error("rollback changed the rotary position");
     }
     const projected = new nv.nn.AttentionCache(16, device);
@@ -529,7 +532,7 @@ async function checkProjectedCache(nv) {
       const result = await projected.attend(q, k, v, { output });
       const actual = result.evalSync();
       if (result.shape.join() !== [2, n, 7].join() || projected.length !== start + n ||
-          actual.length !== expected.length || !actual.every((v, j) => Math.abs(v - expected[j]) < 2e-5))
+          actual.length !== expected.length || !actual.every((v, j) => Math.abs(v - expected[j]) < tolerance))
         throw Error("cached output projection mismatch at " + start);
     }
     const skip = new nv.nn.AttentionCache(16, device);
@@ -553,7 +556,7 @@ async function checkProjectedCache(nv) {
       skip.truncate(start);
       const fused = await skip.attend(...heads, { output: out, residual: x });
       if (skip.length !== start + n || fused.shape.join() !== x.shape.join() ||
-          !fused.evalSync().every((v, j) => Math.abs(v - separate[j]) < 2e-5))
+          !fused.evalSync().every((v, j) => Math.abs(v - separate[j]) < tolerance))
         throw Error("cached residual mismatch");
     }
     // The skip bypasses RMSNorm even when the normalized tensor has the same shape.
@@ -608,15 +611,15 @@ async function checkProjectedCache(nv) {
       references.push([n, ref]);
       const y = await block.attend(...qkv, { output: out, residual: x, feedForward });
       const snapshot = await y.eval();
-      if (!snapshot.every((v, i) => Math.abs(v - ref[i]) < 2e-5))
+      if (!snapshot.every((v, i) => Math.abs(v - ref[i]) < tolerance))
         throw Error("cached readback mismatch");
       snapshot.fill(NaN);
       if (block.length !== start+n || y.shape.join() !== x.shape.join() ||
-          !y.evalSync().every((v,i) => Math.abs(v-ref[i]) < 2e-5))
+          !y.evalSync().every((v,i) => Math.abs(v-ref[i]) < tolerance))
         throw Error("cached feed-forward mismatch");
       const actual = await normalized.attend(...qkv, { output: out, residual: x });
       if (actual.shape.join() !== x.shape.join() || normalized.length !== start + n ||
-          !actual.evalSync().every((v, i) => Math.abs(v - expected[i]) < 2e-5))
+          !actual.evalSync().every((v, i) => Math.abs(v - expected[i]) < tolerance))
         throw Error("pre-normalized residual mismatch at " + start);
     }
     normalized.clear();
@@ -627,13 +630,13 @@ async function checkProjectedCache(nv) {
       const x = tokens(start, n);
       const result = await block.attend(...projectNorm(norm.forward(x), start),
         { output: out, residual: x, feedForward });
-      if (!result.evalSync().every((v, i) => Math.abs(v - ref[i]) < 2e-5) || block.length !== start + n)
+      if (!result.evalSync().every((v, i) => Math.abs(v - ref[i]) < tolerance) || block.length !== start + n)
         throw Error("cached block transition failed");
     }
     const headsOnly = projectNorm(new nv.nn.RMSNorm().forward(tokens(0, 2)), 0);
     const direct = await normalized.attend(...headsOnly);
     const reference = nv.scaledDotProductAttention(...headsOnly, { causal: true }).evalSync();
-    if (!direct.evalSync().every((v, i) => Math.abs(v - reference[i]) < 2e-5))
+    if (!direct.evalSync().every((v, i) => Math.abs(v - reference[i]) < tolerance))
       throw Error("unweighted RMSNorm changed cached heads");
     // QKV and live attention alone cost exactly 2^30. RMSNorm must count too.
     const limit = new nv.nn.AttentionCache(592, device);
@@ -727,7 +730,7 @@ async function checkLayerReuse(nv) {
       const history = histories[i];
       history.push(2 * w.evalSync()[0]);
       const mean = history.reduce((a, b) => a + b) / history.length;
-      if (cache.length !== history.length || !y.evalSync().every(v => Math.abs(v - mean) < 2e-5))
+      if (cache.length !== history.length || !y.evalSync().every(v => Math.abs(v - mean) < tolerance))
         throw Error("wrong projection or history for layer " + i);
     }
     for (let step = 0; step < 3; step++) {

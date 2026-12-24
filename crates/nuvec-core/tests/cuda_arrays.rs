@@ -10,7 +10,9 @@ fn checked_selector() {
 
 #[cfg(all(feature = "cuda", target_os = "linux"))]
 mod hardware {
-    use nuvec_core::{Array, BackendStatus, Device, default_device, device_report, with_stream};
+    use nuvec_core::{
+        Array, BackendStatus, Device, Step, default_device, device_report, with_stream,
+    };
     use nuvec_gpu::cuda::Device as Runtime;
     static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -36,20 +38,40 @@ mod hardware {
         });
     }
 
+    /// Float32 keeps its bits by default, `set_tf32` rounds the factors, and row-exact
+    /// evaluation ignores it.
+    #[test]
+    fn tf32_is_a_switch() {
+        run(|| {
+            // TF32 has no value between this and one.
+            let small = 1. + f32::EPSILON;
+            let x = Array::from_slice(&[small; 16], [16, 1]);
+            let ones = Array::from_slice(&[1f32; 16], [1, 16]);
+            let product = || x.matmul(&ones).to_vec::<f32>().unwrap();
+            let full = [small; 256];
+            assert_eq!(product(), full);
+            assert!(!nuvec_core::set_tf32(true));
+            let [rounded, exact] = [product(), nuvec_core::with_row_exact(product)];
+            assert!(nuvec_core::set_tf32(false));
+            assert_eq!(rounded, [1.; 256]);
+            assert_eq!(exact, full);
+        });
+    }
+
     #[test]
     fn softmax_rows() {
         run(|| {
             super::check_probabilities();
-            for x in [
-                Array::from_slice(&[0f32; 1025], [1, 1025]),
-                Array::from_slice(&[0f32; 6], [2, 3]).t(),
-                Array::from_slice(&[] as &[f32], [0, 10]),
+            for (x, share) in [
+                (Array::from_slice(&[0f32; 1025], [1, 1025]), 1. / 1025.),
+                (Array::from_slice(&[0f32; 6], [2, 3]).t(), 0.5),
             ] {
-                let y = x.softmax(-1);
-                let graph = nuvec_core::schedule(std::slice::from_ref(&y));
-                assert_eq!(graph.cuda_support().unwrap().code, "unsupported_softmax");
-                assert!(graph.validate().is_err());
+                for y in x.softmax(-1).to_vec::<f32>().unwrap() {
+                    assert!((y - share).abs() < 1e-7);
+                }
             }
+            let empty = Array::from_slice(&[] as &[f32], [0, 10]).softmax(-1);
+            assert!(empty.to_vec::<f32>().unwrap().is_empty());
         });
     }
 
@@ -74,148 +96,111 @@ mod hardware {
             }
             Err(error) => panic!("{error}"),
         };
-        assert_eq!(default_device(), Device::cpu());
-        with_stream(device, || {
-            let cuda = device_report()[2];
-            assert!(cuda.selected && cuda.array_support());
-            assert_eq!(cuda.status, BackendStatus::Ready);
-            test();
-        });
-        assert!(device_report()[0].selected);
+        assert_eq!(default_device(), device);
+        let cuda = device_report()[2];
+        assert!(cuda.selected && cuda.compiled());
+        assert_eq!(cuda.status, BackendStatus::Ready);
+        test();
     }
 
     #[test]
     fn rejects_before_launch() {
-        let cpu = Array::from([1.0_f32]);
+        use nuvec_core::schedule;
         run(|| {
-            let x = Array::from([1.0_f32, 2.]);
-            let pending = &x + &x;
-            let bad = pending.sin();
-            let graph = nuvec_core::schedule(&[pending.clone(), bad.clone()]);
             let device = Runtime::shared().unwrap();
-            let before = device.memory().active;
-            let launches = device.kernel_launches();
-            assert_eq!(graph.cuda_profile().unwrap().code, "unsupported_operation");
-            let allocations = device.memory().system_allocations;
-            assert_eq!(graph.cuda_support().unwrap().code, "unsupported_operation");
-            assert!(
-                nuvec_core::schedule(std::slice::from_ref(&bad))
-                    .eval_qualified_cuda()
-                    .is_err()
-            );
-            assert_eq!(device.memory().system_allocations, allocations);
-            let err = graph.validate().unwrap_err();
-            assert!(err.to_string().contains("sin"));
-            assert_eq!(graph.validate().unwrap_err(), err);
-            assert_eq!(device.memory().active, before);
-            assert_eq!(bad.eval().unwrap_err(), err);
-            assert_eq!(graph.async_eval().unwrap_err(), err);
-            assert!(!pending.is_evaluated());
-            nuvec_core::schedule(&[]).validate().unwrap();
+            let x = Array::from([1.0_f32, 2.]);
+            let wrong = Array::from([1_f32; 3]);
+            for index in [true, false] {
+                let pending = &x + &x;
+                let bad = if index {
+                    pending.i(9)
+                } else {
+                    pending.matmul(&wrong)
+                };
+                let graph = schedule(&[pending.clone(), bad.clone()]);
+                let before = (device.kernel_launches(), device.memory().active);
+                let error = graph.validate().unwrap_err();
+                assert_eq!(bad.eval().unwrap_err(), error);
+                assert!(!pending.is_evaluated());
+                let after = (device.kernel_launches(), device.memory().active);
+                assert_eq!(after, before, "{error}");
+                // The valid arrays beside it are computed.
+                assert_eq!(graph.async_eval().unwrap_err(), error);
+                assert!(pending.is_evaluated());
+            }
+            schedule(&[]).validate().unwrap();
             let a = Array::from_slice(&[1_f32, 2., 3., 4.], [2, 2]);
             let result = a.matmul(&a);
-            let refuse = |array: &Array, code: &str| {
-                let graph = nuvec_core::schedule(std::slice::from_ref(array));
-                let before = device.memory().system_allocations;
-                let count = device.kernel_launches();
-                assert_eq!(graph.cuda_support().unwrap().code, code);
-                assert!(graph.eval_qualified_cuda().is_err());
-                assert_eq!(device.memory().system_allocations, before);
-                assert_eq!(device.kernel_launches(), count);
-                assert!(!array.is_evaluated());
-            };
-            for (invalid, code) in [
-                (&x + &cpu, "mixed_device"),
-                (result.sum(0), "unsupported_operation"),
-            ] {
-                refuse(&invalid, code);
-                let graph = nuvec_core::schedule(std::slice::from_ref(&invalid));
-                assert_eq!(graph.validate().unwrap_err(), invalid.eval().unwrap_err());
-            }
-            let invalid = x.i(9);
-            assert_eq!(
-                nuvec_core::schedule(std::slice::from_ref(&invalid))
-                    .validate()
-                    .unwrap_err(),
-                invalid.eval().unwrap_err()
-            );
-            let _gradient = nuvec_core::grad(|input: &Array| {
-                let square = input * input;
-                refuse(&square, "placement");
-                Ok(square)
-            })(&Array::from(2_f32))
-            .unwrap();
-            let valid = nuvec_core::schedule(std::slice::from_ref(&result));
-            assert_eq!(valid.cuda_profile().unwrap().status, "candidate");
-            let allocations = device.memory().system_allocations;
-            let decision = valid.cuda_support().unwrap();
-            valid.validate().unwrap();
+            let launches = device.kernel_launches();
+            schedule(std::slice::from_ref(&result)).validate().unwrap();
             assert!(!result.is_evaluated());
             assert_eq!(device.kernel_launches(), launches);
-            assert_eq!(device.memory().system_allocations, allocations);
-            let strict = nuvec_core::schedule(std::slice::from_ref(&result)).eval_qualified_cuda();
-            if decision.status == "qualified" {
-                strict.unwrap();
-                assert!(result.is_evaluated());
-                let next = a.matmul(&a);
-                nuvec_core::schedule(std::slice::from_ref(&next))
-                    .eval_qualified_cuda()
-                    .unwrap();
-                assert_eq!(next.to_vec::<f32>().unwrap(), [7., 10., 15., 22.]);
-            } else {
-                assert!(matches!(
-                    decision.code,
-                    "untested_host" | "math_override" | "platform" | "missing_identity"
-                ));
-                assert!(strict.is_err());
-                assert_eq!(device.memory().system_allocations, allocations);
-                assert_eq!(device.kernel_launches(), launches);
-                valid.eval().unwrap();
-            }
             assert_eq!(result.to_vec::<f32>().unwrap(), [7., 10., 15., 22.]);
             let ids = Array::from([i32::MIN, -1, 0, i32::MAX]);
-            assert_eq!(ids.to_vec::<i32>().unwrap(), [i32::MIN, -1, 0, i32::MAX]);
-            let before = device.kernel_launches();
-            assert!((&ids + &ids).eval().is_err());
-            assert_eq!(device.kernel_launches(), before);
-            assert!(x.i(9).eval().is_err());
-            assert!(x.matmul(&Array::from([1_f32; 3])).eval().is_err());
+            assert_eq!((&ids + &ids).to_vec::<i32>().unwrap(), [0, -2, 0, -2]);
         });
     }
 
     #[test]
-    fn profile_attention() {
-        use nuvec_core::{
-            fast::{AttentionOptions, scaled_dot_product_attention},
-            schedule,
-        };
+    fn host_views_hold_the_elements() {
         run(|| {
-            let q = Array::from_slice(&[1_f32; 256], [1, 2, 2, 64]);
-            let make =
-                |opts: &AttentionOptions<'_>| scaled_dot_product_attention(&q, &q, &q, 0.125, opts);
-            let result = make(&AttentionOptions::default());
-            let causal = make(&AttentionOptions::causal());
-            let mask = Array::from_slice(&[0_f32; 4], [2, 2]);
-            let bad = make(&AttentionOptions::default().mask(&mask));
-            let device = Runtime::shared().unwrap();
-            let launches = device.kernel_launches();
-            let graph = schedule(&[result.clone(), bad]);
-            assert!(graph.cuda_profile().is_err());
-            assert!(graph.eval().is_err());
-            assert!(!result.is_evaluated());
-            assert_eq!(
-                schedule(&[causal]).cuda_profile().unwrap().code,
-                "experimental_attention"
-            );
-            assert_eq!(
-                schedule(std::slice::from_ref(&result))
-                    .cuda_profile()
-                    .unwrap()
-                    .status,
-                "candidate"
-            );
-            assert_eq!(device.kernel_launches(), launches);
-            assert_eq!(result.to_vec::<f32>().unwrap(), [1.; 256]);
+            let x = Array::from_slice(&[1_f32, 2., 3., 4., 5., 6.], [2, 3]) * 2.;
+            let read = |a: &Array| -> Vec<f32> {
+                let view = a.host_view().unwrap();
+                let (shape, strides) = (a.shape(), view.strides());
+                assert_eq!(strides.len(), shape.len());
+                let at = |i: usize, j: usize| i as isize * strides[0] + j as isize * strides[1];
+                (0..shape[0] as usize)
+                    .flat_map(|i| (0..shape[1] as usize).map(move |j| (i, j)))
+                    // SAFETY: an element of the view.
+                    .map(|(i, j)| unsafe {
+                        view.as_ptr().cast::<f32>().wrapping_offset(at(i, j)).read()
+                    })
+                    .collect()
+            };
+            assert_eq!(read(&x), [2., 4., 6., 8., 10., 12.]);
+            assert_eq!(read(&x.t()), [2., 8., 4., 10., 6., 12.]);
+            assert_eq!(read(&x.i(1..)), [8., 10., 12.]);
+            assert!(read(&x.i(..0)).is_empty());
+        });
+    }
+
+    #[test]
+    fn attention_forms_agree_with_the_cpu() {
+        use nuvec_core::fast::{AttentionOptions, scaled_dot_product_attention};
+        fn values() -> Vec<(String, Vec<f32>)> {
+            let mut out = Vec::new();
+            for width in [48, 64, 160] {
+                let wave = |step: f32| {
+                    let n = 4 * 5 * width;
+                    let x: Vec<f32> = (0..n).map(|i| (i as f32 * step).sin()).collect();
+                    Array::from_slice(&x, [1, 4, 5, width])
+                };
+                let (q, k, v) = (wave(0.37), wave(0.11), wave(0.7));
+                let bias: Vec<f32> = (0..25).map(|i| -(i % 7) as f32).collect();
+                let bias = Array::from_slice(&bias, [5, 5]);
+                let keep: Vec<bool> = (0..25).map(|i| i % 5 <= i / 5).collect();
+                let keep = Array::from_slice(&keep, [5, 5]);
+                for (name, options) in [
+                    ("full", AttentionOptions::default()),
+                    ("causal", AttentionOptions::causal()),
+                    ("bias", AttentionOptions::default().mask(&bias)),
+                    ("keep", AttentionOptions::default().mask(&keep)),
+                ] {
+                    let y = scaled_dot_product_attention(&q, &k, &v, 0.125, &options);
+                    out.push((format!("{name} {width}"), y.to_vec::<f32>().unwrap()));
+                }
+            }
+            out
+        }
+        run(|| {
+            let expected = with_stream(Device::cpu(), values);
+            for ((name, got), (_, want)) in values().into_iter().zip(expected) {
+                assert_eq!(got.len(), want.len(), "{name}");
+                for (a, b) in got.iter().zip(&want) {
+                    assert!((a - b).abs() < 2e-5, "{name}: {a} vs {b}");
+                }
+            }
         });
     }
 
@@ -326,13 +311,11 @@ mod hardware {
                 let sign = if i % 128 < 64 { -1. } else { 1. };
                 assert!((v - (angle.cos() + sign * angle.sin())).abs() < 1e-5);
             }
-            let count = Runtime::shared().unwrap().kernel_launches();
-            assert!(
-                fast::rope(&x, 64, true, Some(1e6), 1., &Array::from(0i32), None)
-                    .eval()
-                    .is_err()
-            );
-            assert_eq!(Runtime::shared().unwrap().kernel_launches(), count);
+            // Values past the rotated width pass through.
+            let y = fast::rope(&x, 64, true, Some(1e6), 1., &Array::from(1i32), None);
+            let y = y.to_vec::<f32>().unwrap();
+            assert!((y[0] - (1f32.cos() - 1f32.sin())).abs() < 1e-5);
+            assert_eq!(y[64..128], [1.; 64]);
         });
     }
 
@@ -353,23 +336,7 @@ mod hardware {
                 .map(|j| ((j * 13 % 17) as f32 - 8.) / 16.)
                 .collect();
             let x = Array::from_slice(&data, [4, 320]).i(1..4);
-            let bad_format = Quantized::affine(
-                w.clone(),
-                Array::from_slice(&[1f32; 25], [5, 5]),
-                Array::from_slice(&[0f32; 25], [5, 5]),
-                32,
-                8,
-            );
-            let strided = Array::from_slice(&data, [320, 4]).transpose([1, 0]);
             let before = device.kernel_launches();
-            for y in [
-                strided.quantized_matmul(&q, true),
-                Array::from_slice(&data[..160], [1, 160]).quantized_matmul(&bad_format, true),
-                &w + &w,
-            ] {
-                assert!(schedule(&[y]).validate().is_err());
-            }
-            assert_eq!(before, device.kernel_launches());
             let mut expected = Vec::new();
             for row in data[320..].chunks_exact(320) {
                 for col in words.chunks_exact(40) {
@@ -385,6 +352,12 @@ mod hardware {
             schedule(std::slice::from_ref(&y)).validate().unwrap();
             assert_eq!(y.to_vec::<f32>().unwrap(), expected);
             assert_eq!(device.kernel_launches() - before, 1);
+            let strided = Array::from_slice(&data, [320, 4]).transpose([1, 0]);
+            let packed = strided.multiply(Array::from([1_f32]));
+            assert_eq!(
+                strided.quantized_matmul(&q, true).to_vec::<f32>().unwrap(),
+                packed.quantized_matmul(&q, true).to_vec::<f32>().unwrap()
+            );
             let bf = DType::BF16;
             let reduced = Quantized::affine(w, s.astype(bf), b.astype(bf), 64, 4);
             // One-token decode exercises a partial output block in both formats.
@@ -419,11 +392,516 @@ mod hardware {
         });
     }
 
+    /// Every bf16 operation of a decoder layer agrees with the CPU to a rounding step.
+    #[test]
+    fn half_decoder_operations() {
+        use nuvec_core::fast::{self, AttentionOptions};
+        use nuvec_core::{DType, Quantized, ops};
+        fn values() -> Vec<(&'static str, Vec<f32>)> {
+            let wave = |n: usize, shape: &[usize]| {
+                let x: Vec<f32> = (0..n).map(|i| (i as f32 * 0.37).sin()).collect();
+                Array::from_slice(&x, shape).astype(DType::BF16)
+            };
+            let x = wave(2 * 12 * 128, &[1, 2, 12, 128]);
+            let weight = wave(128, &[128]);
+            let words: Vec<u32> = (0..5 * 32u32)
+                .map(|i| i.wrapping_mul(2_654_435_761))
+                .collect();
+            let table = Array::from_slice(&words, [5, 32]);
+            let (scales, biases) = (wave(20, &[5, 4]), wave(20, &[5, 4]));
+            let ids = Array::from_slice(&[3_u32, 0, 4], [3]);
+            // An odd first row: its scales do not start on a word.
+            let shifted = wave(21, &[21]).i(1..).reshape([5, 4]);
+            let rows = |s: &Array| {
+                let take = |a: &Array| a.take(&ids, 0);
+                Quantized::affine(take(&table), take(s), take(&biases), 64, 4).dequantize(None)
+            };
+            let cache = ops::zeros([1, 2, 16, 128], DType::BF16);
+            let keys = cache.slice_update(&x, (.., .., 1..13, ..));
+            let prefix = keys.i((.., .., ..13, ..));
+            let causal = AttentionOptions::causal();
+            let attend = |q: &Array| {
+                let y = fast::scaled_dot_product_attention(q, &prefix, &prefix, 0.125, &causal);
+                y.transpose([0, 2, 1, 3])
+            };
+            let outputs = [
+                ("rms_norm", fast::rms_norm(&x, &weight, 1e-6)),
+                (
+                    "rope",
+                    fast::rope(&x, 128, false, Some(1e6), 1., &Array::from(3i32), None),
+                ),
+                ("silu", x.multiply(x.sigmoid())),
+                ("add", x.add(x.i((.., .., ..1, ..)))),
+                ("embedding", rows(&scales)),
+                ("shifted embedding", rows(&shifted)),
+                ("cache", keys.clone()),
+                ("join", ops::concatenate(&[x.clone(), prefix.clone()], 2)),
+                ("decode", attend(&x.i((.., .., ..1, ..)))),
+                ("prefill", attend(&x)),
+            ];
+            let read = |a: &Array| a.astype(DType::F32).to_vec::<f32>().unwrap();
+            let mut out: Vec<_> = outputs.iter().map(|(name, a)| (*name, read(a))).collect();
+            let best = x.reshape([24, 128]).argmax(-1).to_vec::<u32>().unwrap();
+            out.push(("argmax", best.into_iter().map(|i| i as f32).collect()));
+            out
+        }
+        run(|| {
+            let expected = with_stream(Device::cpu(), values);
+            for ((name, got), (_, want)) in values().into_iter().zip(expected) {
+                assert_eq!(got.len(), want.len());
+                for (i, (a, b)) in got.iter().zip(&want).enumerate() {
+                    let tolerance = b.abs() / 128. + 4e-3;
+                    assert!((a - b).abs() <= tolerance, "{name} {i}: {a} vs {b}");
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn fused_steps_keep_the_bits_of_separate_kernels() {
+        use nuvec_core::DType;
+        use nuvec_core::graph::{self, BinaryOp, Fused, FusedRef::*, Primitive, UnaryOp};
+        run(|| {
+            for dtype in [DType::F32, DType::BF16] {
+                let wave = |n: usize, step: f32| {
+                    let x: Vec<f32> = (0..n).map(|i| (i as f32 * step).sin() * 9.).collect();
+                    Array::from_slice(&x, [n as i32]).astype(dtype)
+                };
+                let shape = [3, 300];
+                let gate = wave(900, 0.37).reshape(shape);
+                let half = Array::from([0.5_f32]).astype(dtype);
+                let views = [
+                    wave(900, 0.11).reshape(shape),
+                    wave(901, 0.11).i(1..).reshape(shape),
+                    wave(900, 0.11).reshape([300, 3]).t(),
+                    half.broadcast_to(shape),
+                    wave(3, 0.5).reshape([3, 1]).broadcast_to(shape),
+                ];
+                let bits = match dtype {
+                    DType::F32 => u64::from(0.3_f32.to_bits()),
+                    _ => u64::from(nuvec_core::bf16::from_f32(0.3).to_bits()),
+                };
+                let steps = vec![
+                    (Primitive::Unary(UnaryOp::Sigmoid), vec![Input(0)]),
+                    (
+                        Primitive::Binary(BinaryOp::Multiply),
+                        vec![Input(0), Step(0)],
+                    ),
+                    (
+                        Primitive::Binary(BinaryOp::Multiply),
+                        vec![Step(1), Input(1)],
+                    ),
+                    (Primitive::Binary(BinaryOp::Add), vec![Step(2), Constant(0)]),
+                ];
+                let fused =
+                    Fused::with_constants(&[dtype; 2], &[(dtype, bits)], steps, &[3]).unwrap();
+                let read = |x: &Array| {
+                    let x = x.astype(DType::F32).to_vec::<f32>().unwrap();
+                    x.into_iter().map(f32::to_bits).collect::<Vec<_>>()
+                };
+                for (i, up) in views.iter().enumerate() {
+                    let inputs = vec![gate.clone(), up.clone()];
+                    let y = graph::from_primitive(Primitive::Compiled(fused.clone()), inputs);
+                    let add = Array::from([0.3_f32]).astype(dtype);
+                    let want = gate.multiply(gate.sigmoid()).multiply(up).add(&add);
+                    assert_eq!(read(&y.unwrap()[0]), read(&want), "{dtype:?} view {i}");
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn rotations_read_transposed_heads() {
+        use nuvec_core::{DType, fast};
+        run(|| {
+            for (dtype, batch) in [(DType::F32, 1), (DType::BF16, 1), (DType::F32, 2)] {
+                let n = batch * 7 * 3 * 16;
+                let x: Vec<f32> = (0..=n).map(|i| (i as f32 * 0.37).sin()).collect();
+                let x = Array::from_slice(&x, [n + 1]).astype(dtype);
+                // One element in, and heads and tokens swapped.
+                let x = x.i(1..).reshape([batch, 7, 3, 16]).transpose([0, 2, 1, 3]);
+                let packed = x.multiply(Array::from([1_f32]).astype(dtype));
+                for traditional in [false, true] {
+                    let turn = |x: &Array| {
+                        let at = Array::from(5i32);
+                        let y = fast::rope(x, 16, traditional, Some(1e4), 1., &at, None);
+                        y.astype(DType::F32).to_vec::<f32>().unwrap()
+                    };
+                    let count = Runtime::shared().unwrap().kernel_launches();
+                    let got = turn(&x);
+                    let launches = Runtime::shared().unwrap().kernel_launches() - count;
+                    assert_eq!(got, turn(&packed), "{dtype:?} {batch} {traditional}");
+                    // The rotation, a conversion of bf16, and a packing copy of a batch.
+                    let extra = usize::from(dtype == DType::BF16) + usize::from(batch > 1);
+                    assert!(launches as usize <= 2 + extra, "{launches} launches");
+                }
+            }
+        });
+    }
+
+    /// One launch with the bits of the separate norm, rotation and cache write.
+    #[test]
+    fn heads_norm_rotate_and_reach_the_cache_together() {
+        use nuvec_core::{DType, fast};
+        run(|| {
+            let runtime = Runtime::shared().unwrap();
+            let shapes = [(1, 64), (1, 128), (2, 192), (1, 256)];
+            for (dtype, (batch, d)) in [DType::F32, DType::BF16]
+                .into_iter()
+                .flat_map(|t| shapes.map(|s| (t, s)))
+            {
+                let wave = |n: usize, f: f32| {
+                    let x: Vec<f32> = (0..n).map(|i| (i as f32 * f).sin() * 3.).collect();
+                    Array::from_slice(&x, [n]).astype(dtype)
+                };
+                let x = wave(batch * 7 * 3 * d + 1, 0.37);
+                let heads = x.i(1..).reshape([batch as i32, 7, 3, d as i32]);
+                let x = heads.transpose([0, 2, 1, 3]);
+                let (w, old) = (wave(d, 0.11), wave(batch * 3 * 16 * d, 0.7));
+                let rotation = || fast::Rotation {
+                    dims: d as i32,
+                    traditional: false,
+                    base: Some(1e4),
+                    scale: 1.,
+                    freqs: None,
+                };
+                let bits = |x: &Array| {
+                    let x = x.astype(DType::F32).to_vec::<f32>().unwrap();
+                    x.into_iter().map(f32::to_bits).collect::<Vec<_>>()
+                };
+                x.eval().unwrap();
+                w.eval().unwrap();
+                old.eval().unwrap();
+                for norm in [None, Some((&w, 1e-6))] {
+                    let case = format!("{dtype:?} {batch}x{d} norm {}", norm.is_some());
+                    let h = norm.map_or(x.clone(), |(w, eps)| fast::rms_norm(&x, Some(w), eps));
+                    let at = Array::from(5i32);
+                    let want = fast::rope(&h, d as i32, false, Some(1e4), 1., &at, None);
+                    let launches = runtime.kernel_launches();
+                    let got = fast::norm_rope(&x, norm, rotation(), 5, None);
+                    got.eval().unwrap();
+                    assert_eq!(runtime.kernel_launches() - launches, 1, "{case}");
+                    assert_eq!(bits(&got), bits(&want), "{case}");
+                    for shared in [false, true] {
+                        let ones = Array::from([1_f32]).astype(dtype);
+                        let cache = old.multiply(&ones);
+                        let cache = cache.reshape([batch as i32, 3, 16, d as i32]);
+                        cache.eval().unwrap();
+                        let before = bits(&cache);
+                        let reader = shared.then(|| cache.clone());
+                        let written = cache.slice_update(&want, (.., .., 5..12, ..));
+                        let written = bits(&written);
+                        let cache = cache.multiply(&ones);
+                        cache.eval().unwrap();
+                        let alias = shared.then(|| cache.clone());
+                        let launches = runtime.kernel_launches();
+                        let y = fast::norm_rope(&x, norm, rotation(), 5, Some(&cache));
+                        drop(cache);
+                        y.eval().unwrap();
+                        let count = runtime.kernel_launches() - launches;
+                        assert_eq!(count, 1 + u64::from(shared), "{case} shared {shared}");
+                        assert_eq!(bits(&y), written, "{case} shared {shared}");
+                        for kept in reader.iter().chain(&alias) {
+                            assert_eq!(bits(kept), before, "{case}");
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    fn wave(shape: &[i32], f: f32, dtype: nuvec_core::DType) -> Array {
+        let n: i32 = shape.iter().product();
+        let x: Vec<f32> = (0..n).map(|i| (i as f32 * f).sin() * 2.).collect();
+        Array::from_slice(&x, [n]).reshape(shape).astype(dtype)
+    }
+
+    fn floats(x: &Array) -> Vec<f32> {
+        x.astype(nuvec_core::DType::F32).to_vec::<f32>().unwrap()
+    }
+
+    /// Each sequence of a paged batch has the bits of its contiguous cache.
+    #[test]
+    fn paged_attention_has_the_bits_of_contiguous_caches() {
+        use nuvec_core::{DType, fast, ops};
+        run(|| {
+            let runtime = Runtime::shared().unwrap();
+            // [heads, KV heads, queries, width, block], lengths, window.
+            type Case = ([i32; 5], &'static [i32], Option<i32>);
+            let cases: &[Case] = &[
+                ([4, 4, 1, 128, 16], &[37], None),
+                ([8, 2, 1, 128, 32], &[1, 64, 300], None),
+                ([4, 1, 4, 64, 16], &[4, 77], None),
+                ([2, 2, 1, 256, 8], &[9, 513], None),
+                ([4, 2, 3, 256, 8], &[40, 23], Some(11)),
+                ([16, 8, 1, 128, 256], &[640, 639, 600, 17, 1, 2, 3, 4], None),
+                ([8, 2, 1, 128, 32], &[1500, 3000], Some(128)),
+                ([4, 2, 4, 64, 16], &[9, 77], Some(5)),
+            ];
+            for &([hq, hkv, lq, d, bs], lengths, window) in cases {
+                for dtype in [DType::F32, DType::F16, DType::BF16] {
+                    let b = lengths.len() as i32;
+                    let per = (lengths.iter().max().unwrap() + bs - 1) / bs;
+                    let blocks = b * per + 2;
+                    let [k, v] = [0.37, 0.53].map(|f| wave(&[blocks, hkv, bs, d], f, dtype));
+                    let q = wave(&[b, hq, lq, d], 0.71, dtype);
+                    // A shuffled order: the step shares no factor with the block count.
+                    let step = (3..).step_by(2).find(|s| gcd(*s, blocks) == 1).unwrap();
+                    let table: Vec<i32> = (0..b * per).map(|i| (i * step + 1) % blocks).collect();
+                    let tables = Array::from_slice(&table, [b, per]);
+                    let lens = Array::from(lengths.to_vec());
+                    let scale = (d as f32).powf(-0.5);
+                    let sink = wave(&[hq], 0.9, dtype);
+                    for sinks in [None, Some(&sink)] {
+                        let options = match window {
+                            Some(w) => fast::AttentionOptions::causal().window(w),
+                            None => fast::AttentionOptions::causal(),
+                        }
+                        .sinks(sinks);
+                        for x in [&q, &k, &v, &tables, &lens, &sink] {
+                            x.eval().unwrap();
+                        }
+                        let launches = runtime.kernel_launches();
+                        let got =
+                            fast::paged_attention(&q, &k, &v, &tables, &lens, scale, &options);
+                        got.eval().unwrap();
+                        assert_eq!(runtime.kernel_launches() - launches, 1);
+                        for (s, &n) in lengths.iter().enumerate() {
+                            let s = s as i32;
+                            let ids = tables.i((s..s + 1, ..)).reshape([per]);
+                            let own = |cache: &Array| {
+                                let x = cache.take(&ids, 0).transpose([1, 0, 2, 3]);
+                                let x = x.reshape([1, hkv, per * bs, d]);
+                                &x.i((.., .., 0..n, ..)) + &ops::zeros([1], dtype)
+                            };
+                            let (q, k, v) = (q.i((s..s + 1, .., .., ..)), own(&k), own(&v));
+                            let want =
+                                fast::scaled_dot_product_attention(&q, &k, &v, scale, &options);
+                            let want = floats(&want);
+                            let got = floats(&got.i((s..s + 1, .., .., ..)));
+                            let name = (dtype, hq, hkv, lq, d, bs, n, window, sinks.is_some());
+                            assert!(got == want, "{name:?}");
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    fn gcd(a: i32, b: i32) -> i32 {
+        if b == 0 { a } else { gcd(b, a % b) }
+    }
+
+    /// Up to eight queries have the bits each has alone.
+    #[test]
+    fn few_queries_do_not_depend_on_their_number() {
+        use nuvec_core::{DType, fast};
+        run(|| {
+            for (d, n, length) in [(64, 9, 8), (128, 40, 5), (128, 300, 8), (256, 50, 3)] {
+                for dtype in [DType::F32, DType::BF16] {
+                    let q = wave(&[1, 4, length, d], 0.71, dtype);
+                    let [k, v] = [0.37, 0.53].map(|f| wave(&[1, 2, n, d], f, dtype));
+                    let options = fast::AttentionOptions::causal();
+                    let attend = |q: &Array, seen: i32| {
+                        let [k, v] = [&k, &v].map(|x| x.i((.., .., 0..seen, ..)));
+                        floats(&fast::scaled_dot_product_attention(
+                            q, &k, &v, 0.1, &options,
+                        ))
+                    };
+                    let all = attend(&q, n);
+                    let all = Array::from_slice(&all, [1, 4, length, d]);
+                    for i in [0, length / 2, length - 1] {
+                        let row = |x: &Array| x.i((.., .., i..i + 1, ..));
+                        let alone = attend(&row(&q), n - length + 1 + i);
+                        assert!(
+                            floats(&row(&all)) == alone,
+                            "{dtype:?} {d} {n} {length} {i}"
+                        );
+                    }
+                }
+            }
+        });
+    }
+
+    /// Entries and lengths outside the cache are clamped, and no key gives zeros.
+    #[test]
+    fn paged_attention_clamps_hostile_tables_and_lengths() {
+        use nuvec_core::{DType, fast};
+        run(|| {
+            for d in [64, 128, 256] {
+                let [k, v] = [0.37, 0.53].map(|f| wave(&[4, 2, 8, d], f, DType::F32));
+                let q = wave(&[4, 4, 2, d], 0.71, DType::F32);
+                let attend = |table: [i32; 8], lengths: [i32; 4]| {
+                    let tables = Array::from_slice(&table, [4, 2]);
+                    let lengths = Array::from(lengths);
+                    let options = fast::AttentionOptions::causal();
+                    floats(&fast::paged_attention(
+                        &q, &k, &v, &tables, &lengths, 0.1, &options,
+                    ))
+                };
+                let hostile = attend(
+                    [i32::MIN, -1, i32::MAX, 4, 1, 2, 3, 0],
+                    [16, i32::MAX, i32::MIN, 0],
+                );
+                let clamped = attend([0, 0, 3, 3, 1, 2, 3, 0], [16, 16, 0, 0]);
+                assert!(hostile == clamped, "{d}");
+                assert!(hostile.iter().all(|x| x.is_finite()));
+                let half = hostile.len() / 2;
+                assert!(hostile[..half].iter().any(|&x| x != 0.));
+                assert!(hostile[half..].iter().all(|&x| x == 0.));
+            }
+        });
+    }
+
+    /// Rows reach their slots in a cache the graph owns with one launch. Others keep theirs.
+    #[test]
+    fn paged_write_skips_out_of_range_slots() {
+        use nuvec_core::{DType, fast};
+        run(|| {
+            let runtime = Runtime::shared().unwrap();
+            let (blocks, heads, bs, d) = (6, 2, 4, 64);
+            let slots = [-1, 3, blocks * bs, i32::MAX, 7, i32::MIN];
+            let slots = Array::from_slice(&slots, [3, 2]);
+            for dtype in [DType::F32, DType::F16, DType::BF16, DType::U32] {
+                let pool = wave(&[blocks, heads, bs, d], 0.37, DType::F32);
+                let pool = pool.multiply(9.).abs().astype(dtype);
+                // A transposed view.
+                let rows = wave(&[3, heads, 2, d], 0.53, DType::F32);
+                let rows = rows
+                    .multiply(9.)
+                    .abs()
+                    .astype(dtype)
+                    .transpose([0, 2, 1, 3]);
+                for x in [&pool, &rows, &slots] {
+                    x.eval().unwrap();
+                }
+                let mut want = floats(&pool);
+                let new = floats(&rows);
+                let (heads, bs, d) = (heads as usize, bs as usize, d as usize);
+                for (row, slot) in [(1, 3), (4, 7)] {
+                    for h in 0..heads {
+                        let at = ((slot / bs * heads + h) * bs + slot % bs) * d;
+                        let from = (row * heads + h) * d;
+                        want[at..at + d].copy_from_slice(&new[from..from + d]);
+                    }
+                }
+                let before = floats(&pool);
+                let got = fast::paged_write(&pool, &rows, &slots);
+                assert!(floats(&got) == want, "{dtype:?}");
+                assert!(floats(&pool) == before, "{dtype:?}: a held cache changed");
+                let rows = &rows + &Array::from(0i32).astype(dtype);
+                let packed = rows.reshape([6, heads as i32, d as i32]);
+                packed.eval().unwrap();
+                let slots = slots.reshape([6]);
+                slots.eval().unwrap();
+                let owned = &got + &Array::from(0i32).astype(dtype);
+                owned.eval().unwrap();
+                let launches = runtime.kernel_launches();
+                let got = fast::paged_write(&owned, &packed, &slots);
+                drop(owned);
+                got.eval().unwrap();
+                assert_eq!(runtime.kernel_launches() - launches, 1, "{dtype:?}");
+                assert!(floats(&got) == want, "{dtype:?}");
+            }
+        });
+    }
+
+    /// Per-sequence positions and paged slots give the bits of the separate operations.
+    #[test]
+    fn heads_rotate_at_their_own_positions_into_pages() {
+        use nuvec_core::{DType, fast, ops};
+        run(|| {
+            let runtime = Runtime::shared().unwrap();
+            let (b, h, l, blocks, bs) = (3, 2, 2, 5, 4);
+            let positions = Array::from([5i32, 42, 1000]);
+            let slots = Array::from_slice(&[-1, 6, 0, 19, 20, 13], [b, l]);
+            for (dtype, d) in [DType::F32, DType::F16, DType::BF16]
+                .into_iter()
+                .flat_map(|t| [64, 128, 192, 256].map(|d| (t, d)))
+            {
+                let x = wave(&[b, l, h, d], 0.37, dtype).transpose([0, 2, 1, 3]);
+                let w = wave(&[d], 0.11, dtype);
+                let own: Array = (0..d / 2).map(|i| 1.5 + i as f32 * 0.75).collect();
+                for x in [&x, &w, &own, &positions, &slots] {
+                    x.eval().unwrap();
+                }
+                for (norm, freqs) in [(true, false), (false, false), (true, true)] {
+                    let norm = norm.then_some((&w, 1e-6));
+                    let freqs = freqs.then_some(&own);
+                    let base = freqs.is_none().then_some(1e4);
+                    let rotation = || fast::Rotation {
+                        dims: d,
+                        traditional: false,
+                        base,
+                        scale: 1.,
+                        freqs,
+                    };
+                    let case = format!("{dtype:?} {d} {} {}", norm.is_some(), freqs.is_some());
+                    // Each sequence alone, at its position.
+                    let parts: Vec<Array> = [5, 42, 1000]
+                        .iter()
+                        .zip(0..)
+                        .map(|(&at, s)| {
+                            let x = x.i((s..s + 1, .., .., ..));
+                            fast::norm_rope(&x, norm, rotation(), at, None)
+                        })
+                        .collect();
+                    let want = ops::concatenate(&parts, 0);
+                    let launches = runtime.kernel_launches();
+                    let got = fast::norm_rope_at(&x, norm, rotation(), &positions, None);
+                    got.eval().unwrap();
+                    assert_eq!(runtime.kernel_launches() - launches, 1, "{case}");
+                    assert!(floats(&got) == floats(&want), "{case}");
+                    let pool = wave(&[blocks, h, bs, d], 0.7, dtype);
+                    let rows = want.transpose([0, 2, 1, 3]);
+                    let want = floats(&fast::paged_write(&pool, &rows, &slots));
+                    pool.eval().unwrap();
+                    for shared in [true, false] {
+                        let owned = &pool + &Array::from(0f32).astype(dtype);
+                        owned.eval().unwrap();
+                        let kept = shared.then(|| owned.clone());
+                        let launches = runtime.kernel_launches();
+                        let at = (&owned, &slots);
+                        let got = fast::norm_rope_at(&x, norm, rotation(), &positions, at);
+                        drop(owned);
+                        got.eval().unwrap();
+                        let count = runtime.kernel_launches() - launches;
+                        assert_eq!(count, 1 + u64::from(shared), "{case} shared {shared}");
+                        assert!(floats(&got) == want, "{case} shared {shared}");
+                        if let Some(kept) = kept {
+                            assert!(
+                                floats(&kept) == floats(&pool),
+                                "{case}: a held cache changed"
+                            );
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn argmax_takes_the_first_maximum_of_any_width() {
+        run(|| {
+            for width in [1_usize, 2, 3, 5, 8, 9, 1023, 4097, 151_936] {
+                let value = |i: usize| ((i.wrapping_mul(2_654_435_761) >> 7) % 97) as f32;
+                let mut x: Vec<f32> = (0..3 * width).map(|i| value(i % (width + 1))).collect();
+                x[2 * width + width / 2] = f32::NAN;
+                x[3 * width - 1] = f32::NAN;
+                let find = || {
+                    let x = Array::from_slice(&x, [3, width as i32]);
+                    let half = x.astype(nuvec_core::DType::BF16);
+                    [x, half].map(|x| x.argmax(-1).to_vec::<u32>().unwrap())
+                };
+                assert_eq!(find(), with_stream(Device::cpu(), find), "{width}");
+            }
+        });
+    }
+
     #[test]
     fn half_products() {
         run(|| {
-            use nuvec_core::{DType, bf16, f16, schedule};
-            let device = Runtime::shared().unwrap();
+            use nuvec_core::{DType, bf16, f16};
             let ties = [
                 -0_f32,
                 1. + 1. / 2048.,
@@ -439,14 +917,6 @@ mod hardware {
                 let x = Array::from_slice(&[0_f32, 0., 1., 2., 3., 4.], [3, 2]).astype(dtype);
                 let w = Array::from_slice(&[1_f32, 2., 3., 4.], [2, 2]).astype(dtype);
                 let y = x.i((1.., ..)).matmul(&w.t());
-                let before = device.kernel_launches();
-                assert!(
-                    schedule(std::slice::from_ref(&y))
-                        .eval_qualified_cuda()
-                        .is_err()
-                );
-                assert!(y.sin().eval().is_err());
-                assert_eq!(device.kernel_launches(), before);
                 assert_eq!(y.dtype(), dtype);
                 assert_eq!(
                     y.astype(DType::F32).to_vec::<f32>().unwrap(),
@@ -529,10 +999,11 @@ mod hardware {
                     .unwrap(),
                 vec![1.; 16384]
             );
-            let invalid = base.slice_update(&one, (.., 1..3, 0..2, ..));
-            let launches = Runtime::shared().unwrap().kernel_launches();
-            assert!(nuvec_core::schedule(&[invalid]).validate().is_err());
-            assert_eq!(Runtime::shared().unwrap().kernel_launches(), launches);
+            let block = base.slice_update(&one, (.., 1..3, 0..2, ..));
+            for (i, value) in block.to_vec::<f32>().unwrap().into_iter().enumerate() {
+                let inside = (1..3).contains(&(i / 4096)) && i / 128 % 32 < 2;
+                assert_eq!(value, f32::from(u8::from(inside)));
+            }
         });
     }
 
@@ -567,7 +1038,6 @@ mod hardware {
             let device = Runtime::shared().unwrap();
             let initial = device.memory().active;
             assert!(Array::from_slice(&[1_f32; 2], [3]).check().is_err());
-            assert!(Array::from_slice(&[1_i16], [1]).check().is_err());
             assert_eq!(device.memory().active, initial);
 
             let mut raw = nuvec_gpu::cuda::Buffer::new(device, 4).unwrap();
@@ -604,7 +1074,11 @@ mod hardware {
             let x = file.array(4, DType::F32, &[3]).unwrap();
             let y = ranges.array(4, DType::F32, &[3]).unwrap();
             let ids = file.array(4, DType::I32, &[3]).unwrap();
-            assert!(file.array(4, DType::I16, &[3]).is_err());
+            let wide = file.array(8, DType::F64, &[1]).unwrap();
+            assert_eq!(
+                bytemuck::cast_slice::<_, u8>(&wide.to_vec::<f64>().unwrap()),
+                &expected[4..12]
+            );
             drop((file, ranges));
             assert_eq!(
                 bytemuck::cast_slice::<_, u8>(&ids.to_vec::<i32>().unwrap()),
@@ -637,6 +1111,171 @@ mod hardware {
         });
     }
 
+    /// The same kernels with other values and sizes, started while earlier runs still wait: each
+    /// keeps its own arguments. Reads and uploads in between see the work before them.
+    #[test]
+    fn repeated_kernels_keep_their_arguments() {
+        let step = |i: usize| {
+            let n = 64 + i % 7;
+            let x = Array::from_slice(&vec![i as f32 + 1.; n * n], [n, n]);
+            let mut y = x.clone();
+            for _ in 0..5 {
+                let rows = y.matmul(&x.t()).sum(1);
+                y = &x + &(&rows / &rows.max(0)).expand_dims(0) * (i as f32);
+            }
+            y.sum(0)
+        };
+        run(|| {
+            let pending: Vec<_> = (0..48).map(step).collect();
+            for (i, y) in pending.iter().enumerate() {
+                nuvec_core::async_eval(&[y]).unwrap();
+                if i % 9 == 8 {
+                    pending[i - 1].to_vec::<f32>().unwrap();
+                }
+            }
+            for (i, y) in pending.iter().enumerate() {
+                let want = with_stream(Device::cpu(), || step(i).to_vec::<f32>().unwrap());
+                for (got, want) in y.to_vec::<f32>().unwrap().iter().zip(want) {
+                    assert!(
+                        (got - want).abs() <= want.abs() * 1e-5,
+                        "{i}: {got} vs {want}"
+                    );
+                }
+            }
+        });
+    }
+
+    /// In a graph of kernels, those that need nothing of each other may overlap. Here large
+    /// products race small ones that write into the same cache, join, and free memory that
+    /// later kernels take. Integers show every misplaced read.
+    #[test]
+    fn overlapping_kernels_keep_their_order() {
+        use nuvec_core::{DType, ops};
+        run(|| {
+            let (n, heads) = (512usize, 6usize);
+            let eye = |k: f32| {
+                let mut v = vec![0f32; n * n];
+                (0..n).for_each(|i| v[i * n + i] = k);
+                Array::from_slice(&v, [n, n])
+            };
+            let factors: Vec<Array> = (0..heads).map(|h| eye(h as f32)).collect();
+            let mut cache = ops::zeros([heads, n], DType::F32);
+            let mut expected = vec![0f32; heads * n];
+            for round in 0..12 {
+                let row: Vec<f32> = (0..n).map(|i| ((i * 7 + round) % 32) as f32).collect();
+                let x = Array::from_slice(&row, [1, n]);
+                let wide = x.broadcast_to([n, n]);
+                let mut total = ops::zeros([1, n], DType::F32);
+                for (h, factor) in factors.iter().enumerate() {
+                    // Slow, and only its first row counts.
+                    let slow = wide.matmul(factor).i(..1);
+                    let quick = x.add(Array::from(h as f32));
+                    let sum = slow.add(&quick);
+                    let old = cache.i(h..h + 1);
+                    cache = cache.slice_update(&sum.add(&old), (h..h + 1, ..));
+                    total = total.add(sum.multiply(&quick));
+                    for (i, e) in expected[h * n..][..n].iter_mut().enumerate() {
+                        *e += row[i] * h as f32 + row[i] + h as f32;
+                    }
+                }
+                let sums: Vec<f32> = (0..n)
+                    .map(|i| {
+                        let of = |h: f32| (row[i] * h + row[i] + h) * (row[i] + h);
+                        (0..heads).map(|h| of(h as f32)).sum()
+                    })
+                    .collect();
+                nuvec_core::eval(&[&cache, &total]).unwrap();
+                assert_eq!(total.to_vec::<f32>().unwrap(), sums, "round {round}");
+                assert_eq!(cache.to_vec::<f32>().unwrap(), expected, "round {round}");
+            }
+        });
+    }
+
+    /// Work without a kernel runs on the CPU between kernels, and its results return to the GPU.
+    #[test]
+    fn work_without_a_kernel_runs_on_the_cpu() {
+        use nuvec_core::{Complex64, DType, linalg};
+        run(|| {
+            let x = Array::from_slice(&[1_f32, 2., 3., 5.], [2, 2]);
+            let spd = x.matmul(&x.t());
+            let root = linalg::cholesky(&spd, false);
+            let back = (root.matmul(&root.t()) - &spd).abs().max(..);
+            assert!(back.item::<f32>().unwrap() < 1e-5);
+            // Doubles from singles and back, with views and in-place updates on the way.
+            let wide = (&x + &x).astype(DType::F64).t() / 3.0;
+            assert_eq!(wide.dtype(), DType::F64);
+            let thirds = [2. / 3., 2., 4. / 3., 10. / 3.];
+            assert_eq!(wide.to_vec::<f64>().unwrap(), thirds);
+            let set = wide.at((0, ..)).set(Array::from([1_f64, 2.]));
+            assert_eq!(
+                (set.astype(DType::F32) * &x).to_vec::<f32>().unwrap()[..2],
+                [1., 4.]
+            );
+            // The same bits under another type, in either memory.
+            let pairs = (&x + 0_f32).view(DType::Complex64);
+            let pairs = pairs.to_vec::<Complex64>().unwrap();
+            assert_eq!(pairs, [Complex64::new(1., 2.), Complex64::new(3., 5.)]);
+            let deep = (0..8).fold(&x + &x, |x, _| x.expand_dims(0));
+            assert_eq!((&deep + &deep).to_vec::<f32>().unwrap(), [4., 8., 12., 20.]);
+        });
+    }
+
+    /// Arrays of the CPU and of CUDA mix in either direction, whatever their layout, and a host
+    /// array is copied to the GPU once.
+    #[test]
+    fn devices_mix() {
+        run(|| {
+            let on_cpu = |f: &dyn Fn() -> Array| with_stream(Device::cpu(), f);
+            let host = on_cpu(&|| Array::from_slice(&[1_f32, 2., 3., 4., 5., 6.], [2, 3]));
+            let x = Array::from_slice(&[10_f32, 20., 30.], [3]);
+            // Host arrays and views of them in kernels.
+            assert_eq!(
+                (&host + &x).to_vec::<f32>().unwrap(),
+                [11., 22., 33., 14., 25., 36.]
+            );
+            let views = [
+                on_cpu(&|| host.t()),
+                on_cpu(&|| host.i((.., (..).step(-1))).t()),
+                on_cpu(&|| host.i((1, ..)).broadcast_to([2, 3]).t()),
+            ];
+            let want = [
+                [1., 4., 2., 5., 3., 6.],
+                [3., 6., 2., 5., 1., 4.],
+                [4., 4., 5., 5., 6., 6.],
+            ];
+            for (view, want) in views.iter().zip(want) {
+                let want = want.map(|v: f32| v * 2.);
+                assert_eq!((view * 2_f32).to_vec::<f32>().unwrap(), want);
+            }
+            // CUDA results, finished or not, in CPU operations, and back.
+            let y = &x * &x;
+            let z = on_cpu(&|| y.astype(nuvec_core::DType::F64) + 1.);
+            assert_eq!(z.to_vec::<f64>().unwrap(), [101., 401., 901.]);
+            let back = on_cpu(&|| z.astype(nuvec_core::DType::F32)) - &y;
+            assert_eq!(back.to_vec::<f32>().unwrap(), [1.; 3]);
+            let spd = Array::from_slice(&[4_f32, 0., 0., 9.], [2, 2]) + 0_f32;
+            let root = on_cpu(&|| nuvec_core::linalg::cholesky(&spd, false));
+            assert_eq!(
+                root.matmul(&spd).to_vec::<f32>().unwrap(),
+                [8., 0., 0., 27.]
+            );
+            // An update of a host array leaves the original.
+            let one = Array::from([0_f32]);
+            let updated = host.clone().at((0, 0..1)).set(&one);
+            assert_eq!(updated.to_vec::<f32>().unwrap(), [0., 2., 3., 4., 5., 6.]);
+            assert_eq!(host.to_vec::<f32>().unwrap(), [1., 2., 3., 4., 5., 6.]);
+            // The copy stays: a second use allocates its result only.
+            let device = Runtime::shared().unwrap();
+            let large = on_cpu(&|| Array::from_slice(&vec![1_f32; 1 << 20], [1 << 20]));
+            let sum = |x: &Array| (x + 1_f32).sum(0).item::<f32>().unwrap();
+            assert_eq!(sum(&large), 2_097_152.);
+            let active = device.memory().active;
+            assert!(active >= 4 << 20);
+            assert_eq!(sum(&large), 2_097_152.);
+            assert_eq!(device.memory().active, active);
+        });
+    }
+
     #[test]
     fn allocation_failure_does_not_poison_next_graph() {
         run(|| {
@@ -646,7 +1285,12 @@ mod hardware {
             let old = device.set_memory_limit(initial);
             assert_eq!(device.memory().cache, 0);
             for _ in 0..8 {
-                assert!((&x + &x).eval().is_err());
+                let error = (&x + &x).eval().unwrap_err();
+                assert!(error.is_oom());
+                assert!(
+                    error.to_string().contains("16 bytes, 0 are free"),
+                    "{error}"
+                );
             }
             device.set_memory_limit(old);
             assert_eq!(device.memory().active, initial);
@@ -779,131 +1423,6 @@ mod hardware {
     }
 }
 
-#[test]
-fn offline_cuda_profile() {
-    use nuvec_core::{Array, default_stream, schedule};
-    let before = default_stream();
-    let x = Array::from_slice(&[1_f32, 2., 3., 4.], [2, 2]);
-    let y = (x.matmul(&x) + Array::from([1_f32, 2.])).sigmoid().sum(1);
-    let check = |a: &Array| schedule(std::slice::from_ref(a)).cuda_profile().unwrap();
-    assert_eq!(check(&y).status, "candidate");
-    let divided = x.divide(Array::from([3_f32, 2.]));
-    assert_eq!(check(&divided).status, "candidate");
-    assert!(!divided.is_evaluated());
-    let bad = check(&y.sin());
-    assert_eq!(
-        (bad.status, bad.code, bad.operation),
-        ("unsupported", "unsupported_operation", "sin")
-    );
-    assert!(!bad.remedy.is_empty());
-    assert_eq!(check(&x.sum(0)).code, "unsupported_operation");
-    assert_eq!(
-        check(&x.broadcast_to([1, 1, 1, 1, 1, 1, 1, 2, 2])).code,
-        "invalid_layout"
-    );
-    assert_eq!(check(&Array::from([1_i32])).code, "experimental_dtype");
-    assert_eq!(
-        check(&Array::from_slice(&[1_i16], [1])).code,
-        "unsupported_dtype"
-    );
-    assert_eq!(
-        check(&x.astype(nuvec_core::DType::BF16)).status,
-        "experimental"
-    );
-    assert_eq!(schedule(&[]).cuda_profile().unwrap().code, "empty_graph");
-    assert!(!y.is_evaluated());
-    assert_eq!(before, default_stream());
-    assert_eq!(x.sum(0).to_vec::<f32>().unwrap(), [4., 6.]);
-}
-
-#[test]
-fn offline_cuda_refusal_overrides_experimental_prefix() {
-    use nuvec_core::{Array, ops, schedule};
-
-    let x = Array::from_slice(&[1_f32, 2., 3., 4.], [1, 2, 2, 1]);
-    let features = ops::concatenate(&[x.clone(), x], 3);
-    let pooled = features.max([1, 2]);
-    let inspect = |a: &Array| schedule(std::slice::from_ref(a)).cuda_profile().unwrap();
-    assert_eq!(inspect(&features).status, "experimental");
-    let refusal = inspect(&pooled);
-    assert_eq!(
-        (refusal.status, refusal.code, refusal.operation),
-        ("unsupported", "unsupported_operation", "max")
-    );
-    assert!(!features.is_evaluated() && !pooled.is_evaluated());
-    assert_eq!(pooled.to_vec::<f32>().unwrap(), [4., 4.]);
-}
-
-#[test]
-fn strict_cuda_never_submits_or_moves_cpu_work() {
-    use nuvec_core::{Array, DeviceReport, default_stream, schedule, with_stream};
-    with_stream(Device::cpu(), || {
-        let before = default_stream();
-        let x = Array::from_slice(&[1_f32, 2., 3., 4.], [2, 2]);
-        let projection = x.matmul(&x);
-        let inspect = |a: &Array| schedule(std::slice::from_ref(a));
-        for (a, code) in [
-            (projection.sin(), "unsupported_operation"),
-            (projection.sum(0), "unsupported_operation"),
-            (
-                projection.astype(nuvec_core::DType::BF16),
-                "experimental_dtype",
-            ),
-        ] {
-            let r = inspect(&a).cuda_support().unwrap();
-            assert_eq!((r.status, r.code), ("outside_profile", code));
-            assert!(
-                inspect(&a)
-                    .eval_qualified_cuda()
-                    .unwrap_err()
-                    .to_string()
-                    .contains(code)
-            );
-            assert!(!a.is_evaluated());
-        }
-        let _gradient = nuvec_core::grad(|input: &Array| {
-            let square = input * input;
-            assert_eq!(inspect(&square).cuda_support()?.code, "placement");
-            assert!(inspect(&square).eval_qualified_cuda().is_err());
-            assert!(!square.is_evaluated());
-            Ok(square)
-        })(&Array::from(2_f32))
-        .unwrap();
-        let host = DeviceReport::cuda();
-        let r = inspect(&projection).cuda_support().unwrap();
-        if host.is_ready() {
-            assert_eq!(r.code, "cuda_placement");
-        } else {
-            assert_eq!((r.status, r.code), ("unavailable", host.status.code()));
-        }
-        assert!(!r.remedy.is_empty());
-        assert!(inspect(&projection).eval_qualified_cuda().is_err());
-        assert!(!projection.is_evaluated());
-        assert_eq!(default_stream(), before);
-        assert_eq!(projection.to_vec::<f32>().unwrap(), [7., 10., 15., 22.]);
-    });
-}
-
-#[test]
-fn offline_half_products() {
-    use nuvec_core::{Array, DType, schedule};
-    let x = Array::from_slice(&[1_f32; 6], [3, 2]);
-    let check = |a: &Array| schedule(std::slice::from_ref(a)).cuda_profile().unwrap();
-    for dtype in [DType::F16, DType::BF16] {
-        let half = x.astype(dtype);
-        let y = half.i((1.., ..)).matmul(&half.t());
-        assert_eq!(y.dtype(), dtype);
-        assert_eq!(check(&y).status, "experimental");
-        assert_eq!(check(&y.astype(DType::F32)).status, "experimental");
-        assert_eq!(check(&y.sin()).status, "unsupported");
-        assert_eq!(check(&half.t().astype(DType::F32)).status, "unsupported");
-        let batched = half.reshape([1, 3, 2]);
-        let weights = half.reshape([1, 2, 3]);
-        assert_eq!(check(&batched.matmul(&weights)).status, "unsupported");
-        assert!(!half.is_evaluated());
-    }
-}
-
 fn check_probabilities() {
     use nuvec_core::Array;
     for width in [1, 10, 31, 32, 33, 127, 128, 129, 1000, 1024] {
@@ -951,7 +1470,7 @@ fn check_probabilities() {
 fn softmax_controls() {
     nuvec_core::with_stream(Device::cpu(), check_probabilities);
     #[cfg(all(feature = "metal", target_os = "macos"))]
-    if nuvec_core::device_report()[1].array_support() {
+    if nuvec_core::device_report()[1].compiled() {
         nuvec_core::with_stream(Device::gpu(0), check_probabilities);
     }
 }

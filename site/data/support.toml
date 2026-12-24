@@ -1,0 +1,80 @@
+# What runs where. A cell names the tests that prove it; scripts/checks/support_matrix.py
+# refuses names that no longer exist and writes site/content/docs/support.md.
+columns = ["Rust CPU", "Rust Metal", "Rust CUDA", "Python", "Browser"]
+
+[[row]]
+name = "Arrays and element-wise math"
+link = "@/docs/arrays.md"
+"Rust CPU" = ["crates/nuvec-core/tests/mlx.rs"]
+"Rust Metal" = ["crates/nuvec-core/tests/gpu.rs::elementwise_matches_cpu_on_random_layouts"]
+"Rust CUDA" = ["crates/nuvec-core/tests/gpu_primitives.rs::unary", "crates/nuvec-core/tests/gpu_primitives.rs::binary", "crates/nuvec-core/tests/gpu_primitives.rs::reductions"]
+"Python" = ["python/tests/test_ops.py::test_binary_broadcasting"]
+"Browser" = { limit = "Selected operations", tests = ["javascript/tests/gpu.mjs"] }
+
+[[row]]
+name = "Linear algebra"
+link = "@/docs/arrays.md"
+"Rust CPU" = ["crates/nuvec-core/tests/linalg.rs::decompositions_reconstruct_their_input"]
+"Rust Metal" = { limit = "Runs on the CPU", tests = ["crates/nuvec-core/tests/linalg.rs::batches_and_the_gpu_stream_work"] }
+"Rust CUDA" = { limit = "Runs on the CPU", tests = ["crates/nuvec-core/tests/linalg.rs::batches_and_the_gpu_stream_work"] }
+"Python" = ["python/tests/test_linalg.py::test_svd"]
+
+[[row]]
+name = "Gradients and vmap"
+link = "@/docs/transforms.md"
+"Rust CPU" = ["crates/nuvec-core/tests/autodiff.rs::attention_gradients_equal_finite_differences", "crates/nuvec-core/tests/vmap.rs::nested_vmap"]
+"Rust Metal" = ["crates/nuvec-core/tests/autodiff.rs::gradients_on_the_gpu_match_the_cpu", "crates/nuvec-core/tests/vmap.rs::vmap_on_the_gpu_matches_the_cpu"]
+"Rust CUDA" = ["crates/nuvec-core/tests/gpu_primitives.rs::gradients"]
+"Python" = ["python/tests/test_transforms.py::test_higher_order", "python/tests/test_transforms.py::test_vmap"]
+"Browser" = { limit = "Gradients on the CPU", tests = ["javascript/tests/portable.mjs"] }
+
+[[row]]
+name = "Compiled functions"
+link = "@/docs/compile.md"
+"Rust CPU" = ["crates/nuvec-compile/tests/compile.rs::compiled_results_equal_uncompiled_ones"]
+"Rust Metal" = ["crates/nuvec-compile/tests/compile.rs::one_kernel_computes_several_outputs"]
+"Rust CUDA" = ["crates/nuvec-core/tests/gpu_primitives.rs::fused_graphs"]
+"Python" = ["python/tests/test_transforms.py::test_compile"]
+
+[[row]]
+name = "Custom Metal kernels"
+link = "@/docs/kernels.md"
+"Rust Metal" = ["crates/nuvec-core/tests/kernel.rs::templates_scalars_and_multiple_outputs"]
+"Python" = ["python/tests/test_runtime.py::test_metal_kernel"]
+
+[[row]]
+name = "Quantized products"
+link = "@/docs/quantization.md"
+"Rust CPU" = ["crates/nuvec-core/tests/quantized.rs::quantized_matmul_equals_the_dequantized_product"]
+"Rust Metal" = ["crates/nuvec-core/tests/quantized.rs::quantized_matmul_matches_the_cpu_across_kernels"]
+"Rust CUDA" = ["crates/nuvec-core/tests/gpu_primitives.rs::packed_weights"]
+"Python" = ["python/tests/test_nn.py::test_quantize_matches_mlx"]
+"Browser" = { limit = "Affine, 4-bit", tests = ["javascript/tests/gpu.mjs"] }
+
+[[row]]
+name = "Neural-network layers and training"
+link = "@/docs/neural-networks.md"
+"Rust CPU" = ["crates/nuvec-nn/tests/layers_mlx.rs"]
+"Rust Metal" = ["crates/nuvec-nn/tests/mlx.rs"]
+"Rust CUDA" = ["crates/nuvec-nn/tests/layers_mlx.rs"]
+"Python" = ["python/tests/test_nn.py::test_layers_match_mlx", "python/tests/test_training_scripts.py::test_training_matches_mlx"]
+
+[[row]]
+name = "Text generation"
+link = "@/docs/llm.md"
+"Rust CPU" = ["crates/nuvec-lm/tests/lm.rs::qwen3_matches_mlx_lm"]
+"Rust Metal" = ["crates/nuvec-lm/tests/lm.rs::fp_quantized_models_match_mlx_lm"]
+"Rust CUDA" = ["crates/nuvec-lm/tests/cuda_models.rs::families_match_mlx_lm"]
+"Python" = ["python/tests/test_runtime.py::test_mlx_lm_api"]
+"Browser" = { limit = "Qwen3-0.6B-4bit", tests = ["javascript/tests/qwen.mjs"] }
+
+[[row]]
+name = "Continuous batching"
+link = "@/docs/llm.md"
+"Rust Metal" = ["crates/nuvec-lm/tests/batcher.rs::paged_cache_edge_cases"]
+"Rust CUDA" = ["crates/nuvec-lm/tests/batcher.rs::four_requests_yield_the_tokens_of_each_alone"]
+
+[[row]]
+name = "Sharing arrays with NumPy and DLPack"
+link = "@/docs/python.md#share-arrays-with-pytorch-jax-and-other-libraries"
+"Python" = ["python/tests/test_interop.py::test_numpy_shares_every_layout"]

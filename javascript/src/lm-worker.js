@@ -100,7 +100,7 @@ fn main(@builtin(local_invocation_index) lane:u32) {
   if(lane==0u){token[0]=best[0];}
 }`;
 
-async function output({ device, compile, buffer, params, slots, linear, norm, zeros, read, hidden: width, vocab, tile }) {
+async function output({ device, compile, buffer, params, slots, linear, norm, zeros, hidden: width, vocab, tile }) {
   const [lookup, argmax] = await Promise.all([compile(gather(width, vocab)), compile(greedy(vocab))]);
   const ids = buffer(tile), last = buffer(width), hidden = buffer(width);
   const logits = buffer(vocab), token = buffer(1, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC);
@@ -127,11 +127,13 @@ async function output({ device, compile, buffer, params, slots, linear, norm, ze
   const project = bind(linear, hidden, tied, zeros, logits, uniform(1, width, vocab, 0));
   const select = bind(argmax, logits, token);
   return {
-    embed(pass, input) {
-      device.queue.writeBuffer(ids, 0, input);
-      embed(pass, width/64, input.length);
+    // The host's token ids, or the one the previous step selected.
+    feed(encoder, input) {
+      if (input) device.queue.writeBuffer(ids, 0, input);
+      else encoder.copyBufferToBuffer(token, 0, ids, 0, 4);
     },
-    select(encoder, pass, rows, outputSlot) {
+    embed(pass, rows) { embed(pass, width/64, rows); },
+    select(encoder, pass, rows, outputSlot, read) {
       pass.end();
       encoder.copyBufferToBuffer(outputSlot, (rows-1)*width*4, last, 0, width*4);
       const head = encoder.beginComputePass();
@@ -174,15 +176,14 @@ async function open({ weights, tokenizer, checkpoint }) {
   return model.residentBytes;
 }
 
+// The decoder takes up to this many tokens per step.
+const CHUNK = 256;
+
 // A submitted prefill resolves immediately. Yield a task so queued stop
 // messages can run without waiting for GPU completion or reading logits.
 export async function prefill(model, handle, input, shouldStop) {
-  while (input.length > 65) {
-    // Four-row tiles waste three rows at 65. Align without adding a submission.
-    const n = input.length;
-    const rows = n > 96 ? (n <= Math.ceil(n / 65) * 64 ? 64 : 65)
-      : n >= 80 ? n - 32 : 65;
-    await model.append(handle, input.subarray(0, rows), true);
+  while (input.length > CHUNK) {
+    await model.append(handle, input.subarray(0, CHUNK), true);
     if (shouldStop) {
       // scheduler.yield() can prioritize its continuation over a queued Stop.
       if (globalThis.scheduler?.postTask)
@@ -190,14 +191,13 @@ export async function prefill(model, handle, input, shouldStop) {
       else await new Promise(resolve => setTimeout(resolve, 0));
       if (shouldStop()) return null;
     }
-    input = input.subarray(rows);
+    input = input.subarray(CHUNK);
   }
   return input;
 }
 
 async function generate({ prompt, maxTokens, stream, cancellable }) {
-  if (!(prompt instanceof Uint8Array) || !prompt.length || prompt.length > 4096 ||
-      !Number.isInteger(maxTokens) || maxTokens < 1 || maxTokens > 512) throw fail("context");
+  if (!(prompt instanceof Uint8Array) || !prompt.length || !Number.isInteger(maxTokens) || maxTokens < 1) throw fail("context");
   put(prompt);
   let input = new Uint32Array(get(rust.tokenize(maxTokens)));
   const promptTokens = input.length;
@@ -211,22 +211,31 @@ async function generate({ prompt, maxTokens, stream, cancellable }) {
     if (stream && chunk) postMessage({ id: active, chunk });
   }
   const handle = model.start(positions);
+  let next;
   try {
     if (input.length > 65) {
       input = await prefill(model, handle, input, cancellable ? () => stopping : undefined);
       if (!input) return;
     }
+    next = model.append(handle, input);
     for (let i = 0; i < maxTokens; i++) {
-      const id = await model.append(handle, input);
+      // Submit the following step before waiting, so the GPU never idles for the host.
+      const current = next;
+      next = i + 1 < maxTokens ? model.append(handle) : undefined;
+      next?.catch(() => {});
+      const id = await current;
       if (stopping) return;
       if (id === eos) break;
       tokens.push(id);
       emit(id);
-      input = Uint32Array.of(id);
     }
     emit(0xffffffff);
     return { text, tokens, promptTokens, finishReason: tokens.length === maxTokens ? "length" : "eos" };
-  } finally { model.cancel(handle); }
+  } finally {
+    // Its readback buffer must be free before the next request.
+    await next?.catch(() => {});
+    model.cancel(handle);
+  }
 }
 
 // Only acknowledge a stop after generate's finally block has dropped the KV cache.

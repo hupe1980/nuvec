@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use crate::ops::imp::{add, divide, erfinv, minimum, multiply, slice, subtract};
+use crate::ops::imp::{add, divide, erfinv, minimum, multiply, scalar, slice, subtract};
 use crate::primitive::Primitive;
 use crate::{Array, DType, Error, Result, SliceArg, bf16, f16};
 
@@ -156,8 +156,8 @@ pub(crate) fn uniform(
     key: Option<&Array>,
 ) -> Result<Array> {
     let upper = below_one(dtype)?;
-    let lo = Array::from(low).try_astype(dtype)?;
-    let hi = Array::from(high).try_astype(dtype)?;
+    let lo = scalar(low, dtype)?;
+    let hi = scalar(high, dtype)?;
     let range = subtract(&hi, &lo)?;
     let out = divide(&bits(shape, 4, key)?, Array::from(u32::MAX as f32))?;
     let out = minimum(&out, Array::from(upper))?.try_astype(dtype)?;
@@ -177,13 +177,13 @@ pub(crate) fn normal(
     }
     let low = f64::from(f32::from_bits((-1.0f32).to_bits() - 1));
     let samples = uniform(low, 1.0, shape, DType::F32, key)?;
-    let mut applied = Array::from(2f64.sqrt()).try_astype(dtype)?;
+    let mut applied = scalar(2f64.sqrt(), dtype)?;
     if let Some(scale) = scale {
-        applied = multiply(&applied, Array::from(scale).try_astype(dtype)?)?;
+        applied = multiply(&applied, scalar(scale, dtype)?)?;
     }
     let samples = multiply(&applied, erfinv(&samples)?.try_astype(dtype)?)?;
     match loc {
-        Some(loc) => add(Array::from(loc).try_astype(dtype)?, &samples),
+        Some(loc) => add(scalar(loc, dtype)?, &samples),
         None => Ok(samples),
     }
 }

@@ -14,12 +14,17 @@ use crate::array::{PyArr, out};
 use crate::convert::{ArrayArg, Arrays, Operand, to_array};
 use crate::device::{StreamArg, on};
 use crate::dtype::DtypeArg;
+use smallvec::{SmallVec, smallvec};
+
 use crate::error;
 
+/// A shape or axes, inline up to six.
+pub(crate) type IntList = SmallVec<[i32; 6]>;
+
 /// An int or a sequence of ints, without building an exception on the common paths.
-pub(crate) fn ints(obj: &Bound<'_, PyAny>) -> PyResult<Vec<i32>> {
+pub(crate) fn ints(obj: &Bound<'_, PyAny>) -> PyResult<IntList> {
     if obj.is_instance_of::<pyo3::types::PyInt>() {
-        return Ok(vec![obj.extract()?]);
+        return Ok(smallvec![obj.extract()?]);
     }
     if let Ok(t) = obj.cast::<PyTuple>() {
         return t.iter().map(|x| x.extract::<i32>()).collect();
@@ -28,13 +33,13 @@ pub(crate) fn ints(obj: &Bound<'_, PyAny>) -> PyResult<Vec<i32>> {
         return l.iter().map(|x| x.extract::<i32>()).collect();
     }
     if let Ok(i) = obj.extract::<i32>() {
-        return Ok(vec![i]);
+        return Ok(smallvec![i]);
     }
-    obj.extract()
+    obj.extract::<Vec<i32>>().map(IntList::from_vec)
 }
 
 /// `None`, an axis, or a sequence of axes.
-pub(crate) struct AxesArg(pub Vec<i32>);
+pub(crate) struct AxesArg(pub IntList);
 
 impl<'a, 'py> FromPyObject<'a, 'py> for AxesArg {
     type Error = PyErr;
@@ -52,7 +57,7 @@ impl<'a, 'py> FromPyObject<'a, 'py> for AxesArg {
 }
 
 /// An int or a sequence of ints.
-pub(crate) struct Ints(pub Vec<i32>);
+pub(crate) struct Ints(pub IntList);
 
 impl<'a, 'py> FromPyObject<'a, 'py> for Ints {
     type Error = PyErr;
@@ -72,7 +77,7 @@ macro_rules! axes {
                 $e
             }
             Some($crate::ops::AxesArg(v)) => {
-                let $ax = v;
+                let $ax = &v[..];
                 $e
             }
         }
@@ -749,7 +754,7 @@ pub(crate) fn asarray(
     Ok(Py::new(py, out(arr)?)?.into_any())
 }
 
-fn shape_arg(shape: &Bound<'_, PyAny>) -> PyResult<Vec<i32>> {
+fn shape_arg(shape: &Bound<'_, PyAny>) -> PyResult<IntList> {
     ints(shape)
 }
 
@@ -763,7 +768,7 @@ pub(crate) fn zeros(
 ) -> PyResult<PyArr> {
     let shape = shape_arg(shape)?;
     let d = dtype.map_or(DType::F32, |d| d.0);
-    out(on(stream, || ops::zeros(shape, d)))
+    out(on(stream, || ops::zeros(&shape[..], d)))
 }
 
 /// An array of ones.
@@ -776,7 +781,7 @@ pub(crate) fn ones(
 ) -> PyResult<PyArr> {
     let shape = shape_arg(shape)?;
     let d = dtype.map_or(DType::F32, |d| d.0);
-    out(on(stream, || ops::ones(shape, d)))
+    out(on(stream, || ops::ones(&shape[..], d)))
 }
 
 /// An array of ``shape`` filled with ``vals`` (broadcast).
@@ -796,7 +801,7 @@ pub(crate) fn full(
             }
             (v, _) => v,
         };
-        astype_opt(ops::full(shape, vals), dtype)
+        astype_opt(ops::full(&shape[..], vals), dtype)
     }))
 }
 
@@ -1036,7 +1041,7 @@ pub(crate) fn meshgrid<'py>(
 #[pyfunction]
 #[pyo3(signature = (a, /, shape, *, stream = None))]
 pub(crate) fn reshape(a: ArrayArg, shape: Ints, stream: Option<StreamArg>) -> PyResult<PyArr> {
-    out(on(stream, || ops::reshape(&a.0, shape.0)))
+    out(on(stream, || ops::reshape(&a.0, &shape.0[..])))
 }
 
 /// ``a`` with axes ``start_axis`` to ``end_axis`` merged.
@@ -1079,7 +1084,7 @@ pub(crate) fn squeeze(
 #[pyfunction]
 #[pyo3(signature = (a, /, axis, *, stream = None))]
 pub(crate) fn expand_dims(a: ArrayArg, axis: Ints, stream: Option<StreamArg>) -> PyResult<PyArr> {
-    out(on(stream, || ops::expand_dims(&a.0, axis.0)))
+    out(on(stream, || ops::expand_dims(&a.0, &axis.0[..])))
 }
 
 /// ``a`` with its axes permuted (reversed by default).
@@ -1165,7 +1170,7 @@ pub(crate) fn moveaxis(
 #[pyfunction]
 #[pyo3(signature = (a, /, shape, *, stream = None))]
 pub(crate) fn broadcast_to(a: ArrayArg, shape: Ints, stream: Option<StreamArg>) -> PyResult<PyArr> {
-    out(on(stream, || ops::broadcast_to(&a.0, shape.0)))
+    out(on(stream, || ops::broadcast_to(&a.0, &shape.0[..])))
 }
 
 /// Broadcast arrays against each other.
@@ -1704,7 +1709,7 @@ pub(crate) fn tensordot(
                     ));
                 }
                 let y = pair.pop().unwrap_or_default();
-                Some((Ints(pair.pop().unwrap_or_default()), Ints(y)))
+                Some((Ints(pair.pop().unwrap_or_default().into()), Ints(y.into())))
             }
         },
     };

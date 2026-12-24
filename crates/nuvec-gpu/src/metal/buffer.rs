@@ -183,7 +183,10 @@ impl Device {
         let Some(raw) = raw else {
             // SAFETY: Metal did not take the mapping, so it is still ours to release.
             unsafe { libc::munmap(ptr, map_len) };
-            return Err(GpuError::OutOfMemory(len));
+            return Err(GpuError::OutOfMemory {
+                bytes: len,
+                free: None,
+            });
         };
         // Over the memory limit: refused before anything is wired; dropping `raw`
         // unmaps the file.

@@ -9,8 +9,8 @@ use crate::primitive::{Primitive, ScatterReduce};
 use crate::view::normalize_axis;
 use crate::{Array, Error, Result, SliceArg, promote_types};
 
-fn single(primitive: Primitive, inputs: Vec<Array>) -> Result<Array> {
-    Ok(Array::from_op(primitive, inputs)?.swap_remove(0))
+fn single(primitive: Primitive, inputs: impl crate::array::IntoInputs) -> Result<Array> {
+    Array::from_op_single(primitive, inputs)
 }
 
 fn isize_shape(shape: &[usize]) -> Vec<isize> {
@@ -66,7 +66,7 @@ fn broadcast_except(
 pub(crate) fn take_along_axis(a: &Array, indices: &Array, axis: isize) -> Result<Array> {
     let axis = normalize_axis(axis, a.ndim())?;
     let (a, indices) = broadcast_except(a, indices, axis, true)?;
-    single(Primitive::GatherAxis { axis }, vec![a, indices])
+    single(Primitive::GatherAxis { axis }, [a, indices])
 }
 
 /// The elements of `a` at `indices` along `axis` (MLX's `take`): the axis is replaced by
@@ -83,7 +83,7 @@ pub(crate) fn take(a: &Array, indices: &Array, axis: Option<isize>) -> Result<Ar
     let mut full = a.dims().to_vec();
     full[axis] = m;
     let flat = broadcast_to(&reshape(indices, &along)?, &full)?;
-    let out = single(Primitive::GatherAxis { axis }, vec![a.clone(), flat])?;
+    let out = single(Primitive::GatherAxis { axis }, [a.clone(), flat])?;
     let mut shape = isize_shape(&a.dims()[..axis]);
     shape.extend(isize_shape(indices.dims()));
     shape.extend(isize_shape(&a.dims()[axis + 1..]));

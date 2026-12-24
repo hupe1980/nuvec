@@ -85,9 +85,6 @@ impl AttentionCache {
                 "expected float32 inference inputs on the same stream",
             ));
         }
-        if q.device().backend() == "cuda" && !matches!(width, 64 | 128 | 256) {
-            return Err(invalid("CUDA requires head width 64, 128 or 256"));
-        }
         let remaining = self.capacity - self.len;
         if tokens > remaining {
             return Err(invalid(&format!(

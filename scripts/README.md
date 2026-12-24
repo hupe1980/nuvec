@@ -50,26 +50,16 @@ The tests use temporary directories and mock remote provisioning. The first run 
 
 Add standalone comparisons under `benchmarks/`, fixture generators under `fixtures/` and offline checks under `tests/<subject>/test_*.py`. Run the latter through the recipe so Python can import the collectors. Shared collectors, evidence replay tools and release entry points live here at the top level. Some records verify the collector's exact bytes. Keep those files stable when reorganizing unrelated tools.
 
-## Verify CUDA workloads
+## Rent a CUDA host
 
-Run the [device test](../site/content/docs/gpu.md#how-do-i-verify-cuda-execution) to check a Linux GPU with synthetic inputs. The full `cuda_spike.sh` suite also runs the test under Compute Sanitizer. A CPU-only build can check graph errors and offline plans.
+`cuda_remote.py session` rents a RunPod host, copies the sources of Git HEAD there, runs a command and terminates the host. It reads `RUNPOD_API_KEY` from the environment or `.env` and never sends it on. [Release procedure](../RELEASING.md#linux-cuda)
 
-## Compare CUDA projections
+| Option | Effect |
+|---|---|
+| `--gpu NAMES` | GPUs to try, separated by commas |
+| `--max-hourly PRICE` | Terminate at once if the host costs more |
+| `--ready-timeout SECONDS` | Give up on a host without SSH (default 480) |
+| `--work-timeout SECONDS` | Limit for upload and command. Exits with 124 |
+| `--require-driver VERSION` | Refuse another driver before the upload |
 
-Build the `cuda_qualify` example in two trusted checkouts and save each executable under a different name. Use the same toolkit, build options and GPU for both. [Run the comparison](../site/content/docs/gpu.md#how-do-i-compare-two-cuda-builds-with-mlx) after other work stops. The command executes the supplied binaries.
-
-Review the capture with `python3 scripts/cuda_projection.py --review comparison.json`. This offline command checks all six orders and recomputes median and p95 ratios for inclusive time, resident execution and readback. Only inclusive and resident medians trigger regression warnings. Use the same script revision for collection and review.
-
-For a compiler change, [compare three builds](../site/content/docs/gpu.md#did-changing-the-rust-compiler-affect-cuda-latency) with `--compare-builds GPU BEFORE AFTER CONTROL`. Compile the candidate twice, once with each compiler. Use the previous compiler for CONTROL and the release for BEFORE. The same offline review command handles both formats.
-
-## Physical CUDA checks
-
-Run `cargo test --locked -p nuvec --example cuda_qualify` for offline identity and CPU recovery checks. Follow the [Linux CUDA procedure](../RELEASING.md#linux-cuda) for the A40 and L4 tests.
-
-The CUDA test runner rejects missing or ignored required cases. It runs memcheck on the suite and initcheck, synccheck and racecheck on selected projection and attention kernels.
-
-`python scripts/cuda_remote.py session --gpu "NVIDIA L4" --require-driver 595.112.07 --max-hourly 0.80 --work-timeout 1200 -- env TESTS_ONLY=1 bash scripts/cuda_spike.sh` allocates a paid host. The optional `--require-driver` checks the exact driver **after allocation and before upload**. A mismatch or failed query stops the session without allocating a replacement. Startup can incur charges.
-
-The helper uses `RUNPOD_API_KEY` locally and sends a filtered snapshot of Git HEAD. Check the commit before allocation. Sync rejects symlinks and verifies every exported file against local SHA-256 checksums before the session command runs. The example rejects an allocated rate above $0.80/hour before SSH and limits upload plus execution to 20 minutes after startup. Verify the termination message. If interrupted, inspect the dashboard and retry `python scripts/cuda_remote.py down` for the recorded pod.
-
-A running pod can still lack an SSH endpoint or a completed setup. The helper reports the last startup stage without forwarding SSH diagnostics. A failed startup gives no GPU evidence.
+Startup is billed. A host on which CUDA does not initialise is refused before the upload, and a failed start gives no evidence about the GPU. Files are compared by SHA-256 after the copy. If you interrupt a session, run `python3 scripts/cuda_remote.py down`.

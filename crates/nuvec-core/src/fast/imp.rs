@@ -1,13 +1,12 @@
 //! The implementation of the fused operations (see [`crate::fast`]): `Result`-returning
 //! bodies, kernels' records and fallback graphs.
 
-use crate::cast::Canon;
 use crate::indexing::stack;
 use crate::kernels::Operand;
 use crate::ops::imp::zeros;
 use crate::ops::imp::{
-    self as ops, add, arange, astype, broadcast_to, cos, divide, equal, exp, expand_dims, filled,
-    less, log, max, mean, multiply, reshape, sin, slice, squeeze, stop_gradient, subtract, sum,
+    self as ops, add, arange, astype, broadcast_to, cos, divide, equal, exp, expand_dims, less,
+    log, max, mean, multiply, reshape, scalar, sin, slice, squeeze, stop_gradient, subtract, sum,
     where_,
 };
 use crate::primitive::Primitive;
@@ -297,11 +296,6 @@ fn float(bits: u32) -> f32 {
     f32::from_bits(bits)
 }
 
-/// A 0-D array holding `value` in `dtype`.
-fn scalar(value: f64, dtype: DType) -> Result<Array> {
-    filled(&[], dtype, |_| Canon::Float(value))
-}
-
 /// Whether the kernels cover `dtype` on the current stream.
 pub(crate) fn on_gpu(dtype: DType, size: usize) -> bool {
     default_stream().device.kind == DeviceKind::Gpu
@@ -319,31 +313,118 @@ pub(crate) fn rows_on_gpu(dtype: DType, size: usize, axis: usize) -> bool {
         || (on_gpu(dtype, 1) && axis < i32::MAX as usize && size / axis * 1024 < u32::MAX as usize)
 }
 
-/// Records a fused GPU operation when supported, otherwise builds its fallback graph.
-/// CUDA validates recorded RMS normalization during graph validation, including empty inputs.
+/// Records a fused operation if the current stream's device has a kernel for it, otherwise
+/// builds its fallback graph.
 pub(crate) fn record_or_fallback(op: FastOp, inputs: Vec<Array>) -> Result<Vec<Array>> {
-    let x = &inputs[0];
-    let gpu = match op {
-        #[cfg(all(feature = "cuda", target_os = "linux"))]
-        FastOp::RmsNorm { .. } | FastOp::Rope { .. }
-            if default_stream().device.kind == DeviceKind::Cuda =>
-        {
-            true
-        }
-        FastOp::Softmax { .. } | FastOp::LogSumExp | FastOp::CausalSoftmax { .. } => {
-            rows_on_gpu(x.dtype(), x.size(), x.dims().last().copied().unwrap_or(1))
-        }
-        // Packed KV codes use the same in-place scatter as floating-point paged caches.
-        FastOp::PagedWrite if x.dtype() == DType::U32 => {
-            default_stream().device.kind == DeviceKind::Gpu
-                && (1..u32::MAX as usize).contains(&x.size())
-        }
-        _ => on_gpu(x.dtype(), x.size()),
-    };
-    if gpu {
+    if op.has_kernel(&inputs) {
         Array::from_op(Primitive::Fast(op), inputs)
     } else {
         op.fallback(&inputs)
+    }
+}
+
+impl FastOp {
+    /// Whether the current stream's device has a kernel for this operation.
+    pub(crate) fn has_kernel(&self, inputs: &[Array]) -> bool {
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        if default_stream().device.kind == DeviceKind::Cuda {
+            let metas: Vec<&crate::array::Output> = inputs.iter().map(Array::out).collect();
+            return self.on_cuda(&metas);
+        }
+        let x = &inputs[0];
+        match self {
+            Self::Softmax { .. } | Self::LogSumExp | Self::CausalSoftmax { .. } => {
+                rows_on_gpu(x.dtype(), x.size(), x.dims().last().copied().unwrap_or(1))
+            }
+            // Packed KV codes use the same in-place scatter as floating-point paged caches.
+            Self::PagedWrite if x.dtype() == DType::U32 => {
+                default_stream().device.kind == DeviceKind::Gpu
+                    && (1..u32::MAX as usize).contains(&x.size())
+            }
+            _ => on_gpu(x.dtype(), x.size()),
+        }
+    }
+
+    /// Whether a CUDA kernel takes operands of these types and shapes.
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    pub(crate) fn on_cuda(&self, inputs: &[&crate::array::Output]) -> bool {
+        let x = inputs[0];
+        if matches!(self, Self::PagedWrite) {
+            let &[_, _, block, width] = x.shape.as_slice() else {
+                return false;
+            };
+            return block.is_power_of_two() && (width * x.dtype.size()).is_multiple_of(16);
+        }
+        let float = |d: DType| matches!(d, DType::F32 | DType::BF16 | DType::F16);
+        if x.size == 0 || !float(x.dtype) || x.shape.len() > nuvec_gpu::cuda::ptx::MAX_DIMS {
+            return false;
+        }
+        let last = x.shape.last().copied().unwrap_or(1);
+        match self {
+            Self::RmsNorm { .. } | Self::AddRmsNorm { .. } => {
+                inputs.iter().all(|a| a.dtype == x.dtype)
+            }
+            Self::Softmax { .. } => last <= 1024,
+            Self::MoeRoute { .. } | Self::WeightedSum => true,
+            // One position for all rows.
+            Self::Rope {
+                forward: true,
+                dims,
+                ..
+            } => {
+                inputs[1].dtype == DType::I32
+                    && inputs[1].size == 1
+                    && last == *dims
+                    && inputs.get(2).is_none_or(|f| f.dtype == DType::F32)
+            }
+            // Whole heads rotated in halves, at one position.
+            Self::NormRope {
+                dims,
+                traditional: false,
+                cache,
+                positions,
+                paged,
+                ..
+            } => {
+                // `[cache | pool, slots,] x, w[, positions][, freqs]`.
+                let first = usize::from(*cache) + usize::from(*paged);
+                let (x, w) = (inputs[first], inputs[first + 1]);
+                let freqs = inputs.get(first + 2 + usize::from(*positions));
+                [inputs[0], w].iter().all(|a| a.dtype == x.dtype)
+                    && freqs.is_none_or(|f| f.dtype == DType::F32)
+                    && (!paged || inputs[0].shape[2].is_power_of_two())
+                    && x.size > 0
+                    && x.shape[3] == *dims
+                    && dims.is_multiple_of(64)
+                    && *dims <= 256
+            }
+            Self::GatherQmm {
+                quant,
+                transpose: true,
+                global_scale: false,
+            } => {
+                let vectors = x.shape.len() >= 2 && x.shape[x.shape.len() - 2] == 1;
+                vectors && crate::quantized::cuda_format(*quant).is_some()
+            }
+            Self::PagedAttention { .. } => {
+                matches!(last, 64 | 128 | 256)
+                    && inputs[1].shape[2].is_power_of_two()
+                    && inputs[3].size > 0
+                    && x.size > 0
+            }
+            Self::Attention {
+                causal,
+                mask: false,
+                passes: 0,
+                lse: false,
+                ..
+            } => plan::cuda_kernel(
+                x.dtype,
+                [&x.shape, &inputs[1].shape, &inputs[2].shape],
+                *causal,
+            ),
+            _ => false,
+        }
     }
 }
 

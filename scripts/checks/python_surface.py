@@ -44,7 +44,6 @@ EXCLUDED = {
     "core.exporter": "MLX's .mlxfn export format is not supported",
     "core.FunctionExporter": "MLX's .mlxfn export format is not supported",
     "core.export_to_dot": "graph export to DOT is not supported",
-    "core.from_dlpack": "zero-copy DLPack needs unsafe code, which the binding forbids",
     "core.ThreadLocalStream": "nuvec streams are thread-local already",
     "core.ArrayLike": "nanobind's implicit-conversion helper type, not an API",
     "fast.cuda_kernel": "custom CUDA source kernels are not supported",

@@ -20,18 +20,15 @@ nuvec-kernels.workspace = true
 [features]
 default = ["metal"]
 metal = ["nuvec-kernels/metal", "dep:block2", "dep:dispatch2", "dep:objc2", "dep:objc2-metal"]
-# The CUDA runtime (Linux): NVIDIA's cuda-rust, which needs CUDA ≥ 13.0 headers
-# and libclang to build. Without it, or off Linux, `nuvec_gpu::cuda` does not exist.
-cuda = ["nuvec-kernels/cuda", "dep:cuda-core", "dep:cuda-async", "dep:cutile", "dep:half", "dep:nvml-wrapper"]
+# The CUDA runtime (Linux). It opens the driver at run time and needs nothing to build. Off
+# Linux `nuvec_gpu::cuda` does not exist.
+cuda = ["nuvec-kernels/cuda", "dep:libc"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
-cuda-core = { version = "=0.4.0", optional = true }
-nvml-wrapper = { version = "0.13", optional = true }
-cuda-async = { version = "=0.4.0", optional = true }
-cutile = { version = "=0.4.0", optional = true }
-half = { workspace = true, optional = true }
+libc = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
+half.workspace = true
 libm = "0.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]

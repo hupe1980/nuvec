@@ -1,6 +1,6 @@
-//! Lazy arrays and automatic differentiation on CPU and Apple Metal.
+//! Lazy arrays and automatic differentiation on CPU, Apple Metal and NVIDIA CUDA.
 //! Build a graph with array operations, then read a value to evaluate it.
-//! On Linux, the `cuda` feature supports selected NVIDIA GPU operations.
+//! CUDA needs Linux and only the NVIDIA driver.
 //! The default `accelerate` feature uses Apple’s system BLAS and LAPACK on macOS.
 //!
 //! ```
@@ -87,16 +87,13 @@
 //!   facts in [`metal`].
 //! - **I/O** ([`io`]): safetensors, GGUF and npy, memory-mapped without a copy.
 //!
-//! The default stream of each thread is the GPU's when Metal is available, else the CPU's
+//! The default stream of each thread is the GPU's when Metal or CUDA is ready, else the CPU's
 //! ([`set_default_stream`] changes it per thread). Several threads may evaluate arrays that
 //! share work. A transform (`grad`, `vmap`, `compile`, …) traces on the calling thread:
 //! evaluating its tracers on another thread inside it (rayon, say) is unsupported.
 //!
-//! On Linux the `cuda` feature supports selected operations,
-//! including float32 attention and four-bit affine projections.
-//! Check [`device_report`] and create inputs and operations together inside
-//! [`with_stream`] using [`Device::cuda`] at ordinal zero. CUDA evaluation waits
-//! for each compute node and rejects unsupported graphs.
+//! [`device_report`] tells which backends are ready. Operations without a CUDA kernel, such as
+//! `linalg`, return an error there: run them inside [`with_stream`] on the CPU.
 //!
 //! The crate root holds the types, [`array!`], evaluation, transforms and streams; the
 //! operations are [`Array`] methods with their free-function mirrors in [`ops`];
@@ -125,9 +122,8 @@
 //!   low bits than its one-row product. The row-wise operations of a decode step are
 //!   row-independent always: `rms_norm`, `add_rms_norm`, `rope` and `norm_rope` with
 //!   per-row offsets, element-wise operations, vector attention over equal key lengths,
-//!   `gated_delta` and `gated_delta_slots`. On the CPU every product of up to
-//!   16 rows reduces each element in one order that depends only on K, so these rules hold
-//!   there too, in or outside [`with_row_exact`].
+//!   `gated_delta` and `gated_delta_slots`. The same
+//!   rules hold on the CPU, there for products of up to 16 rows.
 //! - **Batch items of quantized products:** under [`with_row_exact`], a quantized product
 //!   over `[B, L, K]` (tiled, `L` above the matrix-vector limit) gives each item the bits of
 //!   its product alone (`[1, L, K]`): the split-K partitions are counted per item, so
@@ -191,19 +187,19 @@ pub use nuvec_core::tree::{
     LeafKind, Leaves, LoadMode, Param, Static, Tree, TreeDef, Visit, VisitMut, Visitor, VisitorMut,
 };
 pub use nuvec_core::{
-    Array, ArrayIndex, At, Axes, Axis, BackendStatus, Category, Complex64, CudaProfile,
-    CudaSupport, CustomFunction, CustomFunctionFlat, DType, Device, DeviceKind, DeviceReport,
-    Element, Ellipsis, Error, GatherQmm, GradOutput, InAxes, InAxis, IntoResult, IntoShape,
-    NewAxis, OpErrorKind, OutAxes, QqmmWeight, Quant, QuantMode, Quantized, Result, Scalar,
-    ScalarOperand, ScalarOrArray, ScanOptions, ScatterReduce, Scheduled, Step, Stepped, Stream,
-    VarOptions, Vmap, array, async_eval, at_least_float, bf16, checkpoint, checkpoint_flat,
-    custom_function, custom_function_flat, default_device, default_stream, device_report, eval,
-    f16, grad, grad_flat, jvp, jvp_flat, promote_types, schedule, set_default_stream,
-    value_and_grad, value_and_grad_flat, vjp, vjp_flat, vmap, vmap_flat, with_stream,
+    Array, ArrayIndex, At, Axes, Axis, BackendStatus, Category, Complex64, CustomFunction,
+    CustomFunctionFlat, DType, Device, DeviceKind, DeviceReport, Element, Ellipsis, Error,
+    GatherQmm, GradOutput, HostView, InAxes, InAxis, IntoResult, IntoShape, NewAxis, OpErrorKind,
+    OutAxes, QqmmWeight, Quant, QuantMode, Quantized, Result, Scalar, ScalarOperand, ScalarOrArray,
+    ScanOptions, ScatterReduce, Scheduled, Step, Stepped, Stream, VarOptions, Vmap, array,
+    async_eval, at_least_float, bf16, checkpoint, checkpoint_flat, custom_function,
+    custom_function_flat, default_device, default_stream, device_report, eval, f16, grad,
+    grad_flat, jvp, jvp_flat, promote_types, schedule, set_default_stream, value_and_grad,
+    value_and_grad_flat, vjp, vjp_flat, vmap, vmap_flat, with_stream,
 };
 pub use nuvec_core::{
-    ROW_INDEPENDENT_ROWS, fast, graph, linalg, ops, random, row_exact, speculative, tree,
-    with_row_exact,
+    ROW_INDEPENDENT_ROWS, fast, graph, linalg, ops, random, row_exact, set_tf32, speculative, tf32,
+    tree, with_row_exact,
 };
 pub use nuvec_io::{load_into, save};
 

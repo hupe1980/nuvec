@@ -149,7 +149,7 @@ jobs:
       - uses: taiki-e/install-action@a4d3f3f761dcd95cce1b72cb61cb6d1963438177 # v2.87.30
         with:
           tool: just,ripgrep
-      - run: just layering internal-paths api-hygiene no-hand-visits notices docs-claims
+      - run: just layering internal-paths api-hygiene no-hand-visits notices docs-claims support-matrix
       - run: just docs-rs
       - run: just doc-snippets
       - run: just msrv
@@ -172,13 +172,14 @@ jobs:
         with:
           tool: just
       - run: just msrv
-      - name: Check all features with CUDA headers
+      - name: CUDA driver declarations match cuda.h
         run: |
           sdk="$RUNNER_TEMP/cuda-headers"
-          python3 -m pip install --only-binary=:all: --no-deps --target "$sdk" \
-            nvidia-cuda-runtime==13.2.86 nvidia-cuda-crt==13.2.86 \
-            nvidia-cuda-cccl==13.2.86 nvidia-curand==10.4.5.76
-          CUDA_TOOLKIT_PATH="$sdk/nvidia/cu13" cargo check --locked --workspace --all-targets --all-features
+          python3 -m pip install --only-binary=:all: --no-deps --target "$sdk" nvidia-cuda-runtime==13.2.86
+          python3 scripts/checks/cuda_driver.py "$sdk/nvidia/cu13/include/cuda.h"
+      - name: Check all features
+        run: |
+          cargo check --locked --workspace --all-targets --all-features
           cargo test --locked -p nuvec --test api_surface -p nuvec-nn --test dense_parity
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
       - name: Resume MNIST on synthetic CPU inputs
@@ -202,6 +203,6 @@ jobs:
           NUVEC_TSC="$RUNNER_TEMP/nuvec-types/node_modules/.bin/tsc" bash javascript/scripts/check-pack.sh
       - name: Test device checks and benchmarks offline
         run: |
-          cargo test --locked -p nuvec --example cuda_qualify --test device_report
+          cargo test --locked -p nuvec --test device_report
           PYTHONPATH=scripts python3 -m unittest scripts.tests.gpu.test_bench_cuda
       - run: cargo test --locked -p nuvec-core -p nuvec-cpu -p nuvec-io -p nuvec-kernels -p nuvec-gpu

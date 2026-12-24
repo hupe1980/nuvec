@@ -10,9 +10,11 @@
 //!   elimination).
 //!
 //! Later calls replay the simplified graph without running the function again.
-//! On Metal, eligible element-wise chains fuse into a generated kernel. Scalar
+//! On Metal and CUDA, eligible element-wise chains fuse into a generated kernel. Scalar
 //! constants become literals. Fused `power` can differ in the low bits because
-//! it uses Metal's fast math. CPU and CUDA replay without this fusion pass.
+//! it uses Metal's fast math. A CUDA kernel has the bits of its separate steps, and fuses
+//! addition, multiplication, division, maximum, `exp`, `erf` and `sigmoid` in float32 and
+//! bfloat16. The CPU replays without this fusion pass.
 //!
 //! ```
 //! use nuvec_compile::compile;
@@ -46,9 +48,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 use nuvec_core::graph::{self, Fused, FusedRef, Primitive};
 use nuvec_core::tree::{Tree, TreeDef};
 use nuvec_core::{
-    Array, Complex64, DType, DeviceKind, Error, IntoResult, Result, Stream, bf16, default_stream,
-    f16, random,
+    Array, Complex64, DType, Device, DeviceKind, Error, IntoResult, Result, Stream, bf16,
+    default_stream, f16, random,
 };
+use smallvec::SmallVec;
 
 /// Dimension sizes as `usize`.
 fn dims(a: &Array) -> Vec<usize> {
@@ -254,7 +257,7 @@ impl Options {
 /// Returns `f` compiled: a function with the same results that traces `f` once per input
 /// structure (the [`TreeDef`]: paths, leaf kinds, trainable bits, enum variants, mode flags
 /// and static fields), leaf dtypes and shapes, and default stream, and replays the
-/// simplified graph on later calls. Metal also fuses eligible element-wise chains.
+/// simplified graph on later calls. GPUs also fuse eligible element-wise chains.
 ///
 /// `f` takes a tree (an array, a tuple, a struct) and returns one, directly or as a
 /// `Result`; it may borrow locals (the cache stores tapes, not `f`). Write the closure's
@@ -627,7 +630,7 @@ struct Tape {
 const MAX_VIEWS: usize = 64;
 
 impl Tape {
-    /// Traces `f` on placeholders like `inputs`, simplifies the graph and, on Metal,
+    /// Traces `f` on placeholders like `inputs`, simplifies the graph and, on a GPU,
     /// fuses element-wise chains.
     fn trace(
         f: &mut dyn FnMut(&[Array]) -> Result<Vec<Array>>,
@@ -645,8 +648,8 @@ impl Tape {
         if shapeless {
             tape.make_shapeless()?;
         }
-        if stream.device.kind == DeviceKind::Gpu {
-            tape.fuse(inputs);
+        if stream.device.kind != DeviceKind::Cpu {
+            tape.fuse(inputs, stream.device);
         }
         tape.offsets.reserve(tape.steps.len() + 1);
         tape.offsets.push(0);
@@ -671,11 +674,15 @@ impl Tape {
             Ref::Step(s, o) => values[self.offsets[s] + o].clone(),
         };
         for step in &self.steps {
-            let mut args: Vec<Array> = step.inputs.iter().map(|r| get(r, &values)).collect();
             if self.shapeless && is_element_wise(&step.primitive) {
+                let mut args: Vec<Array> = step.inputs.iter().map(|r| get(r, &values)).collect();
                 self.broadcast_operands(step, &mut args)?;
+                graph::append_primitive(step.primitive.clone(), args, &mut values)?;
+            } else {
+                let args: SmallVec<[Array; 2]> =
+                    step.inputs.iter().map(|r| get(r, &values)).collect();
+                graph::append_primitive(step.primitive.clone(), args, &mut values)?;
             }
-            graph::append_primitive(step.primitive.clone(), args, &mut values)?;
         }
         Ok(self.outputs.iter().map(|r| get(r, &values)).collect())
     }
@@ -692,8 +699,11 @@ impl Tape {
             shape = graph::broadcast_shapes(step.primitive.name(), &shape, s)?;
         }
         let expand = |a: &Array| {
-            graph::from_primitive(Primitive::Broadcast(shape.clone()), vec![a.clone()])
-                .map(|mut v| v.remove(0))
+            graph::from_primitive(
+                Primitive::Broadcast(shape.as_slice().into()),
+                vec![a.clone()],
+            )
+            .map(|mut v| v.remove(0))
         };
         for ((a, s), r) in args.iter_mut().zip(&shapes).zip(&step.inputs) {
             if *s == shape {
@@ -834,14 +844,16 @@ impl Tape {
     /// that consumes it is in the group and the kernel limits hold. A joining step that is
     /// also an output of the function becomes another output of the fused step. So nothing
     /// outside a group consumes its inner values, and the graph stays acyclic.
-    fn fuse(&mut self, inputs: &[Array]) {
+    fn fuse(&mut self, inputs: &[Array], device: Device) {
+        // A CUDA kernel writes one output.
+        let single = device.kind != DeviceKind::Gpu;
         let n = self.steps.len();
         let fusable: Vec<bool> = self
             .steps
             .iter()
             .map(|s| {
                 let dtypes: Vec<DType> = s.inputs.iter().map(|&r| self.dtype(r, inputs)).collect();
-                s.outputs.len() == 1 && Fused::supports(&s.primitive, &dtypes)
+                s.outputs.len() == 1 && Fused::supports_on(device, &s.primitive, &dtypes)
             })
             .collect();
         let mut consumers: Vec<Vec<usize>> = vec![Vec::new(); n];
@@ -892,7 +904,7 @@ impl Tape {
                 if !seen.insert(j)
                     || group[j].is_some()
                     || !fusable[j]
-                    || (self.shapeless && is_output[j])
+                    || ((single || self.shapeless) && is_output[j])
                     || members.len() >= MAX_FUSED_STEPS
                     || !consumers[j].iter().all(|c| members.contains(c))
                 {

@@ -66,14 +66,24 @@ impl MappedFile {
     }
 
     /// The bytes that may still be mapped or allocated before the GPU's memory limit
-    /// (`memory_limit − active − mapped`), or `None` without a GPU.
+    /// (`memory_limit − active − mapped`), or `None` without a GPU. On CUDA, also what other
+    /// processes leave, and `None` if the CPU is the default device.
     pub fn headroom() -> Option<u64> {
         // Miri uses host buffers and cannot query the Metal allocator.
         if cfg!(miri) {
             return None;
         }
-        let m = nuvec_gpu::Device::shared()?.memory();
-        Some(m.memory_limit.saturating_sub(m.active_with_mapped) as u64)
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        {
+            let cuda = crate::default_stream().device.kind == crate::DeviceKind::Cuda;
+            cuda.then(crate::memory::available_memory)?
+                .map(|n| n as u64)
+        }
+        #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+        {
+            let m = nuvec_gpu::Device::shared()?.memory();
+            Some(m.memory_limit.saturating_sub(m.active_with_mapped) as u64)
+        }
     }
 
     /// The file's size in bytes.
@@ -95,7 +105,10 @@ impl MappedFile {
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
         let len = bytes.len();
         if Self::headroom().is_some_and(|room| Self::copy_size(len as u64) > room) {
-            return Err(Error::OutOfMemory(len));
+            return Err(Error::OutOfMemory {
+                bytes: len,
+                free: None,
+            });
         }
         let mut buffer = Buffer::try_alloc(len)?;
         buffer.bytes_mut()[..len].copy_from_slice(bytes);
@@ -114,7 +127,10 @@ impl MappedFile {
             return Err(Error::Io(format!("expected a regular file of {len} bytes")));
         }
         if Self::headroom().is_some_and(|room| Self::copy_size(len as u64) > room) {
-            return Err(Error::OutOfMemory(len));
+            return Err(Error::OutOfMemory {
+                bytes: len,
+                free: None,
+            });
         }
         let mut buffer = Buffer::try_alloc(len)?;
         read_parallel(&file, buffer.bytes_mut(), &[(0, 0, len)]).map_err(io)?;

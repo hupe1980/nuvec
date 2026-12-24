@@ -1,6 +1,6 @@
 [package]
 name = "nuvec-kernels"
-description = "Metal kernel sources, precompiled nuvec.metallib and optional CUDA kernels"
+description = "Metal kernel sources, precompiled nuvec.metallib and CUDA kernels"
 exclude.workspace = true
 version.workspace = true
 edition.workspace = true
@@ -17,12 +17,8 @@ categories = ["science", "hardware-support"]
 [features]
 default = ["metal"]
 metal = []
-# The CUDA kernels: generated PTX everywhere, Tile kernels (cutile) on Linux.
-cuda = ["dep:cutile"]
-
-[target.'cfg(target_os = "linux")'.dependencies]
-# Pinned exactly: the API changes between minors.
-cutile = { version = "=0.4.0", optional = true }
+# The CUDA kernels, as PTX.
+cuda = []
 
 [package.metadata.docs.rs]
 targets = ["aarch64-apple-darwin"]

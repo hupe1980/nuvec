@@ -32,7 +32,7 @@ nuvec-lm = { workspace = true, optional = true }
 nuvec-distributed.workspace = true
 
 [features]
-default = ["metal", "accelerate", "lm"]
+default = ["metal", "accelerate", "cuda", "lm"]
 metal = [
     "nuvec-core/metal",
     "nuvec-compile/metal",

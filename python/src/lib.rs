@@ -1,5 +1,6 @@
 //! The native `nuvec` module: MLX's Python API (`mlx.core`) over the Rust engine.
-#![forbid(unsafe_code)]
+// Unsafe code only in `interop`, where other libraries read and lend raw memory.
+#![deny(unsafe_code)]
 
 mod array;
 mod convert;
@@ -7,6 +8,7 @@ mod device;
 mod dtype;
 mod format;
 mod index;
+mod interop;
 mod kernel;
 mod linalg;
 mod ops;
@@ -31,7 +33,7 @@ pub(crate) fn error(e: Error) -> PyErr {
             }
         }
         Error::InvalidArgument(msg) => PyValueError::new_err(msg),
-        Error::OutOfMemory(_) => PyMemoryError::new_err(e.to_string()),
+        Error::OutOfMemory { .. } => PyMemoryError::new_err(e.to_string()),
         Error::Io(msg) => PyOSError::new_err(msg),
         _ => PyRuntimeError::new_err(e.to_string()),
     }
@@ -59,13 +61,15 @@ mod _native {
         default_stream, device_count, device_info, get_active_memory, get_array_buffer_size,
         get_cache_memory, get_memory_limit, get_peak_memory, is_available, new_stream,
         new_thread_local_stream, new_thread_unsafe_stream, reset_peak_memory, set_cache_limit,
-        set_default_device, set_default_stream, set_memory_limit, set_wired_limit, stream,
-        synchronize,
+        set_default_device, set_default_stream, set_memory_limit, set_tf32, set_wired_limit,
+        stream, synchronize,
     };
     #[pymodule_export]
     use crate::dtype::{Dtype, DtypeCategory, Finfo, Iinfo, issubdtype};
     #[pymodule_export]
     use crate::format::{PrintOptions, get_printoptions, set_printoptions};
+    #[pymodule_export]
+    use crate::interop::from_dlpack;
     #[pymodule_export]
     use crate::ops::{
         abs, acos, acosh, add, addmm, all, allclose, any, arange, arccos, arccosh, arcsin, arcsinh,
@@ -95,10 +99,9 @@ mod _native {
     };
     #[pymodule_export]
     use crate::runtime::{
-        _backend, _cli, _cuda_profile, _cuda_stats, _cuda_support, _current_backend,
-        _device_report, _eval_qualified_cuda, _inspect, _is_evaluated, _lstsq, _metal_allocator,
-        _set_backend, _transform, _validate, AttentionCache, Compiled, CustomFunction, Model,
-        Stream,
+        _backend, _cli, _cuda_stats, _current_backend, _device_report, _inspect, _is_evaluated,
+        _lstsq, _metal_allocator, _set_backend, _transform, _validate, AttentionCache, Compiled,
+        CustomFunction, Model, Stream,
     };
 
     /// Pseudo-random number generation with explicit keys.

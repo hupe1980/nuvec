@@ -10,6 +10,7 @@
 //! **Stability:** no promise when this crate is depended on directly; depend on `nuvec`,
 //! whose re-exports are semver-tracked.
 
+mod affine;
 #[cfg_attr(miri, allow(dead_code))]
 mod few_rows;
 #[cfg(all(feature = "accelerate", target_vendor = "apple"))]
@@ -18,11 +19,39 @@ mod lapack;
 pub mod linalg;
 mod matmul;
 
-pub use few_rows::{EXACT_ROWS, FEW_ROWS, affine_row, affine_row_bf16};
+pub use affine::{Affine, Factors, affine_matmul};
+pub use few_rows::{EXACT_ROWS, FEW_ROWS};
 pub use matmul::{Gemm, MatView, MatmulError, matmul};
 
 /// The version of this crate.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// A kernel compiled twice on x86-64: for the baseline, and for AVX2 with FMA, chosen at run
+/// time by [`vectorized`]. `mul_add` rounds once either way, so the bits are the same.
+pub(crate) trait Kernel {
+    /// The work. Implementations must be `#[inline(always)]`, and so must the functions with the
+    /// hot loops: what is not inlined keeps the baseline's instructions, where `mul_add` is a
+    /// library call. (A closure would not do: it cannot be marked.)
+    fn run(self);
+}
+
+#[inline(always)]
+pub(crate) fn vectorized(kernel: impl Kernel) {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    {
+        #[target_feature(enable = "avx2,fma")]
+        fn wide(kernel: impl Kernel) {
+            kernel.run();
+        }
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+        {
+            // SAFETY: both features were detected on this processor.
+            unsafe { wide(kernel) };
+            return;
+        }
+    }
+    kernel.run();
+}
 
 /// A strided view of elements: element `i` (a multi-index) lives at
 /// `data[offset + Σ i_k · strides_k]`.
@@ -53,6 +82,41 @@ pub fn map1<A: Copy, U>(shape: &[usize], a: View<'_, A>, out: &mut [U], f: impl 
             la if let Some(x) = la.stepped(row.len()) => {
                 row.iter_mut().zip(x).for_each(|(o, &x)| *o = f(x));
             }
+            la => row
+                .iter_mut()
+                .enumerate()
+                .for_each(|(j, o)| *o = f(la.get(j))),
+        },
+    );
+}
+
+/// [`map1`] for functions built from `mul_add`, which must be `#[inline(always)]`.
+///
+/// # Panics
+///
+/// As [`map1`].
+pub fn map1_fma<A: Copy, U>(
+    shape: &[usize],
+    a: View<'_, A>,
+    out: &mut [U],
+    f: impl Fn(A) -> U + Copy,
+) {
+    struct Row<'a, A, U, F>(&'a mut [U], &'a [A], F);
+    impl<A: Copy, U, F: Fn(A) -> U> Kernel for Row<'_, A, U, F> {
+        #[inline(always)]
+        fn run(self) {
+            for (o, &x) in self.0.iter_mut().zip(self.1) {
+                *o = (self.2)(x);
+            }
+        }
+    }
+    for_rows(
+        shape,
+        [a.strides],
+        [a.offset],
+        out,
+        |row, [ba], [sa]| match lane(a.data, ba, sa, row.len()) {
+            Lane::Slice(x) => vectorized(Row(row, x, f)),
             la => row
                 .iter_mut()
                 .enumerate()

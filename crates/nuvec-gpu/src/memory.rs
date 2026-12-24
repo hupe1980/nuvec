@@ -29,7 +29,7 @@ pub struct MemoryStats {
     pub memory_limit: usize,
     /// The cache is trimmed to at most this many bytes. MLX: `set_cache_limit`.
     pub cache_limit: usize,
-    /// Buffers obtained from Metal (cache misses) so far.
+    /// Buffers obtained from the driver (cache misses) so far.
     pub system_allocations: u64,
     /// Buffers and mapped files are kept resident up to this many bytes (see
     /// `Device::set_wired_limit`; MLX: `set_wired_limit`).

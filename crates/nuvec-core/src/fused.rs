@@ -12,7 +12,7 @@ use std::sync::Arc;
 use crate::array::Data;
 use crate::kernels::Operand;
 use crate::primitive::{BinaryOp, Primitive, UnaryOp};
-use crate::{Array, Category, DType, Error, Result};
+use crate::{Array, Category, DType, Device, DeviceKind, Error, Result};
 
 /// An operand of a fused step: an input of the fused computation or an earlier step's
 /// result.
@@ -45,6 +45,10 @@ struct Graph {
     /// A hash of the above, naming the generated kernels.
     id: u64,
 }
+
+/// See [`Fused::parts`].
+#[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
+type Parts<'a> = (&'a [(DType, u64)], &'a [(Primitive, Vec<FusedRef>)], usize);
 
 /// How a generated kernel reads one input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,6 +96,15 @@ impl Fused {
             (Primitive::Select, &[c, a, b]) => c == DType::Bool && a == b,
             (Primitive::AsType(to), &[_]) => computes(*to),
             _ => false,
+        }
+    }
+
+    /// Whether `device` fuses `primitive` applied to inputs of these dtypes: all of
+    /// [`Fused::supports`] on a GPU, nothing on the CPU.
+    pub fn supports_on(device: Device, primitive: &Primitive, dtypes: &[DType]) -> bool {
+        match device.kind {
+            DeviceKind::Cpu => false,
+            _ => Self::supports(primitive, dtypes),
         }
     }
 
@@ -174,6 +187,42 @@ impl Fused {
         &self.0.inputs
     }
 
+    #[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
+    pub(crate) fn id(&self) -> u64 {
+        self.0.id
+    }
+
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    pub(crate) fn steps(&self) -> impl Iterator<Item = &(Primitive, Vec<FusedRef>)> {
+        self.0.steps.iter()
+    }
+
+    /// The constants, the steps and the output of a computation with one result.
+    #[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
+    pub(crate) fn parts(&self) -> Option<Parts<'_>> {
+        let &[output] = self.0.outputs.as_slice() else {
+            return None;
+        };
+        Some((&self.0.constants, &self.0.steps, output))
+    }
+
+    /// The steps whose results are the outputs.
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    pub(crate) fn outputs(&self) -> &[usize] {
+        &self.0.outputs
+    }
+
+    /// The type and value of constant `c`.
+    pub(crate) fn constant(&self, c: usize) -> (DType, f32) {
+        let (d, bits) = self.0.constants[c];
+        let value = match d {
+            DType::F16 => crate::f16::from_bits(bits as u16).to_f32(),
+            DType::BF16 => crate::bf16::from_bits(bits as u16).to_f32(),
+            _ => f32::from_bits(bits as u32),
+        };
+        (d, value)
+    }
+
     /// The number of fused operations.
     pub fn len(&self) -> usize {
         self.0.steps.len()
@@ -205,7 +254,7 @@ impl Fused {
                         crate::ops::imp::broadcast_to(&constant_array(self.0.constants[c]), shape)
                     }
                 })
-                .collect::<Result<_>>()?;
+                .collect::<Result<Vec<_>>>()?;
             results.push(Array::from_op(primitive.clone(), args)?.swap_remove(0));
         }
         Ok(self.0.outputs.iter().map(|&o| results[o].clone()).collect())
@@ -309,12 +358,8 @@ impl Fused {
         // literal exponent specializes `pow`). The shortest round-trip form reads back as the
         // same float, which holds half and bfloat values exactly; non-finite values are
         // written from their bits.
-        for (c, &(d, bits)) in g.constants.iter().enumerate() {
-            let value = match d {
-                DType::F16 => crate::f16::from_bits(bits as u16).to_f32(),
-                DType::BF16 => crate::bf16::from_bits(bits as u16).to_f32(),
-                _ => f32::from_bits(bits as u32),
-            };
+        for (c, &(d, _)) in g.constants.iter().enumerate() {
+            let (_, value) = self.constant(c);
             let t = msl(d);
             if value.is_finite() {
                 let _ = writeln!(s, "  const {t} c{c} = {t}({value:?}f);");
@@ -326,11 +371,29 @@ impl Fused {
                 );
             }
         }
+        // Several strided elements per thread: the row position and each strided input's
+        // offset are computed once, then advanced along the row.
+        let stepped = per_thread > 1 && loads.iter().any(|l| matches!(l, Load::Strided(_)));
+        if stepped {
+            let _ = writeln!(
+                s,
+                "  uint last = uint(shape[ndim - 1]), col = (tid * {per_thread}) % last;"
+            );
+            for (i, load) in loads.iter().enumerate() {
+                if let Load::Strided(k) = load {
+                    let _ = writeln!(
+                        s,
+                        "  long p{i} = loc(tid * {per_thread}, shape, strides + {k} * ndim, ndim);"
+                    );
+                }
+            }
+        }
         write_element_loop(&mut s, per_thread);
         for (i, (d, load)) in g.inputs.iter().zip(loads).enumerate() {
             let index = match load {
                 Load::Scalar => "0".into(),
                 Load::Flat => "i".into(),
+                Load::Strided(_) if stepped => format!("p{i}"),
                 Load::Strided(k) => format!("loc(i, shape, strides + {k} * ndim, ndim)"),
             };
             let _ = writeln!(s, "    {} x{i} = a{i}[{index}];", msl(*d));
@@ -360,6 +423,24 @@ impl Fused {
         }
         for (k, o) in g.outputs.iter().enumerate() {
             let _ = writeln!(s, "    out{k}[i] = t{o};");
+        }
+        if stepped {
+            s.push_str("    if (++col == last) {\n      col = 0;\n");
+            for (i, load) in loads.iter().enumerate() {
+                if let Load::Strided(k) = load {
+                    let _ = writeln!(
+                        s,
+                        "      p{i} = loc(i + 1, shape, strides + {k} * ndim, ndim);"
+                    );
+                }
+            }
+            s.push_str("    } else {\n");
+            for (i, load) in loads.iter().enumerate() {
+                if let Load::Strided(k) = load {
+                    let _ = writeln!(s, "      p{i} += strides[{k} * ndim + ndim - 1];");
+                }
+            }
+            s.push_str("    }\n");
         }
         s.push_str("  }\n}\n");
         s

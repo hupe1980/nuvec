@@ -17,10 +17,10 @@ use crate::view::{self, SliceArg};
 use crate::{
     Array, Category, Complex64, DType, Error, Result, at_least_float, bf16, f16, promote_types,
 };
+use smallvec::SmallVec;
 
-fn single(primitive: Primitive, inputs: Vec<Array>) -> Result<Array> {
-    let mut outputs = Array::from_op(primitive, inputs)?;
-    Ok(outputs.swap_remove(0))
+fn single(primitive: Primitive, inputs: impl crate::array::IntoInputs) -> Result<Array> {
+    Array::from_op_single(primitive, inputs)
 }
 
 // ── Element-wise binary ─────────────────────────────────────────────────────
@@ -60,7 +60,7 @@ pub(crate) fn binary(op: BinaryOp, a: &Array, b: &Array) -> Result<Array> {
     let shape = view::broadcast_shapes(op.name(), a.dims(), b.dims())?;
     let a = broadcast_to(&astype(a, dtype)?, &shape)?;
     let b = broadcast_to(&astype(b, dtype)?, &shape)?;
-    single(Primitive::Binary(op), vec![a, b])
+    single(Primitive::Binary(op), [a, b])
 }
 
 macro_rules! binary_fn {
@@ -126,7 +126,7 @@ pub(crate) fn unary(op: UnaryOp, a: &Array) -> Result<Array> {
     if unsupported {
         return Err(Error::unsupported_dtype(op.name(), dtype));
     }
-    single(Primitive::Unary(op), vec![astype(a, dtype)?])
+    single(Primitive::Unary(op), [astype(a, dtype)?])
 }
 
 /// Element-wise complex conjugate. Real arrays are returned unchanged.
@@ -234,11 +234,7 @@ fn rows_on_gpu(a: &Array) -> bool {
 pub(crate) fn logsumexp(a: &Array, axes: &[isize], keepdims: bool) -> Result<Array> {
     let a = astype(a, at_least_float(a.dtype()))?;
     if last_axis_only(&a, axes) && rows_on_gpu(&a) {
-        let out = Array::from_op(
-            Primitive::Fast(crate::fast::imp::FastOp::LogSumExp),
-            vec![a],
-        )?;
-        let out = out.into_iter().next().expect("one output");
+        let out = single(Primitive::Fast(crate::fast::imp::FastOp::LogSumExp), [a])?;
         return if keepdims {
             Ok(out)
         } else {
@@ -261,13 +257,9 @@ pub(crate) fn logsumexp(a: &Array, axes: &[isize], keepdims: bool) -> Result<Arr
 /// and rounded once.
 pub(crate) fn softmax(a: &Array, axes: &[isize], precise: bool) -> Result<Array> {
     let a = astype(a, at_least_float(a.dtype()))?;
-    #[cfg(all(feature = "cuda", target_os = "linux"))]
-    let cuda = crate::default_stream().device.kind == crate::DeviceKind::Cuda;
-    #[cfg(not(all(feature = "cuda", target_os = "linux")))]
-    let cuda = false;
-    if last_axis_only(&a, axes) && (cuda || rows_on_gpu(&a)) {
-        let op = crate::fast::imp::FastOp::Softmax { precise };
-        return single(Primitive::Fast(op), vec![a]);
+    let op = crate::fast::imp::FastOp::Softmax { precise };
+    if last_axis_only(&a, axes) && op.has_kernel(std::slice::from_ref(&a)) {
+        return single(Primitive::Fast(op), [a]);
     }
     let wide = match a.dtype() {
         DType::F16 | DType::BF16 if precise => astype(&a, DType::F32)?,
@@ -315,7 +307,7 @@ pub(crate) fn where_(
     let condition = broadcast_to(&astype(condition, DType::Bool)?, &shape)?;
     let a = broadcast_to(&astype(a, dtype)?, &shape)?;
     let b = broadcast_to(&astype(b, dtype)?, &shape)?;
-    single(Primitive::Select, vec![condition, a, b])
+    single(Primitive::Select, [condition, a, b])
 }
 
 /// Converts the elements to `dtype`. Float-to-integer conversion saturates (NaN becomes
@@ -324,7 +316,7 @@ pub(crate) fn astype(a: &Array, dtype: DType) -> Result<Array> {
     if a.dtype() == dtype {
         return Ok(a.clone());
     }
-    single(Primitive::AsType(dtype), vec![a.clone()])
+    single(Primitive::AsType(dtype), [a.clone()])
 }
 
 // ── Views ───────────────────────────────────────────────────────────────────
@@ -340,16 +332,16 @@ pub(crate) fn reshape_to(a: &Array, shape: Shape) -> Result<Array> {
     if a.dims() == shape.as_slice() {
         return Ok(a.clone());
     }
-    single(Primitive::Reshape(shape.to_vec()), vec![a.clone()])
+    single(Primitive::Reshape(shape), [a.clone()])
 }
 
 /// Reorders the axes: output axis `i` is input axis `axes[i]`. Shares the data.
 pub(crate) fn transpose(a: &Array, axes: &[usize]) -> Result<Array> {
-    view::permute(a.dims(), a.strides(), axes)?;
+    view::check_permutation(axes, a.ndim())?;
     if axes.iter().enumerate().all(|(i, &axis)| i == axis) {
         return Ok(a.clone());
     }
-    single(Primitive::Transpose(axes.to_vec()), vec![a.clone()])
+    single(Primitive::Transpose(axes.into()), [a.clone()])
 }
 
 /// Selects `start:stop:step` in every dimension, with Python semantics (negative indices
@@ -368,7 +360,7 @@ pub(crate) fn slice(a: &Array, args: &[SliceArg]) -> Result<Array> {
         step: dims.iter().map(|d| d.step).collect(),
         len: dims.iter().map(|d| d.len).collect(),
     };
-    single(primitive, vec![a.clone()])
+    single(primitive, [a.clone()])
 }
 
 /// `a` unchanged, but no gradient flows through it in [`crate::vjp`], [`crate::jvp`] and
@@ -391,7 +383,7 @@ pub(crate) fn slice_update(a: &Array, update: &Array, args: &[SliceArg]) -> Resu
 
 /// [`crate::grad`]. Shares the data.
 pub(crate) fn stop_gradient(a: &Array) -> Result<Array> {
-    single(Primitive::StopGradient, vec![a.clone()])
+    single(Primitive::StopGradient, [a.clone()])
 }
 
 /// Presents `a` as the larger `shape` (NumPy broadcasting rules). Shares the data.
@@ -399,14 +391,17 @@ pub(crate) fn broadcast_to(a: &Array, shape: &[usize]) -> Result<Array> {
     if a.dims() == shape {
         return Ok(a.clone());
     }
-    single(Primitive::Broadcast(shape.to_vec()), vec![a.clone()])
+    single(Primitive::Broadcast(shape.into()), [a.clone()])
 }
 
 /// Inserts a dimension of size 1 at `axis` (negative counts from the end of the result).
 /// Shares the data.
 pub(crate) fn expand_dims(a: &Array, axis: isize) -> Result<Array> {
     let axis = view::normalize_axis(axis, a.ndim() + 1)?;
-    single(Primitive::ExpandDims(vec![axis]), vec![a.clone()])
+    single(
+        Primitive::ExpandDims(smallvec::smallvec![axis]),
+        [a.clone()],
+    )
 }
 
 /// Inserts dimensions of size 1 at the result's sorted, unique `axes`. Shares the data.
@@ -414,13 +409,13 @@ pub(crate) fn expand_dims_at(a: &Array, axes: Vec<usize>) -> Result<Array> {
     if axes.is_empty() {
         return Ok(a.clone());
     }
-    single(Primitive::ExpandDims(axes), vec![a.clone()])
+    single(Primitive::ExpandDims(axes.into()), [a.clone()])
 }
 
 /// Removes dimensions of size 1: the given `axes`, or all of them if `axes` is empty.
 /// Shares the data.
 pub(crate) fn squeeze(a: &Array, axes: &[isize]) -> Result<Array> {
-    let mut remove = vec![axes.is_empty(); a.ndim()];
+    let mut remove: SmallVec<[bool; 8]> = SmallVec::from_elem(axes.is_empty(), a.ndim());
     for &axis in axes {
         let i = view::normalize_axis(axis, a.ndim())?;
         if a.dims()[i] != 1 {
@@ -432,26 +427,26 @@ pub(crate) fn squeeze(a: &Array, axes: &[isize]) -> Result<Array> {
         }
         remove[i] = true;
     }
-    let axes: Vec<usize> = (0..a.ndim())
+    let axes: Shape = (0..a.ndim())
         .filter(|&i| remove[i] && a.dims()[i] == 1)
         .collect();
     if axes.is_empty() {
         return Ok(a.clone());
     }
-    single(Primitive::Squeeze(axes), vec![a.clone()])
+    single(Primitive::Squeeze(axes), [a.clone()])
 }
 
 // ── Reductions ──────────────────────────────────────────────────────────────
 
 /// Sorted, unique axes; an empty list means every axis.
-fn normalize_axes(a: &Array, axes: &[isize]) -> Result<Vec<usize>> {
+fn normalize_axes(a: &Array, axes: &[isize]) -> Result<Shape> {
     if axes.is_empty() {
         return Ok((0..a.ndim()).collect());
     }
     let mut out = axes
         .iter()
         .map(|&axis| view::normalize_axis(axis, a.ndim()))
-        .collect::<Result<Vec<_>>>()?;
+        .collect::<Result<Shape>>()?;
     out.sort_unstable();
     if let Some(w) = out.windows(2).find(|w| w[0] == w[1]) {
         return Err(Error::invalid_axis("axes", w[0] as i64, a.ndim()));
@@ -464,10 +459,10 @@ fn finish_reduction(out: Array, axes: &[usize], keepdims: bool) -> Result<Array>
     if keepdims || axes.is_empty() {
         return Ok(out);
     }
-    let mut axes = axes.to_vec();
+    let mut axes = Shape::from_slice(axes);
     axes.sort_unstable();
     axes.dedup();
-    single(Primitive::Squeeze(axes), vec![out])
+    single(Primitive::Squeeze(axes), [out])
 }
 
 fn reduction(
@@ -498,7 +493,7 @@ fn reduction(
             op,
             axes: axes.clone(),
         },
-        vec![a],
+        [a],
     )?;
     finish_reduction(out, &axes, keepdims)
 }
@@ -553,13 +548,7 @@ pub(crate) fn mean(a: &Array, axes: &[isize], keepdims: bool) -> Result<Array> {
         .iter()
         .map(|&d| a.dims()[d])
         .product();
-    // Round once at construction so an F32 reduction needs no F64 cast kernel.
-    let reciprocal = 1.0 / count as f64;
-    let scale = if dtype == DType::F32 {
-        Array::from(reciprocal as f32)
-    } else {
-        astype(&Array::from(reciprocal), dtype)?
-    };
+    let scale = scalar(1.0 / count as f64, dtype)?;
     multiply(&sum(a, axes, keepdims)?, &scale)
 }
 
@@ -584,7 +573,7 @@ fn arg_reduction(op: ArgReduceOp, a: &Array, axis: Option<isize>, keepdims: bool
             op.name()
         )));
     }
-    let out = single(Primitive::ArgReduce { op, axis }, vec![a.clone()])?;
+    let out = single(Primitive::ArgReduce { op, axis }, [a.clone()])?;
     finish_reduction(out, &[axis], keepdims)
 }
 
@@ -679,7 +668,7 @@ fn product(a: &Array, b: &Array, c: Option<(&Array, f32, f32)>) -> Result<Array>
         None => None,
     };
     let record = |x: Array, y: Array, z: Option<(Array, f32, f32)>| match z {
-        None => single(Primitive::Matmul, vec![x, y]),
+        None => single(Primitive::Matmul, [x, y]),
         Some((z, alpha, beta)) => single(
             Primitive::AddMM {
                 alpha: alpha.to_bits(),
@@ -777,12 +766,9 @@ pub(crate) fn arange(start: f64, stop: f64, step: f64, dtype: DType) -> Result<A
         real.max(0.0) as usize
     };
     let bytes = shape::checked_nbytes(&[len], dtype.size())?;
-    // CUDA streams run a narrow set of kernels without CPU fallback: filled at once there.
-    #[cfg(all(feature = "cuda", target_os = "linux"))]
-    let cuda = crate::default_stream().device.kind == crate::DeviceKind::Cuda;
-    #[cfg(not(all(feature = "cuda", target_os = "linux")))]
-    let cuda = false;
-    if bytes < LAZY_FILL_BYTES || cuda {
+    // An upload to CUDA waits for the copy, a kernel does not.
+    let uploads = crate::default_stream().device.backend() == "cuda";
+    if bytes < LAZY_FILL_BYTES && !(uploads && len > 1) {
         return Array::from_buffer(
             crate::kernels::arange(start, step, len, dtype)?,
             dtype,
@@ -812,6 +798,11 @@ pub(crate) fn filled(
         }
     });
     Array::from_buffer(buffer, dtype, shape)
+}
+
+/// A 0-D array holding `value` in `dtype`, rounded once, on the host: GPUs have no float64.
+pub(crate) fn scalar(value: f64, dtype: DType) -> Result<Array> {
+    filled(&[], dtype, |_| Canon::Float(value))
 }
 
 // ── Methods ─────────────────────────────────────────────────────────────────

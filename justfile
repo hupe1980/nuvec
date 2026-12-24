@@ -60,7 +60,8 @@ test-stable:
 # Thread-stress and GPU suites run natively in `test` (the Metal FFI cannot run under Miri).
 # Miri on the library unit tests (graph logic, CPU kernels, parsers; needs nightly's miri).
 miri:
-    cargo +nightly miri test -p nuvec-core --lib
+    # Without the flag, Miri varies the last bits of functions such as `tanh` between calls.
+    MIRIFLAGS="-Zmiri-deterministic-floats" cargo +nightly miri test -p nuvec-core --lib
     MIRIFLAGS="-Zmiri-disable-isolation" cargo +nightly miri test -p nuvec-io -p nuvec-cpu --lib
 
 # Miri on every CPU test, integration suites included (slow; run before releases).
@@ -133,6 +134,10 @@ nn-layer-fixtures:
 # Re-records the safetensors and npy files written by MLX and NumPy for nuvec-io's tests.
 io-fixtures:
     uv run scripts/fixtures/io_fixtures.py
+
+# Qwen3-0.6B in Chrome: nuvec vs WebLLM. PACKAGE is a tarball of javascript/scripts/pack.sh.
+bench-browser package snapshot *args:
+    uv run scripts/benchmarks/browser.py '{{package}}' '{{snapshot}}' {{args}}
 
 # Same-machine benchmark table: nuvec vs MLX (CPU device).
 bench-mlx:
@@ -468,6 +473,10 @@ docs-rs:
 docs-claims:
     scripts/checks/check_docs_claims.sh
 
+# The support matrix names tests that exist (`--write` updates the page).
+support-matrix *args:
+    python3 scripts/checks/support_matrix.py {{args}}
+
 # Build the guides' Rust snippets in a fresh project; run those not marked `no_run`.
 doc-snippets:
     python3 scripts/checks/doc_snippets.py
@@ -531,7 +540,7 @@ fuzz-all secs="60":
 ci:
     python3 scripts/checks/version.py
     python3 scripts/checks/oracle_pins.py
-    NUVEC_REQUIRE_GPU=1 just fmt-check lint test doc miri deny metallib-check metal-check nax-check internal-paths layering api-hygiene no-hand-visits notices docs-rs docs-claims doc-snippets portable-check
+    NUVEC_REQUIRE_GPU=1 just fmt-check lint test doc miri deny metallib-check metal-check nax-check internal-paths layering api-hygiene no-hand-visits notices docs-rs docs-claims doc-snippets portable-check support-matrix
 
 # Compare the current MLX reference with nuvec on a physical Apple GPU.
 [positional-arguments]

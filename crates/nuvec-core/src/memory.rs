@@ -1,9 +1,12 @@
 //! Memory statistics and limits (MLX's `mx.get_active_memory`, `mx.set_memory_limit`, …),
-//! in bytes, of the shared Metal device's allocator. Without a Metal device the
-//! statistics are zero and setting a limit returns 0 and changes nothing, as MLX's CPU
-//! build. For CUDA, use [`cuda_stats`] in a CUDA scope.
+//! in bytes, of the GPU's allocator: Metal's, or CUDA's once CUDA is the default device or
+//! has run something. Without a GPU the statistics are zero and setting a limit returns 0
+//! and changes nothing, as MLX's CPU build.
 
+#[cfg(not(all(feature = "cuda", target_os = "linux")))]
 use nuvec_gpu::Device;
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+use nuvec_gpu::cuda::Device;
 
 pub use nuvec_gpu::MemoryStats;
 
@@ -17,11 +20,15 @@ pub struct CudaDeviceInfo {
     pub name: String,
     /// Compute capability as (major, minor).
     pub compute_capability: (u32, u32),
+    /// The device's UUID, as `nvidia-smi` prints it (`GPU-…`).
+    pub uuid: String,
     /// Total device memory in bytes. This is neither free space nor an admission budget.
     pub total_bytes: u64,
+    /// Bytes no process uses at the time of the call.
+    pub free_bytes: u64,
     /// CUDA version supported by the driver, e.g. 13020 for 13.2.
     pub driver_version: u32,
-    /// Installed NVIDIA driver release, e.g. 595.112.07. Absent if NVML is unavailable.
+    /// Installed NVIDIA driver release, e.g. 595.112.07. Absent if it is unknown.
     pub driver_release: Option<String>,
 }
 
@@ -31,13 +38,24 @@ pub struct CudaDeviceInfo {
 pub fn cuda_device_info() -> Result<CudaDeviceInfo> {
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     {
-        let info = nuvec_gpu::cuda::Device::shared()
-            .map_err(|e| Error::Backend(e.to_string()))?
-            .info();
+        let backend = |e: &nuvec_gpu::cuda::CudaError| Error::Backend(e.to_string());
+        let device = Device::shared().map_err(backend)?;
+        let info = device.info();
+        let mut uuid = String::from("GPU");
+        for (i, byte) in device.uuid().map_err(|e| backend(&e))?.iter().enumerate() {
+            let dash = if matches!(i, 0 | 4 | 6 | 8 | 10) {
+                "-"
+            } else {
+                ""
+            };
+            uuid += &format!("{dash}{byte:02x}");
+        }
         Ok(CudaDeviceInfo {
             name: info.name.clone(),
             compute_capability: info.compute_capability,
+            uuid,
             total_bytes: info.total_memory,
+            free_bytes: device.free_memory().map_err(|e| backend(&e))? as u64,
             driver_version: info.driver_version,
             driver_release: nuvec_gpu::cuda::driver_release(),
         })
@@ -70,7 +88,7 @@ pub struct CudaStats {
 pub fn cuda_stats() -> Option<CudaStats> {
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     if crate::default_stream().device.kind == crate::DeviceKind::Cuda {
-        let device = nuvec_gpu::cuda::Device::shared().ok()?;
+        let device = Device::shared().ok()?;
         let stats = device.memory();
         return Some(CudaStats {
             active_bytes: stats.active,
@@ -83,8 +101,37 @@ pub fn cuda_stats() -> Option<CudaStats> {
     None
 }
 
+#[cfg(not(all(feature = "cuda", target_os = "linux")))]
 fn device() -> Option<&'static Device> {
     Device::shared()
+}
+
+/// Never starts CUDA for a program that stays on the CPU.
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+fn device() -> Option<&'static Device> {
+    match crate::default_stream().device.kind {
+        crate::DeviceKind::Cuda => Device::shared().ok(),
+        _ => Device::started(),
+    }
+}
+
+/// How many more bytes of arrays the GPU can hold without paging, the allocator's cache
+/// included: what is left of Metal's recommended working set, or of the CUDA memory limit
+/// and the memory other processes leave. `None` without a GPU.
+pub fn available_memory() -> Option<usize> {
+    let device = device()?;
+    let stats = device.memory();
+    #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+    let bytes =
+        (device.info().recommended_working_set as usize).saturating_sub(stats.active_with_mapped);
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    let bytes = {
+        let left = stats.memory_limit.saturating_sub(stats.active);
+        device
+            .free_memory()
+            .map_or(left, |free| left.min(free + stats.cache))
+    };
+    Some(bytes)
 }
 
 /// The machine's physical memory in bytes, with or without a GPU (0 where the OS does
@@ -136,10 +183,10 @@ pub fn set_cache_limit(bytes: usize) -> usize {
 }
 
 /// Sets the wired limit and returns the previous one (MLX's `set_wired_limit`): memory
-/// kept resident while GPU work runs. Above the device's recommended working set it is
-/// an error.
+/// kept resident while Metal work runs. Above the device's recommended working set it is
+/// an error. Without Metal it is 0 and stays 0.
 pub fn set_wired_limit(bytes: usize) -> Result<usize> {
-    let Some(d) = device() else {
+    let Some(d) = nuvec_gpu::Device::shared() else {
         return Ok(0);
     };
     d.set_wired_limit(bytes).map_err(|e| match e {
@@ -150,7 +197,7 @@ pub fn set_wired_limit(bytes: usize) -> Result<usize> {
 
 /// Whether memory can be wired on this system (residency sets: a Metal 3 GPU).
 pub fn can_wire() -> bool {
-    device().is_some_and(Device::can_wire)
+    nuvec_gpu::Device::shared().is_some_and(nuvec_gpu::Device::can_wire)
 }
 
 /// Releases every cached buffer (MLX's `clear_cache`).

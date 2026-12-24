@@ -25,7 +25,12 @@ pub enum GpuError {
     /// The buffer is used by submitted GPU work that has not been waited on.
     BufferInUse,
     /// Metal could not allocate a buffer or command object of this many bytes.
-    OutOfMemory(usize),
+    OutOfMemory {
+        /// Bytes asked for.
+        bytes: usize,
+        /// Bytes left under the memory limit, if known.
+        free: Option<usize>,
+    },
     /// The command buffer failed on the GPU.
     CommandBuffer(String),
     /// A file could not be opened or mapped.
@@ -38,6 +43,12 @@ pub enum GpuError {
 
 /// `Result` with [`GpuError`].
 pub type Result<T> = std::result::Result<T, GpuError>;
+
+/// `bytes` do not fit in the `free` ones.
+pub(crate) fn out_of_memory(bytes: usize, free: Option<usize>) -> String {
+    let left = free.map_or(String::new(), |free| format!(", {free} are free"));
+    format!("cannot allocate {bytes} bytes{left}")
+}
 
 impl fmt::Display for GpuError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -52,7 +63,9 @@ impl fmt::Display for GpuError {
             Self::BufferInUse => {
                 f.write_str("buffer is in use by submitted GPU work; wait for it first")
             }
-            Self::OutOfMemory(n) => write!(f, "Metal could not allocate {n} bytes"),
+            Self::OutOfMemory { bytes, free } => {
+                write!(f, "Metal out of memory: {}", out_of_memory(*bytes, *free))
+            }
             Self::CommandBuffer(msg) => write!(f, "GPU command buffer failed: {msg}"),
             Self::Io(msg) => write!(f, "I/O error: {msg}"),
             Self::ReadOnly => f.write_str("the buffer is a read-only mapped file"),

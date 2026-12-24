@@ -230,23 +230,8 @@ template <typename T, typename I, typename Op>
     Op::atomic(out + o + j * out_strides[axis], upd[upd_off + u]);
 }
 
-// Copies an operand into a region of the output: `out[out_off + loc(i, out_strides)]`.
-template <typename T>
-[[kernel]] void copy_into(
-    device const T* a [[buffer(0)]],
-    device T* out [[buffer(1)]],
-    constant long& a_off [[buffer(2)]],
-    constant long& out_off [[buffer(3)]],
-    constant int* shape [[buffer(4)]],
-    constant long* a_strides [[buffer(5)]],
-    constant long* out_strides [[buffer(6)]],
-    constant int& ndim [[buffer(7)]],
-    uint i [[thread_position_in_grid]]) {
-    out[out_off + loc(i, shape, out_strides, ndim)] = a[a_off + loc(i, shape, a_strides, ndim)];
-}
-
-// `copy_into` for at most three dimensions (collapsed for both layouts): a 3-D grid whose
-// offsets are multiply-adds (MLX's `copy_gg_nd3`).
+// `copy_into` on a 3-D grid (dimensions collapsed for both layouts): x and y the two
+// innermost dimensions, z the leading ones (MLX's `copy_gg`).
 template <typename T>
 [[kernel]] void copy_into_g3(
     device const T* a [[buffer(0)]],
@@ -258,10 +243,10 @@ template <typename T>
     constant long* out_strides [[buffer(6)]],
     constant int& ndim [[buffer(7)]],
     uint3 p [[thread_position_in_grid]]) {
-    out[out_off + loc3(p, out_strides)] = a[a_off + loc3(p, a_strides)];
+    out[out_off + loc3(p, shape, out_strides, ndim)] = a[a_off + loc3(p, shape, a_strides, ndim)];
 }
 
-// `copy_into_g3` with 32-bit offsets (see elementwise.metal's `_g3s`).
+// `copy_into_g3` with 32-bit offsets.
 template <typename T>
 [[kernel]] void copy_into_g3s(
     device const T* a [[buffer(0)]],
@@ -273,7 +258,7 @@ template <typename T>
     constant long* out_strides [[buffer(6)]],
     constant int& ndim [[buffer(7)]],
     uint3 p [[thread_position_in_grid]]) {
-    (out + out_off)[loc3s(p, out_strides)] = (a + a_off)[loc3s(p, a_strides)];
+    (out + out_off)[loc3s(p, shape, out_strides, ndim)] = (a + a_off)[loc3s(p, shape, a_strides, ndim)];
 }
 
 #define NUVEC_GATHER(bits, T, iname, I)                                                          \
@@ -324,9 +309,6 @@ NUVEC_INDEXING(int32, int)
 NUVEC_INDEXING(int64, long)
 
 #define NUVEC_COPY_INTO(bits, T)                                                               \
-    template [[host_name("nuvec_copy_into_" #bits)]] [[kernel]] void copy_into<T>(            \
-        device const T*, device T*, constant long&, constant long&, constant int*,             \
-        constant long*, constant long*, constant int&, uint);                                   \
     template [[host_name("nuvec_copy_into_" #bits "_g3")]] [[kernel]] void copy_into_g3<T>(   \
         device const T*, device T*, constant long&, constant long&, constant int*,             \
         constant long*, constant long*, constant int&, uint3);                                  \

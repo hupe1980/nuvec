@@ -122,17 +122,6 @@ fn common_mistakes_name_cause_and_action() {
             ),
         ));
 
-        // Out of memory: a limit below the weights.
-        let limit = nuvec::memory::set_memory_limit(4096);
-        cases.push((
-            "memory limit below the weights",
-            message(
-                open(&dir).and_then(|m| m.generate_text(Prompt::Raw("a"), Default::default())),
-                &base,
-            ),
-        ));
-        nuvec::memory::set_memory_limit(limit);
-
         // Generating.
         let m = open(&dir).unwrap();
         let run = |o: GenerateOptions| m.generate_text(Prompt::Raw("a"), o).map(|_| ());
@@ -229,6 +218,19 @@ fn common_mistakes_name_cause_and_action() {
             message(a.bitwise_and(&a).check(), &base),
         ));
     });
+    // Out of memory: a limit below the weights. The byte counts depend on the page size.
+    if nuvec::default_device() != Device::cpu() {
+        let limit = nuvec::memory::set_memory_limit(4096);
+        let error = message(LocalModel::open(dir.to_str().unwrap()), &base);
+        nuvec::memory::set_memory_limit(limit);
+        for part in [
+            "out of memory: loading needs",
+            "4096 are left",
+            "set_memory_limit",
+        ] {
+            assert!(error.contains(part), "{error}");
+        }
+    }
     // Devices.
     let cuda = nuvec::device_report()
         .into_iter()
@@ -237,7 +239,10 @@ fn common_mistakes_name_cause_and_action() {
         .unwrap_or_default();
     // Outside the snapshot: it depends on the build's features and platform.
     if !cfg!(all(feature = "cuda", target_os = "linux")) {
-        assert!(cuda.starts_with("This build lacks CUDA."), "{cuda}");
+        assert!(
+            cuda.contains("CUDA needs Linux") && cuda.contains("CPU"),
+            "{cuda}"
+        );
     }
     let _ = fs::remove_dir_all(&cache);
     for p in fs::read_dir(&base).unwrap().flatten() {
@@ -256,8 +261,11 @@ fn common_mistakes_name_cause_and_action() {
         fs::write(snapshot_path(), &text).unwrap();
     }
     let expected = fs::read_to_string(snapshot_path()).unwrap_or_default();
-    assert_eq!(
-        text, expected,
-        "rerun with NUVEC_UPDATE_SNAPSHOTS=1 after reviewing"
-    );
+    for (got, want) in text.lines().zip(expected.lines()) {
+        assert_eq!(
+            got, want,
+            "rerun with NUVEC_UPDATE_SNAPSHOTS=1 after reviewing"
+        );
+    }
+    assert_eq!(text.lines().count(), expected.lines().count());
 }

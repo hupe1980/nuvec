@@ -451,44 +451,13 @@ pub(crate) fn _set_backend(name: &str) -> PyResult<()> {
     Ok(())
 }
 
-type Report = (&'static str, &'static str, &'static str, &'static str);
-
-#[pyfunction]
-pub(crate) fn _cuda_profile(py: Python<'_>, xs: Arrays) -> PyResult<Report> {
-    let r = py
-        .detach(|| nuvec::schedule(&xs.0).cuda_profile())
-        .map_err(error)?;
-    Ok((r.status, r.code, r.operation, r.remedy))
-}
-
-#[pyfunction]
-pub(crate) fn _cuda_support(py: Python<'_>, xs: Arrays) -> PyResult<Report> {
-    let r = py
-        .detach(|| nuvec::schedule(&xs.0).cuda_support())
-        .map_err(error)?;
-    Ok((r.status, r.code, r.operation, r.remedy))
-}
-
-#[pyfunction]
-pub(crate) fn _eval_qualified_cuda(py: Python<'_>, xs: Arrays) -> PyResult<()> {
-    py.detach(|| nuvec::schedule(&xs.0).eval_qualified_cuda())
-        .map_err(error)
-}
-
 #[pyfunction]
 pub(crate) fn _validate(py: Python<'_>, xs: Arrays) -> PyResult<()> {
     py.detach(|| nuvec::schedule(&xs.0).validate())
         .map_err(error)
 }
 
-type BackendRow = (
-    &'static str,
-    bool,
-    bool,
-    bool,
-    &'static str,
-    Option<&'static str>,
-);
+type BackendRow = (&'static str, bool, bool, &'static str, Option<&'static str>);
 
 #[pyfunction]
 pub(crate) fn _device_report() -> Vec<BackendRow> {
@@ -498,7 +467,6 @@ pub(crate) fn _device_report() -> Vec<BackendRow> {
             (
                 r.backend,
                 r.compiled(),
-                r.array_support(),
                 r.selected,
                 r.status.code(),
                 r.action(),

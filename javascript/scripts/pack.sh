@@ -55,6 +55,13 @@ mkdir "$work/package" "$work/consumer"
 cp LICENSE-APACHE LICENSE-MIT THIRD_PARTY_NOTICES javascript/{README.md,package.json} javascript/src/{core.js,node.js,index.js,lazy.js,host.js,index.d.ts,lm.js,lm.d.ts,lm-worker.js} "$work/package/"
 bash javascript/scripts/build-wasm.sh
 mkdir "$work/package/wasm" "$work/package/webgpu"
+# The GPU add-ons are platform versions of this package (pack-native.sh).
+node - "$work/package/package.json" <<'JS'
+const fs = require("node:fs"), file = process.argv[2], pkg = JSON.parse(fs.readFileSync(file));
+pkg.optionalDependencies = Object.fromEntries(["darwin-arm64", "linux-arm64", "linux-x64"]
+  .map(target => [`nuvec-${target}`, `npm:nuvec@${pkg.version}-${target}`]));
+fs.writeFileSync(file, JSON.stringify(pkg, null, 2) + "\n");
+JS
 cp javascript/src/webgpu/{decoder.js,index.js,worker.js,limits.js} "$work/package/webgpu/"
 cp javascript/src/wasm/{index.js,execute.js,worker.js,assets.js,planner.js} "$work/package/wasm/"
 node --input-type=module - "$work/package" <<'JS'
@@ -113,7 +120,7 @@ for (const path of JSON.parse(readFileSync(dir + "/../package.json")).files) {
   if (!/\.(?:js|ts|wasm)$/.test(path)) continue;
   const code = readFileSync(dir + "/../" + path, "utf8");
   assert.doesNotMatch(code, /qwen|151645|151936|335450584|11422654/i, "Checkpoint-specific code: " + path);
-  if (path.endsWith(".wasm")) continue;
+  if (path.endsWith(".wasm") || path === "node.js") continue;
   assert.doesNotMatch(code, /nuvec\.node|createRequire|node:module|\b(metal|cuda)\b/i,
     "Native GPU code in portable package: " + path);
 }

@@ -13,11 +13,12 @@
 use rayon::prelude::*;
 
 use crate::matmul::MatView;
+use crate::{Kernel, vectorized};
 
-/// Rows per pass over the weights (nuvec's `ROW_INDEPENDENT_ROWS`).
+/// Rows a product keeps independent by contract (nuvec's `ROW_INDEPENDENT_ROWS`).
 pub const FEW_ROWS: usize = 8;
 
-/// Products with at most this many rows run here, [`FEW_ROWS`] rows per pass, so a batch
+/// Products with at most this many rows run here, a few rows per pass, so a batch
 /// of short products folded into one keeps each row's bits. Larger products take the
 /// general GEMM.
 pub const EXACT_ROWS: usize = 16;
@@ -26,7 +27,7 @@ pub const EXACT_ROWS: usize = 16;
 const L: usize = 8;
 
 /// Columns per parallel task.
-const COLUMNS: usize = 64;
+pub(crate) const COLUMNS: usize = 64;
 
 /// `s[l] = fma(x[l], w[l], s[l])` for every partial: NEON on aarch64, scalar elsewhere
 /// (a fused multiply-add rounds once either way, so the bits are the same).
@@ -59,76 +60,6 @@ fn fma(s: &mut [f32; L], x: &[f32; L], w: &[f32; L]) {
 #[inline(always)]
 fn combine(s: &[f32; L]) -> f32 {
     ((s[0] + s[4]) + (s[2] + s[6])) + ((s[1] + s[5]) + (s[3] + s[7]))
-}
-
-/// Multiply a contiguous row by transposed four-bit affine weights (groups of 64).
-/// Each output consumes one weight row, with the low nibble first in every word.
-/// The accumulation order matches the dense path even when a caller changes batch size.
-pub fn affine_row(
-    x: &[f32],
-    words: &[u32],
-    scales: &[f32],
-    biases: &[f32],
-    dst: &mut [f32],
-) -> Result<(), crate::MatmulError> {
-    affine_row_impl(x, words, scales, biases, dst, |scale, code, bias| {
-        scale * code + bias
-    })
-}
-
-/// Decode BF16 affine groups without materializing the full matrix. The weights stay in
-/// f32 (as MLX's quantized products read them): one rounding, of the result.
-pub fn affine_row_bf16(
-    x: &[f32],
-    words: &[u32],
-    scales: &[half::bf16],
-    biases: &[half::bf16],
-    dst: &mut [f32],
-) -> Result<(), crate::MatmulError> {
-    affine_row_impl(x, words, scales, biases, dst, |scale, code, bias| {
-        scale.to_f32() * code + bias.to_f32()
-    })
-}
-
-fn affine_row_impl<T: Copy + Sync>(
-    x: &[f32],
-    words: &[u32],
-    scales: &[T],
-    biases: &[T],
-    dst: &mut [f32],
-    decode: impl Fn(T, f32, T) -> f32 + Sync,
-) -> Result<(), crate::MatmulError> {
-    use crate::MatmulError;
-    let k = x.len();
-    let groups = k / 64;
-    let count = dst.len().checked_mul(groups).ok_or(MatmulError::Overflow)?;
-    if k == 0
-        || !k.is_multiple_of(64)
-        || scales.len() != count
-        || biases.len() != count
-        || words.len() != count.checked_mul(8).ok_or(MatmulError::Overflow)?
-    {
-        return Err(MatmulError::OutOfBounds);
-    }
-    run(dst, 1, words.len() >= 1 << 13, |start, block| {
-        for (i, y) in block.iter_mut().enumerate() {
-            let first = (start + i) * groups;
-            let mut sum = [0.; L];
-            for (g, values) in x.as_chunks::<64>().0.iter().enumerate() {
-                let j = first + g;
-                let (scale, bias) = (scales[j], biases[j]);
-                for (&word, a) in words[j * 8..][..8].iter().zip(values.as_chunks::<L>().0) {
-                    let weights = std::array::from_fn(|lane| {
-                        let code = (word >> (4 * lane)) & 15;
-                        decode(scale, code as f32, bias)
-                    });
-                    fma(&mut sum, a, &weights);
-                }
-            }
-            *y = combine(&sum);
-        }
-    });
-    Ok(())
 }
 
 /// A single contiguous row needs neither packed inputs nor a transposed output.
@@ -187,28 +118,30 @@ pub(crate) fn rows(
     // Outputs column by column (`t[j · m + i]`), so parallel tasks own disjoint slices.
     let mut t = vec![0.0f32; n * m];
     let parallel = n * k >= 1 << 16;
+    let along_k = |data, offset, stride| AlongK {
+        m,
+        k,
+        x: &x,
+        data,
+        offset,
+        stride,
+    };
     if b.row_stride == 1 || k == 1 {
-        let columns = |j: usize| {
-            let start = (b.offset + j as isize * b.col_stride) as usize;
-            &b.data[start..start + k]
-        };
-        run(&mut t, m, parallel, |j0, out| {
-            along_k(m, k, &x, j0, out, &columns)
-        });
+        run(
+            &mut t,
+            m,
+            parallel,
+            &along_k(b.data, b.offset, b.col_stride),
+        );
     } else if b.col_stride == 1 || n == 1 {
-        run(&mut t, m, parallel, |j0, out| {
-            along_n(m, k, &x, j0, out, &b)
-        });
+        run(&mut t, m, parallel, &AlongN { m, k, x: &x, b });
     } else {
         // Any other layout: the columns copied contiguous along K.
         let copy: Vec<f32> = (0..n)
             .flat_map(|j| (0..k).map(move |p| (p, j)))
             .map(|(p, j)| at(&b, p, j))
             .collect();
-        let columns = |j: usize| &copy[j * k..(j + 1) * k];
-        run(&mut t, m, parallel, |j0, out| {
-            along_k(m, k, &x, j0, out, &columns)
-        });
+        run(&mut t, m, parallel, &along_k(&copy, 0, k as isize));
     }
     for (j, column) in t.chunks_exact(m).enumerate() {
         for (i, &v) in column.iter().enumerate() {
@@ -217,28 +150,86 @@ pub(crate) fn rows(
     }
 }
 
-/// Fills `t` (column-major outputs) by blocks of [`COLUMNS`] columns: `f(j0, block)`.
-fn run(t: &mut [f32], m: usize, parallel: bool, f: impl Fn(usize, &mut [f32]) + Sync) {
+/// Computes blocks of [`COLUMNS`] output columns.
+pub(crate) trait Columns: Sync {
+    /// Fills `out` (column-major) from column `j0` on. Always inlined, as [`Kernel`] asks.
+    fn fill(&self, j0: usize, out: &mut [f32]);
+}
+
+struct Block<'a, F>(&'a F, usize, &'a mut [f32]);
+
+impl<F: Columns> Kernel for Block<'_, F> {
+    #[inline(always)]
+    fn run(self) {
+        self.0.fill(self.1, self.2);
+    }
+}
+
+/// Fills `t` (column-major outputs) by blocks of [`COLUMNS`] columns.
+pub(crate) fn run(t: &mut [f32], m: usize, parallel: bool, f: &impl Columns) {
     #[cfg(not(target_arch = "wasm32"))]
     if parallel {
         t.par_chunks_mut(COLUMNS * m)
             .enumerate()
-            .for_each(|(c, block)| f(c * COLUMNS, block));
+            .for_each(|(c, block)| vectorized(Block(f, c * COLUMNS, block)));
         return;
     }
     #[cfg(target_arch = "wasm32")]
     let _ = parallel;
     for (c, block) in t.chunks_mut(COLUMNS * m).enumerate() {
-        f(c * COLUMNS, block);
+        vectorized(Block(f, c * COLUMNS, block));
     }
 }
 
+/// Rows `x` (`m × k`) by weights contiguous along K: column `j` starts at `offset + j · stride`.
+struct AlongK<'a> {
+    m: usize,
+    k: usize,
+    x: &'a [f32],
+    data: &'a [f32],
+    offset: isize,
+    stride: isize,
+}
+
+impl Columns for AlongK<'_> {
+    #[inline(always)]
+    fn fill(&self, j0: usize, out: &mut [f32]) {
+        along_k(self.m, self.k, self.x, j0, out, &|j: usize| {
+            let start = (self.offset + j as isize * self.stride) as usize;
+            &self.data[start..start + self.k]
+        });
+    }
+}
+
+/// Rows `x` (`m × k`) by weights contiguous along N.
+struct AlongN<'a> {
+    m: usize,
+    k: usize,
+    x: &'a [f32],
+    b: MatView<'a, f32>,
+}
+
+impl Columns for AlongN<'_> {
+    #[inline(always)]
+    fn fill(&self, j0: usize, out: &mut [f32]) {
+        along_n(self.m, self.k, self.x, j0, out, &self.b);
+    }
+}
+
+/// Rows per pass over the weights: as many as keep their partial sums in registers.
+const PASS: usize = if cfg!(target_arch = "x86_64") {
+    4
+} else {
+    FEW_ROWS
+};
+
 /// Columns whose weights stay in L1 while every block of rows passes over them.
-const GROUP: usize = 4;
+pub(crate) const GROUP: usize = 4;
 
 /// Weights contiguous along K (`[N, K]` used transposed): [`GROUP`] columns at a time, each
-/// block of [`FEW_ROWS`] rows over them in turn.
-fn along_k<'c>(
+/// block of [`PASS`] rows over them in turn.
+#[inline(always)]
+pub(crate) fn along_k<'c>(
     m: usize,
     k: usize,
     x: &[f32],
@@ -250,7 +241,7 @@ fn along_k<'c>(
     let mut c0 = 0;
     while c0 < width {
         let group = GROUP.min(width - c0);
-        for r0 in (0..m).step_by(FEW_ROWS) {
+        for r0 in (0..m).step_by(PASS) {
             let at = Tile {
                 k,
                 x: &x[r0 * k..],
@@ -262,9 +253,9 @@ fn along_k<'c>(
             };
             macro_rules! rows {
                 ($($b:literal => $c:literal),*) => {
-                    match FEW_ROWS.min(m - r0) {
+                    match PASS.min(m - r0) {
                         $($b => tile::<$b, $c>(&at, out, columns),)*
-                        _ => unreachable!("1 to FEW_ROWS rows"),
+                        _ => unreachable!("1 to PASS rows"),
                     }
                 };
             }
@@ -293,6 +284,7 @@ struct Tile<'x> {
 }
 
 /// `M` rows over a group of columns, `C` columns per pass.
+#[inline(always)]
 fn tile<'c, const M: usize, const C: usize>(
     at: &Tile<'_>,
     out: &mut [f32],
@@ -336,6 +328,7 @@ const POSITIONS: usize = 64;
 
 /// Weights contiguous along N (`[K, N]`): 8 columns at a time with 8 partials each, over K
 /// in blocks of [`POSITIONS`] (the partials kept between blocks).
+#[inline(always)]
 fn along_n(m: usize, k: usize, x: &[f32], j0: usize, out: &mut [f32], b: &MatView<'_, f32>) {
     let width = out.len() / m;
     let blocks = width.div_ceil(L);
@@ -392,30 +385,6 @@ fn along_n(m: usize, k: usize, x: &[f32], j0: usize, out: &mut [f32], b: &MatVie
                 out[(block * L + jj) * m + i] = combine(&std::array::from_fn(|l| acc[l][jj]));
             }
         }
-    }
-}
-
-#[test]
-fn short_affine_rows_leave_output_untouched() {
-    let mut dst = [42.; 2];
-    for (k, w, s, b) in [
-        (0, 0, 0, 0),
-        (63, 16, 2, 2),
-        (64, 15, 2, 2),
-        (64, 16, 1, 2),
-        (64, 16, 2, 1),
-    ] {
-        assert!(
-            affine_row(
-                &[1.; 64][..k],
-                &[0; 16][..w],
-                &[1.; 2][..s],
-                &[0.; 2][..b],
-                &mut dst
-            )
-            .is_err()
-        );
-        assert_eq!(dst, [42.; 2]);
     }
 }
 

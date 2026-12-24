@@ -1,94 +1,9 @@
-.version 8.0
-.target sm_80
-.address_size 64
-
-// A take along the first axis broadcasts one integer index across each row.
-// Clamp after translating negative signed indices, as on CPU.
-.visible .entry take_rows(.param .u64 dst, .param .u64 table, .param .u64 ids,
-    .param .u32 n, .param .u32 width, .param .u32 rows, .param .u32 signed_ids)
-{
-    .reg .u32 i, t, size, w, limit, row, col, id, sign, word;
-    .reg .u64 src, out, index, off;
-    .reg .pred done, neg, is_signed;
-    mov.u32 i, %ctaid.x;
-    mov.u32 t, %ntid.x;
-    mov.u32 size, %tid.x;
-    mad.lo.u32 i, i, t, size;
-    ld.param.u32 size, [n];
-    setp.ge.u32 done, i, size;
-    @done ret;
-    ld.param.u32 w, [width];
-    ld.param.u32 limit, [rows];
-    ld.param.u32 sign, [signed_ids];
-    ld.param.u64 src, [table];
-    ld.param.u64 out, [dst];
-    ld.param.u64 index, [ids];
-    div.u32 row, i, w;
-    rem.u32 col, i, w;
-    mul.wide.u32 off, row, 4;
-    add.u64 index, index, off;
-    ld.global.u32 id, [index];
-    setp.ne.u32 is_signed, sign, 0;
-    setp.lt.and.s32 neg, id, 0, is_signed;
-    @neg add.u32 id, id, limit;
-    @neg max.s32 id, id, 0;
-    sub.u32 limit, limit, 1;
-    min.u32 id, id, limit;
-    mad.lo.u32 id, id, w, col;
-    mul.wide.u32 off, id, 4;
-    add.u64 src, src, off;
-    ld.global.u32 word, [src];
-    mul.wide.u32 off, i, 4;
-    add.u64 out, out, off;
-    st.global.u32 [out], word;
-    ret;
-}
-
-.visible .entry unpack4(.param .u64 dst, .param .u64 codes, .param .u64 scales,
-    .param .u64 biases, .param .u32 n)
-{
-    .reg .u32 i, t, size, bits, shift;
-    .reg .u64 src, out, s, b, off;
-    .reg .f32 x, scale, bias;
-    .reg .pred done;
-    mov.u32 i, %ctaid.x;
-    mov.u32 t, %ntid.x;
-    mov.u32 size, %tid.x;
-    mad.lo.u32 i, i, t, size;
-    ld.param.u32 size, [n];
-    setp.ge.u32 done, i, size;
-    @done ret;
-    ld.param.u64 src, [codes];
-    ld.param.u64 out, [dst];
-    ld.param.u64 s, [scales];
-    ld.param.u64 b, [biases];
-    shr.u32 t, i, 3;
-    mul.wide.u32 off, t, 4;
-    add.u64 src, src, off;
-    ld.global.u32 bits, [src];
-    and.b32 shift, i, 7;
-    shl.b32 shift, shift, 2;
-    bfe.u32 bits, bits, shift, 4;
-    cvt.rn.f32.u32 x, bits;
-    shr.u32 t, i, 6;
-    mul.wide.u32 off, t, 4;
-    add.u64 s, s, off;
-    add.u64 b, b, off;
-    ld.global.f32 scale, [s];
-    ld.global.f32 bias, [b];
-    fma.rn.f32 x, x, scale, bias;
-    mul.wide.u32 off, i, 4;
-    add.u64 out, out, off;
-    st.global.f32 [out], x;
-    ret;
-}
-
-// One lane rotates a pair in a split or interleaved head.
 .visible .entry rotate_pairs(.param .u64 dst, .param .u64 src, .param .u64 position,
     .param .u32 pairs, .param .u32 half_width, .param .u32 length,
-    .param .f32 exponent, .param .f32 factor, .param .u32 interleaved)
+    .param .f32 exponent, .param .f32 factor, .param .u32 interleaved,
+    .param .u32 row_stride, .param .u32 head_stride, .param .u64 freqs)
 {
-    .reg .u32 i, t, size, w, len, row, col, pos;
+    .reg .u32 i, t, size, w, len, row, col, pos, from;
     .reg .u64 x, y, p, off;
     .reg .f32 a, b, angle, freq, scale, c, s, u, v;
     .reg .pred done;
@@ -108,6 +23,12 @@
     div.u32 row, i, w;
     rem.u32 col, i, w;
     rem.u32 t, row, len;
+    // The input rows of a head, and its heads, can be apart. The output is contiguous.
+    div.u32 from, row, len;
+    ld.param.u32 size, [head_stride];
+    mul.lo.u32 from, from, size;
+    ld.param.u32 size, [row_stride];
+    mad.lo.u32 from, t, size, from;
     cvt.rn.f32.s32 angle, pos;
     cvt.rn.f32.u32 freq, t;
     add.rn.f32 angle, angle, freq;
@@ -117,6 +38,13 @@
     ld.param.f32 scale, [exponent];
     mul.rn.f32 freq, freq, scale;
     ex2.approx.f32 freq, freq;
+    // Custom wavelengths replace the powers of the base.
+    ld.param.u64 p, [freqs];
+    setp.ne.u64 done, p, 0;
+    mul.wide.u32 off, col, 4;
+    add.u64 p, p, off;
+    @done ld.global.f32 freq, [p];
+    @done rcp.rn.f32 freq, freq;
     mul.rn.f32 angle, angle, freq;
     sin.approx.f32 s, angle;
     cos.approx.f32 c, angle;
@@ -124,95 +52,27 @@
     setp.ne.u32 done, t, 0;
     @done shl.b32 i, i, 1;
     @!done mad.lo.u32 i, row, w, i;
+    @done shl.b32 col, col, 1;
     @done mov.u32 w, 1;
-    mul.wide.u32 off, i, 4;
+    add.u32 from, from, col;
+    mul.wide.u32 off, from, size.T;
     add.u64 x, x, off;
+    mul.wide.u32 off, i, size.T;
     add.u64 y, y, off;
-    ld.global.f32 a, [x];
-    mul.wide.u32 off, w, 4;
+    load.T a, [x];
+    mul.wide.u32 off, w, size.T;
     add.u64 x, x, off;
-    ld.global.f32 b, [x];
+    load.T b, [x];
     mul.rn.f32 u, b, s;
     neg.f32 u, u;
     fma.rn.f32 u, a, c, u;
     mul.rn.f32 v, b, c;
     fma.rn.f32 v, a, s, v;
-    st.global.f32 [y], u;
+    store.T [y], u;
     add.u64 y, y, off;
-    st.global.f32 [y], v;
+    store.T [y], v;
     ret;
 }
 
 // One block per row. Compare indices as well as scores so ties and NaNs
 // select the first occurrence even when the row spans multiple tiles.
-.visible .entry row_argmax(.param .u64 dst, .param .u64 src, .param .u32 width)
-{
-    .shared .align 8 .b8 partial[2048];
-    .reg .u32 i, lane, w, row, best, step, addr, other;
-    .reg .u64 x, y, off, ptr;
-    .reg .f32 score, val;
-    .reg .pred skip, win, tie, earlier, nan1, nan2, both;
-    mov.u32 lane, %tid.x;
-    mov.u32 row, %ctaid.x;
-    ld.param.u32 w, [width];
-    ld.param.u64 x, [src];
-    mul.lo.u32 i, row, w;
-    mul.wide.u32 off, i, 4;
-    add.u64 x, x, off;
-    mov.u32 i, lane;
-    mov.u32 best, w;
-    mov.f32 score, 0fFF800000;
-scan:
-    setp.ge.u32 skip, i, w;
-    @skip bra reduce;
-    mul.wide.u32 off, i, 4;
-    add.u64 ptr, x, off;
-    ld.global.f32 val, [ptr];
-    setp.gt.f32 win, val, score;
-    setp.nan.f32 nan1, val, val;
-    setp.eq.u32 skip, best, w;
-    or.pred win, win, nan1;
-    or.pred win, win, skip;
-    @win mov.u32 best, i;
-    @win mov.f32 score, val;
-    @nan1 bra reduce;
-    add.u32 i, i, 256;
-    bra scan;
-reduce:
-    mov.u32 addr, partial;
-    mad.lo.u32 addr, lane, 8, addr;
-    mov.u32 step, 128;
-loop:
-    st.shared.f32 [addr], score;
-    st.shared.u32 [addr+4], best;
-    bar.sync 0;
-    setp.ge.u32 skip, lane, step;
-    @skip bra next;
-    mad.lo.u32 other, step, 8, addr;
-    ld.shared.f32 val, [other];
-    ld.shared.u32 i, [other+4];
-    setp.nan.f32 nan1, val, val;
-    setp.nan.f32 nan2, score, score;
-    setp.gt.f32 win, val, score;
-    and.pred both, nan1, nan2;
-    setp.eq.or.f32 tie, val, score, both;
-    setp.lt.u32 earlier, i, best;
-    and.pred tie, tie, earlier;
-    or.pred win, win, tie;
-    and.pred nan1, nan1, !nan2;
-    or.pred win, win, nan1;
-    @win mov.u32 best, i;
-    @win mov.f32 score, val;
-next:
-    bar.sync 0;
-    shr.u32 step, step, 1;
-    setp.ne.u32 skip, step, 0;
-    @skip bra loop;
-    setp.ne.u32 skip, lane, 0;
-    @skip ret;
-    ld.param.u64 y, [dst];
-    mul.wide.u32 off, row, 4;
-    add.u64 y, y, off;
-    st.global.u32 [y], best;
-    ret;
-}

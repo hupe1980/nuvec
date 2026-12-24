@@ -111,7 +111,7 @@ impl Tracing {
         let shape = primal.dims().to_vec();
         let inputs = vec![primal.clone()];
         let trace = Some(inherited(&inputs).map_or(self.id, |outer| outer.min(self.id)));
-        Ok(Array::record(Primitive::Broadcast(shape), inputs, trace)?.swap_remove(0))
+        Ok(Array::record(Primitive::Broadcast(shape.into()), inputs, trace)?.swap_remove(0))
     }
 }
 
@@ -169,7 +169,7 @@ type Graph = (Primitive, Vec<Array>);
 fn graph(node: &Node) -> Option<Graph> {
     match &*node.lock() {
         State::Pending { primitive, inputs } | State::Retained { primitive, inputs } => {
-            Some((primitive.clone(), inputs.clone()))
+            Some((primitive.clone(), inputs.to_vec()))
         }
         State::Running { .. } | State::Done | State::Failed { .. } => None,
     }
@@ -508,7 +508,7 @@ fn placeholder(like: &Array, shape: &[usize], tracing: &Tracing) -> Result<Array
         like.dtype(),
         &[],
     );
-    let primitive = Primitive::Broadcast(shape.to_vec());
+    let primitive = Primitive::Broadcast(shape.into());
     Ok(Array::record_unchecked(primitive, vec![failed], Some(tracing.id))?.swap_remove(0))
 }
 

@@ -30,11 +30,14 @@ Use `nv.grad(fn)(x)` for the gradient alone. `nv.array` copies scalars, rectangu
 
 ## Stream a local completion
 
-`nuvec/lm` runs Qwen3-0.6B or Qwen3-0.6B-Base (four-bit) in a browser with hardware WebGPU. The [example](https://github.com/hupe1980/nuvec/tree/main/javascript/examples/qwen3) pairs local weight and tokenizer files with a checkpoint descriptor holding the expected digests and stop token.
+`nuvec/lm` runs Qwen3-0.6B or Qwen3-0.6B-Base (four-bit) in a browser with hardware WebGPU. The [example](https://github.com/hupe1980/nuvec/tree/main/javascript/examples/qwen3) has checkpoint descriptors with the download addresses, expected digests and stop token.
 
 ```js
 import { loadDecoder } from "nuvec/lm";
+import { checkpoints } from "./checkpoint.js";
 
+const [checkpoint] = checkpoints;
+const { weights, tokenizer } = checkpoint;
 const model = await loadDecoder({ checkpoint, weights, tokenizer });
 try {
   const result = await model.generate("The capital of France is", {
@@ -46,11 +49,11 @@ try {
 }
 ```
 
-Load once and reuse the model; each call starts a new history. Prompts are limited to 4,096 UTF-8 bytes and `promptTokens + maxTokens - 1 ≤ 512`. Pass a fresh `AbortSignal` per call to cancel. [Browser guide](https://hupe1980.github.io/nuvec/docs/javascript/#run-qwen3-in-a-browser).
+The first load downloads 347 MB into the browser's private storage; later ones make no request for it. `listModels` and `deleteModel` manage that storage. Load once and reuse the model; each call starts a new history. Prompts are limited to 32,768 UTF-8 bytes and `promptTokens + maxTokens - 1 ≤ 4,096`. Pass a fresh `AbortSignal` per call to cancel. [Browser guide](https://hupe1980.github.io/nuvec/docs/javascript/#run-qwen3-in-a-browser).
 
 ## How do I run a projection off the main thread?
 
-Build the expression, then await the result. `eval()` runs on a CPU worker; `eval({ device: "gpu" })` runs on WebGPU in the browser or on Metal or CUDA in a [native Node.js build](#run-on-metal-or-cuda-in-nodejs). Only the final output returns to JavaScript.
+Build the expression, then await the result. `eval()` runs on a CPU worker; `eval({ device: "gpu" })` runs on WebGPU in the browser or on Metal or CUDA in [Node.js](#run-on-metal-or-cuda-in-nodejs). Only the final output returns to JavaScript.
 
 ```js
 import * as nv from "nuvec";
@@ -129,9 +132,9 @@ Packed layers run on browser WebGPU or Wasm CPU, with ReLU or GELU between layer
 
 ## Run on Metal or CUDA in Node.js
 
-The npm package runs on CPU in Node.js. Metal (Apple Silicon) and CUDA (Linux x64) need a [native Node build](https://github.com/hupe1980/nuvec/blob/main/CONTRIBUTING.md#native-nodejs-builds). Use one `nv.withDevice("gpu", ...)` scope for many batches with the same model. Browser GPU calls always use WebGPU.
+`npm install nuvec` adds the GPU add-on for your platform as an optional dependency: Metal on Apple Silicon, CUDA on Linux with an NVIDIA driver 535 or later. For CPU only, add `--omit=optional`. Use one `nv.withDevice("gpu", ...)` scope for many batches with the same model. Browser GPU calls always use WebGPU.
 
-`await nv.doctor()` reports the runtime and the `cpu` and `gpu` backends, each with a `status` (`ready`, `not_built`, `no_device`, `driver_error`) and, unless ready, an `action`.
+`await nv.doctor()` reports the runtime and the `cpu` and `gpu` backends, each with a `status` (`ready`, `not_built`, `no_device`, `unsupported`, `driver_error`) and, unless ready, an `action`.
 
 ## Deploy
 

@@ -631,49 +631,19 @@ pub(crate) fn quantized_product(
     }
 }
 
-/// CUDA subset after the primitive's shape and group checks. A normalized
-/// vector has an added row dimension. Batch axes belong to activations only.
-pub(crate) fn cuda_affine4(inputs: &[Array], quant: Quant, transpose: bool, out: DType) -> bool {
-    let [x, w, scales, biases] = inputs else {
-        return false;
+/// The format of packed weights that CUDA multiplies by without restoring them: every one of
+/// MLX's but NVFP4.
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+pub(crate) fn cuda_format(quant: Quant) -> Option<nuvec_gpu::cuda::Format> {
+    use nuvec_gpu::cuda::Packing;
+    let packing = match quant.mode {
+        QuantMode::Affine => Packing::Affine(quant.bits as u32),
+        QuantMode::Mxfp4 => Packing::Mxfp4,
+        QuantMode::Mxfp8 => Packing::Mxfp8,
+        QuantMode::Nvfp4 => return None,
     };
-    transpose
-        && quant == Quant::affine(64, 4)
-        && matches!(out, DType::F32 | DType::BF16)
-        && w.ndim() == 2
-        && w.dtype() == DType::U32
-        && x.dims()
-            .last()
-            .is_some_and(|&k| k > 0 && k.is_multiple_of(64))
-        && [x, scales, biases].iter().all(|a| a.dtype() == out)
-        && inputs
-            .iter()
-            .all(|a| a.flags().row_contiguous && a.size() <= i32::MAX as usize)
-}
-
-#[test]
-fn cuda_projection_preflight() {
-    let x = Array::from_slice(&[0f32; 128], [2, 64]);
-    let w = Array::from_slice(&[0u32; 24], [3, 8]);
-    let s = Array::from_slice(&[1f32; 3], [3, 1]);
-    let mut args = [x.clone(), w.clone(), s.clone(), s.clone()];
-    let q = Quant::affine(64, 4);
-    let valid = |args: &[Array]| cuda_affine4(args, q, true, DType::F32);
-    assert!(valid(&args));
-    assert!(!valid(&args[..3]));
-    assert!(!cuda_affine4(&args, q, false, DType::F32));
-    assert!(!cuda_affine4(&args, Quant::affine(32, 4), true, DType::F32));
-    assert!(!cuda_affine4(&args, Quant::affine(64, 8), true, DType::F32));
-    assert!(!cuda_affine4(&args, q, true, DType::F16));
-    args[0] = x.reshape([64, 2]).transpose([1, 0]);
-    assert!(!valid(&args));
-    args[0] = x.astype(DType::BF16);
-    assert!(!valid(&args));
-    args[2] = s.astype(DType::BF16);
-    args[3] = args[2].clone();
-    assert!(cuda_affine4(&args, q, true, DType::BF16));
-    args[1] = w.reshape([1, 3, 8]);
-    assert!(!cuda_affine4(&args, q, true, DType::BF16));
+    let group = quant.group_size as usize;
+    matches!(group, 32 | 64 | 128).then_some(nuvec_gpu::cuda::Format { packing, group })
 }
 
 /// The operands of a recorded [`FastOp::GatherQmm`](crate::fast::imp::FastOp::GatherQmm):
@@ -790,6 +760,8 @@ pub(crate) fn gather_qmm(
     // top-8 routing, so rows stay independent (the row-independence contract).
     let experts: usize = w.dims()[..w.ndim() - 2].iter().product();
     let sorted = lhs_indices.is_none() && options.sorted_indices && grouped(rhs.size(), experts);
+    // CUDA's kernel finds the rows of an expert itself.
+    let sorted = sorted && crate::default_stream().device.backend() != "cuda";
     let offsets = sorted_offsets(&x, w, &rhs, sorted)?;
     let grouped_nn = offsets.is_some() && quant.grouped_affine_nn();
     if let Some(offsets) = offsets {
@@ -802,7 +774,7 @@ pub(crate) fn gather_qmm(
     };
     // Grouped affine 4-bit/64 products have kernels for both weight orientations.
     let kernel = (options.transpose || quant.mode != QuantMode::Affine || grouped_nn)
-        && crate::fast::imp::on_gpu(dtype, x.size());
+        && op.has_kernel(&inputs);
     // With a global scale the primitive runs on the CPU too (its fallback): it refuses the
     // global scale's derivative, as MLX's `GatherQMM`, where the graph would differentiate
     // through it.
@@ -886,6 +858,31 @@ pub(crate) fn grouped(rows: usize, experts: usize) -> bool {
 /// tokens with up to 8 experts each.
 pub(crate) const ROW_TOKENS: usize = crate::ROW_INDEPENDENT_ROWS * 8;
 
+/// The indices `0..n`. The products of every layer ask for them: short ones are the start of
+/// one array.
+fn counting(n: usize) -> Result<Array> {
+    const HELD: usize = 4096;
+    type Held = Option<(crate::Stream, Array)>;
+    static ALL: std::sync::Mutex<Held> = std::sync::Mutex::new(None);
+    let make = |n: usize| crate::ops::imp::arange(0.0, n as f64, 1.0, crate::DType::U32);
+    let stream = crate::default_stream();
+    if n > HELD || stream.device.backend() != "cuda" {
+        return make(n);
+    }
+    let mut held = ALL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let all = match &*held {
+        Some((of, all)) if *of == stream && all.slot_error().is_none() => all.clone(),
+        _ => {
+            let all = make(HELD)?;
+            *held = Some((stream, all.clone()));
+            all
+        }
+    };
+    crate::ops::imp::slice(&all, &[crate::SliceArg::new(None, Some(n as isize), 1)])
+}
+
 /// The batch indices of a gathered product, broadcast together; either defaults to every
 /// batch of its operand, in order.
 fn gather_indices(
@@ -908,7 +905,7 @@ fn gather_indices(
             Some(i) => astype(i, crate::DType::U32),
             None => {
                 let n: usize = batch.iter().product();
-                let all = crate::ops::imp::arange(0.0, n as f64, 1.0, crate::DType::U32)?;
+                let all = counting(n)?;
                 all.try_reshape(&batch.iter().map(|&d| d as isize).collect::<Vec<_>>())
             }
         }

@@ -13,7 +13,7 @@ The API key comes from RUNPOD_API_KEY (or a `.env` file at the repository root) 
 never printed. State lives under .qualification/cuda-remote. Session cleanup verifies
 termination. After a hard interruption, check the dashboard and retry `down`.
 Startup waits up to 480 seconds after allocation. Use --ready-timeout to change this.
-Commit changes before syncing. Sync omits unrelated core and LM binary test fixtures. NUVEC_REMOTE_SRC may point to another Git checkout.
+Commit changes before syncing. NUVEC_REMOTE_SRC may point to another Git checkout.
 """
 
 import argparse
@@ -36,7 +36,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 STATE = ROOT / ".qualification" / "cuda-remote"
 GRAPHQL = "https://api.runpod.io/graphql"
-IMAGE = "nvidia/cuda:13.2.0-devel-ubuntu24.04"
+# No CUDA toolkit: the host adds the driver, and nuvec needs nothing else.
+IMAGE = "ubuntu:24.04"
 REMOTE = "/workspace/nuvec"
 # Ampere cards (sm_86). Prices vary by host and cloud.
 AMPERE = (
@@ -49,18 +50,14 @@ SRC = Path(os.environ.get("NUVEC_REMOTE_SRC", ROOT)).resolve()
 # The container installs sshd and the build tools, then waits; RunPod injects PUBLIC_KEY.
 START = (
     "set -eo pipefail; export DEBIAN_FRONTEND=noninteractive; apt-get -o Acquire::Retries=3 update -qq; "
-    "apt-get -o Acquire::Retries=3 install -y -qq openssh-server rsync curl git clang libclang-dev build-essential "
+    "apt-get -o Acquire::Retries=3 install -y -qq openssh-server rsync curl git ca-certificates build-essential "
     "pkg-config python3 python3-venv >/dev/null; mkdir -p /root/.ssh /run/sshd; "
     'echo "$PUBLIC_KEY" >> /root/.ssh/authorized_keys; chmod 700 /root/.ssh; '
     "chmod 600 /root/.ssh/authorized_keys; /usr/sbin/sshd; "
     "curl --retry 3 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.97.0 --component rustfmt,clippy "
     ">/dev/null; "
-    # A driver older than CUDA 13 (R580) runs the image's toolkit through the forward-
-    # compatibility libraries (data-center GPUs).
     "drv=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader | head -1); "
     'echo "export NUVEC_DRIVER=$drv" > /root/.nuvec_env; '
-    'if [ "${drv%%.*}" -lt 580 ] && [ -d /usr/local/cuda/compat ]; then '
-    'echo "export LD_LIBRARY_PATH=/usr/local/cuda/compat:\\$LD_LIBRARY_PATH" >> /root/.nuvec_env; fi; '
     "touch /root/.ready; sleep infinity"
 )
 
@@ -266,14 +263,13 @@ def export_sources(dest: Path) -> None:
         "rust-toolchain.toml",
         "crates",
         "python",
+        "javascript",
         "README.md",
         "LICENSE-MIT",
         "LICENSE-APACHE",
         "THIRD_PARTY_NOTICES",
         "scripts/cuda_spike.sh",
         "scripts/bench_cuda.py",
-        ":(exclude)crates/nuvec-core/tests/fixtures/*.bin",
-        ":(exclude)crates/nuvec-lm/tests/fixtures/*.safetensors",
     ]
     revision = subprocess.check_output(
         ["git", "-C", SRC, "rev-parse", "HEAD"], text=True
@@ -281,7 +277,6 @@ def export_sources(dest: Path) -> None:
     # Export optional benchmarks and their local imports from the same commit.
     optional = [
         "scripts/cuda_projection.py",
-        "scripts/cuda_peer.py",
         "scripts/benchmarks/packed.py",
     ]
     # HEAD may predate the forecasting directory. Keep both lists explicit.
@@ -354,6 +349,22 @@ def check_driver(host: dict, expected: str) -> None:
         )
 
 
+def check_gpu(host: dict) -> None:
+    """Reject a host whose driver cannot initialise CUDA (`nvidia-smi` may still work)."""
+    probe = (
+        "source /root/.nuvec_env; python3 -c 'import ctypes; "
+        'raise SystemExit(ctypes.CDLL("libcuda.so.1").cuInit(0) != 0)\''
+    )
+    try:
+        result = subprocess.run(
+            ssh_args(host) + [probe], capture_output=True, timeout=60, check=False
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        sys.exit("CUDA probe failed before upload.")
+    if result.returncode:
+        sys.exit("CUDA does not initialise on this host. Skipping upload; try again.")
+
+
 def sync() -> None:
     s = state()
     subprocess.run(ssh_args(s) + [f"mkdir -p {REMOTE}"], check=True)
@@ -393,7 +404,6 @@ def run(cmd: list[str]) -> int:
     s = state()
     line = (
         f"set -e; source /root/.cargo/env; source /root/.nuvec_env; cd {REMOTE}; "
-        "export CUDA_HOME=/usr/local/cuda PATH=/usr/local/cuda/bin:$PATH; "
     ) + " ".join(shlex.quote(c) for c in cmd)
     return subprocess.run(ssh_args(s) + [line], check=False).returncode
 
@@ -524,6 +534,7 @@ def main() -> None:
                     signal.alarm(a.work_timeout)
                 if a.require_driver:
                     check_driver(host, a.require_driver)
+                check_gpu(host)
                 sync()
                 code = run(a.command)
             finally:

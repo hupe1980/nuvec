@@ -711,7 +711,12 @@ fn keepdims_twins_agree_with_each_other_and_the_reference() {
                 .map(|d| shape[d] as i32)
                 .collect();
             assert_eq!(plain.shape(), plain_shape.as_slice(), "{ctx}: shape");
-            let as64 = |x: &Array| x.astype(DType::F64).to_vec::<f64>().unwrap();
+            let as64 = |x: &Array| {
+                nuvec_core::with_stream(nuvec_core::Device::cpu(), || {
+                    x.astype(DType::F64).to_vec::<f64>()
+                })
+                .unwrap()
+            };
             let (p, k) = (as64(&plain), as64(&kept.reshape(plain.shape())));
             assert!(
                 p.iter().zip(&k).all(|(x, y)| x.to_bits() == y.to_bits()),

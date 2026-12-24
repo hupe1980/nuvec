@@ -6,17 +6,17 @@ weight = 50
 group = "GPU"
 +++
 
-Nuvec runs on the CPU everywhere, on Metal on Apple Silicon by default, on selected NVIDIA CUDA operations on Linux with the `cuda` feature, and on WebGPU in browsers. Call `nuvec::device_report()` in Rust or run `python -m nuvec` to see which devices are ready.
+Nuvec runs on the CPU everywhere, on Metal on Apple Silicon, on [NVIDIA CUDA](#does-nuvec-support-cuda) on Linux, and on WebGPU in browsers. Rust and Python use the GPU by default if it is ready. Call `nuvec::device_report()` in Rust or run `python -m nuvec` to see which devices are ready.
 
 ## Which package should I install?
 
-- **Rust** · Start with [nuvec](@/docs/getting-started.md). Use Metal on Apple Silicon or build with the [CUDA feature](#does-nuvec-support-cuda) on supported Linux hosts.
-- **Python** · The [standard wheel](@/docs/python.md#how-do-i-check-an-installed-wheel) runs on CPU and includes Metal on macOS. An NVIDIA driver alone cannot enable CUDA. Use a [CUDA build](@/docs/python.md#how-do-i-run-python-on-cuda) or run `python -m nuvec --check cpu`.
-- **JavaScript** · [npm install nuvec](@/docs/javascript.md) includes Wasm CPU and browser WebGPU. Native Node Metal and CUDA require a separate add-on. For gradients choose CPU explicitly.
+- **Rust** · Start with [nuvec](@/docs/getting-started.md). It includes Metal on macOS and [CUDA](#does-nuvec-support-cuda) on Linux.
+- **Python** · The [standard wheel](@/docs/python.md#how-do-i-check-an-installed-wheel) includes Metal on macOS and [CUDA](@/docs/python.md#how-do-i-run-python-on-cuda) on Linux.
+- **JavaScript** · [npm install nuvec](@/docs/javascript.md) includes Wasm CPU, browser WebGPU, and Metal or CUDA in Node.js. For gradients choose CPU explicitly.
 
 ## Do I need a Metal feature in Cargo?
 
-No. The default features of `nuvec` are `metal`, `accelerate` and `lm`, so `cargo add nuvec` on macOS includes Metal and Apple's Accelerate for CPU matrix products and linear algebra, as MLX's CPU does. The `cuda` feature enables the NVIDIA backend on Linux.
+No. The default features of `nuvec` are `metal`, `cuda`, `accelerate` and `lm`, so `cargo add nuvec` on macOS includes Metal and Apple's Accelerate for CPU matrix products and linear algebra, as MLX's CPU does. `cuda` applies on Linux only and `metal` on macOS only.
 
 To run on CPU on a Mac, select `Device::cpu()` with `with_stream`. You can keep Metal available for other requests.
 
@@ -31,7 +31,7 @@ If another dependency enables Metal, `cargo tree -e features -i nuvec-core` show
 
 ## Which operations ran on each device?
 
-Read each pair from left to right. The first value is the result for a valid input. The second shows what happened when one input changed. Only the **plan** row predicts eligibility without hardware. **Unknown** means the planner gave no answer.
+Read each pair from left to right. The first value is the result for a valid input. The second shows what happened when one input changed.
 
 | Route | Dense | Four-bit | Causal attention | First gradient |
 |---|---|---|---|---|
@@ -39,18 +39,17 @@ Read each pair from left to right. The first value is the result for a valid inp
 | Rust Metal | 64 / Shape | 64 / Scales | Ones / Ones | [2, 4, 6] / Scalar |
 | npm Wasm CPU | 64 / Shape | 64 / Scales | Ones / Ones | [2, 4, 6] / Scalar |
 | npm WebGPU | 64 / Shape | 64 / Scales | Ones / Ones | Use CPU / Scalar |
-| Rust CUDA plan only | Eligible / Unknown | Eligible / Unknown | Tiled / Width | Unknown / Unknown |
-| Rust CUDA A40 · 595.112.13 | 64 / Shape | 64 / Scales | Ones / Width | [2, 4, 6] / Scalar |
-| Rust CUDA L4 · 595.112.07 | 64 / Shape | 64 / Scales | Ones / Width | [2, 4, 6] / Scalar |
+| Rust CUDA A40 · 595.112.13 | 64 / Shape | 64 / Scales | Ones / Ones | [2, 4, 6] / Scalar |
+| Rust CUDA L4 · 595.112.07 | 64 / Shape | 64 / Scales | Ones / Ones | [2, 4, 6] / Scalar |
 
 These checks use contiguous float32 inputs. A number or **Ones** describes every output element. For each refusal, correct the input or choose another device explicitly.
 
 - **Dense** · Multiply all-ones matrices [2, 64] and [64, 8] with zero bias. **Shape** rejects seven bias values. Supply eight.
 - **Four-bit** · Project [1, 64] through eight affine U4 rows of ones with group size 64. **Scales** rejects seven scales. Supply one per row.
-- **Causal attention** · Zero queries and keys with unit values, all [1, 1, 2, 64]. The boundary uses width 63. **Width** means CUDA rejected it. Keep the model dimensions and select CPU for this case.
+- **Causal attention** · Zero queries and keys with unit values, all [1, 1, 2, 64]. The second value uses width 63.
 - **First gradient** · Differentiate the sum of squares at [1, 2, 3]. **Scalar** means the loss was a vector without a seed. Sum it first. For **Use CPU**, evaluate the gradient with `await gradient.eval({ device: "cpu" })`.
 
-[Run the Rust checks](https://github.com/hupe1980/nuvec/blob/main/crates/nuvec/tests/device_report.rs) with `cargo test -p nuvec --test device_report`. On CUDA add `--features cuda` and set `NUVEC_REQUIRE_CUDA=1`. The two NVIDIA rows identify the drivers used for these inputs only. The [browser checks](@/docs/javascript.md) used Chrome 159 on Apple Silicon. Other shapes, derivatives and drivers need their own checks.
+[Run the Rust checks](https://github.com/hupe1980/nuvec/blob/main/crates/nuvec/tests/device_report.rs) with `cargo test -p nuvec --test device_report`. On CUDA set `NUVEC_REQUIRE_CUDA=1`. The two NVIDIA rows identify the drivers used for these inputs only. The [browser checks](@/docs/javascript.md) used Chrome 159 on Apple Silicon. Other shapes, derivatives and drivers need their own checks.
 
 ## Which backend is selected?
 
@@ -65,7 +64,7 @@ for device in nuvec::device_report() {
 }
 ```
 
-`selected` follows the current thread’s stream. `compiled()` includes low-level kernels. `array_support()` means the build can dispatch arrays. Use `is_ready()` to check availability now. For a single backend, call `DeviceReport::cpu()`, `DeviceReport::metal()` or `DeviceReport::cuda()`. Only the last of these probes CUDA.
+`selected` follows the current thread’s stream. `compiled()` means the build includes the backend. Use `is_ready()` to check availability now. For a single backend, call `DeviceReport::cpu()`, `DeviceReport::metal()` or `DeviceReport::cuda()`.
 
 `default_stream().device.backend()` returns the same name as the selected report. Inside `with_stream`, use this to check placement. `default_device()` reports the initial device. [Python device selection](@/docs/python.md#how-do-i-select-a-device) uses the same identifiers.
 
@@ -77,17 +76,29 @@ for device in nuvec::device_report() {
 |---|---|---|---|
 | Two-layer [four-bit digit classifier](@/docs/javascript.md#run-a-four-bit-digit-classifier) | [Rust](@/docs/neural-networks.md#load-packed-layers-by-name) and Python | Rust and Python on A40 and L4 | JavaScript |
 | [YOLOv8n detection and pose](https://github.com/hupe1980/nuvec/tree/main/examples/yolo) | Rust example | Unsupported | Unsupported |
-| [Qwen3-0.6B-4bit text generation](@/docs/python.md#inspect-and-run-a-local-model) | Rust and Python | [Greedy decoding](#can-i-run-a-quantized-decoder-on-cuda) on A40 and L4 | [Streaming greedy completions, including the Base variant](@/docs/javascript.md#run-qwen3-in-a-browser) |
+| [Text generation](@/docs/llm.md) | Rust and Python | [Rust and Python](#can-i-run-a-quantized-decoder-on-cuda) | [Streaming greedy completions, including the Base variant](@/docs/javascript.md#run-qwen3-in-a-browser) |
 
 Check the exact checkpoint with `python -m nuvec --check cuda --model /path/to/checkpoint`. In a browser, choose WebGPU or Wasm explicitly.
 
 ## Does nuvec support CUDA?
 
-Yes. Rust supports float32 projections on NVIDIA A40 and L4 with driver 595.112.07 on Linux x86-64. Build with CUDA 13.2. Check GPU availability with `DeviceReport::cuda()`, then run the projection below to verify kernel execution and readback. A ready device can still reject an unsupported operation or dtype.
+Yes, on Linux x86-64 and arm64. Every build includes it and needs only the NVIDIA driver: no CUDA toolkit, headers or C++ compiler, neither to build nor to run. Nuvec opens the driver when you first use the GPU.
 
-Linux uses the CPU by default. Rust and [Python](@/docs/python.md#how-do-i-run-python-on-cuda) source builds with the `cuda` feature can run f32 projections on NVIDIA GPU 0. Private Python [`+cu13` wheels](@/docs/python.md#how-do-i-run-python-on-cuda) target x86_64 Linux with glibc 2.28+. Standard Linux wheels use the CPU.
+| Requirement | Minimum |
+|---|---|
+| NVIDIA driver | 535 |
+| GPU | Compute capability 8.0 (Ampere) with concurrent managed access |
 
-To build, use CUDA Toolkit 13.2+ (13.3+ for Hopper), libclang and a compatible driver. The GPU must support compute capability 8.0 or later and concurrent managed access. Once installed, default float32 projections require only the NVIDIA driver for PTX compilation. Keep the CUDA toolkit on `PATH` for float16, bfloat16, TF32 or explicit tile overrides. Enable `features = ["cuda"]` on your `nuvec` dependency.
+Every basic operation, its gradient and every [language model family](@/docs/llm.md) runs on CUDA. A ready GPU is the default device. Hide it with `CUDA_VISIBLE_DEVICES=""`, or choose the CPU for a block of code with a [stream](#which-backend-is-selected).
+
+As beside Metal, the CPU runs what has no GPU kernel:
+
+- float64 and complex64
+- `linalg` decompositions and solvers
+- distributed collectives
+- arrays of more than 8 dimensions or 2³¹ elements
+
+Custom Metal kernels need Metal. Operations on either device take arrays of both, so a CPU result feeds the next GPU operation as it is; the GPU copies a host array once.
 
 ```rust,no_run
 use nuvec::{Array, Device, Result, with_stream};
@@ -107,33 +118,19 @@ fn main() -> Result<()> {
 }
 ```
 
-For [rotary positions](@/docs/python.md#run-attention), CUDA rotates full float32 heads in either split or adjacent pairs. Rust callers pass a scalar i32 offset to `nuvec::fast::rope`. Partial widths and custom frequency tensors require another backend.
-
-For ReLU, use `x.maximum(0.0)` in Rust or `nv.maximum(x, 0)` in Python. For SiLU, use `x.multiply(x.sigmoid())` in Rust or `x * nv.sigmoid(x)` in Python. SwiGLU adds a second projection as a multiplicative input. CUDA runs these as separate elementwise operations. Nuvec supports float32 `x.divide(y)` and `x.erf()` on CUDA. Together they let `nuvec::nn::gelu(&x)` use its standard error-function formula.
-
-CUDA can join f32 views with `nv.concatenate` and apply RMS normalization (`nv.fast.rms_norm`) before a projection. Joining copies each nonempty input directly into its part of the output. Normalization may need a contiguous temporary for strided inputs.
-
-For [bidirectional attention](@/docs/python.md#run-attention), use `fast::scaled_dot_product_attention` with default options or `nv.fast.scaled_dot_product_attention`. CUDA updates softmax as keys arrive without storing a global score matrix. For unmasked float32 self-attention on an A40 with shape `[1, 20, 1500, 64]`, each warp handles four queries. Other shapes use one query per warp. Strided inputs may require contiguous copies. CUDA supports float32 forward attention without attention sinks.
-
 ### Which NVIDIA GPU is device zero?
 
 Nuvec selects the first visible CUDA device. To use the same physical GPU across processes, copy its full `GPU-…` identifier from `nvidia-smi -L` and set `CUDA_VISIBLE_DEVICES` to that identifier before starting each process. The selected GPU becomes device zero. [NVIDIA documents how visibility changes device order](https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/environment-variables.html).
 
-### How do I get class probabilities on CUDA?
-
-Use `scores.softmax(-1)` in Rust or `nv.softmax(scores, axis=-1)` in Python. Pass a contiguous float32 matrix with at least one row and 1–1,024 columns. Compute the probabilities on the same device as the scores and copy only the final result to the host. For a class index alone, compare scores directly.
-
-Ordinary CUDA evaluation accepts this operation. The strict projection profile rejects it. For wider rows, choose CPU or Metal before building the graph.
-
 ### How do I verify CUDA execution?
 
-From a Linux checkout with CUDA installed, run the workload test. It needs no model download.
+From a Linux checkout, run the workload test. It needs no model download.
 
 ```sh
-NUVEC_REQUIRE_CUDA=1 cargo test --locked -p nuvec --features cuda --test device_report -- --nocapture
+NUVEC_REQUIRE_CUDA=1 cargo test --locked -p nuvec --test device_report -- --nocapture
 ```
 
-Look for `cuda:0 verified`. The test checks a dense projection, an affine four-bit product, causal attention and the gradient of a sum of squares. It also checks invalid inputs. Setting `NUVEC_REQUIRE_CUDA=1` makes a missing device fail the test. For a specific model, check its actual shapes and operations separately.
+Look for `cuda:0 verified`. The test checks a dense projection, an affine four-bit product, causal attention and the gradient of a sum of squares. It also checks invalid inputs. Setting `NUVEC_REQUIRE_CUDA=1` makes a missing device fail the test.
 
 ### Why is CUDA unavailable?
 
@@ -141,32 +138,24 @@ Inspect `nuvec::DeviceReport::cuda().status` before selecting a stream.
 
 | Status | What to check |
 |---|---|
-| `NotBuilt` | Use Linux and enable the Rust `cuda` feature. |
-| `NoDevice` | Check GPU access and `CUDA_VISIBLE_DEVICES`. An empty value hides all GPUs. Restart the process after changing visibility. |
+| `NotBuilt` | Use Linux and keep the default `cuda` feature. |
+| `NoDevice` | Install the NVIDIA driver. In a container, expose the GPU. Check `CUDA_VISIBLE_DEVICES`. An empty value hides all GPUs. Restart the process after changing visibility. |
 | `DriverError` | Check the NVIDIA driver and its libraries inside the runtime environment. Call `nuvec::memory::cuda_device_info()` for the error. |
-| `Unsupported` | Check the GPU's compute capability and managed memory support. |
+| `Unsupported` | Check the driver release, the compute capability and managed memory support. |
 
 If a CUDA evaluation fails, discard its outputs. To retry on CPU, rebuild the graph from host inputs inside `with_stream(Device::cpu(), || ...)`. Changing the stream leaves existing arrays on their original device.
 
 ### Can I run a quantized decoder on CUDA?
 
-Yes. Rust and Python CUDA builds run greedy generation with [Qwen3-0.6B-4bit](https://huggingface.co/mlx-community/Qwen3-0.6B-4bit/tree/73e3e38d981303bc594367cd910ea6eb48349da8) on A40 and L4. Use a local snapshot with affine four-bit weights and groups of 64. The codes stay packed. Scales, group offsets and normalization weights widen to float32 for attention and the key/value cache. The same prompt can produce different text on CPU, Metal and CUDA because their arithmetic differs.
+Yes: every [model family](@/docs/llm.md) runs, from Rust ([example](@/docs/llm.md#run-a-model-on-cuda)) and [Python](@/docs/python.md#inspect-and-run-a-local-model), and [`Batcher`](@/docs/llm.md#serving-many-requests) serves many requests at once. Weights stay packed, activations and the key/value cache keep the checkpoint's half precision, and sums accumulate in float32. The same prompt can produce different text on CPU, Metal and CUDA because their arithmetic differs.
 
-[Run the Rust example](@/docs/llm.md#run-qwen3-on-cuda) or [check the Python build](@/docs/python.md#inspect-and-run-a-local-model). This path covers single requests with a dense cache and greedy token selection. Use CPU or Metal for sampling and quantized caches.
+`nuvec::memory::cuda_device_info()?` reports the name, UUID, compute capability, and total and free device bytes for ordinal zero without changing selection. It can initialize the runtime. `driver_release` is the installed NVIDIA release, or `None` if unavailable. The integer `driver_version` is the CUDA API level, for example 13020 for CUDA 13.2. `nv.device_info()` has the same facts in Python.
 
-`nuvec::memory::cuda_device_info()?` reports the name, compute capability and total device bytes for ordinal zero without changing selection. It can initialize the runtime. `driver_release` is the installed NVIDIA release from NVML, or `None` if unavailable. The integer `driver_version` is the CUDA API level, for example 13020 for CUDA 13.2. Total bytes are a hardware limit. Check free memory and reserve space for weights, temporary buffers and growing request state separately.
-
-CUDA supports grouped f32 attention at widths 64, 128 and 256. Query heads must be a positive multiple of key heads. A causal query sees its prefix through the corresponding key, aligned at the end of the sequence. CUDA requires at least as many keys as queries.
-
-For [incremental attention](@/docs/neural-networks.md#how-do-i-cache-attention-keys-and-values), CUDA reads the active prefix directly when keys and values start at offset zero and have matching contiguous head storage with the same capacity. Other layouts can require a packing copy.
-
-For a single query token with 64 features per head, CUDA splits the active keys across thread groups once the prefix reaches 32 tokens. This path handles up to 64 query heads across the batch and combines partial results in one kernel. The threshold uses the number of live tokens, so reserving a larger cache won’t trigger it early.
-
-Rust supports float32 `slice_update` with a unit step and at most one partially selected axis. A write to `(.., .., start..end, ..)` can update a key or value cache. Retaining an earlier snapshot can require another full allocation. Drop unused views before the next write. Stepped or multi-axis subregions fail graph validation.
+Fast attention kernels cover heads of 64, 128 and 256 features in float32, float16 and bfloat16: unmasked, or causal with at least as many keys as queries, a sliding window and attention sinks included. They stream the softmax, so no score matrix is stored, and read a [growing cache](@/docs/neural-networks.md#how-do-i-cache-attention-keys-and-values) in place. Mask arrays and other widths run as matrix products and a softmax, which store the scores.
 
 ### What packed weights can I project?
 
-Use a contiguous input of shape `[..., K]`, packed uint32 weights `[N, K/8]` and floating scales and biases `[N, K/64]`. K must be a positive multiple of 64. Use transposed affine weights with four-bit codes in low-to-high order. The output shape is `[..., N]`.
+All of MLX's formats. Kernels read transposed weights packed: affine codes of 1 to 6 or 8 bits, MXFP4 and MXFP8, also where each row picks its matrix, as in a mixture of experts. NVFP4 and weights that are not transposed are restored to full size first, which needs memory for them.
 
 ```rust
 use nuvec::{Array, Quantized, Result};
@@ -187,11 +176,19 @@ fn project() -> Result<()> {
 }
 ```
 
-Run `project()` on CPU for a reference. Use `nuvec::with_stream(nuvec::Device::from_backend("cuda")?, project)?` with the CUDA feature enabled. Rust supports float32 and bfloat16 floating inputs. Mixed formats follow promotion rules. The kernel unpacks one word per lane, accumulates in float32 and rounds the output when required. See [Python packing and reuse](@/docs/python.md#reuse-packed-weights).
+Run `project()` on CPU for a reference. Use `nuvec::with_stream(nuvec::Device::from_backend("cuda")?, project)?` for the GPU. Sums stay in float32 and are rounded once to the output dtype.
+
+From nine rows, packed products and attention at widths 64 and 128 use the tensor cores. Up to eight rows use kernels whose bits do not depend on the number of rows. See [precision](#which-precision-does-cuda-use) and [Python packing and reuse](@/docs/python.md#reuse-packed-weights).
+
+### Does nuvec fuse kernels on CUDA?
+
+Yes, with and without `compile`. When an array is evaluated, chains of element-wise operations that no other handle refers to run as one kernel, from the third time the same chain comes up. `compile` fuses at the first call and also saves the tracing. Each step rounds to its dtype, so a result has the bits of the separate operations.
+
+Repeated work also costs less to start. When the same sequence of kernels comes up again, as in every decoding step, Nuvec replays it as a CUDA graph with the new arguments, and kernels that do not need each other's results overlap. This needs no call and no fixed shapes: a new sequence runs kernel by kernel.
 
 ### How much CUDA memory is my graph using?
 
-In a CUDA scope, use `nuvec::memory::cuda_stats()` in Rust or `nv.cuda_stats()` in Python. Both return `None` outside that scope. Reading counters leaves pending work untouched.
+The [memory functions](#memory-limits) report and limit it, as on Metal. In a CUDA scope, `nuvec::memory::cuda_stats()` in Rust and `nv.cuda_stats()` in Python also count kernel launches. Both return `None` outside that scope. Reading counters leaves pending work untouched.
 
 To check for retained allocations, warm up the graph, record `active_bytes`, then repeat the request and drop its inputs and outputs. Read the counters after all callers finish. Cached blocks can remain available for reuse even when active bytes return to baseline. Launch counts include work from other threads on the same device.
 
@@ -239,8 +236,6 @@ target/release/examples/cuda_projection large cuda streaming
 
 Use `small cpu streaming` for a CPU smoke test. The example reports milliseconds and peak live GPU bytes. The two host modes check every response against an independent f64 calculation outside the timer.
 
-This path supports 2D matrix products, addition, multiplication, elementwise maximum, natural exponential, sigmoid, views and 2D row sums. Mixed devices and unsupported operations return errors. Use CPU or Metal for transforms. The [Qwen3 decoder](#can-i-run-a-quantized-decoder-on-cuda) uses additional operations outside the strict projection profile. The [fixed Chronos-2 forecast](@/docs/forecasting.md#how-do-i-check-a-python-wheel) also runs on a private CUDA wheel.
-
 ### Why do some CUDA requests take longer?
 
 After building the example, use the diagnostic to compare input placement, graph execution and host readback. It runs eight fresh processes and alternates the order of the two host modes.
@@ -251,39 +246,37 @@ python3 scripts/cuda_projection.py --diagnose cuda > phases.jsonl
 
 The terminal shows the minimum, median and maximum of four warm process medians per mode. A twofold spread flags variation for inspection. Check the individual samples in `phases.jsonl` before attributing a slowdown. Placement includes allocation and upload. Execution includes graph construction and the wait for completion. Readback includes host access and copying. The extra timing calls make these diagnostics separate from ordinary benchmark results.
 
-For a CPU check on macOS or Linux, build the release example without `--features cuda` and use `--diagnose cpu`.
+For a CPU check on macOS or Linux, use `--diagnose cpu`.
 
 ### Which precision does CUDA use?
 
-For **float16 or bfloat16**, use two matrices with the same dtype and a nonzero inner dimension. The cuTile kernel accumulates in float32 and rounds the result to the input dtype. Leave `tileiras` on `PATH` at runtime. The first call can compile a kernel. Contiguous matrices starting at offset zero avoid packing. Nuvec packs other supported views on the GPU.
+**Float16 and bfloat16** products of any shape run on the tensor cores, sum in float32 and round once to the input dtype. An element does not depend on the other rows and columns. Both matrices need the same dtype. Contiguous matrices starting at offset zero avoid packing. Nuvec packs other supported views on the GPU.
 
-In Python, use ordinary evaluation for these products. The strict profile covers float32. Convert the contiguous result to float32 before bias addition or activation. See the [Python example](@/docs/python.md#how-do-i-run-python-on-cuda).
+**Float32** keeps its precision by default. Matrix products of any shape multiply full factors and fuse each sum in depth order, so an element has the same bits in every batch. Packed products and attention on the tensor cores split each float32 factor in two, which keeps at least 21 of its 24 significant bits.
 
-**Float32** matrix products use full precision by default. Pass the original dimensions to `[M, K] @ [K, N]`. Nuvec chooses a kernel automatically. Vectorized kernels require K divisible by 8 and each matrix smaller than 4 GiB. For partial 64-row tiles, the size check rounds M up to the next multiple of 64.
+**TF32** keeps 11 significant bits per factor, about three decimal digits, and is faster. One switch turns it on for float32 matrix products of nine or more rows, packed products and attention:
 
-| Compute capability | Shape | Tile |
-|---|---|---|
-| 8.6 and 8.9 | M from 1 through 4, N from 128 through 2048 and K from 256 through 2048, both multiples of 32 | 1 × 32 |
-| 8.6 | M and N divisible by 64 | 64 × 64 |
-| 8.6 | M, N and K each at least 1024, M divisible by 4, N divisible by 64, final row tile partial | 64 × 64 with guarded final rows |
-| 8.6 and 8.9 | M from 32 through 256 divisible by 4 and not by 64, N at least 512 and divisible by 32, K at least 1024 | 32 × 32 with guarded final rows |
-| Any supported GPU | Remaining supported shapes | 32 × 32 with general bounds checks |
+```python
+import nuvec as nv
 
-For example, `[4, 512] @ [512, 1024]` uses one warp per group of 32 output columns in each row on A40 and L4. Each lane accumulates one output in increasing K order. Padding to 32 rows skips this path.
+nv.set_tf32(True)  # returns the previous setting
+```
+
+In Rust, call `nuvec::set_tf32(true)`. The switch covers the whole process and takes effect when an array is evaluated. Row-exact evaluation ignores it. MLX uses TF32 unless `MLX_ENABLE_TF32=0`.
+
+Up to four rows have a kernel of their own on A40 and L4. Pass the rows you have: padding to 32 skips it.
 
 CUDA reuses compiled functions on the same device. Changing batch size can reuse a pointwise kernel when the operation, dtype and indexing mode match. Warm up each workload before measuring steady-state latency.
 
 For `x.maximum(0.0)` in Rust or `nv.maximum(x, 0)` in Python, CUDA can skip uploading the float32 zero when the allocator returns a block that still contains it. The block follows the normal cache and memory limits. Negative zero keeps its sign when uploaded.
 
-The [Chronos-2 input embedding](@/docs/benchmarks.md#chronos-2-input-embedding) uses the short projection kernel with 208 rows. It needs no padding or temporary matrix. The [first encoder block](@/docs/benchmarks.md#how-do-i-check-group-isolation) also exercises 53-token time attention and two-token group attention. For all 12 blocks, run the [wheel comparison](@/docs/forecasting.md#how-do-i-check-a-python-wheel).
-
-Setting `NUVEC_CUDA_GEMM_TILES` to a tile size such as `64,64,32` forces cuTile. The optional TF32 modes use one product (`1`) or three products with split operands (`3`). They can change the result.
+The [Chronos-2 input embedding](@/docs/benchmarks.md#chronos-2-input-embedding) multiplies 208 rows. It needs no padding or temporary matrix. The [first encoder block](@/docs/benchmarks.md#how-do-i-check-group-isolation) also exercises 53-token time attention and two-token group attention. For all 12 blocks, run the [wheel comparison](@/docs/forecasting.md#how-do-i-check-a-python-wheel).
 
 ### Should I batch CUDA requests?
 
 If several inputs are ready and share weights, pass them as rows of one matrix. For example, four inputs of width 512 give `x` shape `[4, 512]`. With `w` shaped `[512, 1024]` and `bias` shaped `[1024]`, `nv.relu(x @ w + bias)` returns one row per input. Read the result once. If latency matters and only one row is ready, send it immediately.
 
-To compare both strategies on your GPU, run this from a checkout with the [CUDA wheel](@/docs/python.md#how-do-i-run-python-on-cuda) installed.
+To compare both strategies on your GPU, run this from a checkout with the Python package installed.
 
 ```sh
 python python/benchmarks/cuda_requests.py
@@ -293,7 +286,7 @@ Each JSON line reports completed requests, median and p95 request latency in mic
 
 ### How do I measure CUDA request latency under load?
 
-From a checkout with the CUDA wheel installed, replay 1,000 simulated arrivals at a target rate of 8,000 requests per second with a 500 µs budget.
+From a checkout with the Python package installed, replay 1,000 simulated arrivals at a target rate of 8,000 requests per second with a 500 µs budget.
 
 ```sh
 python python/benchmarks/cuda_requests.py --rate 8000 --deadline-us 500
@@ -328,12 +321,11 @@ For request latency, include input upload and reading the output back to the hos
 Run each implementation in a fresh process on the same GPU. From a source checkout with Rust and uv installed, compare square matrix products with TF32 disabled.
 
 ```sh
-unset NUVEC_CUDA_GEMM_TILES NVIDIA_TF32_OVERRIDE
-NUVEC_CUDA_TF32=0 cargo run --release --locked -p nuvec-gpu --features cuda --example cuda_bench -- gemm f32
+cargo run --release --locked -p nuvec-gpu --features cuda --example cuda_bench -- gemm f32
 MLX_ENABLE_TF32=0 uv run scripts/bench_cuda.py --gemm float32
 ```
 
-Match matrix sizes and repeat in reverse order. Set each flag to `1` for a separate TF32 comparison. [MLX caches its setting](https://github.com/ml-explore/mlx/blob/v0.33.0/mlx/utils.h). [NVIDIA’s global override](https://docs.nvidia.com/cuda/cublas/index.html#cublascomputetype-t) can disable TF32 in cuBLAS. These settings describe the requested policy. A GPU trace shows which instructions executed.
+Match matrix sizes and repeat in reverse order. Both runs keep full factors. For TF32, pass `tf32` and set `MLX_ENABLE_TF32=1`; for half precision, pass `bf16` and `bfloat16`.
 
 To verify the checkout on hardware, run
 
@@ -341,62 +333,15 @@ To verify the checkout on hardware, run
 NUVEC_REQUIRE_GPU=1 cargo test --release --locked -p nuvec-core --features cuda --test cuda_arrays -- --test-threads=1
 ```
 
-### How do I compare two CUDA builds with MLX?
-
-Use a quiet Linux x86-64 A40 or L4 with driver 595.112.07 and CUDA 13.2. Check the installed driver with `nvidia-smi --query-gpu=name,driver_version --format=csv`. The CUDA version in the banner alone cannot identify the driver patch. In each trusted checkout, build the same example and save the executable. Use Python 3.11+ with NumPy and `mlx[cuda13]==0.33.0`.
-
-```sh
-cargo build --release --locked -p nuvec --features cuda --example cuda_qualify
-# Save target/release/examples/cuda_qualify as ./before or ./after.
-# Once both builds are ready, choose A40 or L4.
-unset NUVEC_CUDA_TF32 NUVEC_CUDA_GEMM_TILES NVIDIA_TF32_OVERRIDE
-python3 scripts/cuda_projection.py --compare A40 ./before ./after > comparison.json
-```
-
-All three engines run in each of six orders. Each computes a 257 × 129 by 129 × 65 projection with bias and a row sum. The JSON reports microseconds for the first call and the median and p95 of 30 calls after the first call and five more warmups. **Inclusive** covers placement through readback. **Resident** times completion with inputs on the device. Readback is part of inclusive time. Every result is checked outside the timer.
-
-Review the saved samples on any machine with Python 3.11+. This step needs neither a GPU nor MLX.
-
-```sh
-python3 scripts/cuda_projection.py --review comparison.json
-```
-
-The table shows the candidate’s median and p95 latency in microseconds, each summarized across the six orders. The last two columns divide candidate time by the previous build and MLX, respectively. A ratio of `0.80` means 20% less time. Ratios are calculated within each order before taking the median.
-
-Read the rows together. If inclusive time rises while resident time stays flat, check **readback** to see how long it took to return the result to the host. Inclusive time already includes this cost. The three rows come from different timing boundaries, so subtracting their medians cannot isolate upload time.
-
-A median latency ratio above `1.03` against the previous build triggers a warning for inclusive or resident time. Readback is diagnostic. Inspect p95 separately for slow calls. Review recomputes the statistics from raw nanoseconds. It cannot authenticate the capture or verify the hardware. Peak allocation counters are engine-specific.
-
-### Did changing the Rust compiler affect CUDA latency?
-
-Compare three `cuda_qualify` executables on one quiet A40 or L4. Use the same toolkit, features and release settings for each build. Save the binaries outside the build directories.
-
-| Executable | Source | Compiler |
-|---|---|---|
-| `before` | Previous release | Previous |
-| `after` | Candidate | Proposed |
-| `control` | Candidate | Previous |
-
-```sh
-unset NUVEC_CUDA_TF32 NUVEC_CUDA_GEMM_TILES NVIDIA_TF32_OVERRIDE
-python3 scripts/cuda_projection.py --compare-builds A40 ./before ./after ./control > builds.json
-python3 scripts/cuda_projection.py --review builds.json
-```
-
-**After / Before** measures the combined effect of changing the source and compiler. **After / Control** holds the source fixed. A ratio above one means the proposed build took longer. Only the comparison with the previous release triggers the 3% warning.
-
-The command runs all six orders in each of six shuffled blocks, for 108 processes. This balances which build runs first and reduces sensitivity to host changes over time. It requires three distinct trusted binaries and runs without MLX. Record the source revision and compiler alongside each binary hash.
-
 ### How do I benchmark CUDA attention?
 
 From a Linux source checkout, run these commands on the same GPU. No model files are needed.
 
 ```sh
-unset NVIDIA_TF32_OVERRIDE
-NUVEC_CUDA_TF32=0 cargo run --release --locked -p nuvec-gpu --features cuda --example cuda_bench -- attention
+cargo run --release --locked -p nuvec-gpu --features cuda --example cuda_bench -- attention
 MLX_ENABLE_TF32=0 uv run scripts/bench_cuda.py --attention
 MLX_ENABLE_TF32=0 uv run scripts/bench_cuda.py --attention sdpa-first
-NUVEC_CUDA_TF32=0 cargo run --release --locked -p nuvec-gpu --features cuda --example cuda_bench -- attention
+cargo run --release --locked -p nuvec-gpu --features cuda --example cuda_bench -- attention
 ```
 
 All runs use the same unmasked float32 inputs with one batch, 20 heads, 1,500 positions and 64 features per head. Each JSON row reports mean milliseconds over 20 calls after three warmups. Timing includes completion and contiguous output in batch, position, head, feature order. It excludes input creation and model execution.
@@ -409,62 +354,7 @@ NUVEC_REQUIRE_GPU=1 cargo test --release --locked -p nuvec-gpu --features cuda -
 
 ## Can I check a graph before submitting it?
 
-Use `let pending = nuvec::schedule(&outputs);` followed by `pending.validate()?;`. The check borrows the schedule. You can then call `pending.eval()?;` or `pending.async_eval()?;`. Both paths enforce CUDA constraints even if you skip the optional check. CPU and Metal report recorded errors only. [Python example](@/docs/python.md#how-can-i-check-a-graph-without-running-it)
-
-### Can I inspect CUDA operations on a CPU machine?
-
-Call `cuda_profile()` before evaluating the graph. It reads metadata without probing the driver, moving data or launching kernels.
-
-```rust
-use nuvec::{Array, schedule};
-
-let x = Array::from_slice(&[1_f32, 2., 3., 4.], [2, 2]);
-let y = x.matmul(&x);
-let pending = schedule(std::slice::from_ref(&y));
-assert_eq!(pending.cuda_profile()?.status, "candidate");
-let report = schedule(&[y.sin()]).cuda_profile()?;
-assert_eq!(report.code, "unsupported_operation");
-assert!(!y.is_evaluated());
-Ok::<(), nuvec::Error>(())
-```
-
-| Status | Meaning |
-|---|---|
-| `candidate` | Pending operations fit the default FP32 subset. Check the host before execution. |
-| `experimental` | A variant such as half-precision matmul, packed projection or causal attention needs separate testing. |
-| `unsupported` | Check `operation`, `code` and `remedy` for the first blocker. |
-
-A rank-two FP32 matrix product with bias, sigmoid and a row sum is a candidate. Summing columns instead reports `unsupported_operation`. Unmasked, contiguous self-attention with matching heads and width 64 is a candidate. Causal attention is experimental.
-
-Already computed arrays count as inputs. Existing graph errors propagate. CPU and CUDA can record different operations for the same expression, especially attention. Check the actual CUDA schedule before submitting it. Use `DeviceReport::cuda()` for runtime availability and the [projection example](#does-nuvec-support-cuda) to test execution and readback.
-
-To check attention shapes on a CPU-only host, pass the query, key and value shapes directly to the CUDA planner. This avoids building a CPU graph. A successful plan leaves driver availability and free memory unchecked.
-
-```rust
-use nuvec::{DType, fast::{AttentionOptions, plan_cuda_attention}};
-
-let shape = [1, 1, 2, 64];
-let plan = plan_cuda_attention(&shape, &shape, &shape, DType::F32, &AttentionOptions::causal())?;
-assert_eq!(plan.max_intermediate_bytes, 0);
-Ok::<(), nuvec::Error>(())
-```
-
-For causal attention, use a head width of 64, 128 or 256 and at least as many keys as queries.
-
-## How do I require qualified CUDA execution?
-
-Use `Scheduled::cuda_support()` to check the graph, device and driver. Call `Scheduled::eval_qualified_cuda()` to recheck at submission. A refusal leaves pending work untouched. Use `cuda_profile()` for an offline graph check.
-
-The supported configuration uses CUDA device zero on stream zero, default float32 math and no tile overrides. Unset `NUVEC_CUDA_TF32` and `NUVEC_CUDA_GEMM_TILES` before starting the process. Ordinary `eval()` can run additional operations and configurations.
-
-| Status | Action |
-|---|---|
-| `qualified` | Submit with `eval_qualified_cuda()`. |
-| `outside_profile` | Check the reported operation, device, stream or math override. |
-| `unavailable` | Check build features and GPU visibility. |
-| `unknown` | Qualification evidence is missing. A ready device alone does not qualify a build. |
-
-Use `code` for branching and `remedy` for display. Rebuild on another device only by explicit choice. The check never migrates arrays.
+Use `let pending = nuvec::schedule(&outputs);` followed by `pending.validate()?;`, which reports errors recorded while the graph was built, such as mismatched shapes. Then call `pending.eval()?;` or `pending.async_eval()?;`. [Python example](@/docs/python.md#how-can-i-check-a-graph-without-running-it)
 
 ## How does work reach the Metal GPU?
 
@@ -509,7 +399,9 @@ let stats = memory::stats();        // every statistic: active, peak, cache, lim
 memory::clear_cache();
 ```
 
-The memory limit bounds `active + mapped` and refuses with an out-of-memory error (`Error::is_oom`), whereas MLX treats its limit as a guideline. `active_memory` and `peak_memory` include memory-mapped checkpoints, like MLX's figures, which count the weights MLX copies. `MemoryStats` also splits out the allocator's own buffers (`active`, `peak`). `reset_peak_memory` resets both peaks. Without a Metal device, every figure is zero and setting a limit has no effect, as in MLX's CPU build.
+The memory limit bounds `active + mapped` and refuses with an out-of-memory error (`Error::is_oom`), whereas MLX treats its limit as a guideline. `active_memory` and `peak_memory` include memory-mapped checkpoints, like MLX's figures, which count the weights MLX copies. `MemoryStats` also splits out the allocator's own buffers (`active`, `peak`). `reset_peak_memory` resets both peaks. `available_memory` says how much more the GPU can hold.
+
+On CUDA the same functions act on its allocator, whose limits start at 95% of the GPU's memory. Without a GPU, every figure is zero and setting a limit has no effect, as in MLX's CPU build.
 
 ## Wired memory
 
@@ -527,7 +419,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Neural Accelerators (M5)
 
-M5-class GPUs have a Neural Accelerator in every GPU core, reached through Metal 4's TensorOps (`matmul2d` from Metal Performance Primitives). nuvec ships kernels for them in a second kernel library for macOS 26.2 and later; the baseline still runs on macOS 15. They cover dense GEMM (64 × 64 tiles, thin tiles of 16 or 32 rows or columns, and split K), affine 2/4/8-bit quantized products, and the sorted mixture-of-experts gather.
+M5-class GPUs have a Neural Accelerator in every GPU core, reached through Metal 4's TensorOps (`matmul2d` from Metal Performance Primitives). nuvec ships kernels for them in a second kernel library for macOS 26.2 and later; the baseline still runs on macOS 15. They cover dense GEMM (64 × 64 tiles, thin tiles of 16 or 32 rows or columns, and split K), affine 2/4/8-bit quantized products, and the sorted mixture-of-experts gather. Float32 products take them only with [`set_tf32`](#which-precision-does-cuda-use), since they multiply float32 at reduced precision.
 
 Read `nuvec::metal::NAX_MODE` without initializing a device. The `NaxMode` variants describe precompiled kernels (`Precompiled`), embedded sources (`RuntimeSource`) or no library (`Absent`). `NaxMode` is non-exhaustive. Use `nuvec::metal::nax().is_active()` for the runtime decision.
 

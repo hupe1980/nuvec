@@ -5,7 +5,7 @@ name: release
 #   1. the tag, the workspace version and CHANGELOG.md agree, and CI passed on the commit;
 #   2. the API and semver checks and the Python distribution checks pass (the Metal suites
 #      run with `just release` on a Mac before tagging: hosted runners have no GPU);
-#   3. the crates, wheels, sdist and npm archive are listed in SHA256SUMS with a CycloneDX
+#   3. the crates, wheels, sdist and npm archives are listed in SHA256SUMS with a CycloneDX
 #      SBOM, and GitHub build provenance is attested for every file;
 #   4. stable tags publish to crates.io, PyPI and npm through Trusted Publishing (OIDC,
 #      no long-lived tokens), in that order;
@@ -128,9 +128,44 @@ jobs:
             exit 1
           fi
 
-  npm-package:
-    name: Build and test the npm archive
+  # The GPU add-ons for Node.js: platform versions of the nuvec package.
+  npm-addons:
+    name: Build the Node.js add-on (${{ matrix.os }})
     needs: check
+    strategy:
+      fail-fast: false
+      matrix:
+        # The oldest hosted glibc, so that the add-on loads on more distributions.
+        os: [macos-latest, ubuntu-22.04, ubuntu-22.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "26.15.0"
+          package-manager-cache: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: "1.97.0"
+          targets: wasm32-unknown-unknown
+      - name: Precompile Metal shaders
+        if: runner.os == 'macOS'
+        run: |
+          xcrun metal --version || xcodebuild -downloadComponent MetalToolchain
+          echo "NUVEC_REQUIRE_METALLIB=1" >> "$GITHUB_ENV"
+      - run: bash javascript/scripts/pack-native.sh dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: npm-addon-${{ matrix.os }}
+          path: dist/nuvec-*-*-*.tgz
+          if-no-files-found: error
+
+  npm-package:
+    name: Build and test the npm archives
+    needs: [check, npm-addons]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     outputs:
@@ -148,14 +183,21 @@ jobs:
         with:
           toolchain: "1.97.0"
           targets: wasm32-unknown-unknown
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: npm-addon-*
+          path: dist
+          merge-multiple: true
       - id: pack
         env:
           VERSION: ${{ needs.check.outputs.version }}
         run: |
-          mkdir dist
           npm install --prefix "$RUNNER_TEMP/nuvec-types" --ignore-scripts --no-audit --no-fund typescript@7.0.2
           NUVEC_TSC="$RUNNER_TEMP/nuvec-types/node_modules/.bin/tsc" bash javascript/scripts/pack.sh "$VERSION" dist
-          echo "digest=$(shasum -a 256 "dist/nuvec-$VERSION.tgz" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          cd dist
+          sums="$(shasum -a 256 "nuvec-$VERSION"{,-darwin-arm64,-linux-arm64,-linux-x64}.tgz)"
+          echo "$sums"
+          echo "digest=$(shasum -a 256 <<<"$sums" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       - id: upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -173,8 +215,8 @@ jobs:
       matrix:
         include:
           - { os: macos-latest, target: aarch64-apple-darwin }
-          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu }
-          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
+          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
+          - { os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     steps:
@@ -367,22 +409,35 @@ jobs:
           artifact-ids: ${{ needs.npm-package.outputs.artifact }}
           merge-multiple: true
           path: approved
-      - name: Check the archive against the package job
+      - name: Check the archives against the package job
         env:
           VERSION: ${{ needs.check.outputs.version }}
           EXPECTED: ${{ needs.npm-package.outputs.digest }}
         run: |
-          actual="$(shasum -a 256 "approved/nuvec-$VERSION.tgz" | cut -d' ' -f1)"
-          if [[ ! "$EXPECTED" =~ ^[a-f0-9]{64}$ || "$actual" != "$EXPECTED" ]]; then
-            echo "The npm archive differs from the one the package job tested" >&2; exit 1
+          cd approved
+          sums="$(shasum -a 256 "nuvec-$VERSION"{,-darwin-arm64,-linux-arm64,-linux-x64}.tgz)"
+          if [[ ! "$EXPECTED" =~ ^[a-f0-9]{64}$ || "$(shasum -a 256 <<<"$sums" | cut -d' ' -f1)" != "$EXPECTED" ]]; then
+            echo "The npm archives differ from those the package job tested" >&2; exit 1
           fi
-          echo "Verified nuvec@$VERSION SHA-256 $actual" | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: Publish the tested archive with provenance
+          printf 'Verified SHA-256\n\n```\n%s\n```\n' "$sums" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Publish the tested archives with provenance
         env:
           VERSION: ${{ needs.check.outputs.version }}
         run: |
-          npm publish "./approved/nuvec-$VERSION.tgz" --tag latest --access public \
-            --registry=https://registry.npmjs.org/ --ignore-scripts --provenance
+          registry=https://registry.npmjs.org/
+          publish() {
+            archive="./approved/nuvec-$1.tgz"
+            # A rerun skips what it already published.
+            published="$(npm view "nuvec@$1" dist.shasum --registry="$registry" 2>/dev/null || true)"
+            if [[ "$published" == "$(shasum "$archive" | cut -d' ' -f1)" ]]; then return; fi
+            npm publish "$archive" --tag "$2" --access public \
+              --registry="$registry" --ignore-scripts --provenance
+          }
+          # nuvec last: it names the add-ons as optional dependencies.
+          for platform in darwin-arm64 linux-arm64 linux-x64; do
+            publish "$VERSION-$platform" "$platform"
+          done
+          publish "$VERSION" latest
 
   github-release:
     name: GitHub release

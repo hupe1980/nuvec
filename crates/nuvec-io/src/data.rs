@@ -240,7 +240,10 @@ impl Batches {
         let order = if let Some(seed) = self.seed.filter(|_| ranges.len() != 0) {
             let mut ids = Vec::new();
             ids.try_reserve_exact(rows)
-                .map_err(|_| Error::OutOfMemory(rows.saturating_mul(4)))?;
+                .map_err(|_| Error::OutOfMemory {
+                    bytes: rows.saturating_mul(4),
+                    free: None,
+                })?;
             ids.extend(0..first.shape()[0]);
             Shuffle::new(seed).shuffle(&mut ids);
             Some(ids)

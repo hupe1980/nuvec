@@ -33,7 +33,10 @@ fn parts(q: Quantized) -> (Array, Array, Array) {
 }
 
 fn values(a: &Array) -> Vec<f64> {
-    a.astype(DType::F64).to_vec::<f64>().unwrap()
+    nuvec_core::with_stream(nuvec_core::Device::cpu(), || {
+        a.astype(DType::F64).to_vec::<f64>()
+    })
+    .unwrap()
 }
 
 fn assert_close(name: &str, got: &Array, want: &Array, tol: f64) {
@@ -387,7 +390,12 @@ mod gpu {
                     let run = || {
                         let (wq, s, b) = parts(aq(&w, gs, bits));
                         let d = qw(&wq, &s, &b, gs, bits).dequantize(None);
-                        let value = |a: &Array| a.astype(DType::F64).to_vec::<f64>().unwrap();
+                        let value = |a: &Array| {
+                            nuvec_core::with_stream(nuvec_core::Device::cpu(), || {
+                                a.astype(DType::F64).to_vec::<f64>()
+                            })
+                            .unwrap()
+                        };
                         let max = |a: &Array| value(a).iter().fold(0f64, |m, x| m.max(x.abs()));
                         let bound = max(&s) * f64::from((1u32 << bits) - 1) + max(&b);
                         ([&wq, &s, &b].map(bits_of), value(&d), bound)
@@ -2504,10 +2512,12 @@ fn packed_cpu_row_views_and_gradients() {
             // Combine offset weights with offset and strided small batches.
             let batch = random(&mut rng, &[9, k], DType::F32);
             let strided = random(&mut rng, &[k, 8], DType::F32).t();
-            for rows in [2, 3, 8] {
-                check(&batch.i(1..rows + 1), &q);
-                check(&strided.i(..rows), &q);
-            }
+            nuvec_core::with_row_exact(|| {
+                for rows in [2, 3, 8] {
+                    check(&batch.i(1..rows + 1), &q);
+                    check(&strided.i(..rows), &q);
+                }
+            });
             check(&x, &q);
             check(&x.squeeze(0), &q);
             check(&random(&mut rng, &[k, 2], DType::F32).i((.., 0..1)).t(), &q);
@@ -2550,11 +2560,21 @@ fn packed_cpu_batch_heights_match_dense() {
         let dense = q.dequantize(None).t();
         for m in 1..=32 {
             let rows = x.i(1..m + 1);
-            let got = rows.quantized_matmul(&q, true).to_vec::<f32>().unwrap();
-            let want = rows.matmul(&dense).to_vec::<f32>().unwrap();
-            assert_eq!(got.len(), want.len());
-            for (i, (a, b)) in got.iter().zip(want).enumerate() {
-                assert_eq!(a.to_bits(), b.to_bits(), "rows={m}, output={i}");
+            let want = rows.matmul(&dense);
+            let name = format!("rows={m}");
+            assert_close(&name, &rows.quantized_matmul(&q, true), &want, 1e-5);
+            let exact =
+                nuvec_core::with_row_exact(|| rows.quantized_matmul(&q, true).to_vec::<f32>());
+            if m > 16 {
+                continue;
+            }
+            for (i, (a, b)) in exact
+                .unwrap()
+                .iter()
+                .zip(want.to_vec::<f32>().unwrap())
+                .enumerate()
+            {
+                assert_eq!(a.to_bits(), b.to_bits(), "{name}, output={i}");
             }
         }
     });

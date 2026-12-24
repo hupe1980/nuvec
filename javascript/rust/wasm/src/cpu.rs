@@ -556,12 +556,17 @@ pub extern "C" fn affine() -> usize {
             rest = tail;
             let x = previous.as_deref().unwrap_or(input);
             let mut y = vec![0.; m * n];
-            for (row, out) in x.chunks_exact(k).zip(y.chunks_exact_mut(n)) {
-                if nuvec_cpu::affine_row(row, bytemuck::cast_slice(words), scales, offsets, out)
-                    .is_err()
-                {
-                    return 0;
-                }
+            let weights = nuvec_cpu::Affine {
+                codes: bytemuck::cast_slice(words),
+                scales: nuvec_cpu::Factors::F32(scales),
+                biases: nuvec_cpu::Factors::F32(offsets),
+                group_size: 64,
+                bits: 4,
+            };
+            if nuvec_cpu::affine_matmul((m, n, k), x, weights, true, &mut y).is_err() {
+                return 0;
+            }
+            for out in y.chunks_exact_mut(n) {
                 for (v, b) in out.iter_mut().zip(bias) {
                     *v += b;
                 }

@@ -52,8 +52,13 @@ template <typename S, typename D>
     constant int* shape [[buffer(3)]],
     constant long* a_strides [[buffer(4)]],
     constant int& ndim [[buffer(5)]],
-    uint i [[thread_position_in_grid]]) {
-    out[i] = convert<S, D>(a[a_off + loc(i, shape, a_strides, ndim)]);
+    uint3 p [[thread_position_in_grid]]) {
+    array<int, 1> at = row_locs<1>(p, shape, {a_strides}, ndim);
+    int n, o = row_out(p, shape, ndim, n);
+    for (int i = 0; i < n; ++i) {
+        out[o + i] = convert<S, D>((a + a_off)[at[0]]);
+        at[0] += int(a_strides[ndim - 1]);
+    }
 }
 
 template <typename S, typename D>
@@ -65,20 +70,7 @@ template <typename S, typename D>
     constant long* a_strides [[buffer(4)]],
     constant int& ndim [[buffer(5)]],
     uint3 p [[thread_position_in_grid]]) {
-    out[out3(p, shape)] = convert<S, D>(a[a_off + loc3(p, a_strides)]);
-}
-
-// `cast_g3` with 32-bit offsets (see elementwise.metal's `_g3s`).
-template <typename S, typename D>
-[[kernel]] void cast_g3s(
-    device const S* a [[buffer(0)]],
-    device D* out [[buffer(1)]],
-    constant long& a_off [[buffer(2)]],
-    constant int* shape [[buffer(3)]],
-    constant long* a_strides [[buffer(4)]],
-    constant int& ndim [[buffer(5)]],
-    uint3 p [[thread_position_in_grid]]) {
-    out[out3s(p, shape)] = convert<S, D>((a + a_off)[loc3s(p, a_strides)]);
+    out[out3(p, shape, ndim)] = convert<S, D>(a[a_off + loc3(p, shape, a_strides, ndim)]);
 }
 
 #define NUVEC_CAST(sname, S, dname, D)                                                               \
@@ -87,10 +79,8 @@ template <typename S, typename D>
     template [[host_name("nuvec_cast_" #sname "_" #dname "_cn")]] [[kernel]] void cast_cn<S, D>(     \
         device const S*, device D*, constant long&, constant uint&, constant uint&, uint);          \
     template [[host_name("nuvec_cast_" #sname "_" #dname "_g")]] [[kernel]] void cast_g<S, D>(       \
-        device const S*, device D*, constant long&, constant int*, constant long*, constant int&, uint); \
-    template [[host_name("nuvec_cast_" #sname "_" #dname "_g3")]] [[kernel]] void cast_g3<S, D>(     \
         device const S*, device D*, constant long&, constant int*, constant long*, constant int&, uint3); \
-    template [[host_name("nuvec_cast_" #sname "_" #dname "_g3s")]] [[kernel]] void cast_g3s<S, D>(   \
+    template [[host_name("nuvec_cast_" #sname "_" #dname "_g3")]] [[kernel]] void cast_g3<S, D>(     \
         device const S*, device D*, constant long&, constant int*, constant long*, constant int&, uint3);
 
 #define NUVEC_CAST_FROM(sname, S)                    \

@@ -18,7 +18,7 @@ export function writeSteps(steps, values) {
   return values;
 }
 
-function lowerWasm(steps) {
+export function lowerWasm(steps) {
   const wasm = planning();
   const base = wasm.reserve_steps(steps.length);
   if (!base) throw new RangeError("Cannot allocate GPU plan");

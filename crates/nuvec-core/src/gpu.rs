@@ -117,8 +117,8 @@ pub(crate) fn writable(data: &Data, meta: &Output) -> bool {
 
 /// Whether the element-wise kernels address `metas`, operands of an output of `shape` with
 /// 2^32 elements or more: every operand flat (the output's layout) or a scalar (dispatched
-/// in chunks of 2^31 elements), or all of them strided in at most three merged dimensions
-/// (64-bit offsets).
+/// in chunks of 2^31 elements), or all of them strided with a 3-D grid of 32-bit
+/// positions (64-bit offsets).
 #[cfg_attr(
     not(all(feature = "metal", target_os = "macos", not(miri))),
     allow(dead_code)
@@ -133,8 +133,24 @@ pub(crate) fn large_elementwise(metas: &[&Output], shape: &[usize]) -> bool {
         return false;
     }
     let strides: Vec<&[isize]> = metas.iter().map(|m| m.strides.as_slice()).collect();
-    let (merged, _) = collapse(shape, &strides);
-    merged.len() <= 3 && merged.iter().all(|&d| d <= u32::MAX as usize)
+    let (mut merged, _) = collapse(shape, &strides);
+    while merged.len() < 3 {
+        merged.insert(0, 1);
+    }
+    grid3(&merged).is_some()
+}
+
+#[cfg_attr(
+    not(all(feature = "metal", target_os = "macos", not(miri))),
+    allow(dead_code)
+)]
+/// The 3-D grid of a layout padded to at least three dimensions (MLX's general
+/// kernels): x and y the two innermost dimensions, z the leading ones flattened.
+/// `None` past 32-bit grid positions.
+fn grid3(shape: &[usize]) -> Option<[usize; 3]> {
+    let n = shape.len();
+    let grid = [shape[n - 1], shape[n - 2], shape[..n - 2].iter().product()];
+    grid.iter().all(|&d| d <= u32::MAX as usize).then_some(grid)
 }
 
 #[cfg_attr(
@@ -353,7 +369,7 @@ mod metal {
         chunk
             .iter()
             .map(|(node, _)| {
-                let cells = node.outputs.iter().map(|o| o.inflight.clone()).collect();
+                let cells = node.outputs.iter().map(|o| o.inflight().clone()).collect();
                 (Arc::downgrade(node), cells)
             })
             .collect()
@@ -427,7 +443,7 @@ mod metal {
     fn expose(chunk: &Chunk, status: &ChunkStatus) {
         for (node, outputs) in chunk {
             for (output, data) in node.outputs.iter().zip(outputs) {
-                output.inflight.set_from(data.clone(), status);
+                output.inflight().set_from(data.clone(), status);
             }
         }
     }
@@ -1606,6 +1622,14 @@ mod metal {
     }
 
     /// MLX's `get_block_dims`: power-of-two threadgroup sides with at most 1024 threads.
+    /// Pads `shape` and each of `strides` to at least three dimensions.
+    fn pad3(shape: &mut Vec<usize>, strides: &mut [&mut Vec<isize>]) {
+        while shape.len() < 3 {
+            shape.insert(0, 1);
+            strides.iter_mut().for_each(|s| s.insert(0, 0));
+        }
+    }
+
     fn block_dims(dims: [usize; 3]) -> [usize; 3] {
         let mut pows = [0usize; 3];
         let mut sum = 0;
@@ -2031,15 +2055,9 @@ mod metal {
             let name = if general {
                 let strides: Vec<&[isize]> = metas.iter().map(|m| m.strides.as_slice()).collect();
                 let (mut shape, mut collapsed) = collapse(&out.shape, &strides);
-                // Up to three dimensions: a 3-D grid, offsets without divisions.
-                let small = shape.len() <= 3 && shape.iter().all(|&d| d <= u32::MAX as usize);
-                if small {
-                    while shape.len() < 3 {
-                        shape.insert(0, 1);
-                        collapsed.iter_mut().for_each(|s| s.insert(0, 0));
-                    }
-                    grid = Some([shape[2], shape[1], shape[0]]);
-                }
+                // A 3-D grid: the two innermost dimensions without index divisions.
+                pad3(&mut shape, &mut collapsed.iter_mut().collect::<Vec<_>>());
+                let mut threads = grid3(&shape).expect("at most 2^32 elements or checked");
                 // 32-bit offsets when the output and every operand's reachable offsets
                 // stay below 2^31 (64-bit integer products are emulated on Apple GPUs).
                 let reach = |offset: isize, strides: &[isize]| -> usize {
@@ -2059,11 +2077,14 @@ mod metal {
                 consts.push(shape_bytes(&shape));
                 consts.extend(collapsed.iter().map(|s| strides_bytes(s)));
                 consts.push(bytes(&(shape.len() as i32)));
-                match (small, fits32) {
-                    (true, true) => "_g3s",
-                    (true, false) => "_g3",
-                    (false, _) => "_g",
-                }
+                let name = if fits32 {
+                    threads[0] = threads[0].div_ceil(ROW_ELEMENTS);
+                    "_g"
+                } else {
+                    "_g3"
+                };
+                grid = Some(threads);
+                name
             } else {
                 let flags: u32 = modes
                     .iter()
@@ -2193,13 +2214,15 @@ mod metal {
                     }
                 })
                 .collect();
-            // With several destinations, keep adjacent stores on adjacent threads.
-            let per_thread = if outputs.len() == 1 && strided.is_empty() && out.size >= 1 << 16 {
-                (8 / out.dtype.size()).max(1)
-            } else {
-                1
-            };
             let (shape, strides) = collapse_all(&out.shape, &strided);
+            // With several destinations, keep adjacent stores on adjacent threads. Strided
+            // reads take four elements of a row per thread: one index computation, then a
+            // step by the innermost stride.
+            let per_thread = match (outputs.len(), strided.is_empty()) {
+                (1, true) if out.size >= 1 << 16 => (8 / out.dtype.size()).max(1),
+                (1, false) if out.size >= 1 << 16 && !shape.is_empty() => 4,
+                _ => 1,
+            };
             let offsets: Vec<i64> = operands.iter().map(|(_, d)| d.offset as i64).collect();
             let strides: Vec<isize> = strides.concat();
             let consts = [
@@ -2599,26 +2622,17 @@ mod metal {
             if meta.size == 0 {
                 return Ok(());
             }
-            // Dimensions contiguous in both layouts merged: at most three take a 3-D grid
-            // without index divisions.
+            // Dimensions contiguous in both layouts merged, then a 3-D grid.
             let (mut shape, [mut from, mut to]) =
                 nuvec_cpu::collapse_dims(&meta.shape, [&meta.strides, strides]);
-            let small = shape.len() <= 3 && shape.iter().all(|&d| d <= u32::MAX as usize);
+            pad3(&mut shape, &mut [&mut from, &mut to]);
             let (mut from_off, mut to_off) = (data.offset, offset);
-            let mut width = bits(meta.dtype.size());
-            if small {
-                while shape.len() < 3 {
-                    shape.insert(0, 1);
-                    from.insert(0, 0);
-                    to.insert(0, 0);
-                }
-                width = widen(
-                    meta.dtype.size(),
-                    &mut shape,
-                    &mut [&mut from, &mut to],
-                    &mut [&mut from_off, &mut to_off],
-                );
-            }
+            let width = widen(
+                meta.dtype.size(),
+                &mut shape,
+                &mut [&mut from, &mut to],
+                &mut [&mut from_off, &mut to_off],
+            );
             let consts = [
                 bytes(&(from_off as i64)),
                 bytes(&(to_off as i64)),
@@ -2632,20 +2646,12 @@ mod metal {
                 Arg::write(buffer.metal_mut().expect("device storage")),
             ];
             args.extend(consts.iter().map(|c| Arg::bytes(c)));
-            let name = format!("nuvec_copy_into_{width}");
-            if small {
-                let s = if fits32(&shape, &[(from_off, &from), (to_off, &to)]) {
-                    "s"
-                } else {
-                    ""
-                };
-                return self.dispatch_grid(
-                    &format!("{name}_g3{s}"),
-                    &args,
-                    [shape[2], shape[1], shape[0]],
-                );
-            }
-            self.dispatch(&name, &args, meta.size)
+            let s = match fits32(&shape, &[(from_off, &from), (to_off, &to)]) {
+                true => "s",
+                false => "",
+            };
+            let grid = grid3(&shape).expect("fewer than 2^32 elements");
+            self.dispatch_grid(&format!("nuvec_copy_into_{width}_g3{s}"), &args, grid)
         }
 
         /// `concatenate`: each input copied into its region of the output.
@@ -2690,44 +2696,38 @@ mod metal {
                 );
             }
             let (mut shape, [mut strides]) = nuvec_cpu::collapse_dims(&meta.shape, [&meta.strides]);
-            let small = shape.len() <= 3 && shape.iter().all(|&d| d <= u32::MAX as usize);
+            pad3(&mut shape, &mut [&mut strides]);
             let mut from_off = data.offset;
-            let mut width = bits(meta.dtype.size());
-            if small {
-                while shape.len() < 3 {
-                    shape.insert(0, 1);
-                    strides.insert(0, 0);
-                }
-                // The output is row-contiguous: aligned with the input's innermost run.
-                width = widen(
-                    meta.dtype.size(),
-                    &mut shape,
-                    &mut [&mut strides],
-                    &mut [&mut from_off],
-                );
-            }
+            // The output is row-contiguous: aligned with the input's innermost run.
+            let width = widen(
+                meta.dtype.size(),
+                &mut shape,
+                &mut [&mut strides],
+                &mut [&mut from_off],
+            );
             let consts = [
                 bytes(&(from_off as i64)),
                 shape_bytes(&shape),
                 strides_bytes(&strides),
                 bytes(&(shape.len() as i32)),
             ];
-            let suffix = match small {
-                true if fits32(&shape, &[(from_off, &strides)]) => "3s",
-                true => "3",
-                false => "",
+            let mut grid = grid3(&shape).expect("fewer than 2^32 elements");
+            // 16-byte units already hold several elements per thread.
+            let suffix = match fits32(&shape, &[(from_off, &strides)]) {
+                false => "3",
+                true if width < 128 => {
+                    grid[0] = grid[0].div_ceil(ROW_ELEMENTS);
+                    ""
+                }
+                true => "3s",
             };
             let name = format!("nuvec_copy_{width}_g{suffix}");
-            let input = data.buffer.metal().expect("checked");
             let mut args = vec![
-                Arg::read(input),
+                Arg::read(data.buffer.metal().expect("checked")),
                 Arg::write(buffer.metal_mut().expect("device storage")),
             ];
             args.extend(consts.iter().map(|c| Arg::bytes(c)));
-            match small {
-                true => self.dispatch_grid(&name, &args, [shape[2], shape[1], shape[0]]),
-                false => self.dispatch(&name, &args, meta.size),
-            }
+            self.dispatch_grid(&name, &args, grid)
         }
 
         fn reduce(
@@ -3095,10 +3095,10 @@ mod metal {
         }
 
         /// Whether a product of `dtype` runs on the NAX GEMM ([`nuvec_gpu::Device::nax`]):
-        /// half and float32 types (float32 at TensorOps' relaxed precision, as MLX's TF32
-        /// default), unless [`crate::__nax_route`] turned it off on this thread.
+        /// half types, and float32 with [`crate::set_tf32`], since TensorOps multiplies it at
+        /// relaxed precision, unless [`crate::__nax_route`] turned it off on this thread.
         fn nax_gemm(&mut self, dtype: DType) -> bool {
-            matches!(dtype, DType::F16 | DType::BF16 | DType::F32)
+            (matches!(dtype, DType::F16 | DType::BF16) || (dtype == DType::F32 && crate::tf32()))
                 && crate::NAX_ROUTE.with(std::cell::Cell::get)
                 && self.device().is_some_and(|d| d.nax().is_active())
         }
@@ -8429,7 +8429,7 @@ mod metal {
         /// Records that the open chunk reads `input`'s in-flight data, produced by another
         /// evaluation: it fails if that work fails.
         pub(crate) fn read_in_flight(&mut self, input: &crate::Array) {
-            if let Some(status) = input.out().inflight.chunk()
+            if let Some(status) = input.out().inflight().chunk()
                 && !self.reads.iter().any(|s| Arc::ptr_eq(s, &status))
             {
                 self.reads.push(status);
@@ -8710,7 +8710,7 @@ mod metal {
     /// Whether `primitive`'s kernels address these operands of 2^32 elements or more (MLX
     /// runs them on the GPU with 64-bit indices; anything else falls back to the CPU):
     /// element-wise operations whose operands are flat or scalars (in chunks of 2^31
-    /// elements) or strided in at most three dimensions (64-bit offsets), row softmax, and
+    /// elements) or strided on a 3-D grid (64-bit offsets), row softmax, and
     /// matrix products on the tiled kernels (64-bit tile offsets and batch strides).
     fn large_supported(
         primitive: &Primitive,
@@ -8763,6 +8763,9 @@ mod metal {
             _ => false,
         }
     }
+
+    /// Elements of a row per thread of the `_g` kernels (`NUVEC_ROW`).
+    const ROW_ELEMENTS: usize = 4;
 
     /// Elements per dispatch of a flat element-wise kernel (32-bit thread positions).
     const FLAT_CHUNK: usize = 1 << 31;
@@ -8939,7 +8942,7 @@ mod metal {
                             let producer = -&x;
                             crate::async_eval(std::slice::from_ref(&producer)).unwrap();
                             let finish = hold.recv_timeout(timeout).unwrap();
-                            let cell = producer.out().inflight.clone();
+                            let cell = producer.out().inflight().clone();
                             let retained = alias.then(|| producer.clone());
                             let hold = fault::hold_next();
                             let y = -producer;
@@ -9089,7 +9092,7 @@ mod metal {
             let shared = Arc::new(Shared::default());
             let nodes: Vec<_> = (0..3).map(|_| pending()).collect();
             for (node, data) in &nodes {
-                node.outputs[0].inflight.set(data[0].clone());
+                node.outputs[0].inflight().set(data[0].clone());
             }
             {
                 let mut p = shared.state.lock().unwrap();

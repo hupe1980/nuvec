@@ -1,5 +1,6 @@
 """Offline checks for the paid CUDA runner. No credentials or GPU required."""
 
+import json
 import os
 import re
 import signal
@@ -21,6 +22,9 @@ class RemoteTests(unittest.TestCase):
                 remote, "graphql", side_effect=AssertionError("unexpected network")
             )
         )
+
+        self.check_gpu = remote.check_gpu
+        self.enterContext(patch.object(remote, "check_gpu"))
 
         key = self.root / "key"
         key.with_suffix(".pub").write_text("public test fixture")
@@ -212,6 +216,31 @@ class RemoteTests(unittest.TestCase):
             down.assert_called_once()
             self.assertEqual(sync.call_count, int(stall != "driver"))
             self.assertEqual(run.call_count, int(stall not in ("driver", "sync")))
+
+    def test_broken_cuda_never_uploads(self):
+        remote.save({"id": "ours", "ip": "192.0.2.1", "port": 22})
+        for code, accepted in ((0, True), (1, False)):
+            with patch(
+                "subprocess.run", return_value=subprocess.CompletedProcess([], code)
+            ) as probe:
+                if accepted:
+                    self.check_gpu(remote.state())
+                else:
+                    with self.assertRaisesRegex(SystemExit, "does not initialise"):
+                        self.check_gpu(remote.state())
+            self.assertIn("cuInit(0)", probe.call_args.args[0][-1])
+        with (
+            patch("sys.argv", ["remote", "session", "--", "true"]),
+            patch.object(remote, "state", return_value={}),
+            patch.object(remote, "up", return_value={}),
+            patch.object(remote, "check_gpu", side_effect=SystemExit("broken")),
+            patch.object(remote, "sync") as sync,
+            patch.object(remote, "down") as down,
+            self.assertRaisesRegex(SystemExit, "broken"),
+        ):
+            remote.main()
+        sync.assert_not_called()
+        down.assert_called_once()
 
     def test_bad_ready_timeout(self):
         for value in ("0", "-1", "nan"):
@@ -407,8 +436,7 @@ class RemoteTests(unittest.TestCase):
         remote.export_sources(self.root)
         self.assertIn(b"  ./Cargo.lock\n", remote.source_checksums(self.root))
         self.assertTrue((self.root / "Cargo.lock").is_file())
-        for name in ("cuda_projection.py", "cuda_peer.py"):
-            self.assertTrue((self.root / "scripts" / name).is_file())
+        self.assertTrue((self.root / "scripts/cuda_projection.py").is_file())
         forecast = self.root / "scripts/forecasting"
         if not forecast.is_dir():
             forecast = self.root / "scripts"
@@ -418,7 +446,7 @@ class RemoteTests(unittest.TestCase):
         self.assertFalse((self.root / ".qualification").exists())
         self.assertFalse((self.root / ".env").exists())
         self.assertFalse((self.root / "site").exists())
-        self.assertFalse(
+        self.assertTrue(
             (self.root / "crates/nuvec-core/tests/fixtures/mlx_gpu.bin").exists()
         )
         self.assertTrue((self.root / "crates/nuvec-gpu/tests/cuda_spike.rs").exists())
@@ -436,6 +464,7 @@ class RemoteTests(unittest.TestCase):
             "nvidia-smi": "exit 0",
             "timeout": 'shift; exec "$@"',
             "cargo": cargo,
+            "compute-sanitizer": "exit 0",
         }
         for name, body in commands.items():
             cmd = self.root / name
@@ -458,69 +487,38 @@ class RemoteTests(unittest.TestCase):
         self.assertIn(b"unset NVIDIA_TF32_OVERRIDE", result.stderr)
         self.assertNotIn(b"== tests", result.stdout)
 
-    def test_missing_gpu_cases(self):
-        result = self.run_spike(
-            """echo '{"executable":"/usr/bin/true","target":{"name":"cuda_spike"}}'"""
-        )
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn(b"== tests (one process each)", result.stdout)
-        self.assertNotIn(b"== compute-sanitizer", result.stdout)
+    def suites(self, body, leave_out=""):
+        """A cargo that builds every suite of the script as this shell script."""
+        script = (remote.ROOT / "scripts/cuda_spike.sh").read_text()
+        names = re.search('^suites="(.+)"$', script, re.MULTILINE)[1].split()
+        suite = self.root / "suite"
+        suite.write_text("#!/bin/sh\n" + body + "\n")
+        suite.chmod(0o700)
+        lines = [
+            {
+                "executable": str(suite),
+                "manifest_path": str(self.root / "Cargo.toml"),
+                "target": {"name": name},
+            }
+            for name in names
+            if name != leave_out
+        ]
+        return "".join(f"echo '{json.dumps(line)}'\n" for line in lines)
 
-    def test_ignored_required_case(self):
-        kernel = self.root / "ignored"
-        kernel.write_text("#!/bin/sh\necho 'elementwise_matches_the_cpu: test'\n")
-        kernel.chmod(0o700)
-        result = self.run_spike(
-            f"""echo '{{"executable":"{kernel}","target":{{"name":"cuda_spike"}}}}'"""
-        )
+    def test_missing_suite(self):
+        result = self.run_spike(self.suites("exit 0", "cuda_arrays"), TESTS_ONLY="1")
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn(b"ignored CUDA test: elementwise_matches_the_cpu", result.stderr)
-        self.assertNotIn(b"== compute-sanitizer", result.stdout)
+        self.assertIn(b"missing CUDA suites: cuda_arrays", result.stderr)
+        self.assertNotIn(b"== cuda_spike", result.stdout)
 
-    def run_without_cases(self, *, include_arrays):
-        kernel = self.root / "kernel"
-        source = remote.ROOT / "crates/nuvec-gpu/tests/cuda_spike.rs"
-        names = re.findall(r"^#\[test\]\s+fn (\w+)\(", source.read_text(), re.MULTILINE)
-        if include_arrays:
-            arrays = remote.ROOT / "crates/nuvec-core/tests/cuda_arrays.rs"
-            names.extend(
-                f"hardware::{name}"
-                for name in re.findall(
-                    r"    #\[test\]\s+fn (\w+)\(", arrays.read_text()
-                )
-            )
-            names.extend(
-                [
-                    "resolve_worker",
-                    "cuda_probe",
-                    "cuda::tests::projection_and_failed_completion",
-                ]
-            )
-        kernel.write_text(
-            '#!/bin/sh\nif [ "$2" = "--ignored" ]; then exit 0; fi\n'
-            + "".join(f"echo '{name}: test'\n" for name in names)
-        )
-        kernel.chmod(0o700)
-        sanitizer = self.root / "compute-sanitizer"
-        sanitizer.write_text("#!/bin/sh\nexit 0\n")
-        sanitizer.chmod(0o700)
-        return self.run_spike(
-            f"""echo '{{"executable":"{kernel}","target":{{"name":"cuda_spike"}}}}'"""
-        )
-
-    def test_missing_workload_cases(self):
-        result = self.run_without_cases(include_arrays=True)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn(
-            b"missing CUDA test: diagnostics_do_not_allocate_tensors", result.stderr
-        )
-        self.assertNotIn(b"== nuvec benchmark", result.stdout)
-
-    def test_missing_array_cases(self):
-        result = self.run_without_cases(include_arrays=False)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn(b"missing CUDA test: hardware::hidden_device", result.stderr)
-        self.assertNotIn(b"== nuvec benchmark", result.stdout)
+    def test_suites(self):
+        result = self.run_spike(self.suites("exit 0"), TESTS_ONLY="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(b"== nuvec_core", result.stdout)
+        self.assertNotIn(b"benchmark", result.stdout)
+        result = self.run_spike(self.suites("exit 3"), TESTS_ONLY="1")
+        self.assertEqual(result.returncode, 3)
+        self.assertNotIn(b"== cuda_arrays", result.stdout)
 
     def test_pipeline_failure(self):
         result = self.run_spike("exit 29")

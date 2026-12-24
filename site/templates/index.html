@@ -29,7 +29,7 @@
       "subjectOf": { "@type": "CollectionPage", "url": "{{ get_url(path='@/docs/_index.md') }}" },
       "sameAs": ["https://crates.io/crates/nuvec", "https://pypi.org/project/nuvec/", "https://www.npmjs.com/package/nuvec"],
       "programmingLanguage": ["Rust", "Python", "JavaScript"],
-      "runtimePlatform": ["macOS 15+ on Apple Silicon", "Linux CPU", "Linux x86-64 CUDA on A40 and L4", "Node.js 24+", "WebAssembly SIMD browsers"],
+      "runtimePlatform": ["macOS 15+ on Apple Silicon", "Linux x86-64 and arm64", "NVIDIA CUDA", "Node.js 24+", "WebAssembly SIMD browsers"],
       "softwareRequirements": "Rust 1.97+, CPython 3.11+, Node.js 24+ or a browser with WebAssembly SIMD",
       "license": ["https://opensource.org/licenses/MIT", "https://www.apache.org/licenses/LICENSE-2.0"]
     },
@@ -57,7 +57,7 @@
     <div>
       <p class="eyebrow">Rust · Python · JavaScript · <a href="https://github.com/hupe1980/nuvec/releases">v{{ config.extra.version }}</a></p>
       <h1>Embeddable machine learning for <span class="gradient">local AI</span></h1>
-      <p class="lead">Nuvec reimplements Apple MLX in pure Rust and embeds in native apps and browsers. Train on CPU and Metal, run language models on Metal and CUDA, and run inference in the browser with WebGPU. Python follows MLX's API.</p>
+      <p class="lead">Nuvec reimplements Apple MLX in pure Rust and embeds in native apps and browsers. Train and run language models on the CPU, Metal and CUDA, and run inference in the browser with WebGPU. Python follows MLX's API.</p>
       <div class="cta">
         <a class="button primary" href="{{ get_url(path='@/docs/_index.md') }}">Get started →</a>
         <a class="button ghost" href="#adapter">Draw a digit</a>

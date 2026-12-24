@@ -101,7 +101,7 @@ assert.deepEqual(await expr.eval({ device }), Float32Array.of(4, 2, 8, 4));
 // Exercise the installed native boundary independently of JS graph checks.
 const { createRequire } = await import("node:module");
 const addon = createRequire(import.meta.url)(
-  "./node_modules/nuvec/nuvec.node",
+  `nuvec-${process.platform}-${process.arch}`,
 );
 // The same four-word instruction stream crosses Wasm and native boundaries.
 const words = Uint32Array.of(99, 0, 0, 2, 3, 0, 6, 3, 4, 4, 0, 1, 0, 99);

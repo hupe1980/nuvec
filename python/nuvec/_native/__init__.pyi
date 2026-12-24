@@ -3,9 +3,10 @@ from . import _linalg as _linalg, _metal as _metal, fast as fast, random as rand
 from _typeshed import SupportsGetItem
 from collections.abc import Sequence
 from nuvec._native import Device as Device2, DeviceType as DeviceType2, Dtype as Dtype2, Stream as Stream2, array as array2
+from types import ModuleType
 from typing import Any, Final, SupportsFloat, SupportsIndex, final
 
-__all__ = ["__version__", "ArrayAt", "ArrayIterator", "Device", "DeviceType", "Dtype", "DtypeCategory", "PrintOptions", "Stream", "StreamContext", "_AttentionCache", "_Compiled", "_CustomFunction", "_Model", "_Stream", "array", "finfo", "iinfo", "_backend", "_cli", "_cuda_profile", "_cuda_stats", "_cuda_support", "_current_backend", "_device_report", "_eval_qualified_cuda", "_inspect", "_is_evaluated", "_lstsq", "_metal_allocator", "_set_backend", "_transform", "_validate", "abs", "acos", "acosh", "add", "addmm", "all", "allclose", "any", "arange", "arccos", "arccosh", "arcsin", "arcsinh", "arctan", "arctan2", "arctanh", "argmax", "argmin", "argpartition", "argsort", "array_equal", "as_strided", "asarray", "asin", "asinh", "astype", "async_eval", "atan", "atan2", "atanh", "atleast_1d", "atleast_2d", "atleast_3d", "bartlett", "bitwise_and", "bitwise_invert", "bitwise_left_shift", "bitwise_or", "bitwise_right_shift", "bitwise_xor", "blackman", "block_masked_mm", "broadcast_arrays", "broadcast_shapes", "broadcast_to", "can_cast", "ceil", "clear_cache", "clear_streams", "clip", "concat", "concatenate", "conj", "conjugate", "contiguous", "conv1d", "conv2d", "conv3d", "conv_general", "conv_transpose1d", "conv_transpose2d", "conv_transpose3d", "convolve", "cos", "cosh", "count_nonzero", "cummax", "cummin", "cumprod", "cumsum", "cumulative_prod", "cumulative_sum", "default_device", "default_stream", "degrees", "depends", "dequantize", "device_count", "device_info", "diag", "diagonal", "diff", "divide", "divmod", "einsum", "einsum_path", "empty", "empty_like", "equal", "erf", "erfinv", "eval", "exp", "expand_dims", "expm1", "eye", "flatten", "flip", "floor", "floor_divide", "from_fp8", "full", "full_like", "gather_mm", "gather_qmm", "gather_qqmm", "get_active_memory", "get_array_buffer_size", "get_cache_memory", "get_memory_limit", "get_peak_memory", "get_printoptions", "greater", "greater_equal", "hadamard_transform", "hamming", "hanning", "identity", "imag", "inner", "is_available", "isclose", "isdtype", "isfinite", "isinf", "isnan", "isneginf", "isposinf", "issubdtype", "kron", "left_shift", "less", "less_equal", "linspace", "load", "log", "log10", "log1p", "log2", "logaddexp", "logcumsumexp", "logical_and", "logical_not", "logical_or", "logical_xor", "logsumexp", "matmul", "matrix_norm", "matrix_transpose", "max", "maximum", "mean", "median", "meshgrid", "min", "minimum", "minmax", "moveaxis", "multiply", "nan_to_num", "negative", "new_stream", "new_thread_local_stream", "new_thread_unsafe_stream", "not_equal", "ones", "ones_like", "outer", "pad", "partition", "permute_dims", "positive", "pow", "power", "prod", "put_along_axis", "qqmm", "quantize", "quantized_matmul", "radians", "real", "reciprocal", "remainder", "repeat", "reset_peak_memory", "reshape", "result_type", "right_shift", "roll", "round", "rsqrt", "save", "save_gguf", "save_safetensors", "searchsorted", "segmented_mm", "set_cache_limit", "set_default_device", "set_default_stream", "set_memory_limit", "set_printoptions", "set_wired_limit", "sigmoid", "sign", "signbit", "sin", "sinh", "slice", "slice_update", "softmax", "sort", "split", "sqrt", "square", "squeeze", "stack", "std", "stop_gradient", "stream", "subtract", "sum", "swapaxes", "synchronize", "take", "take_along_axis", "tan", "tanh", "tensordot", "tile", "to_fp8", "topk", "trace", "transpose", "tri", "tril", "triu", "trunc", "unflatten", "unique", "unstack", "var", "vecdot", "view", "where", "zeros", "zeros_like", "_linalg", "_metal", "fast", "random"]
+__all__ = ["__version__", "ArrayAt", "ArrayIterator", "Device", "DeviceType", "Dtype", "DtypeCategory", "PrintOptions", "Stream", "StreamContext", "_AttentionCache", "_Compiled", "_CustomFunction", "_Model", "_Stream", "array", "finfo", "iinfo", "_backend", "_cli", "_cuda_stats", "_current_backend", "_device_report", "_inspect", "_is_evaluated", "_lstsq", "_metal_allocator", "_set_backend", "_transform", "_validate", "abs", "acos", "acosh", "add", "addmm", "all", "allclose", "any", "arange", "arccos", "arccosh", "arcsin", "arcsinh", "arctan", "arctan2", "arctanh", "argmax", "argmin", "argpartition", "argsort", "array_equal", "as_strided", "asarray", "asin", "asinh", "astype", "async_eval", "atan", "atan2", "atanh", "atleast_1d", "atleast_2d", "atleast_3d", "bartlett", "bitwise_and", "bitwise_invert", "bitwise_left_shift", "bitwise_or", "bitwise_right_shift", "bitwise_xor", "blackman", "block_masked_mm", "broadcast_arrays", "broadcast_shapes", "broadcast_to", "can_cast", "ceil", "clear_cache", "clear_streams", "clip", "concat", "concatenate", "conj", "conjugate", "contiguous", "conv1d", "conv2d", "conv3d", "conv_general", "conv_transpose1d", "conv_transpose2d", "conv_transpose3d", "convolve", "cos", "cosh", "count_nonzero", "cummax", "cummin", "cumprod", "cumsum", "cumulative_prod", "cumulative_sum", "default_device", "default_stream", "degrees", "depends", "dequantize", "device_count", "device_info", "diag", "diagonal", "diff", "divide", "divmod", "einsum", "einsum_path", "empty", "empty_like", "equal", "erf", "erfinv", "eval", "exp", "expand_dims", "expm1", "eye", "flatten", "flip", "floor", "floor_divide", "from_dlpack", "from_fp8", "full", "full_like", "gather_mm", "gather_qmm", "gather_qqmm", "get_active_memory", "get_array_buffer_size", "get_cache_memory", "get_memory_limit", "get_peak_memory", "get_printoptions", "greater", "greater_equal", "hadamard_transform", "hamming", "hanning", "identity", "imag", "inner", "is_available", "isclose", "isdtype", "isfinite", "isinf", "isnan", "isneginf", "isposinf", "issubdtype", "kron", "left_shift", "less", "less_equal", "linspace", "load", "log", "log10", "log1p", "log2", "logaddexp", "logcumsumexp", "logical_and", "logical_not", "logical_or", "logical_xor", "logsumexp", "matmul", "matrix_norm", "matrix_transpose", "max", "maximum", "mean", "median", "meshgrid", "min", "minimum", "minmax", "moveaxis", "multiply", "nan_to_num", "negative", "new_stream", "new_thread_local_stream", "new_thread_unsafe_stream", "not_equal", "ones", "ones_like", "outer", "pad", "partition", "permute_dims", "positive", "pow", "power", "prod", "put_along_axis", "qqmm", "quantize", "quantized_matmul", "radians", "real", "reciprocal", "remainder", "repeat", "reset_peak_memory", "reshape", "result_type", "right_shift", "roll", "round", "rsqrt", "save", "save_gguf", "save_safetensors", "searchsorted", "segmented_mm", "set_cache_limit", "set_default_device", "set_default_stream", "set_memory_limit", "set_printoptions", "set_tf32", "set_wired_limit", "sigmoid", "sign", "signbit", "sin", "sinh", "slice", "slice_update", "softmax", "sort", "split", "sqrt", "square", "squeeze", "stack", "std", "stop_gradient", "stream", "subtract", "sum", "swapaxes", "synchronize", "take", "take_along_axis", "tan", "tanh", "tensordot", "tile", "to_fp8", "topk", "trace", "transpose", "tri", "tril", "triu", "trunc", "unflatten", "unique", "unstack", "var", "vecdot", "view", "where", "zeros", "zeros_like", "_linalg", "_metal", "fast", "random"]
 
 __version__: Final[str]
 
@@ -247,10 +248,19 @@ class array:
     def __add__(self, other: object, /) -> array: ...
     def __and__(self, other: object, /) -> array: ...
     def __array__(self, /, dtype: Any | None = None, copy: bool | None = None) -> Any: ...
+    def __array_namespace__(self, /, *, api_version: str | None = None) -> ModuleType:
+        """
+        The Array API namespace: the `nuvec` module.
+        """
     def __bool__(self, /) -> bool: ...
     def __complex__(self, /) -> Any: ...
     def __copy__(self, /) -> array: ...
     def __deepcopy__(self, /, memo: Any) -> array: ...
+    def __dlpack__(self, /, *, stream: Any | None = None, max_version: tuple[SupportsIndex, SupportsIndex] | None = None, dl_device: tuple[SupportsIndex, SupportsIndex] | None = None, copy: bool | None = None) -> Any:
+        """
+        The elements as a DLPack capsule, shared read-only with the CPU.
+        """
+    def __dlpack_device__(self, /) -> tuple[int, int]: ...
     def __eq__(self, other: object, /) -> Any: ...
     def __float__(self, /) -> float: ...
     def __floordiv__(self, other: object, /) -> array: ...
@@ -584,17 +594,14 @@ def _cli(args: SupportsGetItem[int, str]) -> int:
     program name; its exit code.
     """
 
-def _cuda_profile(xs: Sequence[array2]) -> tuple[str, str, str, str]: ...
 def _cuda_stats() -> tuple[int, int, int, int, int] | None: ...
-def _cuda_support(xs: Sequence[array2]) -> tuple[str, str, str, str]: ...
 
 def _current_backend() -> str:
     """
     The backend new operations use on this thread.
     """
 
-def _device_report() -> list[tuple[str, bool, bool, bool, str, str | None]]: ...
-def _eval_qualified_cuda(xs: Sequence[array2]) -> None: ...
+def _device_report() -> list[tuple[str, bool, bool, str, str | None]]: ...
 def _inspect(path: str) -> str: ...
 
 def _is_evaluated(a: array) -> bool:
@@ -1122,6 +1129,12 @@ def floor_divide(a: array2 | bool | int | float | complex | Sequence[Any], b: ar
     Element-wise integer division, rounding down.
     """
 
+def from_dlpack(x: Any, /, *, copy: bool | None = None) -> array:
+    """
+    An array with the elements of `x`, any object with `__dlpack__` (a PyTorch, JAX or NumPy
+    array). Elements are copied; tensors elsewhere are moved to the CPU by their library.
+    """
+
 def from_fp8(x: array2 | bool | int | float | complex | Sequence[Any], dtype: Dtype2 | None = ..., *, stream: Stream2 | Device2 | DeviceType2 | None = None) -> array:
     """
     Decode 8-bit floats (e4m3) from uint8.
@@ -1626,6 +1639,12 @@ def set_memory_limit(limit: SupportsIndex) -> int:
 def set_printoptions(precision: SupportsIndex = ...) -> None:
     """
     Set the options `repr` uses.
+    """
+
+def set_tf32(enabled: bool) -> bool:
+    """
+    Lets float32 products and attention round their factors to TF32 (ten mantissa bits) where a
+    GPU multiplies it faster, for the whole process. Returns the setting before. Off by default.
     """
 
 def set_wired_limit(limit: SupportsIndex) -> int:

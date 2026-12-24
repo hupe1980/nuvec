@@ -147,7 +147,10 @@ fn memory_limit_is_enforced() {
     let a = device.new_buffer(PAGE).unwrap();
     assert_eq!(
         device.new_buffer(2 * PAGE).unwrap_err(),
-        GpuError::OutOfMemory(2 * PAGE)
+        GpuError::OutOfMemory {
+            bytes: 2 * PAGE,
+            free: Some(PAGE)
+        }
     );
     assert_eq!(
         device.memory().active,
@@ -462,7 +465,7 @@ fn sizes_near_usize_max_are_out_of_memory() {
     // Rounding these up to a page must not wrap to 0 (a bogus empty buffer).
     for len in [usize::MAX - 10, usize::MAX - PAGE + 2, usize::MAX] {
         assert!(
-            matches!(device.new_buffer(len), Err(GpuError::OutOfMemory(_))),
+            matches!(device.new_buffer(len), Err(GpuError::OutOfMemory { .. })),
             "{len}"
         );
     }
@@ -472,7 +475,7 @@ fn sizes_near_usize_max_are_out_of_memory() {
     let active = device.memory().active;
     assert!(matches!(
         device.new_buffer(usize::MAX - 2 * PAGE),
-        Err(GpuError::OutOfMemory(_))
+        Err(GpuError::OutOfMemory { .. })
     ));
     assert_eq!(device.memory().active, active);
     drop(held);
@@ -492,7 +495,7 @@ fn the_limit_applies_to_the_charged_bucket() {
             assert!(device.memory().active <= limit, "{:?}", device.memory());
             drop(buffer);
         }
-        Err(e) => assert!(matches!(e, GpuError::OutOfMemory(_)), "{e}"),
+        Err(e) => assert!(matches!(e, GpuError::OutOfMemory { .. }), "{e}"),
     }
     assert_eq!(device.memory().active, 0);
 }
@@ -555,14 +558,17 @@ fn memory_limit_counts_mapped_files() {
     // 16 pages mapped: 4 pages fit, 5 do not.
     assert_eq!(
         device.new_buffer(5 * PAGE).unwrap_err(),
-        GpuError::OutOfMemory(5 * PAGE)
+        GpuError::OutOfMemory {
+            bytes: 5 * PAGE,
+            free: Some(4 * PAGE)
+        }
     );
     let small = device.new_buffer(4 * PAGE).unwrap();
     // A second mapping would pass the limit.
     let before = device.memory();
     assert!(matches!(
         device.map_file(&file.0),
-        Err(GpuError::OutOfMemory(_))
+        Err(GpuError::OutOfMemory { .. })
     ));
     let after = device.memory();
     assert_eq!((after.mapped, after.wired), (before.mapped, before.wired));

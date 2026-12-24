@@ -1,6 +1,6 @@
 +++
 title = "JavaScript and TypeScript"
-description = "How to use Nuvec from JavaScript and TypeScript: lazy arrays and gradients on Wasm, neural networks on WebGPU or native Metal and CUDA, and four-bit Qwen3 in the browser."
+description = "Use nuvec from JavaScript and TypeScript: lazy arrays and gradients on Wasm, neural networks on WebGPU, Metal and CUDA, and Qwen3 in the browser."
 weight = 12
 [extra]
 group = "Start"
@@ -35,64 +35,63 @@ Use `nv.grad(fn)(x)` for the gradient alone. `nv.array` copies scalars, rectangu
 
 ## Run Qwen3 in a browser
 
-Copy `index.html`, `main.js` and `checkpoint.js` from the [Vite example](https://github.com/hupe1980/nuvec/tree/main/javascript/examples/qwen3) into a Vite project with `nuvec` installed. Open it over HTTPS or localhost in a browser with hardware WebGPU.
+Copy `index.html`, `main.js` and `checkpoint.js` from the [Vite example](https://github.com/hupe1980/nuvec/tree/main/javascript/examples/qwen3) into a Vite project with `nuvec` installed. Open it over HTTPS or localhost in a browser with hardware WebGPU and choose **Complete**. The first run downloads the model (347 MB); later visits load it from the browser's storage without a request.
 
-1. Download `model.safetensors` and `tokenizer.json` from the same snapshot of [Qwen3-0.6B-4bit](https://huggingface.co/mlx-community/Qwen3-0.6B-4bit/tree/73e3e38d981303bc594367cd910ea6eb48349da8) or [Qwen3-0.6B-Base-4bit](https://huggingface.co/mlx-community/Qwen3-0.6B-Base-4bit/tree/f493c65c2f0ff5a5fe37cc435cf8e2f1b6e72cf7).
-2. Select both files together and choose **Complete**. The worker verifies the files and generates text locally.
-3. Choose **Stop** to interrupt. Choose **Complete** again to reuse the loaded model.
-
-For a single completion in your own page, copy the [checkpoint descriptors](https://github.com/hupe1980/nuvec/blob/main/javascript/examples/qwen3/checkpoint.js) and use this picker.
-
-```html
-<label>Qwen3 weights and tokenizer <input id="files" type="file" multiple></label>
-<output id="answer" aria-live="polite"></output>
-```
-
-Ship the descriptor with your application. Never derive the expected digests from the selected files.
+For a single completion in your own page, copy the [checkpoint descriptors](https://github.com/hupe1980/nuvec/blob/main/javascript/examples/qwen3/checkpoint.js). Each one names the files of [Qwen3-0.6B-4bit](https://huggingface.co/mlx-community/Qwen3-0.6B-4bit/tree/73e3e38d981303bc594367cd910ea6eb48349da8) or [Qwen3-0.6B-Base-4bit](https://huggingface.co/mlx-community/Qwen3-0.6B-Base-4bit/tree/f493c65c2f0ff5a5fe37cc435cf8e2f1b6e72cf7) and their expected digests.
 
 ```js
 import { loadDecoder } from "nuvec/lm";
-import { identify } from "./checkpoint.js";
+import { checkpoints } from "./checkpoint.js";
 
-function selectCheckpoint(files) {
-  const selected = Array.from(files);
-  const weights = selected.find(f => f.name === "model.safetensors");
-  const tokenizer = selected.find(f => f.name === "tokenizer.json");
-  if (selected.length !== 2 || !weights || !tokenizer?.size) {
-    throw Error("Select model.safetensors and tokenizer.json together.");
-  }
-  return { checkpoint: identify(weights), weights, tokenizer };
-}
-
-const picker = document.querySelector("#files");
-const answer = document.querySelector("#answer");
-picker.onchange = async () => {
-  const files = picker.files;
-  picker.disabled = true;
-  answer.textContent = "Loading Qwen3…";
-  let model;
-  try {
-    model = await loadDecoder(selectCheckpoint(files));
-    const result = await model.generate("The capital of France is", { maxTokens: 1 });
-    answer.textContent = result.text.trim(); // Paris
-  } catch (error) {
-    answer.textContent = error.message;
-  } finally {
-    model?.dispose();
-    picker.disabled = false;
-  }
-};
+const [checkpoint] = checkpoints;
+const { weights, tokenizer } = checkpoint;
+const model = await loadDecoder({
+  checkpoint, weights, tokenizer,
+  onProgress: ({ loaded, total }) => console.log(`${loaded} of ${total} bytes`),
+});
+const result = await model.generate("The capital of France is", { maxTokens: 1 });
+console.log(result.text.trim()); // Paris
+model.dispose();
 ```
 
-Allow module workers and serve Wasm as `application/wasm`. The two files total about 347 MB. Budget up to 499 MB of GPU buffers plus browser and tokenizer memory; `model.residentBytes` reports the persistent buffers. Each request adds 224 KiB per evaluated position for its key and value cache.
+Allow module workers and serve Wasm as `application/wasm`. The model keeps 393 MB of GPU buffers (`model.residentBytes`), and each request adds 112 KiB per position for its key and value cache: 59 MB at 512 positions, 470 MB at 4,096. Devices without `shader-f16` take twice that. Add browser and tokenizer memory.
+
+### Where is the model stored?
+
+In the origin's [private file system](https://developer.mozilla.org/en-US/docs/Web/API/File_System_API/Origin_private_file_system), under the digest of its weights. Every load verifies the files; damaged ones are deleted and downloaded again on the next load. List and delete stored models with:
+
+```js
+import { deleteModel, listModels } from "nuvec/lm";
+
+for (const { chunksSHA256, bytes } of await listModels()) {
+  console.log(chunksSHA256, bytes);
+  await deleteModel(chunksSHA256);
+}
+```
+
+Browsers may evict storage under pressure; call `navigator.storage.persist()` to ask for an exemption. Files from another origin need CORS headers, which Hugging Face sends. `weights` and `tokenizer` also accept `Blob` objects, such as files from an `<input type="file">`, which are not stored.
 
 ### How do I reduce startup time?
 
-Pass the selected `File` objects directly to `loadDecoder` and keep the model for later prompts. The worker streams the weights in 16 MiB chunks, verifying and uploading as it reads, and returns once every chunk is verified. In the example, **First text** is the wait from `generate()` to the first `onText` callback; longer prompts lengthen it.
+Keep the model for later prompts. The worker streams the weights in 16 MiB chunks, verifying and uploading as it reads, and returns once every chunk is verified. In the example, **First text** is the wait from `generate()` to the first `onText` callback; longer prompts lengthen it.
+
+### How fast is it?
+
+Qwen3-0.6B with four-bit weights in Chrome 159 on an M4 Pro, median milliseconds of 7 alternating runs, next to WebLLM 0.2.89 (`Qwen3-0.6B-q4f16_1-MLC`) in the same page:
+
+| Prompt tokens | First token, Nuvec | First token, WebLLM | Each token, Nuvec | Each token, WebLLM |
+|---|---|---|---|---|
+| 5 | 10.3 | 19.9 | 5.1 | 8.0 |
+| 137 | 46.6 | 47.4 | 5.5 | 8.8 |
+| 522 | 155 | 182 | 6.4 | 11.3 |
+| 1,501 | 484 | 720 | 8.4 | 17.8 |
+| 3,008 | 1,190 | 2,047 | 11.1 | 27.8 |
+
+Prompts run in steps of 256 tokens. Devices with `shader-f16` hold the cache and the weights being multiplied in half precision; sums stay in float32. To repeat the comparison from a source checkout, run `just bench-browser PACKAGE SNAPSHOT`.
 
 ### Which checkpoints work?
 
-The two linked snapshots. The example picks a descriptor by file size, then verifies the header, tokenizer and weight digests. The decoder expects tied embeddings, RMS-normalized queries and keys, 128-wide heads, rotary base 1,000,000 and affine four-bit weights in groups of 64. To switch, select both files again; the example releases the previous model first.
+The two linked snapshots. The decoder expects tied embeddings, RMS-normalized queries and keys, 128-wide heads, rotary base 1,000,000 and affine four-bit weights in groups of 64. Take expected digests from a source you trust, never from the downloaded files.
 
 ### Stream a completion
 
@@ -114,11 +113,11 @@ Check `result.finishReason`: `"length"` means the answer used all `maxTokens` an
 
 ### How long can a prompt be?
 
-Up to 4,096 UTF-8 bytes, and `promptTokens + maxTokens - 1 ≤ 512`. `maxTokens` defaults to 16. A token overflow rejects with `code: "context"` plus `promptTokens`, `maxPromptTokens` and `maxTokens`; shorten the prompt by at least `promptTokens - maxPromptTokens` tokens and retry with the same model. The byte check runs first.
+Up to 32,768 UTF-8 bytes, and `promptTokens + maxTokens - 1 ≤ 4,096`. The key/value cache is allocated for the request's length. `maxTokens` defaults to 16. A token overflow rejects with `code: "context"` plus `promptTokens`, `maxPromptTokens` and `maxTokens`; shorten the prompt by at least `promptTokens - maxPromptTokens` tokens and retry with the same model. The byte check runs first.
 
 ### How do I stop generation and try another prompt?
 
-Pass a fresh `AbortSignal` to each call and wait for the `cancelled` rejection before the next one. The model stays loaded; GPU work already submitted can finish. Aborting `loadDecoder({ ...selectCheckpoint(files), signal })` discards the worker.
+Pass a fresh `AbortSignal` to each call and wait for the `cancelled` rejection before the next one. The model stays loaded; GPU work already submitted can finish. Aborting a load through its own `signal` stops the download and discards the worker.
 
 ```js
 const controller = new AbortController();
@@ -178,14 +177,14 @@ const y = x.matmul(w).add(b);
 const result = await y.eval(); // CPU, Float32Array [5, 11]
 ```
 
-For a GPU, call `await y.eval({ device: "gpu" })`. The same code runs in a browser and in a native Node.js build.
+For a GPU, call `await y.eval({ device: "gpu" })`. The same code runs in a browser and in Node.js.
 
 | Runtime | CPU (default) | GPU |
 |---|---|---|
 | Browser | Wasm worker | WebGPU |
-| Node.js from npm | Wasm worker | Needs a [native build](#run-on-metal-or-cuda-in-node-js) |
-| Native Node.js on Apple Silicon | Wasm worker | Metal |
-| Native Node.js on Linux x64 | Wasm worker | CUDA |
+| Node.js on Apple Silicon | Wasm worker | Metal |
+| Node.js on Linux x64 and arm64 (glibc) | Wasm worker | CUDA |
+| Node.js elsewhere | Wasm worker | None |
 
 A GPU graph combines up to 32 stages: matrix products, `Linear` layers, normalization and attention with residual additions. Projections can apply ReLU or GELU, and softmax can end the graph. Unsupported expressions and unavailable devices raise errors. Gradients run on CPU.
 
@@ -342,7 +341,7 @@ On GPU, Q, K and V must be stored tensors, one shared tensor, or three projectio
 |---|---|
 | WebGPU | Up to 2,048 keys per head |
 | Node Metal | Query and value widths may differ |
-| Node CUDA | Equal widths of 64, 128 or 256; causal needs at least as many keys as queries |
+| Node CUDA | Fastest at equal widths of 64, 128 or 256 |
 
 ### Can I run a single query against a longer history on WebGPU?
 
@@ -362,7 +361,7 @@ Your app keeps the history here, or uses an [`AttentionCache`](#how-do-i-cache-a
 
 ## How do I split and merge attention heads?
 
-Project the same input into queries, keys and values, then reshape and transpose to `[batch, heads, tokens, width]`. This example has two query heads and one shared key/value head of one channel each, which runs on WebGPU, Node Metal or CPU (Node CUDA needs 64, 128 or 256 channels per head).
+Project the same input into queries, keys and values, then reshape and transpose to `[batch, heads, tokens, width]`. This example has two query heads and one shared key/value head of one channel each, which runs on WebGPU, Node Metal, Node CUDA or CPU.
 
 ```js
 import * as nv from "nuvec";
@@ -625,7 +624,7 @@ With a `Uint8Array`, `loadMany` returns the map synchronously. A failed load ret
 
 ### Chain two packed layers
 
-Packed networks run on browser WebGPU (one final readback) or on Wasm with `device: "cpu"` in browsers and Node.js; native Node GPUs do not accept them. Start from a materialized float32 array. Each layer can apply ReLU or GELU after its optional bias, and softmax can end the chain. Evaluate before applying other operations.
+Packed networks run on browser WebGPU (one final readback) or on Wasm with `device: "cpu"` in browsers and Node.js; Node.js GPUs do not accept them. Start from a materialized float32 array. Each layer can apply ReLU or GELU after its optional bias, and softmax can end the chain. Evaluate before applying other operations.
 
 For a layer with `k` inputs and `n` outputs, the file holds U32 `weight` `[n, k/8]` (low nibble first) and F32 `scales` and `biases` `[n, k/64]`, plus optional F32 `bias` `[n]`. Each group of 64 decodes as `code * scales + biases`. Optional metadata: `format="mlx"`, `bits="4"`, `group_size="64"`, `mode="affine"`. The 64 MiB file limit applies.
 
@@ -668,8 +667,8 @@ Serve the workers and `.wasm` from the same build and origin over HTTPS or loopb
 
 ## Run on Metal or CUDA in Node.js
 
-The npm package runs on CPU in Node.js. Metal (Apple Silicon) and CUDA (Linux x64) need a [native Node build](https://github.com/hupe1980/nuvec/blob/main/CONTRIBUTING.md#native-nodejs-builds); the same `eval({ device: "gpu" })` code then runs there. Use one `nv.withDevice("gpu", ...)` scope for many batches with the same model.
+`npm install nuvec` adds the GPU add-on for your platform as an optional dependency: Metal on Apple Silicon (28 MB), CUDA on Linux with an NVIDIA driver 535 or later. The same `eval({ device: "gpu" })` code runs there. For CPU only, install with `npm install nuvec --omit=optional`. Use one `nv.withDevice("gpu", ...)` scope for many batches with the same model.
 
-`await nv.doctor()` reports the runtime and the `cpu` and `gpu` backends, each with a `status` (`ready`, `not_built`, `no_device`, `driver_error`) and, unless ready, an `action`.
+`await nv.doctor()` reports the runtime and the `cpu` and `gpu` backends, each with a `status` (`ready`, `not_built`, `no_device`, `unsupported`, `driver_error`) and, unless ready, an `action`.
 
 See [how JavaScript calls Rust](@/docs/architecture.md#how-does-javascript-use-rust) and [how to measure a completed projection](@/docs/benchmarks.md#how-do-i-compare-browser-projections).

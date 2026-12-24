@@ -2,25 +2,73 @@
 //! kernel function cache.
 
 use std::collections::HashMap;
-use std::ffi::c_void;
+use std::ffi::{CStr, CString, c_void};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-use cuda_core::sys;
-use nuvec_kernels::cuda::ptx::{self, DType, Op};
+use nuvec_kernels::cuda::ptx::{self, DType};
+use nuvec_kernels::cuda::{
+    gemm,
+    packed::{self, Format, Reads},
+    sgemm,
+};
 
-use super::error::{CudaError, Result, check, driver};
+use super::error::{CudaError, Result};
 use super::memory::Pool;
+use super::queue::Queue;
+use super::sys::{self, Driver};
+use crate::cuda_bounds::Use;
+
+/// PTX text compared and hashed by address: a lookup runs on every launch, and the text is long.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Code(pub(crate) &'static str);
+
+impl PartialEq for Code {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self.0, other.0)
+    }
+}
+
+impl Eq for Code {}
+
+impl std::hash::Hash for Code {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.as_ptr().hash(state);
+    }
+}
 
 /// All code-generation inputs. Runtime extents, strides and pointers are launch arguments.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) enum Program {
-    Static(&'static str, &'static str),
-    Elementwise(Op, DType, Option<usize>),
-    CopyRows(usize),
-    RowSum(DType),
-    Softmax(u32),
-    RmsNorm,
+    Static(Code, &'static str),
+    /// Element type and elements per lane.
+    Softmax(DType, u32),
+    /// Element type and whether a residual is added first.
+    RmsNorm(DType, bool),
+    /// Element type and elements per lane.
+    WarpNorm(DType, usize),
+    /// Element type, features per head and whether they are normalized.
+    NormRope(DType, usize, bool),
+    /// The hash of what the generator took.
+    Generated(u64),
+    /// Storage type and entry of `decode.ptx`.
+    Decode(DType, &'static str),
+    /// Element type, format, rows and steps in flight per warp, whether operands load in vectors,
+    /// and which rows.
+    Packed(DType, Format, [usize; 2], bool, Reads),
+    /// Storage type and features per head.
+    Attention(DType, usize),
+    DecodeAttention(DType, usize),
+    PagedAttention(DType, usize),
+    PagedWrite,
+    PrefillAttention(DType, usize, bool),
+    /// Half type or TF32, tile and right operand.
+    Gemm(DType, gemm::Tile, gemm::Right),
+    /// Shape of a full-precision product and whether operands move in vectors of four.
+    Sgemm(gemm::Tile, gemm::Right),
+    /// Element type; bits per code; rows, output columns and depth parts of a tile; whether f32
+    /// activations are split to keep their precision.
+    AffineTensor(DType, u32, [usize; 3], bool),
 }
 
 /// What the GPU is.
@@ -51,17 +99,46 @@ impl DeviceInfo {
 
 /// A CUDA device with one stream (see the module documentation).
 pub struct Device {
-    pub(crate) device: Arc<cuda_core::Device>,
-    pub(crate) stream: Arc<cuda_core::Stream>,
+    pub(crate) driver: &'static Driver,
+    ordinal: sys::CUdevice,
+    context: sys::CUcontext,
+    stream: sys::CUstream,
     info: DeviceInfo,
     launches: AtomicU64,
+    /// Work submitted to the stream, and how much of it a wait has covered.
+    submitted: AtomicU64,
+    completed: AtomicU64,
+    waits: AtomicU64,
+    queue: Arc<Queue>,
     pub(crate) pool: Pool,
-    // Each cuda-core function owns its module.
-    functions: Mutex<HashMap<Program, Arc<cuda_core::Function>>>,
+    functions: Mutex<HashMap<Program, Arc<Function>>>,
 }
 
-// SAFETY: the context, stream and module handles are thread-safe driver objects (cuda-core
-// marks them Send + Sync); the caches are behind mutexes.
+/// An entry point and the module it keeps loaded.
+pub(crate) struct Function {
+    driver: &'static Driver,
+    module: sys::CUmodule,
+    entry: sys::CUfunction,
+    /// The bytes of each parameter, and what it is for.
+    parameters: Vec<(usize, Use)>,
+}
+
+// SAFETY: driver handles that any thread may use once the context is current.
+unsafe impl Send for Function {}
+// SAFETY: as above; nothing changes them after creation.
+unsafe impl Sync for Function {}
+
+impl Drop for Function {
+    fn drop(&mut self) {
+        // Only a function that lost the race for the cache, or was not found, ends here: no
+        // submitted work uses its module.
+        // SAFETY: the module was loaded in the context current on this thread.
+        unsafe { (self.driver.cuModuleUnload)(self.module) };
+    }
+}
+
+// SAFETY: the context and stream handles are thread-safe driver objects; the caches are behind
+// mutexes.
 unsafe impl Send for Device {}
 // SAFETY: as above.
 unsafe impl Sync for Device {}
@@ -74,103 +151,182 @@ impl std::fmt::Debug for Device {
     }
 }
 
+static SHARED: OnceLock<Result<Device>> = OnceLock::new();
+
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-fn attribute(device: sys::CUdevice, attr: sys::CUdevice_attribute) -> Result<i32> {
-    let mut v = 0;
-    // SAFETY: a valid device ordinal from the driver, and an out-parameter.
-    check("cuDeviceGetAttribute", unsafe {
-        sys::cuDeviceGetAttribute(&mut v, attr, device)
-    })?;
-    Ok(v)
 }
 
 impl Device {
     /// The device at ordinal 0, created on first use; `Err` says why there is none.
     pub fn shared() -> std::result::Result<&'static Device, &'static CudaError> {
-        static SHARED: OnceLock<Result<Device>> = OnceLock::new();
         SHARED.get_or_init(Device::create).as_ref()
     }
 
+    /// The shared device if something has used it already.
+    pub fn started() -> Option<&'static Device> {
+        SHARED.get()?.as_ref().ok()
+    }
+
     fn create() -> Result<Self> {
-        if !sys::is_cuda_driver_available() {
-            let why = sys::cuda_driver_load_error().map_or_else(
-                || "the driver library could not be loaded".into(),
-                |e| e.to_string(),
-            );
-            return Err(CudaError::Driver {
-                call: "load CUDA driver",
-                message: why,
-            });
+        let driver = sys::driver()?;
+        let none = |r| r == sys::CUDA_ERROR_NO_DEVICE;
+        let no_device = || CudaError::NoDevice("no visible GPU at ordinal zero".into());
+        // SAFETY: the driver's first call, with the only flags it takes.
+        let r = unsafe { (driver.cuInit)(0) };
+        if none(r) {
+            return Err(no_device());
         }
-        let count = cuda_core::Device::device_count().map_err(|e| {
-            if e.0 == sys::cudaError_enum_CUDA_ERROR_NO_DEVICE {
-                CudaError::NoDevice("no visible GPU at ordinal zero".into())
-            } else {
-                driver("device_count")(e)
-            }
+        driver.check("cuInit", r)?;
+        let mut count = 0;
+        // SAFETY: an out-parameter.
+        driver.check("cuDeviceGetCount", unsafe {
+            (driver.cuDeviceGetCount)(&mut count)
         })?;
         if count < 1 {
-            return Err(CudaError::NoDevice("the driver reports no GPU".into()));
+            return Err(no_device());
         }
-        let device = cuda_core::Device::new(0).map_err(|e| CudaError::Driver {
-            call: "device initialization",
-            message: e.to_string(),
+        let mut ordinal = 0;
+        // SAFETY: an out-parameter and an ordinal below the count.
+        driver.check("cuDeviceGet", unsafe {
+            (driver.cuDeviceGet)(&mut ordinal, 0)
         })?;
-        let cu = device.cu_device();
-        let major = attribute(
-            cu,
-            sys::CUdevice_attribute_enum_CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR,
-        )?;
-        let minor = attribute(
-            cu,
-            sys::CUdevice_attribute_enum_CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,
-        )?;
+        let attribute = |which| {
+            let mut v = 0;
+            // SAFETY: a device of the driver and an out-parameter.
+            driver
+                .check("cuDeviceGetAttribute", unsafe {
+                    (driver.cuDeviceGetAttribute)(&mut v, which, ordinal)
+                })
+                .map(|()| v)
+        };
+        let major = attribute(sys::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)?;
+        let minor = attribute(sys::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)?;
         if major < 8 {
             return Err(CudaError::Unsupported(format!(
                 "compute capability {major}.{minor}; nuvec needs 8.0 (Ampere) or newer"
             )));
         }
-        let managed = attribute(
-            cu,
-            sys::CUdevice_attribute_enum_CU_DEVICE_ATTRIBUTE_CONCURRENT_MANAGED_ACCESS,
-        )?;
-        if managed == 0 {
+        if attribute(sys::CU_DEVICE_ATTRIBUTE_CONCURRENT_MANAGED_ACCESS)? == 0 {
             return Err(CudaError::Unsupported(
                 "the GPU has no concurrent managed memory access (Windows, WSL or Tegra)".into(),
             ));
         }
-        let mut total = 0usize;
+        let mut total = 0;
         // SAFETY: a valid device and an out-parameter.
-        check("cuDeviceTotalMem", unsafe {
-            sys::cuDeviceTotalMem_v2(&mut total, cu)
+        driver.check("cuDeviceTotalMem", unsafe {
+            (driver.cuDeviceTotalMem_v2)(&mut total, ordinal)
         })?;
         let mut version = 0;
         // SAFETY: an out-parameter.
-        check("cuDriverGetVersion", unsafe {
-            sys::cuDriverGetVersion(&mut version)
+        driver.check("cuDriverGetVersion", unsafe {
+            (driver.cuDriverGetVersion)(&mut version)
         })?;
+        let mut name = [0u8; 256];
+        // SAFETY: the driver writes at most the given bytes, ending in NUL.
+        driver.check("cuDeviceGetName", unsafe {
+            (driver.cuDeviceGetName)(name.as_mut_ptr().cast(), name.len() as i32, ordinal)
+        })?;
+        let name = CStr::from_bytes_until_nul(&name).unwrap_or_default();
         let info = DeviceInfo {
-            name: device.name().map_err(driver("cuDeviceGetName"))?,
+            name: name.to_string_lossy().into_owned(),
             compute_capability: (major as u32, minor as u32),
             total_memory: total as u64,
-            multiprocessors: attribute(
-                cu,
-                sys::CUdevice_attribute_enum_CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT,
-            )? as u32,
+            multiprocessors: attribute(sys::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)? as u32,
             driver_version: version as u32,
         };
-        let stream = device.new_stream().map_err(driver("cuStreamCreate"))?;
+        let mut context = std::ptr::null_mut();
+        // SAFETY: a valid device and an out-parameter. The context stays for the process.
+        driver.check("cuDevicePrimaryCtxRetain", unsafe {
+            (driver.cuDevicePrimaryCtxRetain)(&mut context, ordinal)
+        })?;
+        // SAFETY: the context just retained.
+        driver.check("cuCtxSetCurrent", unsafe {
+            (driver.cuCtxSetCurrent)(context)
+        })?;
+        let mut stream = std::ptr::null_mut();
+        // SAFETY: an out-parameter, with the context current.
+        driver.check("cuStreamCreate", unsafe {
+            (driver.cuStreamCreate)(&mut stream, 0)
+        })?;
+        let queue = Arc::new(Queue::new(driver, context, stream));
         Ok(Self {
-            pool: Pool::new(info.total_memory as usize, device.cu_ctx()),
-            device,
+            pool: Pool::new(info.total_memory as usize, driver, context, queue.clone()),
+            queue,
+            driver,
+            ordinal,
+            context,
             stream,
             info,
             launches: AtomicU64::new(0),
+            submitted: AtomicU64::new(0),
+            completed: AtomicU64::new(0),
+            waits: AtomicU64::new(0),
             functions: Mutex::default(),
         })
+    }
+
+    /// Makes the context current on this thread, which the driver needs for most calls.
+    pub(crate) fn bind(&self) -> Result<()> {
+        // SAFETY: the context lives as long as the process.
+        self.driver.check("cuCtxSetCurrent", unsafe {
+            (self.driver.cuCtxSetCurrent)(self.context)
+        })
+    }
+
+    /// The device's ordinal, for driver calls.
+    pub(crate) fn ordinal(&self) -> i32 {
+        self.ordinal
+    }
+
+    /// Compiles PTX for this GPU. The error carries the driver's log.
+    fn load(&self, ptx: &str, name: &str) -> Result<Function> {
+        self.bind()?;
+        let source = CString::new(ptx)
+            .map_err(|_| CudaError::InvalidArgument(format!("PTX of {name} has a NUL")))?;
+        let mut log = [0u8; 4096];
+        let mut options = [
+            sys::CU_JIT_ERROR_LOG_BUFFER,
+            sys::CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES,
+        ];
+        let mut values = [
+            log.as_mut_ptr().cast::<c_void>(),
+            std::ptr::without_provenance_mut(log.len()),
+        ];
+        let mut module = std::ptr::null_mut();
+        // SAFETY: NUL-terminated PTX, and two options with their values: a buffer and its
+        // length, passed by value as the driver expects. All live through the call.
+        let r = unsafe {
+            (self.driver.cuModuleLoadDataEx)(
+                &mut module,
+                source.as_ptr().cast(),
+                2,
+                options.as_mut_ptr(),
+                values.as_mut_ptr(),
+            )
+        };
+        self.driver.check("cuModuleLoadData", r).map_err(|e| {
+            let log = CStr::from_bytes_until_nul(&log).unwrap_or_default();
+            CudaError::Driver {
+                call: "cuModuleLoadData",
+                message: format!("{e} (PTX of {name}): {}", log.to_string_lossy().trim()),
+            }
+        })?;
+        let mut f = Function {
+            driver: self.driver,
+            module,
+            entry: std::ptr::null_mut(),
+            parameters: crate::cuda_bounds::parameters(ptx, name).ok_or_else(|| {
+                CudaError::InvalidArgument(format!("unknown parameters of kernel {name}"))
+            })?,
+        };
+        let entry = CString::new(name)
+            .map_err(|_| CudaError::InvalidArgument("a kernel name has a NUL".into()))?;
+        // SAFETY: the module just loaded, an out-parameter and a NUL-terminated name.
+        self.driver.check("cuModuleGetFunction", unsafe {
+            (self.driver.cuModuleGetFunction)(&mut f.entry, f.module, entry.as_ptr())
+        })?;
+        Ok(f)
     }
 
     /// What the GPU is.
@@ -181,12 +337,11 @@ impl Device {
     /// The UUID of the selected CUDA device. Query only when correlating
     /// devices across processes. Ordinals can change with device visibility.
     pub fn uuid(&self) -> Result<[u8; 16]> {
-        let mut id = sys::CUuuid { bytes: [0; 16] };
-        // SAFETY: the live device owns this ordinal and id is writable for the call.
-        check("cuDeviceGetUuid_v2", unsafe {
-            sys::cuDeviceGetUuid_v2(&mut id, self.device.cu_device())
+        let mut bytes = [0; 16];
+        // SAFETY: a valid device and 16 writable bytes.
+        self.driver.check("cuDeviceGetUuid", unsafe {
+            (self.driver.cuDeviceGetUuid_v2)(&mut bytes, self.ordinal)
         })?;
-        let bytes = id.bytes.map(|b| b as u8);
         if bytes == [0; 16] {
             return Err(CudaError::Unsupported("missing CUDA device UUID".into()));
         }
@@ -195,33 +350,89 @@ impl Device {
 
     /// Waits for every operation submitted to the stream.
     pub fn synchronize(&self) -> Result<()> {
+        let submitted = self.submitted.load(Ordering::Acquire);
+        self.waits.fetch_add(1, Ordering::Relaxed);
+        self.queue.finish();
+        self.bind()?;
         // SAFETY: the stream is live; waiting has no other precondition.
-        unsafe { self.stream.synchronize() }.map_err(driver("cuStreamSynchronize"))
+        self.driver.check("cuStreamSynchronize", unsafe {
+            (self.driver.cuStreamSynchronize)(self.stream)
+        })?;
+        self.completed.fetch_max(submitted, Ordering::AcqRel);
+        self.queue.failure()
+    }
+
+    /// Waits only if work was submitted since the last completed wait: what host access needs.
+    /// Work on the GPU needs none, as one stream runs in order.
+    pub fn settle(&self) -> Result<()> {
+        if self.completed.load(Ordering::Acquire) >= self.submitted.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        self.synchronize()
+    }
+
+    /// Starts the kernels that still wait for others to join them, as the end of an evaluation
+    /// does.
+    pub fn flush(&self) {
+        self.queue.finish();
+    }
+
+    /// The stream, for work other than kernels: those launched before go first.
+    pub(crate) fn stream(&self) -> sys::CUstream {
+        self.queue.flush();
+        self.stream
+    }
+
+    /// Host waits for the stream so far.
+    pub fn waits(&self) -> u64 {
+        self.waits.load(Ordering::Relaxed)
+    }
+
+    /// Counts work after its submission, so a wait that saw the count covers the work.
+    pub(crate) fn record_submission(&self) {
+        self.submitted.fetch_add(1, Ordering::Release);
     }
 
     /// Look up the function before generating PTX. Compile outside the cache lock.
-    pub(crate) fn function(&self, key: Program) -> Result<Arc<cuda_core::Function>> {
+    pub(crate) fn function(&self, key: Program) -> Result<Arc<Function>> {
+        self.function_or(key, || unreachable!("it brings its kernel"))
+    }
+
+    /// [`Device::function`], where `generate` writes the kernel of a `Program::Generated`.
+    pub(crate) fn function_or(
+        &self,
+        key: Program,
+        generate: impl FnOnce() -> ptx::Kernel,
+    ) -> Result<Arc<Function>> {
         if let Some(f) = lock(&self.functions).get(&key) {
             return Ok(f.clone());
         }
-        let load = |ptx: &str, name: &str| {
-            self.device
-                .load_module_from_ptx_src(ptx)
-                .map_err(|e| CudaError::Driver {
-                    call: "cuModuleLoadData",
-                    message: format!("{e} (PTX of {name})"),
-                })?
-                .load_function(name)
-                .map_err(driver("cuModuleGetFunction"))
-        };
-        let generated = |kernel: ptx::Kernel| load(&kernel.ptx, &kernel.name);
+        let generated = |kernel: ptx::Kernel| self.load(&kernel.ptx, &kernel.name);
         let function = match key {
-            Program::Static(code, name) => load(code, name),
-            Program::Elementwise(op, dtype, dims) => generated(ptx::elementwise(op, dtype, dims)),
-            Program::CopyRows(dims) => generated(ptx::copy_rows(dims)),
-            Program::RowSum(dtype) => generated(ptx::row_sum(dtype)),
-            Program::Softmax(items) => generated(ptx::softmax(items)),
-            Program::RmsNorm => generated(ptx::rms_norm()),
+            Program::Static(code, name) => self.load(code.0, name),
+            Program::Softmax(dtype, items) => generated(ptx::softmax(dtype, items)),
+            Program::RmsNorm(dtype, add) => generated(ptx::rms_norm(dtype, add)),
+            Program::WarpNorm(dtype, items) => generated(ptx::warp_norm(dtype, items)),
+            Program::NormRope(dtype, width, norm) => generated(ptx::norm_rope(dtype, width, norm)),
+            Program::Generated(_) => generated(generate()),
+            Program::Decode(dtype, entry) => generated(ptx::decode(dtype, entry)),
+            Program::Attention(dtype, width) => generated(ptx::attention(dtype, width)),
+            Program::DecodeAttention(dtype, width) => {
+                generated(ptx::decode_attention(dtype, width))
+            }
+            Program::PagedAttention(dtype, width) => generated(ptx::paged_attention(dtype, width)),
+            Program::PagedWrite => generated(ptx::paged_write()),
+            Program::PrefillAttention(dtype, width, split) => {
+                generated(ptx::prefill_attention(dtype, width, split))
+            }
+            Program::Gemm(dtype, tile, right) => generated(gemm::gemm(dtype, tile, right)),
+            Program::Sgemm(tile, right) => generated(sgemm::tiled(tile, right)),
+            Program::AffineTensor(dtype, bits, tile, split) => {
+                generated(ptx::affine_tensor(dtype, bits, tile, split))
+            }
+            Program::Packed(dtype, format, rows, aligned, reads) => {
+                generated(packed::rows(dtype, format, rows, aligned, reads))
+            }
         }?;
         let f = Arc::new(function);
         let cached = lock(&self.functions)
@@ -231,41 +442,39 @@ impl Device {
         Ok(cached)
     }
 
-    /// Launches `f` on the stream with an (X, Y) grid and these arguments (each a pointer to
-    /// the argument's value).
+    /// Queues `f` with an (X, Y, Z) grid and these arguments (each a pointer to the argument's
+    /// value). It starts with the kernels after it, at the latest before a wait.
     pub(crate) fn launch(
         &self,
-        f: &cuda_core::Function,
-        grid: (u32, u32),
+        f: &Function,
+        grid: (u32, u32, u32),
         block: u32,
         args: &mut [*mut c_void],
     ) -> Result<()> {
-        self.device
-            .bind_to_thread()
-            .map_err(driver("cuCtxSetCurrent"))?;
-        // SAFETY: the borrowed function keeps its CUDA module loaded through launch.
-        let function = unsafe { f.cu_function() };
-        // SAFETY: `function` was loaded in this context; `args` point at values of the
-        // kernel's parameter types, alive for the call (the driver copies them); device
-        // pointers in them are managed allocations that outlive the stream's use (callers
-        // synchronise or keep the buffers alive until they do).
-        unsafe {
-            cuda_core::launch_kernel(
-                function,
-                (grid.0.max(1), grid.1, 1),
-                (block, 1, 1),
-                0,
-                self.stream.cu_stream(),
-                args,
-            )
+        if args.len() != f.parameters.len() {
+            return Err(CudaError::InvalidArgument(format!(
+                "a kernel of {} parameters got {}",
+                f.parameters.len(),
+                args.len()
+            )));
         }
-        .map_err(driver("cuLaunchKernel"))?;
+        let values = args.iter().zip(&f.parameters).map(|(value, &(bytes, of))| {
+            // SAFETY: callers pass pointers to values of the kernel's parameter types, which
+            // take `bytes` and have no padding.
+            (
+                unsafe { std::slice::from_raw_parts(value.cast::<u8>(), bytes) },
+                of,
+            )
+        });
+        let grid = [grid.0.max(1), grid.1, grid.2];
+        self.queue.push(f.entry, grid, block, values);
         self.record_launch();
         Ok(())
     }
 
     pub(crate) fn record_launch(&self) {
         self.launches.fetch_add(1, Ordering::Relaxed);
+        self.record_submission();
     }
 
     /// Successful nuvec kernel launches on this device across all threads.
@@ -285,18 +494,17 @@ mod tests {
             Err(e) if std::env::var("NUVEC_REQUIRE_GPU").as_deref() == Ok("1") => panic!("{e}"),
             Err(_) => return,
         };
-        let base = Program::Elementwise(Op::Copy, DType::F32, Some(0));
+        let base = Program::RmsNorm(DType::F32, false);
         let f = d.function(base).unwrap();
         for other in [
-            Program::Elementwise(Op::Copy, DType::F32, None),
-            Program::Elementwise(Op::Copy, DType::F32, Some(1)),
-            Program::Elementwise(Op::Copy, DType::F16, Some(0)),
-            Program::Elementwise(Op::Add, DType::F32, Some(0)),
-            Program::CopyRows(0),
+            Program::RmsNorm(DType::F16, false),
+            Program::RmsNorm(DType::F32, true),
+            Program::WarpNorm(DType::F32, 1),
+            Program::WarpNorm(DType::F32, 2),
         ] {
             assert!(!Arc::ptr_eq(&f, &d.function(other).unwrap()));
         }
-        let invalid = Program::Static(&nuvec_kernels::cuda::sgemm::GUARDED.ptx, "missing");
+        let invalid = Program::Static(Code(&nuvec_kernels::cuda::sgemm::VECTOR.ptx), "missing");
         for _ in 0..2 {
             assert!(d.function(invalid).is_err());
             assert!(!lock(&d.functions).contains_key(&invalid));

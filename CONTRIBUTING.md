@@ -9,8 +9,8 @@ cargo fmt --all --check
 
 The selector test also runs on hosts without CUDA. To exercise calculations, run
 `cargo test --locked -p nuvec --test device_report`. This checks CPU and any ready Metal device.
-For [CUDA](https://hupe1980.github.io/nuvec/docs/gpu/#does-nuvec-support-cuda), add
-`--features cuda` and set `NUVEC_REQUIRE_CUDA=1` to require an NVIDIA device.
+For [CUDA](https://hupe1980.github.io/nuvec/docs/gpu/#does-nuvec-support-cuda), on Linux
+set `NUVEC_REQUIRE_CUDA=1` to require an NVIDIA device.
 
 Include a minimal reproducer, expected output and the tests you ran in your pull request.
 For performance changes, report the hardware, input shape and time through completion.
@@ -19,20 +19,16 @@ Keep device-specific checks optional for contributors without that hardware.
 
 ## Native Node.js builds
 
-For CPU and browser development, use `npm install nuvec`. To test Node.js GPU
-inference, use Node.js 24+ with npm and run these commands from the repository root
-on the target machine.
+Build this platform's GPU add-on and test it with Node.js 24+:
 
 ```sh
 rustup target add wasm32-unknown-unknown
-bash javascript/scripts/pack-native.sh metal
+bash javascript/scripts/pack-native.sh
 ```
 
-Use `metal` on Apple Silicon or `cuda` on Linux x64 with a compatible NVIDIA
-driver. The script runs the installed package against the GPU and prints the
-archive path on success. In your app, run `npm install` with that path and
-keep importing from `"nuvec"`. Check the selected backend with
-`await nv.withDevice("gpu", device => console.log(device.backend))`.
+The script runs the installed packages against the GPU and leaves both archives in
+`javascript/dist`. To try them in an app, run `npm install` with the path of `nuvec` and
+`npm install nuvec-darwin-arm64@file:PATH` (or your platform) with that of the add-on.
 
 ## Parsers and fuzzing
 

@@ -191,12 +191,8 @@ impl BatcherOptions {
             .checked_mul(MAX_DEFAULT_POSITIONS)
             .ok_or_else(bad)?
             / self.block_size;
-        let blocks = match nuvec::metal::device_info() {
-            Some(info) => {
-                let free = (info.recommended_working_set as usize)
-                    .saturating_sub(nuvec::memory::active_memory());
-                (free as f64 * self.memory_fraction) as usize / per_block
-            }
+        let blocks = match nuvec::memory::available_memory() {
+            Some(free) => (free as f64 * self.memory_fraction) as usize / per_block,
             None => self.max_batch.checked_mul(4096).ok_or_else(bad)? / self.block_size,
         };
         Ok(blocks.clamp(self.max_batch, cap.max(self.max_batch)))
@@ -504,9 +500,13 @@ impl<'a> Batcher<'a> {
     /// quantized models, from [`BATCHED_PREFILL_MIN`] tokens to prefill on. There every
     /// product runs tiled with its K partitions chosen per sequence, so each sequence gets
     /// the bits it gets alone (fewer rows run matrix-vector kernels alone; unquantized
-    /// products choose their tiles from all rows).
+    /// products choose their tiles from all rows). CUDA chooses every tile from all rows, so
+    /// row-exact prompts run alone there.
     fn batched_prefill(&self, len: usize) -> bool {
-        self.model.config.quantization.is_some() && len > BATCHED_PREFILL_MIN
+        let by_rows = nuvec::default_stream().device.backend() == "cuda";
+        !(by_rows && nuvec::row_exact())
+            && self.model.config.quantization.is_some()
+            && len > BATCHED_PREFILL_MIN
     }
 
     /// Prefills requests' tokens but the last (prompts of the same length, nothing for
@@ -1026,10 +1026,10 @@ mod tests {
             let e = Batcher::new(&model, options).unwrap_err().to_string();
             assert!(e.contains(field), "{field}: {e}");
         }
+        let free = nuvec::memory::available_memory().unwrap_or(usize::MAX);
         let mut b = Batcher::new(&model, d()).unwrap();
         let blocks = b.cache.total_blocks();
         let per_block = model.kv_bytes_per_position() * 16;
-        let free = nuvec::metal::device_info().unwrap().recommended_working_set as usize;
         assert!(blocks >= 32 && blocks * per_block <= free, "{blocks}");
         assert!(blocks <= 32 * MAX_DEFAULT_POSITIONS / 16, "{blocks}");
         let id = b.submit(vec![1, 2, 3], greedy(4)).unwrap();

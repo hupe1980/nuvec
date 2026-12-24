@@ -293,14 +293,20 @@ impl Pool {
         len: usize,
         gpu: bool,
     ) -> Result<Option<Allocation>> {
-        let size = rounded(len).ok_or(GpuError::OutOfMemory(len))?;
+        let size = rounded(len).ok_or(GpuError::OutOfMemory {
+            bytes: len,
+            free: None,
+        })?;
         if size == 0 {
             return Ok(None);
         }
         // Metal refuses (and its validation layer aborts on) lengths above the device's
         // maximum, whatever the memory limit says.
         if size > device.maxBufferLength() {
-            return Err(GpuError::OutOfMemory(len));
+            return Err(GpuError::OutOfMemory {
+                bytes: len,
+                free: None,
+            });
         }
         let mut s = self.lock();
         // Checked: `active + mapped + size` must not pass the limit (nor wrap); the
@@ -312,7 +318,9 @@ impl Pool {
         };
         let Some(after) = fits(&s, size) else {
             s.evict_to(0);
-            return Err(GpuError::OutOfMemory(len));
+            let used = s.active.saturating_add(s.mapped);
+            let free = Some(s.memory_limit.saturating_sub(used));
+            return Err(GpuError::OutOfMemory { bytes: len, free });
         };
         if let Some((raw, bucket, busy)) = s.take(size, gpu) {
             // The limit applies to what is charged: the cached bucket, possibly larger
@@ -347,7 +355,10 @@ impl Pool {
             }
             None => {
                 self.lock().active -= size;
-                Err(GpuError::OutOfMemory(len))
+                Err(GpuError::OutOfMemory {
+                    bytes: len,
+                    free: None,
+                })
             }
         }
     }
@@ -392,9 +403,13 @@ impl Pool {
     pub(crate) fn track(&self, raw: &Raw) -> Result<()> {
         let size = objc2_metal::MTLResource::allocatedSize(&**raw);
         let mut s = self.lock();
-        let total = s.active.saturating_add(s.mapped).saturating_add(size);
-        if total > s.memory_limit {
-            return Err(GpuError::OutOfMemory(size));
+        let used = s.active.saturating_add(s.mapped);
+        let free = s.memory_limit.saturating_sub(used);
+        if size > free {
+            return Err(GpuError::OutOfMemory {
+                bytes: size,
+                free: Some(free),
+            });
         }
         s.mapped += size;
         s.note_peaks();

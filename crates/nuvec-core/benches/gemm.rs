@@ -5,7 +5,9 @@
 
 use std::time::Instant;
 
-use nuvec_core::{Array, DType, Device, Result, Stream, async_eval, random, set_default_stream};
+use nuvec_core::{
+    Array, DType, Device, Result, Stream, async_eval, random, set_default_stream, set_tf32,
+};
 
 /// (name, batch, M, K, N, B transposed)
 const SHAPES: &[(&str, usize, usize, usize, usize, bool)] = &[
@@ -40,6 +42,8 @@ fn main() -> Result<()> {
     if !std::env::args().any(|a| a == "--bench") {
         return Ok(());
     }
+    // MLX rounds float32 factors on Neural Accelerators by default.
+    set_tf32(true);
     let raw = std::env::args().any(|a| a == "--raw");
     let selected: Vec<_> = std::env::args()
         .skip(1)

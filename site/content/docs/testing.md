@@ -53,7 +53,7 @@ Open `http://127.0.0.1:8000/` in a browser with hardware WebGPU. Run this in the
 await (await import("./decoder-model.mjs")).trial()
 ```
 
-Expect token `65` and text `"b"`. The test rejects a malformed layer, checks the gate and up weights are in the right order, and repeats a short prompt after 512 tokens to check that histories stay separate. Stop the server with Ctrl+C.
+Expect token `65` and text `"b"`. The test rejects a malformed layer, checks the gate and up weights are in the right order, and repeats a short prompt after 4,096 tokens to check that histories stay separate. Stop the server with Ctrl+C.
 
 ## Recorded MLX results
 

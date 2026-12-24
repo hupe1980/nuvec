@@ -364,16 +364,16 @@ pub enum Primitive {
     /// Conversion to another element type.
     AsType(DType),
     /// The same elements in another shape. A view when the layout permits, else a copy.
-    Reshape(Vec<usize>),
+    Reshape(crate::shape::Shape),
     /// The input without its size-1 dimensions at `axes` (sorted, unique). A view. Unlike
     /// `Reshape`, the output shape follows the input's (MLX's `Squeeze`, which shapeless
     /// `compile` replays on any shape).
-    Squeeze(Vec<usize>),
+    Squeeze(crate::shape::Shape),
     /// The input with size-1 dimensions inserted at the output's `axes` (sorted, unique). A
     /// view (MLX's `ExpandDims`).
-    ExpandDims(Vec<usize>),
+    ExpandDims(crate::shape::Shape),
     /// Axes reordered: output axis `i` is input axis `axes[i]`. A view.
-    Transpose(Vec<usize>),
+    Transpose(crate::shape::Shape),
     /// A normalised slice per dimension. A view.
     Slice {
         /// First index per dimension.
@@ -384,7 +384,7 @@ pub enum Primitive {
         len: Vec<usize>,
     },
     /// Presented as a larger shape with zero strides. A view.
-    Broadcast(Vec<usize>),
+    Broadcast(Shape),
     /// The input unchanged, but no gradient flows through it. A view.
     StopGradient,
     /// The input's bytes reinterpreted as `dtype` (MLX's `view`): the same shape when the
@@ -418,7 +418,7 @@ pub enum Primitive {
         /// The reduction.
         op: ReduceOp,
         /// Reduced axes, sorted and unique.
-        axes: Vec<usize>,
+        axes: crate::shape::Shape,
     },
     /// Index of an extreme value along `axis` (uint32); the axis becomes size 1.
     ArgReduce {

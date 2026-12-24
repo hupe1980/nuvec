@@ -1,9 +1,5 @@
-//! Optional management query, separate from the CUDA compute path.
-
-/// Installed NVIDIA driver release, if NVML can report it. No GPU enumeration,
-/// external commands or fallback to the driver's CUDA API version.
+/// The installed NVIDIA driver release (`595.112.07`), as the kernel module reports it.
 pub fn driver_release() -> Option<String> {
-    use nvml_wrapper::{Nvml, bitmasks::InitFlags};
-    let nvml = Nvml::init_with_flags(InitFlags::NO_ATTACH).ok()?;
-    nvml.sys_driver_version().ok().filter(|v| !v.is_empty())
+    let release = std::fs::read_to_string("/sys/module/nvidia/version").ok()?;
+    Some(release.trim().to_string()).filter(|v| !v.is_empty())
 }

@@ -162,7 +162,7 @@ def test_device_report():
     assert sum(r.selected for r in before) == 1
     cpu, metal, cuda = before
     assert cpu.status == "ready" and cpu.action is None
-    assert (metal.status == "ready") == nv.is_available(nv.gpu)
+    assert (metal.is_ready or cuda.is_ready) == nv.is_available(nv.gpu)
     assert (cuda.action is None) == cuda.is_ready
     with _use("cpu"):
         assert nv.device_report()[0].selected
@@ -259,32 +259,13 @@ def test_validate_shared_outputs():
     assert z.item() == 16
 
 
-def test_offline_cuda_profile():
-    with _use("cpu"):
-        x = nv.array([[1, 2], [3, 4]], dtype=nv.float32)
-        y = (x @ x) + x
-        assert nv.cuda_profile(y).status == "candidate"
-        report = nv.cuda_profile((y, nv.sin(y)))
-        assert (report.status, report.operation, report.code) == (
-            "unsupported",
-            "sin",
-            "unsupported_operation",
-        )
-        assert report.remedy
-        assert nv.cuda_profile(x.sum(axis=0)).code == "unsupported_operation"
-        assert nv.cuda_profile(nv.array([1], dtype=nv.int16)).code == "unsupported_dtype"
-        assert nv.cuda_profile().code == "empty_graph"
-        assert not _native._is_evaluated(y)
-        assert y.tolist() == [[8, 12], [18, 26]]
-
-
 def test_gpu_gradients():
     if not nv.is_available(nv.gpu):
         pytest.skip("no GPU")
     with nv.stream(nv.gpu):
         x = nv.array([1.0, 2.0, 3.0])
         y = nv.grad(lambda a: (a * a).sum())(x)
-        assert _native._backend(y) == "metal" and y.tolist() == [2, 4, 6]
+        assert _native._backend(y) in ("metal", "cuda") and y.tolist() == [2, 4, 6]
 
 
 @pytest.mark.parametrize("backend", ["cpu", "metal"])
@@ -308,3 +289,8 @@ def test_gradient_step_completes_once(backend, compiled):
         assert [g.tolist() for g in r[1]] == [[2] * 4, [1] * 4]
         assert pair[0].item() == 4 and pair[1].tolist() == [2] * 4
         assert nv.eval() is None
+
+
+def test_tf32_is_off_until_set() -> None:
+    assert nv.set_tf32(True) is False
+    assert nv.set_tf32(False) is True

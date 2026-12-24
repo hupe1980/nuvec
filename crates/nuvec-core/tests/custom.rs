@@ -175,7 +175,10 @@ fn random_input(rng: &mut common::Rng, dtype: DType) -> (Array, Vec<f64>) {
 }
 
 fn as_f64(a: &Array) -> Vec<f64> {
-    a.astype(DType::F64).to_vec::<f64>().unwrap()
+    nuvec_core::with_stream(nuvec_core::Device::cpu(), || {
+        a.astype(DType::F64).to_vec::<f64>()
+    })
+    .unwrap()
 }
 
 #[test]

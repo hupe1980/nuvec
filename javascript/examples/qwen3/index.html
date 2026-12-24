@@ -20,25 +20,21 @@
   form, section { padding: clamp(1rem,4vw,1.5rem); background: light-dark(white,#13151d);
     border: 1px solid var(--line); border-radius: .9rem; }
   label, h2 { font-size: 1rem; font-weight: 650; margin: 0; }
-  code { overflow-wrap: anywhere; }
-  input, textarea, button { font: inherit; max-width: 100%; }
-  input { margin-bottom: 1.3rem; }
-  textarea, button, ::file-selector-button { padding: .6rem .9rem; border-radius: .55rem;
+  select, textarea, button { font: inherit; max-width: 100%; }
+  select { display: block; margin: .4rem 0 1.3rem; }
+  select, textarea, button { padding: .6rem .9rem; border-radius: .55rem;
     color: inherit; border: 1px solid #838b9d; background: transparent; }
   textarea { width: 100%; resize: vertical; margin: .4rem 0 .8rem; }
-  button, ::file-selector-button { cursor: pointer; min-height: 44px; font: inherit; font-weight: 600; }
-  ::file-selector-button { margin-right: .65rem; }
+  select, button { cursor: pointer; min-height: 44px; font: inherit; font-weight: 600; }
   #generate { background: #ff8039; color: #14151a; border-color: transparent; }
   button:disabled { opacity: .55; cursor: default; }
-  button:enabled:hover, ::file-selector-button:hover { box-shadow: inset 0 0 0 2px currentColor; }
+  button:enabled:hover { box-shadow: inset 0 0 0 2px currentColor; }
   :focus-visible { outline: 3px solid var(--link); outline-offset: 3px; }
-  #bytes { margin-left: auto; font-size: .875rem; font-variant-numeric: tabular-nums; color: var(--muted); }
   @media (max-width: 27rem) {
     button { padding-inline: .5rem; font-size: .9rem; }
     .row { gap: .4rem; }
   }
-  #bytes.over { color: var(--link); }
-  #status { font-size: .9rem; margin: .85rem 0 0; min-height: 1.5em; }
+  #status { font-variant-numeric: tabular-nums; font-size: .9rem; margin: .85rem 0 0; min-height: 1.5em; }
   section { margin-top: 1rem; }
   output { display: block; white-space: pre-wrap; overflow-wrap: anywhere; margin-top: .5rem; }
   output:empty::before { content: "Generated text will appear here."; color: var(--muted); }
@@ -46,26 +42,19 @@
 <main>
   <header><span>nuvec</span></header>
   <h1>Complete a prompt</h1>
-  <p>Run Qwen3 locally with WebGPU. Your files and prompt stay in this tab.</p>
+  <p>Run Qwen3 on your GPU. The model is downloaded once and kept in this browser. Your prompt stays in this tab.</p>
   <noscript>Enable JavaScript to run this example.</noscript>
   <form>
-    <label for="files">Model files</label>
-    <p id="file-help">Select <code>model.safetensors</code> and <code>tokenizer.json</code> together
-    (about 347&nbsp;MB). Get both from
-    <a href="https://huggingface.co/mlx-community/Qwen3-0.6B-4bit/tree/73e3e38d981303bc594367cd910ea6eb48349da8">Qwen3-0.6B</a> or
-    <a href="https://huggingface.co/mlx-community/Qwen3-0.6B-Base-4bit/tree/f493c65c2f0ff5a5fe37cc435cf8e2f1b6e72cf7">Qwen3-0.6B-Base</a>.</p>
-    <input id="files" type="file" accept=".safetensors,.json" multiple required aria-describedby="file-help">
-    <div class="row">
-      <label for="prompt">Prompt</label>
-      <span id="bytes"></span>
-    </div>
-    <textarea id="prompt" rows="3" required aria-describedby="bytes">The capital of France is</textarea>
+    <label for="model">Model</label>
+    <select id="model"></select>
+    <label for="prompt">Prompt</label>
+    <textarea id="prompt" rows="3" required>The capital of France is</textarea>
     <div class="row">
       <button id="generate">Complete</button>
       <button type="button" id="stop" disabled>Stop</button>
-      <button type="button" id="unload" disabled>Unload model</button>
+      <button type="button" id="remove" disabled>Delete download</button>
     </div>
-    <p id="status" role="status">Choose both files to start.</p>
+    <p id="status" role="status"></p>
   </form>
   <section aria-labelledby="result">
     <h2 id="result">Completion</h2>

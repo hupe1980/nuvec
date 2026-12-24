@@ -2,14 +2,14 @@
 
 The `mlx.core` Python API implemented in pure Rust: lazy arrays, automatic differentiation, compilation, random keys and local inference on CPU, Apple Metal and CUDA.
 
-Requires CPython 3.11+. Apple Silicon wheels include precompiled Metal shaders for macOS 15+. Standard Linux wheels use the CPU. NumPy is optional. [Verify a downloaded wheel](https://hupe1980.github.io/nuvec/docs/python/#how-do-i-verify-a-downloaded-wheel) before installing it manually.
+Requires CPython 3.11+. Apple Silicon wheels include precompiled Metal shaders for macOS 15+. NumPy is optional. [Verify a downloaded wheel](https://hupe1980.github.io/nuvec/docs/python/#how-do-i-verify-a-downloaded-wheel) before installing it manually.
 
 ```sh
 python -m pip install nuvec
 python -m nuvec --check cpu
 ```
 
-For NVIDIA, [build a CUDA wheel](https://hupe1980.github.io/nuvec/docs/python/#how-do-i-run-python-on-cuda). Install `nuvec[bf16]` to exchange bfloat16 arrays with NumPy.
+The Linux wheels include [CUDA](https://hupe1980.github.io/nuvec/docs/python/#how-do-i-run-python-on-cuda) and need only the NVIDIA driver. Install `nuvec[bf16]` to exchange bfloat16 arrays with NumPy.
 
 ## Use it like MLX
 
@@ -32,21 +32,21 @@ mx.eval(value, dw)
 print(dw.shape)  # (3,)
 ```
 
-`nuvec.random` and `nuvec.fast` match `mlx.core.random` and `mlx.core.fast`. Not available: distributed communication, custom CUDA kernels, `grouped_mm` (CUDA-only in MLX), DLPack and graph export.
+`nuvec.random` and `nuvec.fast` match `mlx.core.random` and `mlx.core.fast`. Not available: distributed communication, custom CUDA kernels, `grouped_mm` (CUDA-only in MLX) and graph export.
 
 ## Choose a device
 
 ```python
 import nuvec as nv
 
-print(nv.default_device())  # Device(gpu, 0) on Apple Silicon
+print(nv.default_device())  # Device(gpu, 0) with Metal or CUDA
 with nv.stream(nv.cpu):
     z = nv.ones((2, 2)) @ nv.ones((2, 2))
 for report in nv.device_report():
     print(report.backend, report.status, report.action)
 ```
 
-`nv.gpu` is Metal on Apple Silicon and CUDA in the CUDA wheel. `python -m nuvec` prints the same report, and `--check cpu|metal|cuda` runs one small operation on exactly that backend.
+`nv.gpu` is Metal on Apple Silicon and CUDA on Linux. `python -m nuvec` prints the same report, and `--check cpu|metal|cuda` runs one small operation on exactly that backend.
 
 ## Layers and packed weights
 

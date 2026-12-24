@@ -8,13 +8,13 @@
 [![Docs](https://img.shields.io/badge/docs-hupe1980.github.io%2Fnuvec-blue)](https://hupe1980.github.io/nuvec)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-green)](#-license)
 ![MSRV 1.97](https://img.shields.io/badge/MSRV-1.97-orange)
-![Apple Silicon](https://img.shields.io/badge/platform-Apple%20Silicon%20%C2%B7%20Metal-black)
+![Metal, CUDA, WebGPU](https://img.shields.io/badge/GPU-Metal%20%C2%B7%20CUDA%20%C2%B7%20WebGPU-black)
 
-[Documentation](https://hupe1980.github.io/nuvec/docs/) · [Rust quick start](https://hupe1980.github.io/nuvec/docs/getting-started/) · [Python guide](https://hupe1980.github.io/nuvec/docs/python/) · [JavaScript guide](javascript/README.md) · [Hardware support](https://hupe1980.github.io/nuvec/docs/gpu/#which-package-should-i-install) · [Benchmarks and MLX comparisons](https://hupe1980.github.io/nuvec/docs/benchmarks/)
+[Documentation](https://hupe1980.github.io/nuvec/docs/) · [Rust quick start](https://hupe1980.github.io/nuvec/docs/getting-started/) · [Python guide](https://hupe1980.github.io/nuvec/docs/python/) · [JavaScript guide](javascript/README.md) · [Hardware support](https://hupe1980.github.io/nuvec/docs/support/) · [Benchmarks and MLX comparisons](https://hupe1980.github.io/nuvec/docs/benchmarks/)
 
 </div>
 
-Nuvec records array operations in a graph and runs them when you request a result. Try the same gradient in [Rust](#rust-quick-start), [Python](#python-quick-start) or [JavaScript](#javascript-and-typescript-quick-start).
+Nuvec reimplements Apple MLX in pure Rust, for Metal, CUDA, the CPU and the browser. It records array operations in a graph and runs them when you request a result. Try the same gradient in [Rust](#rust-quick-start), [Python](#python-quick-start) or [JavaScript](#javascript-and-typescript-quick-start).
 
 [Draw a digit](https://hupe1980.github.io/nuvec/#adapter) to compare a classifier before and after fine-tuning on Metal. Python and the browser load the same Safetensors weights.
 
@@ -24,9 +24,9 @@ Nuvec records array operations in a graph and runs them when you request a resul
 
 | Environment | Where the computation runs |
 |---|---|
-| Rust and Python | CPU, [Metal on Apple Silicon](https://hupe1980.github.io/nuvec/docs/gpu/#do-i-need-a-metal-feature-in-cargo) or [selected CUDA operations](https://hupe1980.github.io/nuvec/docs/gpu/#does-nuvec-support-cuda) on Linux |
+| Rust and Python | CPU, [Metal on Apple Silicon](https://hupe1980.github.io/nuvec/docs/gpu/#do-i-need-a-metal-feature-in-cargo) or [CUDA](https://hupe1980.github.io/nuvec/docs/gpu/#does-nuvec-support-cuda) on Linux |
 | Browser | Wasm for CPU arrays and gradients. WebGPU for inference, including [four-bit classifiers](https://hupe1980.github.io/nuvec/docs/javascript/#run-a-four-bit-digit-classifier) and [Qwen3](https://hupe1980.github.io/nuvec/docs/javascript/#run-qwen3-in-a-browser) |
-| Node.js | Wasm on CPU. [Native builds](javascript/README.md#run-on-metal-or-cuda-in-nodejs) support dense layers and final softmax on Metal or CUDA |
+| Node.js | Wasm on CPU. [Metal or CUDA](javascript/README.md#run-on-metal-or-cuda-in-nodejs) for dense layers, attention and final softmax |
 
 ## Python quick start
 
@@ -100,7 +100,7 @@ Fit the same dense layer in [Rust](https://hupe1980.github.io/nuvec/docs/neural-
 
 [Rank local passages with Qwen3 embeddings](https://hupe1980.github.io/nuvec/docs/llm/#how-do-i-rank-local-passages) on CPU or Metal. The Rust [example](crates/nuvec/examples/embed.rs) reads the original checkpoint and returns passage indices and cosine scores.
 
-On CPU, [four-bit projections](https://hupe1980.github.io/nuvec/docs/quantization/) can decode a single float32 or bfloat16 row directly from packed weights. On NVIDIA, [run Qwen3-0.6B](https://hupe1980.github.io/nuvec/docs/llm/#run-qwen3-on-cuda) with the Rust example or the Python CUDA build.
+On CPU, [four-bit projections](https://hupe1980.github.io/nuvec/docs/quantization/) can decode a single float32 or bfloat16 row directly from packed weights. On NVIDIA, [every model family runs](https://hupe1980.github.io/nuvec/docs/llm/#run-a-model-on-cuda) on the GPU by default.
 
 [Load a named dense layer](https://hupe1980.github.io/nuvec/docs/neural-networks/#how-do-i-load-a-named-dense-layer) from the same Safetensors file in Rust, Python and JavaScript.
 
@@ -140,10 +140,10 @@ Run `python -m nuvec` or call `nuvec::device_report()` in Rust. [Choose a device
 | `metal` | yes | Apple Silicon GPU |
 | `accelerate` | yes | Apple's BLAS and LAPACK on the CPU |
 | `lm` | yes | `nuvec::lm` and the `nuvec` command |
-| `cuda` | | [Selected NVIDIA operations](https://hupe1980.github.io/nuvec/docs/gpu/#does-nuvec-support-cuda) on Linux (CUDA 13.2+) |
+| `cuda` | yes | [NVIDIA GPUs](https://hupe1980.github.io/nuvec/docs/gpu/#does-nuvec-support-cuda) on Linux |
 | `jaccl` | | [RDMA over Thunderbolt 5](https://hupe1980.github.io/nuvec/docs/distributed/) between Macs |
 
-On CUDA, [batch ready rows](https://hupe1980.github.io/nuvec/docs/gpu/#should-i-batch-cuda-requests), [inspect the graph offline](https://hupe1980.github.io/nuvec/docs/gpu/#can-i-inspect-cuda-operations-on-a-cpu-machine) and [require qualified execution](https://hupe1980.github.io/nuvec/docs/gpu/#how-do-i-require-qualified-cuda-execution) where needed.
+For many requests at once, use [`Batcher`](https://hupe1980.github.io/nuvec/docs/llm/#serving-many-requests) on Metal or CUDA.
 
 ### Reuse packed weights
 

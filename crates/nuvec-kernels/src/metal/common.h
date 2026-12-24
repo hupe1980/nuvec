@@ -35,14 +35,15 @@ struct complex64_t {
 // ── Strided indexing ─────────────────────────────────────────────────────────
 
 // Element offset of row-major index `i` in a layout with `shape` and signed `strides`.
+// The outermost dimension needs no division.
 inline long loc(uint i, constant int* shape, constant long* strides, int ndim) {
     long offset = 0;
-    for (int d = ndim - 1; d >= 0; --d) {
+    for (int d = ndim - 1; d > 0; --d) {
         uint n = uint(shape[d]);
         offset += long(i % n) * strides[d];
         i /= n;
     }
-    return offset;
+    return ndim > 0 ? offset + long(i) * strides[0] : offset;
 }
 
 // ── Arithmetic: integers wrap (computed in unsigned types) ──────────────────
@@ -479,23 +480,66 @@ template <> inline bfloat convert<float, bfloat>(float x) {
     return as_type<bfloat>(ushort((bits & 0x7fffffffu) > 0x7f800000u ? high | 0x40u : rounded));
 }
 
-// The element of a 3-D grid position in a layout of three dimensions (outermost first).
-inline long loc3(uint3 p, constant long* strides) {
-    return long(p.z) * strides[0] + long(p.y) * strides[1] + long(p.x) * strides[2];
+// A 3-D grid over a layout of `ndim` ≥ 3 dimensions (MLX's general kernels): x and y index
+// the two innermost dimensions, z the leading ones flattened.
+template <typename I>
+inline I grid_loc(uint3 p, constant int* shape, constant long* strides, int ndim) {
+    I offset = I(p.y) * I(strides[ndim - 2]) + I(p.x) * I(strides[ndim - 1]);
+    uint z = p.z;
+    for (int d = ndim - 3; d > 0; --d) {
+        uint n = uint(shape[d]);
+        offset += I(z % n) * I(strides[d]);
+        z /= n;
+    }
+    return offset + I(z) * I(strides[0]);
 }
 
-// The contiguous output index of a 3-D grid position.
-inline long out3(uint3 p, constant int* shape) {
-    return (long(p.z) * shape[1] + p.y) * shape[2] + p.x;
+// The element of grid position `p` in a strided layout.
+inline long loc3(uint3 p, constant int* shape, constant long* strides, int ndim) {
+    return grid_loc<long>(p, shape, strides, ndim);
+}
+
+// The contiguous output index of grid position `p`.
+inline long out3(uint3 p, constant int* shape, int ndim) {
+    return (long(p.z) * shape[ndim - 2] + p.y) * shape[ndim - 1] + p.x;
 }
 
 // `loc3` and `out3` in 32-bit arithmetic, for layouts whose offsets stay below 2^31: Apple
 // GPUs emulate 64-bit integer products (MLX's general kernels take `int` indices then).
-inline int loc3s(uint3 p, constant long* strides) {
-    return int(p.z) * int(strides[0]) + int(p.y) * int(strides[1]) + int(p.x) * int(strides[2]);
+inline int loc3s(uint3 p, constant int* shape, constant long* strides, int ndim) {
+    return grid_loc<int>(p, shape, strides, ndim);
 }
-inline int out3s(uint3 p, constant int* shape) {
-    return (int(p.z) * shape[1] + int(p.y)) * shape[2] + int(p.x);
+inline int out3s(uint3 p, constant int* shape, int ndim) {
+    return (int(p.z) * shape[ndim - 2] + int(p.y)) * shape[ndim - 1] + int(p.x);
+}
+
+// Strided layouts with `NUVEC_ROW` elements of a row per thread, on the grid
+// [ceil(row / NUVEC_ROW), y, z]. Apple GPUs have no integer division, so the position is
+// decomposed once per thread for all operands and then stepped by the innermost strides.
+#define NUVEC_ROW 4
+template <size_t K>
+inline array<int, K> row_locs(
+    uint3 p, constant int* shape, array<constant long*, K> strides, int ndim) {
+    array<int, K> at;
+    for (size_t k = 0; k < K; ++k) {
+        at[k] = int(p.y) * int(strides[k][ndim - 2])
+            + int(p.x) * NUVEC_ROW * int(strides[k][ndim - 1]);
+    }
+    uint z = p.z;
+    for (int d = ndim - 3; d > 0; --d) {
+        uint n = uint(shape[d]), q = z / n;
+        for (size_t k = 0; k < K; ++k) at[k] += int(z - q * n) * int(strides[k][d]);
+        z = q;
+    }
+    for (size_t k = 0; k < K; ++k) at[k] += int(z) * int(strides[k][0]);
+    return at;
+}
+
+// The first output index of thread `p` and, in `n`, its element count.
+inline int row_out(uint3 p, constant int* shape, int ndim, thread int& n) {
+    int x = int(p.x) * NUVEC_ROW, row = shape[ndim - 1];
+    n = min(NUVEC_ROW, row - x);
+    return (int(p.z) * shape[ndim - 2] + int(p.y)) * row + x;
 }
 
 } // namespace nuvec

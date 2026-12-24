@@ -65,8 +65,9 @@ pub(crate) struct Output {
     /// GPU data whose command buffer is committed on the device timeline but may not have
     /// completed: later GPU work (ordered after it on the device) may read it before `slot` is set.
     /// Shared with the committed work that publishes it, which locks it before it reaches
-    /// the node (so a consumer holding the lock sees the node's real handles).
-    pub(crate) inflight: Arc<InFlight>,
+    /// the node (so a consumer holding the lock sees the node's real handles). Made on
+    /// first use: CPU work never needs it.
+    pub(crate) inflight: OnceLock<Arc<InFlight>>,
 }
 
 /// An output's in-flight data (see [`Output::inflight`]). It is published to the slot from
@@ -145,6 +146,33 @@ pub(crate) struct Data {
     pub(crate) buffer: Arc<Buffer>,
     /// Position of the first element, in elements.
     pub(crate) offset: isize,
+}
+
+/// An array's elements in host memory ([`Array::host_view`]). Read-only: arrays never change.
+pub struct HostView {
+    ptr: *const u8,
+    strides: shape::Strides,
+    _data: Data,
+}
+
+// SAFETY: the pointer reads memory that `_data` keeps alive and that nothing writes.
+#[allow(unsafe_code)]
+unsafe impl Send for HostView {}
+// SAFETY: as above.
+#[allow(unsafe_code)]
+unsafe impl Sync for HostView {}
+
+impl HostView {
+    /// The first element. Element `i` (a multi-index) is `Σ i_k · strides_k` elements further;
+    /// an array without elements has nothing to read here.
+    pub fn as_ptr(&self) -> *const u8 {
+        self.ptr
+    }
+
+    /// The step along each dimension, in elements: zero where broadcast, or negative.
+    pub fn strides(&self) -> &[isize] {
+        &self.strides
+    }
 }
 
 impl Data {
@@ -229,6 +257,17 @@ impl Slot {
         }
     }
 
+    /// Replaces the data, if it is still there, with the same elements in other memory.
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    pub(crate) fn moved(&self, data: &Data) {
+        if let Some(Ok(m)) = self.cell.get() {
+            let old = Self::held(m)
+                .as_mut()
+                .map(|d| std::mem::replace(d, data.clone()));
+            drop(old);
+        }
+    }
+
     /// Drops the data now and any data set later (errors stay).
     pub(crate) fn release(&self) {
         self.released.store(true, SeqCst);
@@ -249,10 +288,39 @@ impl Slot {
 /// Transitions: `Pending → Running → Done | Retained | Failed`, and `Retained → Done` when
 /// the transform that retained the node exits. The node's lock is held only for a
 /// transition, never while the node computes or waits for another node.
+/// A node's inputs, inline up to two (no allocation for unary and binary operations).
+pub(crate) type Inputs = SmallVec<[Array; 2]>;
+
+/// Anything an operation's inputs can be given as.
+pub(crate) trait IntoInputs {
+    fn into_inputs(self) -> Inputs;
+}
+
+impl IntoInputs for Inputs {
+    #[inline]
+    fn into_inputs(self) -> Inputs {
+        self
+    }
+}
+
+impl IntoInputs for Vec<Array> {
+    #[inline]
+    fn into_inputs(self) -> Inputs {
+        Inputs::from_vec(self)
+    }
+}
+
+impl<const N: usize> IntoInputs for [Array; N] {
+    #[inline]
+    fn into_inputs(self) -> Inputs {
+        self.into_iter().collect()
+    }
+}
+
 pub(crate) enum State {
     Pending {
         primitive: Primitive,
-        inputs: Vec<Array>,
+        inputs: Inputs,
     },
     /// One thread (`owner`) is computing the node; `done` is signalled once it has moved
     /// on to `Done`, `Retained` or `Failed` (its outputs set, or deferred in the owner's
@@ -263,7 +331,7 @@ pub(crate) enum State {
     },
     Retained {
         primitive: Primitive,
-        inputs: Vec<Array>,
+        inputs: Inputs,
     },
     Done,
     /// The evaluation failed; the outputs' slots hold `error`.
@@ -402,14 +470,24 @@ impl Output {
             size,
             slot,
             handles: AtomicUsize::new(0),
-            inflight: Arc::default(),
+            inflight: OnceLock::new(),
         })
+    }
+
+    /// The in-flight cell (see [`Output::inflight`]'s field).
+    pub(crate) fn inflight(&self) -> &Arc<InFlight> {
+        self.inflight.get_or_init(Arc::default)
+    }
+
+    /// The in-flight data, if exposed and not donated.
+    pub(crate) fn inflight_data(&self) -> Option<Data> {
+        self.inflight.get()?.get()
     }
 
     /// Drops this output's data (MLX's `detach` of a sibling): the slot's and the
     /// in-flight copy's; data published later is dropped too.
     pub(crate) fn release(&self) {
-        let data = std::mem::replace(&mut *self.inflight.lock(), InFlightState::Released);
+        let data = std::mem::replace(&mut *self.inflight().lock(), InFlightState::Released);
         drop(data);
         self.slot.release();
     }
@@ -423,15 +501,28 @@ impl Array {
         Self::leaf(Data::new(buffer), dtype, shape.into())
     }
 
-    /// Place an existing host buffer or mapped range on the selected device.
+    /// Place an existing host buffer or mapped range on the selected device. Types that CUDA
+    /// does not hold stay in host memory, for CPU operations.
     pub(crate) fn leaf(data: Data, dtype: DType, shape: Shape) -> Result<Self> {
         #[cfg(all(feature = "cuda", target_os = "linux"))]
-        let data = if default_stream().device.kind == crate::DeviceKind::Cuda {
+        let data = if default_stream().device.kind == crate::DeviceKind::Cuda
+            && crate::cuda::storage_supported(dtype)
+        {
             crate::cuda::import(data, dtype, &shape)?
         } else {
             data
         };
         Self::placed_leaf(data, dtype, shape)
+    }
+
+    /// The evaluated output `meta` under a new handle, with its layout.
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    pub(crate) fn shared_leaf(meta: &Output, data: Data) -> Result<Self> {
+        let mut leaf = Self::placed_leaf(data, meta.dtype, meta.shape.clone())?;
+        let out = &mut Arc::get_mut(&mut leaf.node).expect("a new node").outputs[0];
+        out.strides.clone_from(&meta.strides);
+        out.flags = meta.flags;
+        Ok(leaf)
     }
 
     /// A fully initialized array already on the selected device.
@@ -549,9 +640,21 @@ impl Array {
     /// Records `primitive` applied to `inputs` and returns one array per output.
     ///
     /// Inputs that already failed short-circuit with their error.
-    pub(crate) fn from_op(primitive: Primitive, inputs: Vec<Array>) -> Result<Vec<Array>> {
+    pub(crate) fn from_op(primitive: Primitive, inputs: impl IntoInputs) -> Result<Vec<Array>> {
+        let inputs = inputs.into_inputs();
         let trace = crate::transforms::inherited(&inputs);
         Self::record(primitive, inputs, trace)
+    }
+
+    /// [`Array::from_op`]'s first output, without collecting the outputs.
+    pub(crate) fn from_op_single(primitive: Primitive, inputs: impl IntoInputs) -> Result<Array> {
+        let inputs = inputs.into_inputs();
+        if let Some(err) = inputs.iter().find_map(Array::slot_error) {
+            return Ok(Self::record_failed(&primitive, &inputs, err)?.swap_remove(0));
+        }
+        let trace = crate::transforms::inherited(&inputs);
+        let mut outputs = Self::record_outputs(primitive, inputs, trace)?;
+        Ok(outputs.next().expect("an operation has an output"))
     }
 
     /// [`Array::from_op`] with an explicit trace (`None`: not a tracer, whatever the
@@ -562,9 +665,10 @@ impl Array {
     /// operation would have produced (an error if those cannot be inferred).
     pub(crate) fn record(
         primitive: Primitive,
-        inputs: Vec<Array>,
+        inputs: impl IntoInputs,
         trace: Option<TraceId>,
     ) -> Result<Vec<Array>> {
+        let inputs = inputs.into_inputs();
         if let Some(err) = inputs.iter().find_map(Array::slot_error) {
             return Self::record_failed(&primitive, &inputs, err);
         }
@@ -584,22 +688,27 @@ impl Array {
     /// evaluated. Used for `vmap` placeholders.
     pub(crate) fn record_unchecked(
         primitive: Primitive,
-        inputs: Vec<Array>,
+        inputs: impl IntoInputs,
         trace: Option<TraceId>,
     ) -> Result<Vec<Array>> {
-        Ok(Self::record_outputs(primitive, inputs, trace)?.collect())
+        Ok(Self::record_outputs(primitive, inputs.into_inputs(), trace)?.collect())
     }
 
     pub(crate) fn record_outputs(
         primitive: Primitive,
-        inputs: Vec<Array>,
+        inputs: Inputs,
         trace: Option<TraceId>,
     ) -> Result<impl ExactSizeIterator<Item = Array>> {
-        let outputs = primitive
-            .output_specs(&inputs)?
-            .into_iter()
-            .map(|spec| Output::new(spec.dtype, spec.shape, spec.strides, Slot::default()))
-            .collect::<Result<SmallVec<_>>>()?;
+        // A plain loop: a fallible `collect` moves each (large) output through adapters.
+        let mut outputs = SmallVec::new();
+        for spec in primitive.output_specs(&inputs)? {
+            outputs.push(Output::new(
+                spec.dtype,
+                spec.shape,
+                spec.strides,
+                Slot::default(),
+            )?);
+        }
         let count = outputs.len() as u32;
         let node = Arc::new(Node {
             stream: default_stream(),
@@ -644,7 +753,7 @@ impl Array {
             dtype,
             &[],
         );
-        let primitive = Primitive::Broadcast(shape.to_vec());
+        let primitive = Primitive::Broadcast(shape.into());
         let trace = Some(crate::transforms::PLACEHOLDER);
         Ok(Self::record_unchecked(primitive, vec![failed], trace)?.swap_remove(0))
     }
@@ -806,13 +915,63 @@ impl Array {
     }
 
     fn readback_data(&self) -> Result<Data> {
-        // Only completed results are published here, including sticky failures.
+        // Published results are complete, or (on CUDA) submitted: those are waited for here,
+        // where a driver failure can still be returned.
         let slot = &self.out().slot;
-        if let Some(result) = slot.get() {
-            return result;
+        let data = match slot.get() {
+            Some(result) => result?,
+            None => {
+                self.eval()?;
+                slot.wait()?
+            }
+        };
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        if data.buffer.is_cuda() {
+            crate::cuda::runtime()?
+                .settle()
+                .map_err(crate::cuda::error)?;
         }
-        self.eval()?;
-        slot.wait()
+        Ok(data)
+    }
+
+    /// The evaluated elements in host memory, for handing them to other libraries. The view
+    /// keeps the memory alive and unchanged (no later operation reuses it), so readers need no
+    /// synchronization.
+    ///
+    /// Without a copy, except on CUDA: there the elements are copied to the host in one
+    /// transfer, since reading them in place would move their pages off the GPU.
+    ///
+    /// # Errors
+    ///
+    /// The array's own error, or a failed evaluation or transfer.
+    pub fn host_view(&self) -> Result<HostView> {
+        if let Some(e) = self.error() {
+            return Err(e.clone());
+        }
+        let data = self.readback_data()?;
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        if data.buffer.is_cuda() {
+            let out = self.out();
+            let copy = if out.flags.row_contiguous && out.size > 0 {
+                let mut host = Buffer::try_alloc(self.nbytes())?;
+                let start = data.offset * out.dtype.size() as isize;
+                data.buffer.copy_cuda(start, host.bytes_mut())?;
+                host
+            } else {
+                crate::kernels::contiguous(out, &data)?
+            };
+            return Ok(HostView {
+                ptr: copy.bytes().as_ptr(),
+                strides: shape::row_contiguous_strides(&out.shape),
+                _data: Data::new(copy),
+            });
+        }
+        let start = data.offset * self.dtype().size() as isize;
+        Ok(HostView {
+            ptr: data.buffer.bytes().as_ptr().wrapping_offset(start),
+            strides: self.out().strides.clone(),
+            _data: data,
+        })
     }
 
     /// The elements in row-major order, evaluating first if needed.
@@ -829,7 +988,7 @@ impl Array {
             Ok(Vec::new())
         } else if out.flags.row_contiguous || out.size == 1 {
             #[cfg(all(feature = "cuda", target_os = "linux"))]
-            if self.device().kind == crate::DeviceKind::Cuda {
+            if data.buffer.is_cuda() {
                 return data.buffer.read_cuda(data.offset, out.size);
             }
             let start = data.offset.max(0) as usize * out.dtype.size();
@@ -881,7 +1040,7 @@ impl Array {
         let out = self.out();
         if out.flags.row_contiguous || out.size == 1 {
             #[cfg(all(feature = "cuda", target_os = "linux"))]
-            if self.device().kind == crate::DeviceKind::Cuda {
+            if data.buffer.is_cuda() {
                 return data.buffer.copy_cuda(data.offset, dst);
             }
             let start = data.offset.max(0) as usize;
@@ -1024,17 +1183,17 @@ impl Drop for Node {
         let mut stack = take_inputs(self);
         while let Some(a) = stack.pop() {
             if let Some(mut node) = Arc::into_inner(a.into_node()) {
-                stack.append(&mut take_inputs(&mut node));
+                stack.extend(take_inputs(&mut node));
             }
         }
     }
 }
 
-fn take_inputs(node: &mut Node) -> Vec<Array> {
+fn take_inputs(node: &mut Node) -> Inputs {
     let state = node.state.get_mut().unwrap_or_else(PoisonError::into_inner);
     match std::mem::replace(state, State::Done) {
         State::Pending { inputs, .. } | State::Retained { inputs, .. } => inputs,
-        State::Running { .. } | State::Done | State::Failed { .. } => Vec::new(),
+        State::Running { .. } | State::Done | State::Failed { .. } => Inputs::new(),
     }
 }
 
@@ -1068,6 +1227,8 @@ mod tests {
 
     #[test]
     fn graph_accessors_describe_pending_nodes() {
+        let _stream =
+            crate::device::StreamGuard::set(crate::Stream::default_for(crate::Device::cpu()));
         let a = Array::from_slice(&[1i32, 2], [2]);
         let b = Array::from_slice(&[5i32, 7], [2]);
         let outs =

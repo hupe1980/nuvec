@@ -68,70 +68,51 @@ fn main(@builtin(workgroup_id) g:vec3u, @builtin(local_invocation_index) lane:u3
 }
 `;
 
-// Low nibble first. Four prefill rows share unpacked weights. Mask tail stores.
-function affineCode(gelu, tiled = false, gated = false) {
-  const width = tiled ? 4 : 1;
-  // Rust guarantees 16-wide tiles for both halves.
-  const columns = tiled ? (gated ? [0, 1] : [0, 1, 2, 3]) : [0];
+// Low nibble first. The decoder's gated form joins two products in one pass.
+function affineCode(gelu, gated = false) {
   const matrices = gated ? ["w", "up"] : ["w"];
-  const emit = fn => matrices.flatMap(m => columns.map(c => fn(m + c, c, m))).join("\n");
-  function activation(c, i) {
-    const row = tiled ? `[${i}]` : "";
-    const sum = m => `partial${m}${c}[lane]${row}`;
-    if (gated) return `let v=${sum("w")}; let result=v/(1.0+exp(-v))*${sum("up")};`;
-    return `let v=${sum("w")}+bias[col];
-        let result=${gelu ? "gelu(v)" : "select(v,max(v,0.0),(shape.w & 2u)!=0u)"};`;
-  }
-  const type = tiled ? "vec4f" : "f32";
-  const lanes = Array.from({ length: width }, (_, i) => i);
+  const emit = fn => matrices.map(fn).join("\n");
   return (gelu ? geluCode : "") + `
 @group(0) @binding(0) var<storage,read> x: array<vec4f>;
 @group(0) @binding(1) var<storage,read> w: array<u32>;
 @group(0) @binding(2) var<storage,read> ${gated ? "up: array<u32>" : "bias: array<f32>"};
 @group(0) @binding(3) var<storage,read_write> y: array<f32>;
 @group(0) @binding(4) var<uniform> shape: vec4u;
-${emit(c => `var<workgroup> partial${c}: array<${type},64>;`)}
+${emit(m => `var<workgroup> partial${m}: array<f32,64>;`)}
 
 @compute @workgroup_size(8,8)
 fn main(@builtin(workgroup_id) g:vec3u, @builtin(local_invocation_index) lane:u32) {
-  let base=g.x*${columns.length*4}u+lane/16u;
+  let col=g.x*4u+lane/16u;
   let part=lane%16u;
   let groups=shape.y/64u;
   let total=groups*shape.z;
-  ${emit(c => `var sum${c}=${type}(0.0);`)}
-  let row=g.y*${width}u;
-  if(base<shape.z){
+  ${emit(m => `var sum${m}=0.0;`)}
+  if(col<shape.z){
     for(var i=part;i<groups*8u;i+=16u){
-      ${emit((c, col, matrix) => `{
-        let col=base+${col*4}u;
-        let index=col*groups+i/8u;
-        let scale=bitcast<f32>(${matrix}[total*8u+index]);
-        let offset=vec4f(bitcast<f32>(${matrix}[total*9u+index]));
-        let word=${matrix}[col*groups*8u+i];
-        let shifts=vec4u(0,4,8,12);
+      let index=col*groups+i/8u;
+      let j=g.y*groups*16u+2u*i;
+      let shifts=vec4u(0,4,8,12);
+      ${emit(m => `{
+        let scale=bitcast<f32>(${m}[total*8u+index]);
+        let offset=vec4f(bitcast<f32>(${m}[total*9u+index]));
+        let word=${m}[col*groups*8u+i];
         let lo=vec4f((vec4u(word)>>shifts)&vec4u(15))*scale+offset;
         let hi=vec4f((vec4u(word>>16u)>>shifts)&vec4u(15))*scale+offset;
-        ${lanes.map(i => `{
-          let j=${tiled ? `min(row+${i}u,shape.x-1u)` : "row"}*groups*16u+2u*i;
-          sum${c}${tiled ? `[${i}]` : ""}+=dot(lo,x[j])+dot(hi,x[j+1u]);
-        }`).join("\n") }
+        sum${m}+=dot(lo,x[j])+dot(hi,x[j+1u]);
       }`)}
     }
   }
-  ${emit(c => `partial${c}[lane]=sum${c};`)}
+  ${emit(m => `partial${m}[lane]=sum${m};`)}
   for(var step=8u;step>0u;step/=2u){
     workgroupBarrier();
-    ${emit(c => `if(part<step){partial${c}[lane]+=partial${c}[lane+step];}`)}
+    ${emit(m => `if(part<step){partial${m}[lane]+=partial${m}[lane+step];}`)}
   }
-  ${columns.map(c => `{
-    let col=base+${c*4}u;
-    if(part==0u && col<shape.z){
-      ${lanes.map(i => `${tiled ? `if(row+${i}u<shape.x)` : ""}{
-        ${activation(c, i)}
-        y[(row+${i}u)*shape.z+col]=result;
-      }`).join("\n") }
-    }
-  }`).join("\n")}
+  if(part==0u && col<shape.z){
+    ${gated ? "let v=partialw[lane]; let result=v/(1.0+exp(-v))*partialup[lane];"
+      : `let v=partialw[lane]+bias[col];
+    let result=${gelu ? "gelu(v)" : "select(v,max(v,0.0),(shape.w & 2u)!=0u)"};`}
+    y[g.y*shape.z+col]=result;
+  }
 }
 `;
 }
@@ -310,8 +291,8 @@ fn main(@builtin(workgroup_id) g:vec3u,@builtin(local_invocation_index) lane:u32
   }` : ""}
 }`;
 
-const attentionCode = (vector = false) => `@group(0) @binding(0) var<storage,read> query: array<${vector ? "vec4f" : "f32"}>;
-@group(0) @binding(1) var<storage,read> key: array<${vector ? "vec4f" : "f32"}>;
+const attentionCode = `@group(0) @binding(0) var<storage,read> query: array<f32>;
+@group(0) @binding(1) var<storage,read> key: array<f32>;
 @group(0) @binding(2) var<storage,read> value: array<f32>;
 @group(0) @binding(3) var<storage,read_write> output: array<f32>;
 @group(0) @binding(4) var<uniform> params: array<vec4u,3>;
@@ -342,14 +323,7 @@ fn main(@builtin(workgroup_id) g:vec3u,@builtin(local_invocation_index) lane:u32
   for(var j=lane;j<limit;j+=64u){
     let row=select(base+j,(batch*keys+j)*kvStride+kvHead+select(0u,heads,packed),interleaved);
     var dot=0.0;
-    ${vector ? `for(var i=0u;i<d/4u;i++){
-      let a=query[q/4u+i];
-      let b=key[row*(d/4u)+i];
-      dot+=a.x*b.x;
-      dot+=a.y*b.y;
-      dot+=a.z*b.z;
-      dot+=a.w*b.w;
-    }` : "for(var i=0u;i<d;i++){dot+=query[q+i]*key[row*d+i];}"}
+    for(var i=0u;i<d;i++){dot+=query[q+i]*key[row*d+i];}
     scores[j]=dot*scale;
     largest=max(largest,scores[j]);
   }
@@ -384,7 +358,7 @@ function input(a, len) {
     throw fail("input");
 }
 
-async function openGPU(backend, gpu = navigator.gpu, notifyLoss = true) {
+async function openGPU(backend, gpu = navigator.gpu, notifyLoss = true, features = []) {
   if (backend !== "webgpu") throw fail("backend");
   if (!isSecureContext || !gpu) throw fail("unavailable");
   let adapter, device;
@@ -402,7 +376,7 @@ async function openGPU(backend, gpu = navigator.gpu, notifyLoss = true) {
   if (adapter.info?.isFallbackAdapter !== false) throw fail("adapter");
   checkShape([1, 1, 1], adapter.limits);
   try {
-    device = await adapter.requestDevice();
+    device = await adapter.requestDevice({ requiredFeatures: features.filter(f => adapter.features?.has(f)) });
   } catch {
     throw fail("device");
   }
@@ -510,7 +484,7 @@ async function openGPU(backend, gpu = navigator.gpu, notifyLoss = true) {
       const { shape, flags, eps, packed, attention } = layer;
       if (attention) {
         if (!cached && attention.length === 8) rotaryPipeline ??= await compile(rotaryCode(false));
-        kernels[i] = attentionPipeline ??= await compile(attentionCode());
+        kernels[i] = attentionPipeline ??= await compile(attentionCode);
       } else if (eps !== undefined) kernels[i] = normPipeline ??= await compile(normCode);
       else if (flags === 4096) kernels[i] = softmaxPipeline ??= await compile(softmaxCode);
       else if (packed) kernels[i] = flags === 1024
@@ -660,7 +634,7 @@ async function openGPU(backend, gpu = navigator.gpu, notifyLoss = true) {
     input(k, b * kv * n * d);
     input(v, k.length);
     const layer = reserve(cache);
-    attentionPipeline ??= await compile(attentionCode());
+    attentionPipeline ??= await compile(attentionCode);
     if (scratch?.output !== output) {
       if (scratch) {
         for (const buf of [scratch.first, scratch.result, scratch.read, scratch.params])
@@ -808,4 +782,4 @@ self.onmessage = async ({ data: { id, op, layers, x, cache, slot } }) => {
   }
 };
 
-export { affineCode, attentionCode, fail, input, normCode, openGPU, reduceCode };
+export { affineCode, fail, input, normCode, openGPU, reduceCode };

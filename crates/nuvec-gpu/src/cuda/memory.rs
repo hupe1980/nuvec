@@ -1,35 +1,21 @@
 //! Managed memory (`cuMemAllocManaged`) through a size-class cache, as MLX's CUDA
 //! allocator sizes its blocks (powers of two below 16 KiB, then 16 KiB pages). The host
 //! can read completed results directly. Slice uploads copy on the device stream and wait
-//! before returning the host borrow. The driver manages page migration.
+//! before returning the host borrow; scalars travel in the command and do not wait. A freed
+//! block is reused at once: the queue runs its new uses after the old ones. The driver manages page migration.
 
 use std::collections::HashMap;
-use std::sync::{Mutex, PoisonError};
-
-use cuda_core::sys;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use super::device::Device;
-use super::error::{CudaError, Result, check};
+use super::error::{CudaError, Result};
+use super::queue::Queue;
+use super::sys::{self, Driver};
+use crate::MemoryStats;
 
 const PAGE: usize = 16 << 10;
-
-/// Use and limits of the allocator, in bytes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[non_exhaustive]
-pub struct MemoryStats {
-    /// Bytes in live buffers (rounded sizes).
-    pub active: usize,
-    /// The highest `active` since creation or the last reset.
-    pub peak: usize,
-    /// Bytes held in the cache for reuse.
-    pub cache: usize,
-    /// Allocations that would push `active` past this fail with out-of-memory.
-    pub memory_limit: usize,
-    /// The cache is trimmed to at most this many bytes.
-    pub cache_limit: usize,
-    /// Blocks obtained from the driver (cache misses) so far.
-    pub system_allocations: u64,
-}
+/// The GPU's large pages.
+const LARGE_PAGE: usize = 2 << 20;
 
 #[derive(Default)]
 struct State {
@@ -45,6 +31,9 @@ pub(crate) struct Pool {
     /// The context every allocation belongs to, made current on the calling thread before
     /// each driver call (evaluations run on any thread).
     ctx: sys::CUcontext,
+    driver: &'static Driver,
+    /// Waiting kernels, which may use cached blocks.
+    queue: Arc<Queue>,
 }
 
 // SAFETY: a driver context handle; the driver allows any thread to make it current.
@@ -62,10 +51,17 @@ fn rounded(n: usize) -> usize {
 }
 
 impl Pool {
-    pub(crate) fn new(total: usize, ctx: sys::CUcontext) -> Self {
+    pub(crate) fn new(
+        total: usize,
+        driver: &'static Driver,
+        ctx: sys::CUcontext,
+        queue: Arc<Queue>,
+    ) -> Self {
         let limit = total / 20 * 19;
         Self {
             ctx,
+            driver,
+            queue,
             state: Mutex::new(State {
                 stats: MemoryStats {
                     memory_limit: limit,
@@ -80,58 +76,63 @@ impl Pool {
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         // Driver calls follow under the lock: the context must be current on this thread.
         // SAFETY: a live context of this device.
-        unsafe { sys::cuCtxSetCurrent(self.ctx) };
+        unsafe { (self.driver.cuCtxSetCurrent)(self.ctx) };
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn alloc(&self, len: usize) -> Result<(sys::CUdeviceptr, usize, bool)> {
+    /// A block of at least `len` bytes, its size, whether it holds the scalar zero and whether
+    /// it is new.
+    fn alloc(&self, len: usize) -> Result<(sys::CUdeviceptr, usize, bool, bool)> {
         if len > isize::MAX as usize {
-            return Err(CudaError::OutOfMemory(len));
+            return Err(CudaError::OutOfMemory {
+                bytes: len,
+                free: None,
+            });
         }
         let size = rounded(len);
         let mut s = self.lock();
-        if size > s.stats.memory_limit.saturating_sub(s.stats.active) {
-            return Err(CudaError::OutOfMemory(len));
+        let free = s.stats.memory_limit.saturating_sub(s.stats.active);
+        if size > free {
+            return Err(CudaError::OutOfMemory {
+                bytes: len,
+                free: Some(free),
+            });
         }
-        let ptr = match s.free.get_mut(&size).and_then(Vec::pop) {
+        let (ptr, new) = match s.free.get_mut(&size).and_then(Vec::pop) {
             Some(p) => {
                 s.stats.cache -= size;
-                p
+                (p, false)
             }
             None => {
                 let remaining = s.stats.memory_limit - s.stats.active - size;
                 let excess = s.stats.cache.saturating_sub(remaining);
                 if excess > 0 {
-                    Self::release(&mut s, excess);
+                    self.release(&mut s, excess);
                 }
                 let mut p: sys::CUdeviceptr = 0;
                 // SAFETY: an out-parameter and a positive size; global attachment makes the
                 // memory accessible from every stream and the host.
                 let r = unsafe {
-                    sys::cuMemAllocManaged(
-                        &mut p,
-                        size,
-                        sys::CUmemAttach_flags_enum_CU_MEM_ATTACH_GLOBAL,
-                    )
+                    (self.driver.cuMemAllocManaged)(&mut p, size, sys::CU_MEM_ATTACH_GLOBAL)
                 };
-                if r != sys::cudaError_enum_CUDA_SUCCESS {
+                if r != sys::CUDA_SUCCESS {
                     // Give the cache back to the driver and try once more.
-                    Self::release(&mut s, usize::MAX);
+                    self.release(&mut s, usize::MAX);
                     // SAFETY: as above.
                     let r = unsafe {
-                        sys::cuMemAllocManaged(
-                            &mut p,
-                            size,
-                            sys::CUmemAttach_flags_enum_CU_MEM_ATTACH_GLOBAL,
-                        )
+                        (self.driver.cuMemAllocManaged)(&mut p, size, sys::CU_MEM_ATTACH_GLOBAL)
                     };
-                    if r == sys::cudaError_enum_CUDA_ERROR_OUT_OF_MEMORY {
-                        return Err(CudaError::OutOfMemory(len));
+                    if r == sys::CUDA_ERROR_OUT_OF_MEMORY {
+                        return Err(CudaError::OutOfMemory {
+                            bytes: len,
+                            free: None,
+                        });
                     }
-                    check("cuMemAllocManaged", r)?;
+                    self.driver.check("cuMemAllocManaged", r)?;
                 }
+                self.queue.owns(p, size);
                 s.stats.system_allocations += 1;
-                p
+                (p, true)
             }
         };
         s.stats.active += size;
@@ -140,7 +141,7 @@ impl Pool {
         if zero {
             s.zero = None;
         }
-        Ok((ptr, size, zero))
+        Ok((ptr, size, zero, new))
     }
 
     fn free(&self, ptr: sys::CUdeviceptr, size: usize, zero: bool) {
@@ -157,12 +158,16 @@ impl Pool {
             .min(s.stats.memory_limit.saturating_sub(s.stats.active));
         let excess = s.stats.cache.saturating_sub(limit);
         if excess > 0 {
-            Self::release(&mut s, excess);
+            self.release(&mut s, excess);
         }
     }
 
     /// Frees cached blocks, the largest first, until `bytes` are released.
-    fn release(s: &mut State, bytes: usize) {
+    fn release(&self, s: &mut State, bytes: usize) {
+        // Submitted work may still use cached blocks.
+        self.queue.flush();
+        // SAFETY: `lock` made the context current; waiting has no other precondition.
+        unsafe { (self.driver.cuCtxSynchronize)() };
         let mut freed = 0;
         let mut sizes: Vec<usize> = s.free.keys().copied().collect();
         sizes.sort_unstable_by(|a, b| b.cmp(a));
@@ -174,8 +179,9 @@ impl Pool {
                 if s.zero == Some(p) {
                     s.zero = None;
                 }
+                self.queue.disowns(p);
                 // SAFETY: a block this pool allocated, not in use (it is in the cache).
-                unsafe { sys::cuMemFree_v2(p) };
+                unsafe { (self.driver.cuMemFree_v2)(p) };
                 s.stats.cache -= size;
                 freed += size;
             }
@@ -183,7 +189,11 @@ impl Pool {
     }
 
     pub(crate) fn stats(&self) -> MemoryStats {
-        self.lock().stats
+        let mut stats = self.lock().stats;
+        // Checkpoints are copied to the device, never mapped.
+        stats.active_with_mapped = stats.active;
+        stats.peak_with_mapped = stats.peak;
+        stats
     }
 
     pub(crate) fn set_memory_limit(&self, bytes: usize) -> usize {
@@ -194,7 +204,7 @@ impl Pool {
             .cache
             .saturating_sub(bytes.saturating_sub(s.stats.active));
         if excess > 0 {
-            Self::release(&mut s, excess);
+            self.release(&mut s, excess);
         }
         old
     }
@@ -204,13 +214,13 @@ impl Pool {
         let old = std::mem::replace(&mut s.stats.cache_limit, bytes);
         if s.stats.cache > bytes {
             let excess = s.stats.cache - bytes;
-            Self::release(&mut s, excess);
+            self.release(&mut s, excess);
         }
         old
     }
 
     pub(crate) fn clear_cache(&self) {
-        Self::release(&mut self.lock(), usize::MAX);
+        self.release(&mut self.lock(), usize::MAX);
     }
 
     pub(crate) fn reset_peak(&self) {
@@ -247,17 +257,20 @@ impl Buffer {
     }
 
     fn checkout(device: &'static Device, len: usize) -> Result<(Self, bool)> {
-        let (ptr, size, hit) = device.pool.alloc(len)?;
-        Ok((
-            Self {
-                ptr,
-                len,
-                size,
-                device,
-                zero: false,
-            },
-            hit,
-        ))
+        let (ptr, size, hit, new) = device.pool.alloc(len)?;
+        let buffer = Self {
+            ptr,
+            len,
+            size,
+            device,
+            zero: false,
+        };
+        if new && size >= LARGE_PAGE {
+            // Left to page faults, a kernel's first writes arrive in small pages, which later
+            // cost address translation. A driver that cannot prefetch (WSL) falls back to them.
+            buffer.prefetch().ok();
+        }
+        Ok((buffer, hit))
     }
 
     /// The device address.
@@ -275,10 +288,15 @@ impl Buffer {
         self.len == 0
     }
 
+    /// Waits for submitted GPU work, before host access.
+    pub fn settle(&self) -> Result<()> {
+        self.device.settle()
+    }
+
     /// Read initialised bytes on the host.
     ///
     /// # Safety
-    /// All bytes must be initialised and GPU writes must have completed.
+    /// All bytes must be initialised and GPU writes must have completed ([`Self::settle`]).
     pub unsafe fn as_slice(&self) -> &[u8] {
         // SAFETY: managed memory is host-accessible and the caller guarantees
         // initialisation and completion for the whole allocation.
@@ -289,13 +307,13 @@ impl Buffer {
     ///
     /// # Safety
     /// The requested range must contain initialized values valid for `T`.
-    /// All writes must have completed and no writer may race this read.
+    /// Submitted writes complete first; no later writer may race this read.
     pub unsafe fn read_to_vec<T: Copy>(&self, offset: usize, count: usize) -> Result<Vec<T>> {
         let (_, bytes) = crate::cuda_bounds::readback(self.len, offset, count, size_of::<T>())
             .ok_or_else(|| CudaError::InvalidArgument("CUDA read exceeds storage".into()))?;
         let mut host = Vec::<T>::new();
         host.try_reserve_exact(count)
-            .map_err(|_| CudaError::OutOfMemory(bytes))?;
+            .map_err(|_| CudaError::OutOfMemory { bytes, free: None })?;
         // SAFETY: the caller guarantees completed, valid T values. The reserved slots fit.
         unsafe { self.read_into(offset, &mut host.spare_capacity_mut()[..count])? };
         // SAFETY: the synchronous copy initialized exactly count reserved slots.
@@ -303,7 +321,7 @@ impl Buffer {
         Ok(host)
     }
 
-    /// Synchronously copy a contiguous range into existing host storage.
+    /// Copy a contiguous range into existing host storage, after all submitted work.
     /// The offset counts elements of `T`.
     ///
     /// # Safety
@@ -316,14 +334,13 @@ impl Buffer {
         if dst.is_empty() {
             return Ok(());
         }
-        self.device
-            .device
-            .bind_to_thread()
-            .map_err(super::error::driver("cuCtxSetCurrent"))?;
+        let driver = self.device.driver;
+        self.device.settle()?;
+        self.device.bind()?;
         // SAFETY: the checked range fits the source and the exclusive destination.
         // Synchronous DtoH completes before the destination borrow ends.
-        check("cuMemcpyDtoH", unsafe {
-            sys::cuMemcpyDtoH_v2(dst.as_mut_ptr().cast(), self.ptr + start as u64, bytes)
+        driver.check("cuMemcpyDtoH", unsafe {
+            (driver.cuMemcpyDtoH_v2)(dst.as_mut_ptr().cast(), self.ptr + start as u64, bytes)
         })
     }
 
@@ -340,18 +357,30 @@ impl Buffer {
         if src.is_empty() {
             return Ok(());
         }
-        self.device
-            .device
-            .bind_to_thread()
-            .map_err(super::error::driver("cuCtxSetCurrent"))?;
+        let driver = self.device.driver;
+        self.device.bind()?;
+        if let Ok(word) = <[u8; 4]>::try_from(src) {
+            // A scalar fits in the command: ordered on the stream, with nothing to wait for.
+            // SAFETY: one exclusively borrowed 32-bit word of a live allocation.
+            driver.check("cuMemsetD32Async", unsafe {
+                (driver.cuMemsetD32Async)(
+                    self.ptr,
+                    u32::from_ne_bytes(word),
+                    1,
+                    self.device.stream(),
+                )
+            })?;
+            self.device.record_submission();
+            return Ok(());
+        }
         // SAFETY: the source is initialized, the exclusive destination has the same
         // extent, and both borrows remain live until this stream has completed.
-        check("cuMemcpyHtoDAsync", unsafe {
-            sys::cuMemcpyHtoDAsync_v2(
+        driver.check("cuMemcpyHtoDAsync", unsafe {
+            (driver.cuMemcpyHtoDAsync_v2)(
                 self.ptr,
                 src.as_ptr().cast(),
                 src.len(),
-                self.device.stream.cu_stream(),
+                self.device.stream(),
             )
         })?;
         self.device.synchronize()
@@ -372,23 +401,15 @@ impl Buffer {
     /// Asks the driver to move the pages to the GPU ahead of kernels (a hint; ordered on the
     /// stream).
     pub fn prefetch(&self) -> Result<()> {
-        // SAFETY: a plain C struct; every bit pattern (zero) is valid.
-        let mut location: sys::CUmemLocation = unsafe { std::mem::zeroed() };
-        location.type_ = sys::CUmemLocationType_enum_CU_MEM_LOCATION_TYPE_DEVICE;
-        location.__bindgen_anon_1.id = self.device.device.cu_device();
-        self.device
-            .device
-            .bind_to_thread()
-            .map_err(super::error::driver("cuCtxSetCurrent"))?;
+        let driver = self.device.driver;
+        let location = sys::CUmemLocation {
+            kind: sys::CU_MEM_LOCATION_TYPE_DEVICE,
+            id: self.device.ordinal(),
+        };
+        self.device.bind()?;
         // SAFETY: a live managed allocation of `len` bytes and the device's stream.
-        check("cuMemPrefetchAsync", unsafe {
-            sys::cuMemPrefetchAsync_v2(
-                self.ptr,
-                self.len,
-                location,
-                0,
-                self.device.stream.cu_stream(),
-            )
+        driver.check("cuMemPrefetchAsync", unsafe {
+            (driver.cuMemPrefetchAsync_v2)(self.ptr, self.len, location, 0, self.device.stream())
         })
     }
 }
@@ -437,6 +458,17 @@ impl Device {
     /// The allocator's use and limits.
     pub fn memory(&self) -> MemoryStats {
         self.pool.stats()
+    }
+
+    /// Bytes of the GPU's memory that no process uses.
+    pub fn free_memory(&self) -> Result<usize> {
+        self.bind()?;
+        let (mut free, mut total) = (0, 0);
+        // SAFETY: two out-parameters, with the context current.
+        self.driver.check("cuMemGetInfo", unsafe {
+            (self.driver.cuMemGetInfo_v2)(&mut free, &mut total)
+        })?;
+        Ok(free)
     }
 
     /// Sets the memory limit and returns the previous one (MLX's `set_memory_limit`).

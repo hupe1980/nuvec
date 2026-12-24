@@ -9,7 +9,7 @@ mod cpu;
 
 use std::collections::BTreeMap;
 
-use nuvec_core::{Array, DType, Device, fast, ops, with_stream};
+use nuvec_core::{Array, DType, Device, Stream, fast, ops, with_stream};
 
 const FIXTURE: &str = include_str!("fixtures/elementwise.txt");
 
@@ -321,4 +321,62 @@ fn op_is_binary(op: &str) -> bool {
             | "power"
             | "arctan2"
     )
+}
+
+/// Strided views (permuted, offset, broadcast; three to five dimensions, rows of odd length,
+/// below and above 2^16 elements) give the CPU's bits through every general-layout kernel:
+/// unary, binary, select, copy, cast and FP8.
+#[test]
+fn strided_layouts_equal_the_cpu() {
+    if common::require_gpu().is_none() {
+        return;
+    }
+    let layouts: [(&[i32], &[usize]); 4] = [
+        (&[3, 5, 7, 9], &[2, 0, 3, 1]),
+        (&[2, 3, 4, 5, 7], &[4, 2, 0, 1, 3]),
+        (&[4, 37, 3, 151], &[0, 2, 3, 1]),
+        (&[2, 9, 61, 67], &[3, 1, 2, 0]),
+    ];
+    let run = |device: Device| -> Vec<Vec<u8>> {
+        with_stream(Stream::default_for(device), || {
+            let mut out = Vec::new();
+            for (shape, perm) in layouts {
+                let n: i32 = shape.iter().product();
+                let base = |start: u64| {
+                    let flat = values(n as usize + 3, start);
+                    let flat = flat.i(3..);
+                    ops::transpose(&ops::reshape(&flat, shape), perm)
+                };
+                let (x, y) = (base(0), base(7));
+                // A row broadcast across the leading dimensions.
+                let row =
+                    ops::broadcast_to(&values(*x.shape().last().unwrap() as usize, 11), x.shape());
+                let half = x.astype(DType::F16);
+                for a in [
+                    -&x,
+                    &x * &y,
+                    &x + &row,
+                    ops::where_(x.greater(&y), &x, &row),
+                    ops::flatten(&x, 0, -1),
+                    x.astype(DType::BF16),
+                    half.clone(),
+                    half.swapaxes(0, 1).astype(DType::F32),
+                    ops::to_fp8(&x),
+                    ops::from_fp8(
+                        &ops::to_fp8(&ops::flatten(&x, 0, -1))
+                            .reshape(x.shape())
+                            .swapaxes(1, 2),
+                        DType::F32,
+                    ),
+                ] {
+                    out.push(a.view(DType::U8).to_vec::<u8>().unwrap());
+                }
+            }
+            out
+        })
+    };
+    let (cpu, gpu) = (run(Device::cpu()), run(Device::gpu(0)));
+    for (k, (c, g)) in cpu.iter().zip(&gpu).enumerate() {
+        assert!(c == g, "case {k} differs from the CPU");
+    }
 }

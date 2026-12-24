@@ -1,7 +1,7 @@
 import { withDevice, nn, array, rope, swiglu, doctor } from "nuvec";
 
 const report = await doctor();
-const gpu: "ready" | "not_built" | "no_device" | "driver_error" = report.devices[1].status;
+const gpu: "ready" | "not_built" | "no_device" | "unsupported" | "driver_error" = report.devices[1].status;
 void gpu;
 
 const format = { bits: 4, groupSize: 64 } as const;
@@ -16,10 +16,14 @@ bytes.clear();
 // @ts-expect-error Only affine four-bit checkpoints are supported.
 nn.QuantizedLinear.loadMany(new Uint8Array(), { bits: 8, groupSize: 64 });
 
-import { loadDecoder } from "nuvec/lm";
+import { deleteModel, listModels, loadDecoder } from "nuvec/lm";
 declare const checkpoint: import("nuvec/lm").Checkpoint;
 const controller = new AbortController();
 const model = await loadDecoder({ checkpoint, weights: new Blob(), tokenizer: new Blob(), signal: controller.signal });
+const kept = await loadDecoder({ checkpoint, weights: "model.safetensors", tokenizer: new URL("https://example.com/tokenizer.json"),
+  onProgress: ({ loaded, total = 0 }) => loaded / total });
+kept.dispose();
+for (const { chunksSHA256, bytes } of await listModels()) if (bytes > 0) await deleteModel(chunksSHA256);
 const reply = await model.generate("Hello", { maxTokens: 1, signal: controller.signal, onText: chunk => chunk.toUpperCase() });
 const completion: string = reply.text;
 const reason: "length" | "eos" = reply.finishReason;

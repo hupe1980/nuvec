@@ -16,7 +16,9 @@ pub(crate) fn from_data<T: Element>(data: &[T], shape: &[usize]) -> Result<Array
     }
     let bytes = bytemuck::cast_slice(data);
     #[cfg(all(feature = "cuda", target_os = "linux"))]
-    if crate::default_stream().device.kind == crate::DeviceKind::Cuda {
+    if crate::default_stream().device.kind == crate::DeviceKind::Cuda
+        && crate::cuda::storage_supported(T::DTYPE)
+    {
         let placed = crate::cuda::upload(bytes, T::DTYPE, shape)?;
         return Array::placed_leaf(placed, T::DTYPE, shape.into());
     }

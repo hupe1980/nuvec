@@ -255,7 +255,10 @@ fn same_evaluation_donation_respects_holders_and_earlier_readers() {
 
 /// The elements as float64 (exact for float32).
 fn values(a: &Array) -> Vec<f64> {
-    a.astype(DType::F64).to_vec::<f64>().unwrap()
+    nuvec_core::with_stream(nuvec_core::Device::cpu(), || {
+        a.astype(DType::F64).to_vec::<f64>()
+    })
+    .unwrap()
 }
 
 /// Element-wise operations and softmax write into an input they own (MLX's donation), never

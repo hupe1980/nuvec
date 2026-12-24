@@ -205,10 +205,13 @@ pub(crate) fn nocopy_reshape(
     strides: &[isize],
     new_shape: &[usize],
 ) -> Option<Strides> {
-    if shape.contains(&0) || new_shape.iter().all(|&d| d == 1) {
+    if shape.contains(&0)
+        || new_shape.iter().all(|&d| d == 1)
+        || shape::row_contiguous_strides(shape).as_slice() == strides
+    {
         return Some(shape::row_contiguous_strides(new_shape));
     }
-    let (old_dims, old_strides): (Vec<usize>, Vec<isize>) = shape
+    let (old_dims, old_strides): (SmallVec<[usize; 8]>, SmallVec<[isize; 8]>) = shape
         .iter()
         .zip(strides)
         .filter(|(d, _)| **d != 1)
@@ -283,23 +286,28 @@ pub(crate) fn infer_shape(size: usize, requested: &[isize]) -> Result<Shape> {
         .collect())
 }
 
+/// Refuses `axes` that are not a permutation of `ndim` dimensions.
+pub(crate) fn check_permutation(axes: &[usize], ndim: usize) -> Result<()> {
+    let mut seen: SmallVec<[bool; 8]> = SmallVec::from_elem(false, ndim);
+    let valid = axes.len() == ndim
+        && axes
+            .iter()
+            .all(|&a| a < ndim && !std::mem::replace(&mut seen[a], true));
+    if !valid {
+        return Err(Error::InvalidArgument(format!(
+            "transpose axes {axes:?} are not a permutation of {ndim} dimensions"
+        )));
+    }
+    Ok(())
+}
+
 /// Shape and strides with axes reordered: output axis `i` is input axis `axes[i]`.
 pub(crate) fn permute(
     shape: &[usize],
     strides: &[isize],
     axes: &[usize],
 ) -> Result<(Shape, Strides)> {
-    let mut seen = vec![false; shape.len()];
-    let valid = axes.len() == shape.len()
-        && axes
-            .iter()
-            .all(|&a| a < shape.len() && !std::mem::replace(&mut seen[a], true));
-    if !valid {
-        return Err(Error::InvalidArgument(format!(
-            "transpose axes {axes:?} are not a permutation of {} dimensions",
-            shape.len()
-        )));
-    }
+    check_permutation(axes, shape.len())?;
     Ok((
         axes.iter().map(|&a| shape[a]).collect(),
         axes.iter().map(|&a| strides[a]).collect(),

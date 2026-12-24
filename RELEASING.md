@@ -33,7 +33,7 @@ bash javascript/scripts/pack.sh "$(python3 scripts/checks/version.py)" javascrip
 
 The packer installs the tarball in a clean consumer directory and runs the public examples. CI and the release packer also compile the strict TypeScript consumer there. With TypeScript installed, run `NUVEC_TSC=tsc bash javascript/scripts/check-pack.sh` to include that check locally.
 
-Only the portable package goes to the npm publishing job. For separate hardware checks run `bash javascript/scripts/pack-native.sh metal` on Apple Silicon or `bash javascript/scripts/pack-native.sh cuda` on Linux x64 with the CUDA toolchain. These local native builds are excluded from publication. Run the installed dense network tests on each target GPU. Cross-compilation alone cannot verify execution.
+The GPU add-ons are platform versions of the same package (`nuvec@VERSION-linux-x64`), and `nuvec` names them as optional dependencies. The release builds them on hosted runners and publishes `nuvec` last. Hosted runners have no GPU: before tagging, run `bash javascript/scripts/pack-native.sh` on Apple Silicon and on a Linux host with an NVIDIA GPU. It tests the installed packages on the device.
 
 Before tagging, record `npm view nuvec@latest version dist.integrity`. If validation fails after publication, an authorized maintainer can run `npm dist-tag add "nuvec@$previous" latest` and confirm `npm view nuvec@latest version dist.integrity`. Consumers pinned to the affected version need a new release.
 
@@ -97,43 +97,19 @@ The first command verifies the local files offline. The replay runs 24 fresh pro
 
 ## Linux CUDA
 
-Test the committed Rust float32 path on NVIDIA A40 and L4 with driver 595.112.07, toolkit 13.2 and Linux x86-64. Run each host separately with the GPU name below. Keep the driver, revision, test and sanitizer output. Reject failed or missing cases. For driver-only deployment, copy the same release executable to a clean host and run it with an empty JIT cache.
+GitHub's runners have no NVIDIA GPU, so run the suites once per release on an A40 and an L4. `scripts/cuda_remote.py` rents one from RunPod with `RUNPOD_API_KEY`, copies the committed sources there and terminates it afterwards.
 
 ```sh
-export CUDA_CACHE_PATH=$(mktemp -d)
-./cuda_qualify --cell 13.2/A40/595.112.07/driver-only
+python3 scripts/cuda_remote.py session --gpu "NVIDIA A40" --max-hourly 0.80 --work-timeout 3600 -- env TESTS_ONLY=1 bash scripts/cuda_spike.sh
 ```
 
-The optional paid runner exports committed sources. From a committed checkout with RunPod credentials configured, run a single test session with
+`scripts/cuda_spike.sh` stops at the first failing suite and repeats the kernel and array suites under Compute Sanitizer. Without `TESTS_ONLY=1` it also runs nuvec's and MLX's product benchmarks. On your own Linux host, run it directly.
+
+Check for `pod termination confirmed` at the end. Otherwise run `python3 scripts/cuda_remote.py down` or look at the dashboard: a pod costs money until it is gone. [Session limits](scripts/README.md#rent-a-cuda-host)
+
+Then compare a language model with MLX on the same GPU, in alternating order:
 
 ```sh
-python3 scripts/cuda_remote.py session --secure --gpu "NVIDIA A40" --require-driver 595.112.07 --ready-timeout 480 --work-timeout 1200 --max-hourly 0.80 -- env CUDA_PROFILE_GPU=A40 TESTS_ONLY=1 bash scripts/cuda_spike.sh
+nuvec bench mlx-community/Qwen3-8B-4bit -p 512 -g 128 -n 5
+mlx_lm.benchmark --model mlx-community/Qwen3-8B-4bit -p 512 -g 128 -n 5
 ```
-
-After allocation, the runner waits up to 480 seconds for SSH and checks the requested driver before uploading sources. A mismatch or failed query triggers termination without a replacement. Startup is billable. The example allows 1,200 seconds for sync and execution together. A work timeout exits with 124 after successful cleanup. RunPod reports the hourly price after allocation. A rate above $0.80/hour triggers immediate termination before SSH. Allow for startup, storage and cleanup when estimating the total cost. Failed starts and completed sessions request termination. A successful manual `up` keeps the pod running until `python3 scripts/cuda_remote.py down`. If deletion is unconfirmed or an allocation response was lost, check the dashboard before retrying.
-
-For the local Python CUDA build, use standard GIL-enabled CPython 3.11+ and run `bash python/check-cuda.sh --output target/cuda-wheels` with a new directory on a CUDA 13.2+ x86_64 Linux GPU host with libclang. The script stages only the Python crate version as `+cu13`, keeps Cargo locked and uses Zig to target glibc 2.28. A direct maturin build with `--features cuda` omits this step. Require matching versions in the filename, installed metadata and `python -m nuvec`. Keep private artifacts outside the PyPI release directory. Check the audit for `manylinux_2_28_x86_64` compatibility and record the GPU and printed SHA-256.
-
-The rehearsal first checks CPU behavior without the optional BF16 provider. It installs the same local wheel with its `bf16` extra using binary packages only, then repeats the hidden-device check. A visible GPU must pass exact BF16 casts, widening and a two-group packed product. Keep the CPU and GPU results separate from the model tests.
-
-Transfer the exported wheel to a host with the same checkout and Python 3.11+ with venv. Obtain the expected SHA-256 independently from the trusted build log. Both checks require the checkout’s workspace version plus `+cu13` and verify a private copy of at most 2 GiB before installation. On mismatch, check out the build revision or rebuild from the intended revision and obtain its new digest. Never rename a wheel to pass the check.
-
-- **No NVIDIA driver** — Run `bash python/check-cuda.sh --no-driver "$wheel" "$sha256"`. For the minimum runtime, use the x86_64 PyPA manylinux 2.28 image with CPython 3.11 and verify `getconf GNU_LIBC_VERSION`. For a partial checkout, include `crates/nuvec-lm/tests/fixtures/qwen3_f32` alongside the root `Cargo.toml` and `python/` for the offline model test. Expect `driver_error`, successful CPU arithmetic and a passing Python suite with hardware skips.
-- **NVIDIA driver without a toolkit** — Run `bash python/check-cuda.sh --driver-only "$wheel" "$sha256"`. Expect `no_device` with GPUs hidden, a passing `python -m nuvec --check cpu`, then a passing `python -m nuvec --check cuda` with the GPU visible before the kernel tests.
-
-Keep results from different MLX versions separate. On a provisioned CUDA 13.2+ host (13.3+ for Hopper) with libclang, run `TESTS_ONLY=1 bash scripts/cuda_spike.sh` for the kernel, array and Compute Sanitizer checks. An unavailable GPU must fail the required hardware cases. For the same-host comparison, install `mlx[cuda13]==0.33.0` and NumPy in an isolated Python environment and run
-
-```sh
-cargo build --release --locked -p nuvec-core --features cuda --example cuda_projection
-python scripts/cuda_projection.py > projection.jsonl
-```
-
-Each process reports the first call, five warmups, 30 synchronized samples, peak RSS and allocator high water where available. Expect 18 records across three engines, two sizes and three modes. Resident calls reuse all inputs and leave results on device. Streaming uploads a fresh input and reuses weights and bias. Inclusive uploads all three. Streaming and inclusive alternate input signs and check every returned row against an f64 reference within 0.001 absolute error outside the timer. Record physical GPU memory separately. Keep CPU, GPU and MLX timings on the same host.
-
-For A40 and L4 qualification, [compare two `cuda_qualify` builds against MLX](site/content/docs/gpu.md#how-do-i-compare-two-cuda-builds-with-mlx) on each quiet host. Save each JSON report with the source revisions and compiler versions. Run `python3 scripts/cuda_projection.py --review comparison.json` offline and check the recorded hashes against the builds. Investigate any inclusive or resident median above 1.03 relative to the release on that host. If the compiler changed, [interleave both candidate builds with the release](site/content/docs/gpu.md#did-changing-the-rust-compiler-affect-cuda-latency) to separate source and compiler effects. Keep readback separate when diagnosing a slowdown. This profile covers one float32 projection.
-
-For the broader two-size comparison, save the previous release-mode `cuda_projection` executable outside `target`. Rebuild and run `python3 scripts/cuda_projection.py --baseline /path/to/saved/binary`. This alternates the order of the two executables for each shape in resident and inclusive modes and records their SHA-256 hashes. The paired run requires only Python’s standard library. Pass `--mode streaming` to isolate fixed-weight requests when both executables support them. Use the same input schedule in both executables for performance decisions.
-
-If host latency varies between processes, run `python3 scripts/cuda_projection.py --diagnose cuda > phases.jsonl`. Keep all eight lines and the terminal summary. Verify one executable hash, pairs 0 through 3 in alternating order and 36 samples per process. Report spreads of 2× or more. A spread is a diagnostic hint. Use the ordinary benchmark for release comparisons.
-
-For the default f32 kernels, run with `NUVEC_CUDA_TF32=0` and leave `NUVEC_CUDA_GEMM_TILES` unset. Setting the tile override forces cuTile. The hardware suite checks both complete and partial tiles against ordered f32 fused multiply-adds and runs Compute Sanitizer’s memory, race and synchronization checks.

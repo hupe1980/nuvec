@@ -17,7 +17,7 @@ def bench(mx, f, iters):
     mx.synchronize()
     t = time.perf_counter()
     for _ in range(iters):
-        mx.eval(f())
+        mx.async_eval(f())
     mx.synchronize()
     return (time.perf_counter() - t) / iters
 
@@ -131,8 +131,10 @@ def main(gemm=None, attention=False):
         if gemm and gemm not in ("all", name):
             continue
         for size in [1024, 2048, 4096, 8192]:
-            a = mx.ones((size, size), dtype=dt)
-            b = mx.ones((size, size), dtype=dt)
+            # A GPU at its power limit runs constant matrices faster than real ones.
+            a, b = [
+                mx.random.uniform(-0.5, 0.5, (size, size)).astype(dt) for _ in range(2)
+            ]
             mx.eval(a, b)
             s = bench(mx, lambda a=a, b=b: a @ b, 5 if size >= 8192 else 20)
             emit(
@@ -156,7 +158,7 @@ if __name__ == "__main__":
         help="compare unmasked FP32 attention in the selected order",
     )
     mode.add_argument(
-        "--gemm", choices=("all", "float32"), help="time only matrix products"
+        "--gemm", choices=("all", "float16", "bfloat16", "float32"), help="time only matrix products"
     )
     args = parser.parse_args()
     main(args.gemm, args.attention)

@@ -738,7 +738,7 @@ pub fn load_safetensors_filtered(
         )));
     }
     let oom = |e| match e {
-        Error::OutOfMemory(n) => Error::Io(format!(
+        Error::OutOfMemory { bytes: n, .. } => Error::Io(format!(
             "{}: out of memory: {n} bytes pass the memory limit; raise it with \
              set_memory_limit, free memory or choose a smaller quantization",
             path.display()
@@ -894,7 +894,10 @@ pub fn encode_safetensors(
         .ok_or_else(|| invalid("file too large"))?;
     let mut out = Vec::new();
     out.try_reserve_exact(total)
-        .map_err(|_| Error::OutOfMemory(total))?;
+        .map_err(|_| Error::OutOfMemory {
+            bytes: total,
+            free: None,
+        })?;
     out.extend((header.len() as u64).to_le_bytes());
     out.extend(header);
     for (_, a) in sorted {

@@ -17,11 +17,11 @@ fn take(a: &Array, axis: usize, i: usize) -> Array {
 fn assert_close(name: &str, got: &Array, expected: &Array) {
     assert_eq!(got.shape(), expected.shape(), "{name}: shape");
     assert_eq!(got.dtype(), expected.dtype(), "{name}: dtype");
-    let g = got
-        .astype(DType::F64)
-        .to_vec::<f64>()
-        .unwrap_or_else(|e| panic!("{name}: {e}"));
-    let e = expected.astype(DType::F64).to_vec::<f64>().unwrap();
+    let wide = |a: &Array| {
+        let a = nuvec_core::with_stream(nuvec_core::Device::cpu(), || a.astype(DType::F64));
+        a.to_vec::<f64>().unwrap_or_else(|e| panic!("{name}: {e}"))
+    };
+    let (g, e) = (wide(got), wide(expected));
     for (i, (g, e)) in g.iter().zip(&e).enumerate() {
         assert!(
             g == e || (g - e).abs() <= 1e-12 * e.abs().max(1.0) || (g.is_nan() && e.is_nan()),

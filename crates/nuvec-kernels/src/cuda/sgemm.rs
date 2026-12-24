@@ -1,35 +1,9 @@
-//! Row-major f32 products. The complete kernel uses a 64 × 64 tile.
-//! Small batches use one warp per row and group of 32 columns. Tiled kernels assign
-//! each thread one 4 × 4 patch in a 32-row tile or two patches 32 rows apart in a full tile.
+//! Row-major f32 products with full-precision factors.
 use std::fmt::Write;
 use std::sync::LazyLock;
 
-use super::ptx::Kernel;
-
-/// Threads per block. The PTX register and shared-memory layout requires this exact count.
-pub const THREADS: u32 = 128;
-
-/// The guarded kernel stages two 256-element tiles with one load per thread per tile.
-pub const GUARDED_THREADS: u32 = 256;
-
-/// The array ABI bounds each matrix to i32::MAX elements. The PTX widens
-/// flat indices before converting them to byte addresses.
-pub fn guarded_blocks(m: usize, n: usize, k: usize) -> Option<u32> {
-    if [m, n, k].contains(&0)
-        || [(m, k), (k, n), (m, n)]
-            .iter()
-            .any(|&(r, c)| r > i32::MAX as usize / c)
-    {
-        return None;
-    }
-    Some((m.div_ceil(32) * n.div_ceil(32)) as u32)
-}
-
-/// Guarded matrix product for partial tiles and other supported architectures.
-pub static GUARDED: LazyLock<Kernel> = LazyLock::new(|| Kernel {
-    name: "nuvec_guarded_sgemm".into(),
-    ptx: include_str!("guarded.ptx").into(),
-});
+use super::gemm::{Right, Tile};
+use super::ptx::{Builder, Kernel};
 
 /// Grid X counts groups of 32 columns. Grid Y selects independent rows.
 /// The measured limits also keep every flat matrix index below 2²².
@@ -81,7 +55,7 @@ pub static VECTOR: LazyLock<Kernel> = LazyLock::new(|| {
 DOT:
 "#
     );
-    // Issue independent loads first, then accumulate in the guarded kernel's order.
+    // Issue independent loads first, then accumulate in depth order.
     for i in 0..32 {
         writeln!(
             ptx,
@@ -123,249 +97,347 @@ DOT:
     }
 });
 
-/// Grid size for complete tiles. Byte offsets within each matrix fit in u32.
-/// Short, deep projections can also qualify for [`row_blocks`].
-pub fn blocks(m: usize, n: usize, k: usize, cc: (u32, u32)) -> Option<u32> {
-    if cc != (8, 6)
-        || m == 0
-        || n == 0
-        || k == 0
-        || !m.is_multiple_of(64)
-        || !n.is_multiple_of(64)
-        || !k.is_multiple_of(8)
-        || [(m, k), (k, n), (m, n)]
-            .iter()
-            .any(|&(r, c)| r > u32::MAX as usize / 4 / c)
-    {
-        return None;
+/// Depths that a lane multiplies before it moves its pointers.
+const DEPTH: usize = 8;
+/// Lanes of a warp down the rows and across the columns.
+const LANES: [usize; 2] = [8, 4];
+
+impl Tile {
+    /// The tile for an `m × n` product of all of f32's bits on `processors` multiprocessors.
+    ///
+    /// A lane works through its sums one after the other, and a warp by itself starts a
+    /// multiplication every other clock. So a product of few blocks gives each lane 4 × 4
+    /// sums and keeps many depths in flight. The more sums a lane has, the fewer values it
+    /// reads from shared memory for each product: 8 × 4 once every multiprocessor has several blocks,
+    /// 16 × 8 for large products, whose speed the GPU's power limit sets.
+    #[must_use]
+    pub fn exact(m: usize, n: usize, processors: u32) -> Self {
+        let blocks = |side: usize| m.div_ceil(side) * n.div_ceil(side);
+        let processors = processors as usize;
+        let (block, warp, depth, steps) = if blocks(64) <= 2 * processors {
+            (64, [32, 16], 16, 5)
+        } else if blocks(128) < 12 * processors {
+            (64, [64, 16], 8, 4)
+        } else {
+            (128, [128, 32], 8, 3)
+        };
+        Self {
+            block: [block; 2],
+            warp,
+            depth,
+            steps,
+        }
     }
-    Some(((m / 64) * (n / 64)) as u32)
 }
 
-/// Tall products with a partial final tile. Each store group owns four rows.
-/// Check the rounded extent too, since inactive threads compute output addresses.
-pub fn tall_blocks(m: usize, n: usize, k: usize, cc: (u32, u32)) -> Option<u32> {
-    if m < 1024 || n < 1024 || k < 1024 || !m.is_multiple_of(4) || m.is_multiple_of(64) {
-        return None;
-    }
-    blocks(m.checked_next_multiple_of(64)?, n, k, cc)
-}
-
-/// Threads per block in a 32 × 32 tile.
-pub const ROW_THREADS: u32 = 64;
-
-/// Short, deep projections with complete four-row output groups. Keep the
-/// complete-tile path for multiples of 64 and the general path for other tails.
-pub fn row_blocks(m: usize, n: usize, k: usize, cc: (u32, u32)) -> Option<u32> {
-    if !matches!(cc, (8, 6) | (8, 9))
-        || !(32..=256).contains(&m)
-        || m.is_multiple_of(64)
-        || !m.is_multiple_of(4)
-        || n < 512
-        || !n.is_multiple_of(32)
-        || k < 1024
-        || !k.is_multiple_of(8)
-        || [(m, k), (k, n), (m, n)]
-            .iter()
-            .any(|&(r, c)| r > u32::MAX as usize / 4 / c)
-    {
-        return None;
-    }
-    Some((m.div_ceil(32) * (n / 32)) as u32)
-}
-
-/// Complete 64 × 64 tiles.
-pub static KERNEL: LazyLock<Kernel> = LazyLock::new(|| generate(64, false));
-
-/// Vectorized 32 × 32 tiles with a row tail.
-pub static ROW_KERNEL: LazyLock<Kernel> = LazyLock::new(|| generate(32, true));
-
-/// Full-width tiles with guarded four-row stores in both halves.
-pub static TALL_KERNEL: LazyLock<Kernel> = LazyLock::new(|| generate(64, true));
-
-// A is transposed into shared storage with four words of padding per row.
-// B stays in row order. Each thread stages a vector of four from each matrix.
-fn generate(width: usize, tail: bool) -> Kernel {
-    let (name, threads, shift, rows) = match (width, tail) {
-        (32, true) => ("nuvec_row_sgemm", ROW_THREADS, 5, 4),
-        (64, true) => ("nuvec_tall_sgemm", THREADS, 6, 8),
-        (64, false) => ("nuvec_sgemm", THREADS, 6, 8),
-        _ => unreachable!(),
+/// `out = x · y` for row-major f32 `x` `[rows, depth]` and `y` `[depth, cols]`, each sum fused
+/// in depth order: a result does not depend on the other rows and columns, nor on the tile.
+///
+/// A multiplication reads three registers, and the register file delivers two per clock. So
+/// each lane multiplies one factor with a row of others, which keeps it in the reuse cache. A
+/// block copies each step's operands into shared memory once for all its warps, ahead of the
+/// products. Chunked operands are aligned to 16 bytes, and `depth` and `cols` are multiples
+/// of four. For a transposed `y` `[cols, depth]` only `depth` need be. Elements outside the
+/// matrices are zero.
+pub fn tiled(tile: Tile, right: Right) -> Kernel {
+    let ([bm, bn], [wm, wn]) = (tile.block, tile.warp);
+    let (step, stages) = (tile.depth, tile.steps);
+    // Rows and columns that a lane sums.
+    let (sr, sc) = (wm / LANES[0], wn / LANES[1]);
+    let (kind, aligned, turned) = match right {
+        Right::Dense { chunked: true } => ("aligned", true, false),
+        Right::Dense { chunked: false } => ("ragged", false, false),
+        Right::Transposed => ("transposed", true, true),
+        Right::Packed(_) => unreachable!("packed weights are half types"),
     };
-    let a_stride = (width + 4) * 4;
-    let b_stride = width * 4;
-    let a_bytes = 8 * a_stride;
-    let shared = a_bytes + 8 * b_stride;
-    let group_shift = shift - 2;
-    let mask = width / 4 - 1;
-    let half_a = 4 * a_stride;
-    // Clamp only the staged source. All lanes must reach both barriers.
-    let clamp = if tail {
-        "ld.param.u32 m, [rows];\n    sub.u32 m, m, 1;\n    min.u32 u, u, m;"
+    let name = format!("nuvec_sgemm_{bm}_{bn}_{sr}_{sc}_{step}_{stages}_{kind}");
+    let threads = tile.threads();
+    // Bytes of a staged row and of a stage of each operand. A row of transposed y holds the
+    // depths of a column, like one of x. The rows of every lane further
+    // down move on by one vector, so the rows that a warp reads together lie in different banks.
+    let (row_x, row_y) = (step * 4, bn * 4);
+    let stage_x = bm * row_x + bm / sr * 16;
+    let stage = stage_x
+        + match turned {
+            true => bn * row_x + bn / sc * 16,
+            false => step * row_y,
+        };
+    let mut b = Builder::default();
+    let (tid, lane, warp, t, u) = (b.r(), b.r(), b.r(), b.r(), b.r());
+    b.i(format!("mov.u32 {tid}, %tid.x"));
+    b.i(format!("and.b32 {lane}, {tid}, 31"));
+    b.i(format!("shr.u32 {warp}, {tid}, 5"));
+    let [m, n, k] = ["rows", "cols", "depth"].map(|p| {
+        let r = b.r();
+        b.i(format!("ld.param.u32 {r}, [{p}]"));
+        r
+    });
+    let [dst, x, y] = ["dst", "x", "y"].map(|p| {
+        let r = b.rd();
+        b.i(format!("ld.param.u64 {r}, [{p}]"));
+        r
+    });
+    let (row0, col0) = (b.r(), b.r());
+    b.i(format!("mov.u32 {col0}, %ctaid.x"));
+    b.i(format!("mov.u32 {t}, %ctaid.z"));
+    b.i(format!("mov.u32 {u}, %nctaid.x"));
+    b.i(format!("mad.lo.u32 {col0}, {t}, {u}, {col0}"));
+    b.i(format!("mul.lo.u32 {col0}, {col0}, {bn}"));
+    // The last stripe may be narrower.
+    let (outside, done) = (b.p(), b.label());
+    b.i(format!("setp.ge.u32 {outside}, {col0}, {n}"));
+    b.i(format!("@{outside} bra {done}"));
+    b.i(format!("mov.u32 {row0}, %ctaid.y"));
+    b.i(format!("mul.lo.u32 {row0}, {row0}, {bm}"));
+    let shared = b.r();
+    b.i(format!("mov.u32 {shared}, staged"));
+
+    // A thread copies `along` neighboring vectors of one of `count` rows, of which a lane sums
+    // `each`, from depth `first` of a step on: the row, that depth and the place in the stage.
+    let per_row = step / 4;
+    let by_depth = |b: &mut Builder, [count, each]: [usize; 2], row0: &str, base: usize| {
+        let along = count * per_row / threads;
+        let (row, first, to) = (b.r(), b.r(), b.r());
+        b.i(format!("mul.lo.u32 {t}, {tid}, {along}"));
+        b.i(format!("shr.u32 {u}, {t}, {}", per_row.ilog2()));
+        b.i(format!("and.b32 {first}, {t}, {}", per_row - 1));
+        b.i(format!("shr.u32 {to}, {u}, {}", each.ilog2()));
+        b.i(format!("add.u32 {to}, {to}, {t}"));
+        b.i(format!("mad.lo.u32 {to}, {to}, 16, {base}"));
+        b.i(format!("mul.lo.u32 {first}, {first}, 4"));
+        b.i(format!("add.u32 {row}, {row0}, {u}"));
+        (along, row, first, to)
+    };
+    let (along_x, row_in, first_x, to_x) = by_depth(&mut b, [bm, sr], &row0, 0);
+    // Of row-major y `down` vectors, `apart` depths from each other, from depth `first_y` on.
+    let across = bn / 4;
+    let apart = threads / across;
+    let (down, col_in, first_y, to_y) = if turned {
+        by_depth(&mut b, [bn, sc], &col0, stage_x)
     } else {
-        ""
+        let (col_in, first_y, to_y) = (b.r(), b.r(), b.r());
+        b.i(format!("shr.u32 {first_y}, {tid}, {}", across.ilog2()));
+        b.i(format!("mad.lo.u32 {to_y}, {tid}, 16, {stage_x}"));
+        b.i(format!("and.b32 {col_in}, {tid}, {}", across - 1));
+        b.i(format!("mad.lo.u32 {col_in}, {col_in}, 4, {col0}"));
+        (step / apart, col_in, first_y, to_y)
     };
-    let mut s = format!(
-        r#".version 8.0
-.target sm_80
-.address_size 64
-
-.visible .entry {name}(
-    .param .u64 out_ptr, .param .u64 a_ptr, .param .u64 b_ptr,
-    .param .u32 cols, .param .u32 depth, .param .u32 rows
-)
-.reqntid {threads}, 1, 1
-{{
-    .shared .align 16 .b8 tiles[{shared}];
-    .reg .u32 tid, bid, m, n, k, row, col, ty, tx, u, v, pitch, step, left;
-    .reg .u32 sa, sb, ra, rb;
-    .reg .u64 x, y, z, off;
-    .reg .pred more;
-    .reg .f32 va<4>, vb<4>, a<8>, b<4>, c<32>;
-    ld.param.u64 x, [a_ptr];
-    ld.param.u64 y, [b_ptr];
-    ld.param.u64 z, [out_ptr];
-    ld.param.u32 n, [cols];
-    ld.param.u32 k, [depth];
-    mov.u32 tid, %tid.x;
-    mov.u32 bid, %ctaid.x;
-    shr.u32 u, n, {shift};
-    div.u32 row, bid, u;
-    rem.u32 col, bid, u;
-    shl.b32 row, row, {shift};
-    shl.b32 col, col, {shift};
-    shr.u32 ty, tid, {group_shift};
-    and.b32 tx, tid, {mask};
-    shl.b32 pitch, n, 2;
-    shl.b32 step, pitch, 3;
-    shr.u32 left, k, 3;
-
-    // A loads one vector per thread at [row + tid/2, (tid%2)*4].
-    shr.u32 u, tid, 1;
-    and.b32 v, tid, 1;
-    mul.lo.u32 sa, v, {half_a};
-    mad.lo.u32 sa, u, 4, sa;
-    add.u32 u, u, row;
-    {clamp}
-    shl.b32 v, v, 2;
-    mad.lo.u32 u, u, k, v;
-    mul.wide.u32 off, u, 4;
-    add.u64 x, x, off;
-
-    // B and C use the same group of four adjacent columns.
-    mad.lo.u32 col, tx, 4, col;
-    mad.lo.u32 u, ty, n, col;
-    mul.wide.u32 off, u, 4;
-    add.u64 y, y, off;
-    mad.lo.u32 row, ty, 4, row;
-    mad.lo.u32 u, row, n, col;
-    mul.wide.u32 off, u, 4;
-    add.u64 z, z, off;
-    mov.u32 u, tiles;
-    add.u32 sa, sa, u;
-    mad.lo.u32 ra, ty, 16, u;
-    add.u32 u, u, {a_bytes};
-    mad.lo.u32 sb, tid, 16, u;
-    mad.lo.u32 rb, tx, 16, u;
-"#,
-    );
-    for i in 0..rows * 4 {
-        writeln!(s, "    mov.f32 c{i}, 0f00000000;").unwrap();
+    let (from_x, from_y) = (b.rd(), b.rd());
+    let of_y = match turned {
+        true => [&col_in, &k, &first_y],
+        false => [&first_y, &n, &col_in],
+    };
+    for (from, base, [row, width, column]) in
+        [(&from_x, &x, [&row_in, &k, &first_x]), (&from_y, &y, of_y)]
+    {
+        let wide = b.rd();
+        b.i(format!("mul.wide.u32 {from}, {row}, {width}"));
+        b.i(format!("cvt.u64.u32 {wide}, {column}"));
+        b.i(format!("add.s64 {from}, {from}, {wide}"));
+        b.i(format!("shl.b64 {from}, {from}, 2"));
+        b.i(format!("add.s64 {from}, {from}, {base}"));
     }
-    write!(
-        s,
-        r#"
-    ld.global.v4.f32 {{va0,va1,va2,va3}}, [x];
-    ld.global.v4.f32 {{vb0,vb1,vb2,vb3}}, [y];
-LOOP:
-    st.shared.f32 [sa], va0;
-    st.shared.f32 [sa+{a_stride}], va1;
-    st.shared.f32 [sa+{}], va2;
-    st.shared.f32 [sa+{}], va3;
-    st.shared.v4.f32 [sb], {{vb0,vb1,vb2,vb3}};
-    bar.sync 0;
-
-    // Fetch the next pair while this tile is consumed. Never read past K.
-    add.u64 x, x, 32;
-    cvt.u64.u32 off, step;
-    add.u64 y, y, off;
-    sub.u32 left, left, 1;
-    setp.ne.u32 more, left, 0;
-    @more ld.global.v4.f32 {{va0,va1,va2,va3}}, [x];
-    @more ld.global.v4.f32 {{vb0,vb1,vb2,vb3}}, [y];
-
-"#,
-        2 * a_stride,
-        3 * a_stride
-    )
-    .unwrap();
-    for p in 0..8 {
-        writeln!(
-            s,
-            "    ld.shared.v4.f32 {{a0,a1,a2,a3}}, [ra+{}];",
-            a_stride * p
-        )
-        .unwrap();
-        if rows == 8 {
-            writeln!(
-                s,
-                "    ld.shared.v4.f32 {{a4,a5,a6,a7}}, [ra+{}];",
-                a_stride * p + 128
-            )
-            .unwrap();
+    let (inside_x, inside_y, pitch) = (b.p(), b.p(), b.rd());
+    b.i(format!("setp.lt.u32 {inside_x}, {row_in}, {m}"));
+    b.i(format!("setp.lt.u32 {inside_y}, {col_in}, {n}"));
+    b.i(format!("mul.wide.u32 {pitch}, {n}, {}", 4 * apart));
+    // Copies four elements. Where `inside` or its bound fails nothing is read, and the copy
+    // writes zero. Only ragged operands end within a vector.
+    let copy = |b: &mut Builder, to: &str, from: &str, inside: &str, bounds: [&str; 3]| {
+        let [depth, column, end] = bounds;
+        let (level, bytes, parts) = if aligned { ("cg", 16, 1) } else { ("ca", 4, 4) };
+        for i in 0..parts {
+            let (ok, size) = (b.p(), b.r());
+            b.i(format!("setp.lt.and.u32 {ok}, {depth}, {k}, {inside}"));
+            if !aligned {
+                b.i(format!("add.u32 {u}, {column}, {i}"));
+                b.i(format!("setp.lt.and.u32 {ok}, {u}, {end}, {ok}"));
+            }
+            b.i(format!("selp.b32 {size}, {bytes}, 0, {ok}"));
+            b.i(format!(
+                "cp.async.{level}.shared.global [{to}+{}], [{from}+{}], {bytes}, {size}",
+                4 * i,
+                4 * i
+            ));
         }
-        writeln!(
-            s,
-            "    ld.shared.v4.f32 {{b0,b1,b2,b3}}, [rb+{}];",
-            b_stride * p
-        )
-        .unwrap();
-        for i in 0..rows {
-            for j in 0..4 {
-                let dst = 4 * i + j;
-                writeln!(s, "    fma.rn.f32 c{dst}, a{i}, b{j}, c{dst};").unwrap();
+    };
+    // Copies the operands from depth `at` on into the stage at `slot` and moves on.
+    let stage_in = |b: &mut Builder, at: &str, slot: &str| {
+        let mut by_depth = vec![(along_x, &to_x, &from_x, &first_x, &inside_x)];
+        if turned {
+            by_depth.push((down, &to_y, &from_y, &first_y, &inside_y));
+        }
+        for (along, target, source, first, inside) in by_depth {
+            for i in 0..along {
+                let (to, from) = (b.r(), b.rd());
+                b.i(format!("add.u32 {to}, {slot}, {target}"));
+                b.i(format!("add.u32 {to}, {to}, {}", 16 * i));
+                b.i(format!("add.s64 {from}, {source}, {}", 16 * i));
+                b.i(format!("add.u32 {t}, {at}, {first}"));
+                b.i(format!("add.u32 {t}, {t}, {}", 4 * i));
+                copy(b, &to, &from, inside, [&t, &t, &k]);
+            }
+            b.i(format!("add.s64 {source}, {source}, {row_x}"));
+        }
+        for i in 0..if turned { 0 } else { down } {
+            let to = b.r();
+            b.i(format!("add.u32 {to}, {slot}, {to_y}"));
+            b.i(format!("add.u32 {to}, {to}, {}", i * apart * row_y));
+            b.i(format!("add.u32 {t}, {at}, {first_y}"));
+            b.i(format!("add.u32 {t}, {t}, {}", i * apart));
+            copy(b, &to, &from_y, &inside_y, [&t, &col_in, &n]);
+            b.i(format!("add.s64 {from_y}, {from_y}, {pitch}"));
+        }
+        b.i("cp.async.commit_group");
+    };
+
+    // A lane sums the rows from `row` and the columns from `col` of the block.
+    let (row, col, side) = (b.r(), b.r(), bn / wn);
+    b.i(format!("shr.u32 {row}, {warp}, {}", side.ilog2()));
+    b.i(format!("shr.u32 {t}, {lane}, {}", LANES[1].ilog2()));
+    b.i(format!("mad.lo.u32 {row}, {row}, {}, {t}", LANES[0]));
+    b.i(format!("and.b32 {col}, {warp}, {}", side - 1));
+    b.i(format!("and.b32 {t}, {lane}, {}", LANES[1] - 1));
+    b.i(format!("mad.lo.u32 {col}, {col}, {}, {t}", LANES[1]));
+    let (at_x, at_y) = (b.r(), b.r());
+    b.i(format!("mul.lo.u32 {at_x}, {row}, {}", sr * row_x + 16));
+    let apart_y = if turned { sc * row_x + 16 } else { sc * 4 };
+    b.i(format!("mad.lo.u32 {at_y}, {col}, {apart_y}, {stage_x}"));
+    let sums: Vec<Vec<String>> = (0..sr)
+        .map(|_| {
+            (0..sc)
+                .map(|_| {
+                    let f = b.f();
+                    b.i(format!("mov.f32 {f}, 0f00000000"));
+                    f
+                })
+                .collect()
+        })
+        .collect();
+
+    // The first slot multiplies and the last fills. `ahead` is the depth it starts at.
+    let slots: Vec<String> = (0..stages)
+        .map(|i| {
+            let slot = b.r();
+            b.i(format!("add.u32 {slot}, {shared}, {}", stage * i));
+            slot
+        })
+        .collect();
+    let (now, load) = (&slots[0], &slots[stages - 1]);
+    let (at, ahead) = (b.r(), b.r());
+    b.i(format!("mov.u32 {at}, 0"));
+    b.i(format!("mov.u32 {ahead}, 0"));
+    for slot in &slots[..stages - 1] {
+        stage_in(&mut b, &ahead, slot);
+        b.i(format!("add.u32 {ahead}, {ahead}, {step}"));
+    }
+    let (top, more) = (b.label(), b.p());
+    b.at(&top);
+    b.i(format!("cp.async.wait_group {}", stages - 2));
+    b.i("bar.sync 0");
+    stage_in(&mut b, &ahead, load);
+    b.i(format!("add.u32 {ahead}, {ahead}, {step}"));
+    let (from_x, from_y) = (b.r(), b.r());
+    b.i(format!("add.u32 {from_x}, {now}, {at_x}"));
+    b.i(format!("add.u32 {from_y}, {now}, {at_y}"));
+    let vector = |b: &mut Builder, from: &str, offset: usize| -> [String; 4] {
+        let f = std::array::from_fn(|_| b.f());
+        b.i(format!(
+            "ld.shared.v4.f32 {{{}}}, [{from}+{offset}]",
+            f.join(", ")
+        ));
+        f
+    };
+    let (part, parts, again) = (b.label(), b.r(), b.p());
+    if step > DEPTH {
+        b.i(format!("mov.u32 {parts}, {}", step / DEPTH));
+        b.at(&part);
+    }
+    for quad in 0..DEPTH / 4 {
+        let x: Vec<_> = (0..sr)
+            .map(|i| vector(&mut b, &from_x, i * row_x + 16 * quad))
+            .collect();
+        if turned {
+            let y: Vec<_> = (0..sc)
+                .map(|j| vector(&mut b, &from_y, j * row_x + 16 * quad))
+                .collect();
+            for depth in 0..4 {
+                for (x, sums) in x.iter().zip(&sums) {
+                    for (y, c) in y.iter().zip(sums) {
+                        b.i(format!("fma.rn.f32 {c}, {}, {}, {c}", x[depth], y[depth]));
+                    }
+                }
+            }
+            continue;
+        }
+        for depth in 0..4 {
+            let y: Vec<_> = (0..sc / 4)
+                .flat_map(|j| vector(&mut b, &from_y, (4 * quad + depth) * row_y + 16 * j))
+                .collect();
+            for (x, sums) in x.iter().zip(&sums) {
+                for (y, c) in y.iter().zip(sums) {
+                    b.i(format!("fma.rn.f32 {c}, {}, {y}, {c}", x[depth]));
+                }
             }
         }
     }
-    s.push_str(
-        r#"
-    bar.sync 0;
-    @more bra LOOP;
-    cvt.u64.u32 off, pitch;
-"#,
-    );
-    if tail {
-        // m holds the last valid row. Every output group has four valid
-        // rows or none. No thread exits until the final barrier has passed.
-        s.push_str("    setp.gt.u32 more, row, m;\n    @more ret;\n");
+    if step > DEPTH {
+        b.i(format!("add.u32 {from_x}, {from_x}, {}", 4 * DEPTH));
+        let depths = if turned { 4 } else { row_y };
+        b.i(format!("add.u32 {from_y}, {from_y}, {}", DEPTH * depths));
+        b.i(format!("sub.u32 {parts}, {parts}, 1"));
+        b.i(format!("setp.ne.u32 {again}, {parts}, 0"));
+        b.i(format!("@{again} bra {part}"));
     }
-    for i in 0..rows {
-        // The second patch begins at row 32, following row 3.
-        if i == 4 {
-            if tail {
-                s.push_str(
-                    "    add.u32 row, row, 32;\n    setp.gt.u32 more, row, m;\n    @more ret;\n",
-                );
-            }
-            s.push_str("    mul.wide.u32 off, pitch, 29;\n    add.u64 z, z, off;\n    cvt.u64.u32 off, pitch;\n");
-        } else if i != 0 {
-            s.push_str("    add.u64 z, z, off;\n");
+    // Rotate the stages.
+    b.i(format!("mov.u32 {t}, {now}"));
+    for pair in slots.windows(2) {
+        b.i(format!("mov.u32 {}, {}", pair[0], pair[1]));
+    }
+    b.i(format!("mov.u32 {load}, {t}"));
+    b.i(format!("add.u32 {at}, {at}, {step}"));
+    b.i(format!("setp.lt.u32 {more}, {at}, {k}"));
+    b.i(format!("@{more} bra {top}"));
+
+    b.i(format!("mad.lo.u32 {row}, {row}, {sr}, {row0}"));
+    b.i(format!("mad.lo.u32 {col}, {col}, {sc}, {col0}"));
+    for (i, sums) in sums.iter().enumerate() {
+        let (outside, start, wide) = (b.p(), b.rd(), b.rd());
+        b.i(format!("add.u32 {t}, {row}, {i}"));
+        b.i(format!("setp.ge.u32 {outside}, {t}, {m}"));
+        b.i(format!("@{outside} bra {done}"));
+        b.i(format!("mul.wide.u32 {start}, {t}, {n}"));
+        b.i(format!("cvt.u64.u32 {wide}, {col}"));
+        b.i(format!("add.s64 {start}, {start}, {wide}"));
+        b.i(format!("shl.b64 {start}, {start}, 2"));
+        b.i(format!("add.s64 {start}, {start}, {dst}"));
+        // One store per sum: a vector store would fix the registers of four sums, and more
+        // products would read three registers.
+        for (j, sum) in sums.iter().enumerate() {
+            let inside = b.p();
+            b.i(format!("add.u32 {u}, {col}, {j}"));
+            b.i(format!("setp.lt.u32 {inside}, {u}, {n}"));
+            b.i(format!(
+                "@{inside} st.global.f32 [{start}+{}], {sum}",
+                4 * j
+            ));
         }
-        let c = i * 4;
-        writeln!(
-            s,
-            "    st.global.v4.f32 [z], {{c{},c{},c{},c{}}};",
-            c,
-            c + 1,
-            c + 2,
-            c + 3
-        )
-        .unwrap();
     }
-    s.push_str("    ret;\n}\n");
+    b.at(&done);
+    b.i("ret");
+    let params = [
+        ".param .u64 dst",
+        ".param .u64 x",
+        ".param .u64 y",
+        ".param .u32 rows",
+        ".param .u32 cols",
+        ".param .u32 depth",
+    ]
+    .map(String::from);
+    let staged = format!(".shared .align 16 .b8 staged[{}];", stages * stage);
     Kernel {
-        name: name.into(),
-        ptx: s,
+        ptx: b.finish(&name, &params, Some(&staged)),
+        name,
     }
 }
 
@@ -406,121 +478,28 @@ mod tests {
     }
 
     #[test]
-    fn guarded_grid_counts_partial_tiles() {
-        assert_eq!(guarded_blocks(1, 1, 1), Some(1));
-        assert_eq!(guarded_blocks(32, 32, 8), Some(1));
-        assert_eq!(guarded_blocks(65, 33, 7), Some(6));
-        assert_eq!(guarded_blocks(1, 1, i32::MAX as usize), Some(1));
-        for dims in [
-            (0, 1, 1),
-            (1, 0, 1),
-            (1, 1, 0),
-            (usize::MAX, 1, 1),
-            (1, usize::MAX, 1),
-            (1, 1, usize::MAX),
-            (65536, 65536, 1),
-            (1, 65536, 65536),
-            (65536, 1, 65536),
-        ] {
-            assert_eq!(guarded_blocks(dims.0, dims.1, dims.2), None);
-        }
-    }
-
-    #[test]
-    fn only_complete_addressable_tiles() {
-        let cc = (8, 6);
-        assert_eq!(blocks(4096, 256, 1024, cc), Some(256));
-        for (m, n, k) in [
-            (0, 64, 8),
-            (64, 0, 8),
-            (64, 64, 0),
-            (63, 64, 8),
-            (64, 65, 8),
-            (64, 64, 9),
-            (1 << 24, 64, 8),
-            (64, 64, 1 << 24),
-        ] {
-            assert_eq!(blocks(m, n, k, cc), None);
-        }
-        assert_eq!(blocks(64, 64, 8, (9, 0)), None);
-        assert_eq!(KERNEL.ptx.matches("fma.rn.f32").count(), 256);
-    }
-
-    #[test]
-    fn tall_tiles_cover_only_four_row_groups() {
-        let cc = (8, 6);
-        for m in (1025..1088).chain([1500]) {
-            assert_eq!(
-                tall_blocks(m, 1280, 1280, cc),
-                (m % 4 == 0).then_some((m.div_ceil(64) * 20) as u32)
-            );
-        }
-        for (m, n, k) in [
-            (0, 1280, 1280),
-            (1024, 1280, 1280),
-            (1500, 1290, 1280),
-            (1500, 1280, 1281),
-            (1500, 512, 1280),
-            (1500, 1280, 512),
-            (usize::MAX - 3, 1280, 1280),
-            (1 << 22, 1280, 1280),
-        ] {
-            assert_eq!(tall_blocks(m, n, k, cc), None);
-        }
-        assert_eq!(tall_blocks(1500, 1280, 1280, (8, 9)), None);
-        let ptx = &TALL_KERNEL.ptx;
-        assert_eq!(ptx.matches("bar.sync").count(), 2);
-        assert_eq!(ptx.matches("@more ret;").count(), 2);
-        assert!(ptx.rfind("bar.sync").unwrap() < ptx.find("@more ret;").unwrap());
-    }
-
-    #[test]
-    fn square_encoder_projections_keep_tail_guards() {
-        for cc in [(8, 6), (8, 9)] {
-            assert_eq!(row_blocks(212, 768, 768, cc), None);
-            for m in [0, 31, 64, 192, 211, 213, 256, 260, usize::MAX] {
-                assert_eq!(row_blocks(m, 768, 768, cc), None);
-            }
-            for (n, k) in [
-                (0, 768),
-                (768, 0),
-                (768, 760),
-                (736, 768),
-                (3072, 768),
-                (768, usize::MAX),
-            ] {
-                assert_eq!(row_blocks(212, n, k, cc), None);
-            }
-        }
-        assert_eq!(row_blocks(212, 768, 768, (9, 0)), None);
-    }
-
-    #[test]
-    fn row_tiles_require_aligned_bounded_projections() {
-        for cc in [(8, 6), (8, 9)] {
-            for m in [40, 168, 208] {
+    fn shapes_stage_every_operand_once() {
+        assert_eq!(Tile::exact(768, 768, 84).warp, [32, 16]);
+        assert_eq!(Tile::exact(1024, 1024, 84).warp, [64, 16]);
+        assert_eq!(Tile::exact(2048, 2048, 84).warp, [64, 16]);
+        assert_eq!(Tile::exact(4096, 4096, 84).warp, [128, 32]);
+        for side in [512, 2048, 4096] {
+            let shape = Tile::exact(side, side, 84);
+            let ([rows, cols], [wm, wn]) = (shape.block, shape.warp);
+            let copies = shape.steps * (rows + cols) * shape.depth / 4 / shape.threads();
+            let turned = tiled(shape, Right::Transposed).ptx;
+            assert_eq!(turned.matches("cp.async.c").count() - shape.steps, copies);
+            assert_eq!(turned.matches("fma.rn.f32").count(), wm * wn / 32 * DEPTH);
+            for aligned in [true, false] {
+                let code = tiled(shape, Right::Dense { chunked: aligned }).ptx;
+                let parts = if aligned { 1 } else { 4 };
                 assert_eq!(
-                    row_blocks(m, 768, 3072, cc),
-                    Some(m.div_ceil(32) as u32 * 24)
+                    code.matches("cp.async.c").count() - shape.steps,
+                    parts * copies
                 );
-            }
-            for dims in [
-                (0, 768, 3072),
-                (39, 768, 3072),
-                (208, 767, 3072),
-                (208, 768, 3071),
-                (208, 768, 48),
-                (208, 32, 3072),
-                (64, 768, 3072),
-                (260, 768, 3072),
-                (208, 1 << 20, 1 << 10),
-                (usize::MAX, 768, 3072),
-            ] {
-                assert_eq!(row_blocks(dims.0, dims.1, dims.2, cc), None);
+                assert_eq!(code.matches("fma.rn.f32").count(), wm * wn / 32 * DEPTH);
+                assert_eq!(code.matches("st.global").count(), wm * wn / 32);
             }
         }
-        assert_eq!(row_blocks(208, 768, 3072, (9, 0)), None);
-        assert_eq!(ROW_KERNEL.ptx.matches("fma.rn.f32").count(), 128);
-        assert_eq!(ROW_KERNEL.ptx.matches("bar.sync").count(), 2);
     }
 }

@@ -21,6 +21,8 @@ fn nax_active() -> bool {
         return false;
     };
     set_default_stream(Stream::default_for(Device::gpu(0)));
+    // Float32 takes the accelerators at their relaxed precision only on request.
+    set_tf32(true);
     let status = device.nax();
     eprintln!("NAX on {}: {status:?}", device.info().architecture);
     status.is_active()

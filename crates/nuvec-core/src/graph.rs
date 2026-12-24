@@ -28,11 +28,12 @@ pub fn from_primitive(primitive: Primitive, inputs: Vec<Array>) -> Result<Vec<Ar
 /// Failed inputs propagate through the same path as [`from_primitive`].
 pub fn append_primitive(
     primitive: Primitive,
-    inputs: Vec<Array>,
+    inputs: impl IntoIterator<Item = Array>,
     outputs: &mut Vec<Array>,
 ) -> Result<()> {
+    let inputs: crate::array::Inputs = inputs.into_iter().collect();
     if inputs.iter().find_map(Array::slot_error).is_some() {
-        outputs.extend(from_primitive(primitive, inputs)?);
+        outputs.extend(Array::from_op(primitive, inputs)?);
     } else {
         let trace = crate::transforms::inherited(&inputs);
         outputs.extend(Array::record_outputs(primitive, inputs, trace)?);
@@ -65,7 +66,7 @@ pub fn placeholder(dtype: DType, shape: &[i32]) -> Result<Array> {
 /// evaluated arrays.
 pub fn inputs(a: &Array) -> Vec<Array> {
     match &*a.node.lock() {
-        State::Pending { inputs, .. } | State::Retained { inputs, .. } => inputs.clone(),
+        State::Pending { inputs, .. } | State::Retained { inputs, .. } => inputs.to_vec(),
         State::Running { .. } | State::Done | State::Failed { .. } => Vec::new(),
     }
 }

@@ -1,20 +1,20 @@
 +++
 title = "Graph compilation and kernel fusion"
-description = "How nuvec's compile traces a Rust function once per input signature, replays the graph and fuses element-wise chains into Metal kernels."
+description = "How nuvec's compile traces a Rust function once per input signature, replays the graph and fuses element-wise chains into GPU kernels."
 weight = 40
 [extra]
 group = "Core"
 +++
 
-`compile` (MLX's `mx.compile`) speeds up a function you call repeatedly: the first call traces it, later calls with the same input signature replay the simplified graph, and on Metal element-wise chains fuse into one kernel. The signature includes tree paths, node kinds, static fields, shapes and dtypes.
+`compile` (MLX's `mx.compile`) speeds up a function you call repeatedly: the first call traces it, later calls with the same input signature replay the simplified graph, and on a GPU element-wise chains fuse into one kernel. The signature includes tree paths, node kinds, static fields, shapes and dtypes.
 
 The compiler removes redundant views and conversions, merges equal scalar constants and computes repeated expressions once.
 
-Each replay creates fresh lazy outputs, so you can keep a previous prediction while running the next batch. CUDA requires every recorded operation to support that device.
+Each replay creates fresh lazy outputs, so you can keep a previous prediction while running the next batch.
 
 To measure a cache hit, warm up once with the same signature. Time the call alone for graph construction. Include `nuvec::eval(&outputs)?` for completed execution. A host read also includes the cost of transferring results.
 
-On Metal, eligible element-wise chains **fuse** into one generated kernel, which can return several outputs. Scalar constants become literals. Fused `power` can differ in the low bits because it uses Metal’s fast math.
+On Metal and CUDA, eligible element-wise chains **fuse** into one generated kernel, which can return several outputs. Scalar constants become literals. On Metal, fused `power` can differ in the low bits because it uses fast math. CUDA also [fuses chains outside `compile`](@/docs/gpu.md#does-nuvec-fuse-kernels-on-cuda).
 
 ```rust
 use nuvec::compile;
@@ -118,7 +118,7 @@ Operations whose parameters hold traced sizes fail the trace with an error namin
 
 ## When it helps
 
-Fusion saves memory traffic when several operations process the same arrays. For example, an Adam step can return the updated parameters and both moments from one Metal kernel. Evaluate the three outputs together to measure the complete update. The first call also pays for tracing and kernel compilation.
+Fusion saves memory traffic when several operations process the same arrays. For example, an Adam step can return the updated parameters and both moments from one kernel. Evaluate the three outputs together to measure the complete update. The first call also pays for tracing and kernel compilation.
 
 [Compare eager and compiled Adam](@/docs/benchmarks.md#does-compilation-make-an-adam-step-faster) at your input size and precision. A lower dispatch count alone cannot predict latency.
 

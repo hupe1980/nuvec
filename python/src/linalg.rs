@@ -241,7 +241,7 @@ pub(crate) fn vector_norm(
     let ord = ops::Norm::P(ord);
     let nd = x.0.ndim() as i32;
     let axes: Vec<i32> = match axis {
-        Some(a) => a.0,
+        Some(a) => a.0.into_vec(),
         None => (0..nd).collect(),
     };
     if axes.len() == 1 {

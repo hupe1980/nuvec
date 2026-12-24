@@ -613,27 +613,6 @@ pub fn plan_attention(
     imp::plan_attention(q, k, v, dtype, options, None)
 }
 
-/// Inspect CUDA attention for shapes `[batch, heads, length, width]` on any host.
-/// Uses the CUDA execution planner without probing a driver or changing streams.
-/// Success describes the route only. Device availability and free memory are separate.
-///
-/// ```
-/// use nuvec_core::{DType, fast::{AttentionOptions, plan_cuda_attention}};
-/// let shape = [1, 1, 2, 64];
-/// let plan = plan_cuda_attention(&shape, &shape, &shape, DType::F32, &AttentionOptions::causal())?;
-/// assert_eq!(plan.max_intermediate_bytes, 0);
-/// # Ok::<(), nuvec_core::Error>(())
-/// ```
-pub fn plan_cuda_attention(
-    q: &[i32],
-    k: &[i32],
-    v: &[i32],
-    dtype: crate::DType,
-    options: &AttentionOptions<'_>,
-) -> crate::Result<AttentionPlan> {
-    imp::plan_attention(q, k, v, dtype, options, Some(plan::Target::Cuda))
-}
-
 /// Scaled dot-product attention, as MLX's `fast.scaled_dot_product_attention`:
 /// `softmax(scale · q kᵀ + mask) v` over `[B, H, L, D]` arrays, with the mask, sinks,
 /// window and score cap in [`AttentionOptions`].
@@ -656,10 +635,9 @@ pub fn plan_cuda_attention(
 ///
 /// # Routing
 ///
-/// [`plan_attention`] reports how the call runs. CUDA routes f32 forward
-/// attention with grouped heads of width 64, 128 or 256, unmasked or causal
-/// with at least as many keys as queries. Sinks and windows are unsupported. One warp processes
-/// each query with online softmax. Noncontiguous inputs may need dense copies.
+/// [`plan_attention`] reports how the call runs. On CUDA, heads of 64, 128 or 256 features,
+/// unmasked or causal with at least as many keys as queries, stream the softmax without storing
+/// scores. Everything else runs the composition.
 ///
 /// On Metal, up to 8 queries
 /// use MLX's vector kernels, more use its tiled kernel or the composition (as MLX: the

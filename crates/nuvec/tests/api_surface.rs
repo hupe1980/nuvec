@@ -47,7 +47,7 @@ mod spec_062 {
                 OpErrorKind::InvalidAxis { axis: _, ndim: _ } => 4,
                 OpErrorKind::InvalidShape(_) => 5,
                 OpErrorKind::InvalidIndex(_) => 6,
-                OpErrorKind::OutOfMemory(_) => 7,
+                OpErrorKind::OutOfMemory { .. } => 7,
                 OpErrorKind::InvalidArgument(_) => 8,
                 _ => 9,
             }
@@ -1618,8 +1618,6 @@ mod engine_surface {
         fast::scaled_dot_product_attention;
     const _: fn(&[i32], &[i32], &[i32], DType, &AttentionOptions<'_>) -> Result<AttentionPlan> =
         fast::plan_attention;
-    const _: fn(&[i32], &[i32], &[i32], DType, &AttentionOptions<'_>) -> Result<AttentionPlan> =
-        fast::plan_cuda_attention;
     const NORMS: [fn(&Array, &Array) -> Array; 1] = [|x, w| fast::rms_norm(x, w, 1e-6)];
     const ADD_NORM: fn(&Array, &Array, &Array) -> (Array, Array) =
         |x, r, w| fast::add_rms_norm(x, r, w, 1e-6);
@@ -1717,6 +1715,7 @@ mod engine_surface {
         let _: usize = memory::set_wired_limit(0)?;
         let _: bool = memory::can_wire();
         let _: u64 = memory::physical_memory();
+        let _: Option<usize> = memory::available_memory();
         memory::clear_cache();
         memory::reset_peak_memory();
         let _: metal::MetallibMode = metal::METALLIB_MODE;
@@ -1773,7 +1772,7 @@ mod engine_surface {
 
     // Errors the adapter maps.
     fn error(e: Error) -> bool {
-        matches!(e, Error::InvalidArgument(_) | Error::OutOfMemory(_))
+        matches!(e, Error::InvalidArgument(_) | Error::OutOfMemory { .. })
     }
 
     #[test]

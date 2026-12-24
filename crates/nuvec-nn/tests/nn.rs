@@ -1087,8 +1087,14 @@ fn checkpoint_and_resume_are_bit_identical() {
     for ((p, a), (q, b)) in state.flatten().iter().zip(resumed.flatten()) {
         assert_eq!(p, &q);
         assert_eq!(
-            a.astype(DType::F64).to_vec::<f64>().unwrap(),
-            b.astype(DType::F64).to_vec::<f64>().unwrap(),
+            nuvec::with_stream(nuvec::Device::cpu(), || a
+                .astype(DType::F64)
+                .to_vec::<f64>())
+            .unwrap(),
+            nuvec::with_stream(nuvec::Device::cpu(), || b
+                .astype(DType::F64)
+                .to_vec::<f64>())
+            .unwrap(),
             "{p}"
         );
     }
@@ -1284,7 +1290,10 @@ fn check_gradients<T: Tree>(name: &str, t: &T, f: impl Fn(&T) -> Array, eps: f64
         .collect();
     let leaves = t.flatten();
     for (k, ((path, leaf), grad)) in leaves.iter().zip(g.leaves()).enumerate() {
-        let gv = grad.astype(DType::F64).to_vec::<f64>().unwrap();
+        let gv = nuvec::with_stream(nuvec::Device::cpu(), || {
+            grad.astype(DType::F64).to_vec::<f64>()
+        })
+        .unwrap();
         if !trainable.contains(path) {
             assert!(
                 gv.iter().all(|&x| x == 0.0),
@@ -1292,7 +1301,10 @@ fn check_gradients<T: Tree>(name: &str, t: &T, f: impl Fn(&T) -> Array, eps: f64
             );
             continue;
         }
-        let base = leaf.astype(DType::F64).to_vec::<f64>().unwrap();
+        let base = nuvec::with_stream(nuvec::Device::cpu(), || {
+            leaf.astype(DType::F64).to_vec::<f64>()
+        })
+        .unwrap();
         for i in [0, base.len() / 2, base.len().saturating_sub(1)] {
             let at = |delta: f64| {
                 let mut v = base.clone();

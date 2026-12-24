@@ -97,8 +97,8 @@ fn main() -> nuvec::Result<()> {
                 .unwrap_or_else(|_| fail(&format!("{flag}: not a number")))
         })
     };
-    if !nuvec::metal::is_available() {
-        fail("no Metal device");
+    if nuvec::default_device() == nuvec::Device::cpu() {
+        fail("no GPU");
     }
     let model_id = value("--model").unwrap_or_else(|| "mlx-community/Qwen3-8B-4bit".into());
     let text = match value("--text-file") {

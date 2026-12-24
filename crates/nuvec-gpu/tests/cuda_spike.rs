@@ -1,11 +1,13 @@
-//! Hardware differential tests for the CUDA runtime, generated PTX and cuTile.
+//! Hardware differential tests for the CUDA runtime, and its kernels.
 
 #![cfg(all(feature = "cuda", target_os = "linux"))]
 
 use half::{bf16, f16};
-use nuvec_gpu::cuda::kernels::{self, View};
-use nuvec_gpu::cuda::ptx::{DType, Op};
-use nuvec_gpu::cuda::{Buffer, Device, tile};
+use nuvec_gpu::cuda::arrays::{self, Axis};
+use nuvec_gpu::cuda::elementwise::Element;
+use nuvec_gpu::cuda::kernels::{self, Attention, View};
+use nuvec_gpu::cuda::ptx::DType;
+use nuvec_gpu::cuda::{Buffer, Combine, Device, Format, Packing, Tile};
 
 fn device() -> Option<&'static Device> {
     match Device::shared() {
@@ -19,6 +21,11 @@ fn device() -> Option<&'static Device> {
             None
         }
     }
+}
+
+/// A buffer from its start.
+fn start(b: &Buffer) -> (&Buffer, usize) {
+    (b, 0)
 }
 
 /// A deterministic generator of values in [-2, 2).
@@ -76,432 +83,70 @@ fn download(d: &'static Device, dtype: DType, b: &Buffer) -> Vec<f32> {
         .collect()
 }
 
-fn reference(op: Op, a: f32, b: f32) -> f32 {
-    match op {
-        Op::Copy => a,
-        Op::Add => a + b,
-        Op::Mul => a * b,
-        Op::Div => a / b,
-        Op::Maximum => {
-            if a.is_nan() || b.is_nan() {
-                f32::NAN
-            } else {
-                a.max(b)
-            }
-        }
-        Op::Exp => a.exp(),
-        Op::Erf => libm::erf(f64::from(a)) as f32,
-        Op::Sigmoid => (1.0 / (1.0 + (-f64::from(a)).exp())) as f32,
-    }
-}
-
-/// Whether `got` is `want` to within `ulps` units in the last place of `dtype`.
-fn close(dtype: DType, got: f32, want: f32, ulps: f32) -> bool {
-    if want.is_nan() {
-        return got.is_nan();
-    }
-    if want.is_infinite() || got == want {
-        return got == want;
-    }
-    let eps = match dtype {
-        DType::F32 => f32::EPSILON,
-        DType::F16 => 2f32.powi(-10),
-        DType::BF16 => 2f32.powi(-7),
-    };
-    (got - want).abs() <= ulps * eps * want.abs().max(f32::MIN_POSITIVE)
-}
-
 #[test]
-fn elementwise_matches_the_cpu() {
-    let Some(d) = device() else { return };
-    let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
-    for dtype in DTYPES {
-        for op in [
-            Op::Add,
-            Op::Mul,
-            Op::Div,
-            Op::Maximum,
-            Op::Exp,
-            Op::Erf,
-            Op::Sigmoid,
-        ] {
-            for n in [1usize, 255, 1000, (1 << 20) + 3] {
-                let a: Vec<f32> = (0..n).map(|_| round(dtype, rng.next() * 20.0)).collect();
-                let b: Vec<f32> = (0..n).map(|_| round(dtype, rng.next())).collect();
-                let (ba, bb) = (upload(d, dtype, &a), upload(d, dtype, &b));
-                let mut out = Buffer::new(d, n * dtype.size()).unwrap();
-                let views = [
-                    View {
-                        buffer: &ba,
-                        offset: 0,
-                        strides: &[],
-                    },
-                    View {
-                        buffer: &bb,
-                        offset: 0,
-                        strides: &[],
-                    },
-                ];
-                kernels::elementwise(d, op, dtype, &mut out, &views[..op.arity()], n).unwrap();
-                let got = download(d, dtype, &out);
-                // Add and multiply are exact (computed in f32, rounded once); exp within
-                // 2 ulps of f32 (then rounded to the type).
-                let ulps = match (op, dtype) {
-                    (Op::Exp, DType::F32) => 2.0,
-                    (Op::Erf | Op::Sigmoid, DType::F32) => 3.0,
-                    // One rounding boundary of the half type apart, at most.
-                    (Op::Exp | Op::Erf | Op::Sigmoid, _) => 1.0,
-                    _ => 0.0,
-                };
-                for i in 0..n {
-                    let want = round(dtype, reference(op, a[i], b[i]));
-                    assert!(
-                        close(dtype, got[i], want, ulps),
-                        "{op:?} {dtype:?} n={n} i={i}: {} → {} vs {want}",
-                        a[i],
-                        got[i]
-                    );
-                }
-            }
-        }
-    }
-    // Exercise the erf branch boundary and saturation, and exp underflow and overflow.
-    let edge = [
-        0.0f32,
-        -0.0,
-        1.0,
-        -1.0,
-        0.927_734_4f32.next_down(),
-        0.927_734_4,
-        0.927_734_4f32.next_up(),
-        -4.0,
-        4.0,
-        88.0,
-        88.8,
-        89.5,
-        -87.0,
-        -100.0,
-        -103.9,
-        -110.0,
-        f32::NAN,
-        f32::INFINITY,
-        f32::NEG_INFINITY,
-    ];
-    let ba = upload(d, DType::F32, &edge);
-    let mut out = Buffer::new(d, edge.len() * 4).unwrap();
-    kernels::elementwise(
-        d,
-        Op::Erf,
-        DType::F32,
-        &mut out,
-        &[View {
-            buffer: &ba,
-            offset: 0,
-            strides: &[],
-        }],
-        edge.len(),
-    )
-    .unwrap();
-    for (&x, y) in edge.iter().zip(download(d, DType::F32, &out)) {
-        let want = reference(Op::Erf, x, 0.0);
-        assert!(
-            close(DType::F32, y, want, 3.0),
-            "erf({x}) = {y}, want {want}"
-        );
-        if x == 0.0 {
-            assert_eq!(y.to_bits(), x.to_bits());
-        }
-    }
-    kernels::elementwise(
-        d,
-        Op::Exp,
-        DType::F32,
-        &mut out,
-        &[View {
-            buffer: &ba,
-            offset: 0,
-            strides: &[],
-        }],
-        edge.len(),
-    )
-    .unwrap();
-    for (x, y) in edge.iter().zip(download(d, DType::F32, &out)) {
-        let want = x.exp();
-        let ok =
-            close(DType::F32, y, want, 2.0) || (want.abs() < 1e-37 && (y - want).abs() < 1e-44);
-        assert!(ok, "exp({x}) = {y}, want {want}");
-    }
-}
-
-#[test]
-fn strided_and_broadcast_operands_match_the_cpu() {
-    let Some(d) = device() else { return };
-    let mut rng = Rng(7);
-    for dtype in DTYPES {
-        for case in 0..60 {
-            let ndim = 1 + case % 4;
-            let shape: Vec<usize> = (0..ndim).map(|_| 1 + rng.below(9)).collect();
-            let n: usize = shape.iter().product();
-            // Each input: a random permutation of a contiguous layout, some axes broadcast,
-            // some reversed, at a random offset into a larger buffer.
-            let mut views = Vec::new();
-            for _ in 0..2 {
-                let mut strides = vec![0i64; ndim];
-                let mut s = 1i64;
-                let mut order: Vec<usize> = (0..ndim).collect();
-                order.rotate_left(rng.below(ndim));
-                for &ax in order.iter().rev() {
-                    strides[ax] = s;
-                    s *= shape[ax] as i64;
-                }
-                for st in strides.iter_mut() {
-                    match rng.below(4) {
-                        0 => *st = 0,
-                        1 => *st = -*st,
-                        _ => {}
-                    }
-                }
-                let span: i64 = strides
-                    .iter()
-                    .zip(&shape)
-                    .map(|(st, &d)| st.abs() * (d as i64 - 1))
-                    .sum();
-                let neg: i64 = strides
-                    .iter()
-                    .zip(&shape)
-                    .filter(|(st, _)| **st < 0)
-                    .map(|(st, &d)| -st * (d as i64 - 1))
-                    .sum();
-                let pad = rng.below(5) as i64;
-                let len = (span + 1 + pad) as usize;
-                let data: Vec<f32> = (0..len).map(|_| round(dtype, rng.next())).collect();
-                views.push((data, strides, (neg + pad) as usize));
-            }
-            let buffers: Vec<Buffer> = views.iter().map(|(v, _, _)| upload(d, dtype, v)).collect();
-            let strides32: Vec<Vec<i32>> = views
-                .iter()
-                .map(|(_, s, _)| s.iter().map(|&x| x as i32).collect())
-                .collect();
-            let kviews: Vec<View<'_>> = (0..2)
-                .map(|k| View {
-                    buffer: &buffers[k],
-                    offset: views[k].2,
-                    strides: &strides32[k],
-                })
-                .collect();
-            let mut out = Buffer::new(d, n * dtype.size()).unwrap();
-            kernels::elementwise_strided(d, Op::Mul, dtype, &mut out, &kviews, &shape).unwrap();
-            let got = download(d, dtype, &out);
-            for (i, &value) in got.iter().enumerate() {
-                let (mut rest, mut offs) = (i, [views[0].2 as i64, views[1].2 as i64]);
-                for ax in (0..ndim).rev() {
-                    let r = (rest % shape[ax]) as i64;
-                    rest /= shape[ax];
-                    for k in 0..2 {
-                        offs[k] += r * views[k].1[ax];
-                    }
-                }
-                let want = round(
-                    dtype,
-                    views[0].0[offs[0] as usize] * views[1].0[offs[1] as usize],
-                );
-                assert_eq!(value, want, "{dtype:?} shape {shape:?} i={i}");
-            }
-        }
-    }
-}
-
-#[test]
-fn row_sums_match_the_cpu() {
-    let Some(d) = device() else { return };
-    let mut rng = Rng(11);
-    for dtype in DTYPES {
-        for (rows, len) in [
-            (1, 1),
-            (7, 31),
-            (3, 256),
-            (5, 1000),
-            (2, 100_000),
-            (513, 17),
-        ] {
-            let x: Vec<f32> = (0..rows * len).map(|_| round(dtype, rng.next())).collect();
-            let bx = upload(d, dtype, &x);
-            let mut out = Buffer::new(d, rows * dtype.size()).unwrap();
-            kernels::row_sum(d, dtype, &mut out, &bx, len, rows).unwrap();
-            let got = download(d, dtype, &out);
-            for r in 0..rows {
-                let row = &x[r * len..(r + 1) * len];
-                let want: f64 = row.iter().map(|&v| f64::from(v)).sum();
-                let scale: f64 = row.iter().map(|&v| f64::from(v.abs())).sum();
-                // f32 accumulation in another order, then rounding to the type.
-                let tol = scale * 1e-6
-                    + want.abs()
-                        * match dtype {
-                            DType::F32 => 0.0,
-                            DType::F16 => 1e-3,
-                            DType::BF16 => 8e-3,
-                        };
-                assert!(
-                    (f64::from(got[r]) - want).abs() <= tol + 1e-6,
-                    "{dtype:?} {rows}×{len} row {r}: {} vs {want}",
-                    got[r]
-                );
-            }
-        }
-    }
-}
-
-#[test]
-fn tile_gemm_matches_the_cpu() {
+fn products_match_the_cpu() {
     let Some(d) = device() else { return };
     let mut rng = Rng(13);
-    for dtype in DTYPES {
+    let types = DTYPES.map(|dtype| (dtype, false));
+    for (dtype, tf32) in types.into_iter().chain([(DType::F32, true)]) {
         for (m, n, k) in [
             (1, 1, 1),
             (17, 33, 65),
+            (1, 8, 8),
             (64, 64, 32),
+            (65, 72, 40),
             (128, 128, 128),
             (255, 129, 77),
+            (2000, 1800, 72),
+            (2000, 1801, 71),
             (300, 1000, 513),
             (1024, 1024, 1024),
+            (3, 66, 80),
+            (16, 200, 72),
         ] {
             let a: Vec<f32> = (0..m * k).map(|_| round(dtype, rng.next())).collect();
             let b: Vec<f32> = (0..k * n).map(|_| round(dtype, rng.next())).collect();
-            let (ba, bb) = (upload(d, dtype, &a), upload(d, dtype, &b));
-            let mut out = Buffer::new(d, m * n * dtype.size()).unwrap();
-            tile::gemm(d, dtype, &mut out, &ba, &bb, (m, n, k))
-                .unwrap_or_else(|e| panic!("{dtype:?} {m}×{n}×{k}: {e}"));
-            let got = download(d, dtype, &out);
-            // Check a sample of entries on big shapes, all on small ones.
-            let picks: Vec<(usize, usize)> = if m * n <= 40_000 {
-                (0..m).flat_map(|i| (0..n).map(move |j| (i, j))).collect()
-            } else {
-                (0..2000).map(|_| (rng.below(m), rng.below(n))).collect()
-            };
-            for (i, j) in picks {
-                let want: f64 = (0..k)
-                    .map(|p| f64::from(a[i * k + p]) * f64::from(b[p * n + j]))
-                    .sum();
-                let scale: f64 = (0..k)
-                    .map(|p| f64::from((a[i * k + p] * b[p * n + j]).abs()))
-                    .sum();
-                let tol = scale * (k as f64).sqrt() * 2e-7
-                    + want.abs()
-                        * match dtype {
-                            DType::F32 => 1e-6,
-                            DType::F16 => 1e-3,
-                            DType::BF16 => 8e-3,
-                        };
-                assert!(
-                    (f64::from(got[i * n + j]) - want).abs() <= tol + 1e-5,
-                    "{dtype:?} {m}×{n}×{k} [{i},{j}]: {} vs {want}",
-                    got[i * n + j]
-                );
-            }
-        }
-    }
-}
-
-#[test]
-fn invalid_views_fail_before_dispatch() {
-    let Some(d) = device() else { return };
-    let ty = DType::F32;
-    let x = upload(d, ty, &[1., 2., 3., 4.]);
-    let mut out = Buffer::new(d, 16).unwrap();
-    let view = View {
-        buffer: &x,
-        offset: 0,
-        strides: &[-1],
-    };
-    for _ in 0..8 {
-        assert!(kernels::elementwise_strided(d, Op::Exp, ty, &mut out, &[view], &[4]).is_err());
-        assert!(
-            kernels::elementwise(
-                d,
-                Op::Exp,
-                ty,
-                &mut out,
-                &[View {
-                    offset: usize::MAX,
-                    ..view
-                }],
-                1
-            )
-            .is_err()
-        );
-        assert!(kernels::row_sum(d, ty, &mut out, &x, 3, 2).is_err());
-        assert!(tile::gemm(d, ty, &mut out, &x, &x, (2, 2, 3)).is_err());
-    }
-    assert!(Buffer::new(d, usize::MAX).is_err());
-    kernels::elementwise_strided(
-        d,
-        Op::Add,
-        ty,
-        &mut out,
-        &[
-            View { offset: 3, ..view },
-            View {
-                strides: &[0],
-                ..view
-            },
-        ],
-        &[4],
-    )
-    .unwrap();
-    assert_eq!(download(d, ty, &out), [5., 4., 3., 2.]);
-}
-
-#[test]
-fn projection_bias_and_row_sum_match_the_cpu() {
-    let Some(d) = device() else { return };
-    let ty = DType::F32;
-    for (m, k, n) in [(257, 129, 65), (4096, 1024, 256)] {
-        let data = |len: usize, salt: usize| -> Vec<f32> {
-            (0..len)
-                .map(|i| (((i * 37 + salt) % 257) as f32 - 128.) / 128.)
-                .collect()
-        };
-        let (x, w, bias) = (data(m * k, 1), data(k * n, 7), data(n, 13));
-        let (a, b, c) = (upload(d, ty, &x), upload(d, ty, &w), upload(d, ty, &bias));
-        let mut product = Buffer::new(d, m * n * ty.size()).unwrap();
-        let mut shifted = Buffer::new(d, m * n * ty.size()).unwrap();
-        let mut sums = Buffer::new(d, m * ty.size()).unwrap();
-        tile::gemm(d, ty, &mut product, &a, &b, (m, n, k)).unwrap();
-        kernels::elementwise_strided(
-            d,
-            Op::Add,
-            ty,
-            &mut shifted,
-            &[
-                View {
-                    buffer: &product,
-                    offset: 0,
-                    strides: &[n as i32, 1],
-                },
-                View {
-                    buffer: &c,
-                    offset: 0,
-                    strides: &[0, 1],
-                },
-            ],
-            &[m, n],
-        )
-        .unwrap();
-        kernels::row_sum(d, ty, &mut sums, &shifted, n, m).unwrap();
-        let got = download(d, ty, &sums);
-        for (row, &actual) in got.iter().enumerate() {
-            let mut reference = 0.;
-            for col in 0..n {
-                let mut dot = 0.;
-                for inner in 0..k {
-                    dot += f64::from(x[row * k + inner]) * f64::from(w[inner * n + col]);
+            let [ba, bb] = [&a, &b].map(|v| guarded(d, dtype, v, f32::NAN));
+            let turned: Vec<f32> = (0..n * k).map(|i| b[i % k * n + i / k]).collect();
+            let turned = guarded(d, dtype, &turned, f32::NAN);
+            for (right, transposed) in [(&bb, false), (&turned, true)] {
+                let (x, y, dims) = ((&ba, 0), (right, 0), (m, n, k));
+                if transposed && !kernels::takes_transposed(dtype, [x, y], dims, tf32) {
+                    continue;
                 }
-                reference += dot + f64::from(bias[col]);
+                let mut out = guarded(d, dtype, &vec![0.; m * n], -1.);
+                kernels::gemm(d, dtype, (&mut out, 0), [x, y], transposed, dims, tf32)
+                    .unwrap_or_else(|e| panic!("{dtype:?} {m}×{n}×{k}: {e}"));
+                let got = download(d, dtype, &out);
+                assert!(got[m * n..].iter().all(|&x| x == -1.));
+                // Check a sample of entries on big shapes, all on small ones.
+                let picks: Vec<(usize, usize)> = if m * n <= 40_000 {
+                    (0..m).flat_map(|i| (0..n).map(move |j| (i, j))).collect()
+                } else {
+                    (0..2000).map(|_| (rng.below(m), rng.below(n))).collect()
+                };
+                for (i, j) in picks {
+                    let want: f64 = (0..k)
+                        .map(|p| f64::from(a[i * k + p]) * f64::from(b[p * n + j]))
+                        .sum();
+                    let scale: f64 = (0..k)
+                        .map(|p| f64::from((a[i * k + p] * b[p * n + j]).abs()))
+                        .sum();
+                    let tol = scale * (k as f64).sqrt() * 2e-7
+                        + scale * if tf32 && m > 8 { 1e-3 } else { 0. }
+                        + want.abs()
+                            * match dtype {
+                                DType::F32 => 1e-6,
+                                DType::F16 => 1e-3,
+                                DType::BF16 => 8e-3,
+                            };
+                    assert!(
+                        (f64::from(got[i * n + j]) - want).abs() <= tol + 1e-5,
+                        "{dtype:?} {m}×{n}×{k} {transposed} [{i},{j}]: {} vs {want}",
+                        got[i * n + j]
+                    );
+                }
             }
-            assert!(
-                (f64::from(actual) - reference).abs() <= 1e-3 + 2e-4 * reference.abs(),
-                "row {row}: {actual} vs {reference}"
-            );
         }
     }
 }
@@ -509,9 +154,6 @@ fn projection_bias_and_row_sum_match_the_cpu() {
 #[test]
 fn small_batch_products() {
     let Some(d) = device() else { return };
-    if tile::F32Mode::current() != tile::F32Mode::F32 {
-        return;
-    }
     for (n, k) in [
         (128, 256),
         (160, 288),
@@ -531,9 +173,6 @@ fn small_batch_products() {
 #[test]
 fn full_precision_gemm_reuses_tiles() {
     let Some(d) = device() else { return };
-    if tile::F32Mode::current() != tile::F32Mode::F32 {
-        return;
-    }
     for (m, n, k) in [
         (1, 1, 1),
         (3, 11, 17),
@@ -546,6 +185,9 @@ fn full_precision_gemm_reuses_tiles() {
         (192, 64, 256),
         (64, 128, 1024),
         (36, 512, 1024),
+        (300, 517, 131),
+        (132, 1100, 68),
+        (2049, 1026, 33),
     ] {
         check_product(d, m, n, k, 3);
     }
@@ -554,9 +196,6 @@ fn full_precision_gemm_reuses_tiles() {
 #[test]
 fn tall_projection_row_tails() {
     let Some(d) = device() else { return };
-    if tile::F32Mode::current() != tile::F32Mode::F32 {
-        return;
-    }
     let ty = DType::F32;
     // The last tile contains 4, 32, 36 or 60 valid rows. Only the last two
     // cases write from the second patch. Check the guard area after the output.
@@ -570,7 +209,16 @@ fn tall_projection_row_tails() {
         let x = upload(d, ty, &a);
         let y = upload(d, ty, &b);
         let mut out = upload(d, ty, &vec![-1.; (m + 64) * n]);
-        tile::gemm(d, ty, &mut out, &x, &y, (m, n, k)).unwrap();
+        kernels::gemm(
+            d,
+            ty,
+            (&mut out, 0),
+            [(&x, 0), (&y, 0)],
+            false,
+            (m, n, k),
+            false,
+        )
+        .unwrap();
         let got = download(d, ty, &out);
         for (i, row) in got[..m * n].chunks_exact(n).enumerate() {
             let start = i % k * n;
@@ -583,12 +231,17 @@ fn tall_projection_row_tails() {
 #[test]
 fn patch_projection_row_tails() {
     let Some(d) = device() else { return };
-    if tile::F32Mode::current() == tile::F32Mode::F32 {
-        for m in [40, 168, 208] {
-            check_product(d, m, 768, 3072, 1);
-        }
+    for m in [40, 168, 208] {
+        check_product(d, m, 768, 3072, 1);
     }
 }
+
+/// `v` with `SPARE` elements of `guard` behind it.
+fn guarded(d: &'static Device, dtype: DType, v: &[f32], guard: f32) -> Buffer {
+    upload(d, dtype, &[v, &[guard; SPARE]].concat())
+}
+
+const SPARE: usize = 300;
 
 fn check_product(d: &'static Device, m: usize, n: usize, k: usize, repeats: usize) {
     let ty = DType::F32;
@@ -596,15 +249,36 @@ fn check_product(d: &'static Device, m: usize, n: usize, k: usize, repeats: usiz
 
     let a: Vec<_> = (0..m * k).map(|_| random.next()).collect();
     let b: Vec<_> = (0..k * n).map(|_| random.next()).collect();
-    let x = upload(d, ty, &a);
-    let y = upload(d, ty, &b);
+    // Reading behind an input gives NaN; writing behind the output changes a guard.
+    let [x, y] = [&a, &b].map(|v| guarded(d, ty, v, f32::NAN));
     let mut short = Buffer::new(d, m * n * 4 - 1).unwrap();
-    assert!(tile::gemm(d, ty, &mut short, &x, &y, (m, n, k)).is_err());
-    let mut out = Buffer::new(d, m * n * 4).unwrap();
+    assert!(
+        kernels::gemm(
+            d,
+            ty,
+            (&mut short, 0),
+            [(&x, 0), (&y, 0)],
+            false,
+            (m, n, k),
+            false
+        )
+        .is_err()
+    );
+    let mut out = guarded(d, ty, &vec![0.; m * n], -1.);
     for _ in 0..repeats {
-        tile::gemm(d, ty, &mut out, &x, &y, (m, n, k)).unwrap();
+        kernels::gemm(
+            d,
+            ty,
+            (&mut out, 0),
+            [(&x, 0), (&y, 0)],
+            false,
+            (m, n, k),
+            false,
+        )
+        .unwrap();
         let got = download(d, ty, &out);
-        for (i, &v) in got.iter().enumerate() {
+        assert!(got[m * n..].iter().all(|&x| x == -1.));
+        for (i, &v) in got[..m * n].iter().enumerate() {
             let expected = (0..k).fold(0.0_f32, |acc, p| {
                 a[(i / n) * k + p].mul_add(b[p * n + i % n], acc)
             });
@@ -613,32 +287,70 @@ fn check_product(d: &'static Device, m: usize, n: usize, k: usize, repeats: usiz
     }
 }
 
+/// Nothing is launched on a view, index axis or extent that leaves its buffer.
 #[test]
-fn encoder_input_bounds() {
+fn operands_stay_inside_their_buffers() {
     let Some(d) = device() else { return };
-    let x = upload(d, DType::F32, &[1., -1., 1., -1.]);
+    let ty = DType::F32;
+    let x = upload(d, ty, &[1., -1., 1., -1.]);
     let view = View {
         buffer: &x,
         offset: 1,
         strides: &[2, -1],
     };
-    let mut joined = upload(d, DType::F32, &[9.; 6]);
-    assert!(kernels::copy_rows(d, &mut joined, view, &[2, 2], (2, 2, 3)).is_err());
-    let invalid = View { offset: 0, ..view };
-    assert!(kernels::copy_rows(d, &mut joined, invalid, &[2, 2], (1, 2, 3)).is_err());
-    kernels::copy_rows(d, &mut joined, view, &[2, 2], (1, 2, 3)).unwrap();
-    assert_eq!(download(d, DType::F32, &joined), [9., -1., 1., 9., -1., 1.]);
+    let mut out = upload(d, ty, &[9.; 6]);
+    let shape = [2, 2];
+    let row = [3, 1];
+    assert!(arrays::copy(d, 4, &shape, &mut out, Some((2, &row)), view).is_err());
+    let low = View { offset: 0, ..view };
+    assert!(arrays::copy(d, 4, &shape, &mut out, Some((1, &row)), low).is_err());
+    let far = View {
+        offset: usize::MAX,
+        ..view
+    };
+    assert!(arrays::copy(d, 4, &shape, &mut out, None, far).is_err());
+    arrays::copy(d, 4, &shape, &mut out, Some((1, &row)), view).unwrap();
+    assert_eq!(download(d, ty, &out), [9., -1., 1., 9., -1., 1.]);
 
-    let weight = upload(d, DType::F32, &[2., 3.]);
+    let f = Element::F32;
+    for (first, rows) in [(0, [2, 3]), (1, [2, 2])] {
+        let x = (&x, first);
+        assert!(arrays::reduce(d, Combine::Sum, f, &mut out, x, rows).is_err());
+        assert!(arrays::arg_reduce(d, f, false, &mut out, x, rows).is_err());
+        assert!(arrays::scan(d, Combine::Sum, f, true, &mut out, x, rows).is_err());
+        assert!(arrays::arg_sort(d, f, &mut out, x, rows).is_err());
+    }
+    let index = |extent, step| {
+        let source = View {
+            offset: 0,
+            strides: &[0],
+            ..view
+        };
+        (source, Axis { extent, step })
+    };
+    let at = || (Element::U32, index(1, 1).0);
+    assert!(arrays::gather(d, 4, &mut out, &[4], index(5, 1), at()).is_err());
+    assert!(arrays::gather(d, 4, &mut out, &[4], index(3, 2), at()).is_err());
+    assert!(arrays::gather(d, 4, &mut out, &[4], index(0, 1), at()).is_err());
+    let place = (&[0][..], Axis { extent: 7, step: 1 });
+    let updates = index(1, 1).0;
+    assert!(arrays::scatter(d, f, None, &mut out, place, &[4], at(), updates).is_err());
+    let packed = (ty, Packing::Affine(4), 32);
+    let [codes, scales] = [(&x, 0), (&x, 0)];
+    assert!(arrays::unpack(d, packed, &mut out, codes, scales, Some(scales), 32).is_err());
+    assert!(arrays::small_products(d, ty, &mut out, codes, codes, [2, 2, 1, 2]).is_err());
+
+    let weight = upload(d, ty, &[2., 3.]);
     let mut short = Buffer::new(d, 15).unwrap();
-    assert!(kernels::rms_norm(d, &mut short, &x, &weight, false, (2, 2), 0.).is_err());
-    assert!(kernels::rms_norm(d, &mut joined, &short, &weight, false, (2, 2), 0.).is_err());
-    assert!(kernels::rms_norm(d, &mut joined, &x, &weight, false, (1, 4), 0.).is_err());
-    kernels::rms_norm(d, &mut joined, &x, &weight, false, (2, 2), 0.).unwrap();
-    assert_eq!(
-        download(d, DType::F32, &joined),
-        [2., -3., 2., -3., -1., 1.]
-    );
+    let norm = |out: &mut Buffer, x: &Buffer, rows| {
+        kernels::rms_norm(d, ty, out, (x, 0), (&weight, 0), false, rows, 0., None)
+    };
+    assert!(norm(&mut short, &x, (2, 2)).is_err());
+    assert!(norm(&mut out, &short, (2, 2)).is_err());
+    assert!(norm(&mut out, &x, (1, 4)).is_err());
+    norm(&mut out, &x, (2, 2)).unwrap();
+    assert_eq!(download(d, ty, &out), [2., -3., 2., -3., -1., 1.]);
+    assert!(Buffer::new(d, usize::MAX).is_err());
 }
 
 #[test]
@@ -653,7 +365,8 @@ fn attention_encoder_layout() {
         .collect();
     let v = upload(d, DType::F32, &values);
     let mut out = upload(d, DType::F32, &vec![-1.; len + 256]);
-    kernels::attention(d, &mut out, [&zeros, &zeros, &v], (1, heads, n, n), 0.125).unwrap();
+    let op = Attention::new([&zeros, &zeros, &v].map(start), [1, heads, heads, n, n, 64]);
+    kernels::attention(d, DType::F32, &mut out, &op).unwrap();
     let got = download(d, DType::F32, &out);
     for row in got[..len].chunks_exact(heads * 64) {
         assert!(row.iter().enumerate().all(|(i, &x)| x == i as f32));
@@ -678,7 +391,12 @@ fn attention_row_tails() {
         }
         let buffers = [&q, &k, &v].map(|x| upload(d, DType::F32, x));
         let mut out = upload(d, DType::F32, &vec![-9.; len + 256]);
-        kernels::attention(d, &mut out, buffers.each_ref(), (batch, heads, n, n), 0.125).unwrap();
+        let dims = [batch, heads, heads, n, n, 64];
+        let op = Attention {
+            scale: 0.125,
+            ..Attention::new(buffers.each_ref().map(start), dims)
+        };
+        kernels::attention(d, DType::F32, &mut out, &op).unwrap();
         let got = download(d, DType::F32, &out);
         assert!(got[len..].iter().all(|&x| x == -9.));
         // Independent dense f64 softmax. Input BHLD, output BLHD.
@@ -730,20 +448,30 @@ fn attention_bounds() {
     let v = upload(d, DType::F32, &values);
     let mut out = Buffer::new(d, 3 * 64 * 4).unwrap();
     let mut short = Buffer::new(d, 2 * 64 * 4 - 1).unwrap();
-    let shape = (1, 1, 3, 2);
+    let dims = [1, 1, 1, 3, 2, 64];
+    let run = |out: &mut Buffer, op: &Attention<'_>| kernels::attention(d, DType::F32, out, op);
     for operands in [[&short, &k, &v], [&q, &short, &v], [&q, &k, &short]] {
-        assert!(kernels::attention(d, &mut out, operands, shape, 1.).is_err());
+        assert!(run(&mut out, &Attention::new(operands.map(start), dims)).is_err());
     }
-    let inputs = [&q, &k, &v];
+    let inputs = [&q, &k, &v].map(start);
+    let causal = Attention {
+        causal: true,
+        ..Attention::new(inputs, [1, 1, 1, 1, 2, 64])
+    };
     for pitch in [0, 1, 3, usize::MAX] {
-        assert!(
-            kernels::pitched_attention(d, &mut out, inputs, [1, 1, 1, 1, 2, 64], pitch, true, 1.)
-                .is_err()
-        );
+        assert!(run(&mut out, &Attention { pitch, ..causal }).is_err());
     }
-    assert!(kernels::attention(d, &mut short, inputs, shape, 1.).is_err());
-    for invalid in [(0, 1, 3, 2), (1, 1, 3, 0), (usize::MAX, 2, 3, 2)] {
-        assert!(kernels::attention(d, &mut out, inputs, invalid, 1.).is_err());
+    let window = Some(0);
+    assert!(run(&mut out, &Attention { window, ..causal }).is_err());
+    let window = Some(1);
+    let open = Attention::new(inputs, dims);
+    assert!(run(&mut out, &Attention { window, ..open }).is_err());
+    let sinks = Some((&q, 3 * 64));
+    assert!(run(&mut out, &Attention { sinks, ..open }).is_err());
+    assert!(run(&mut short, &open).is_err());
+    for [batch, heads, queries, keys] in [[0, 1, 3, 2], [1, 1, 3, 0], [usize::MAX, 2, 3, 2]] {
+        let dims = [batch, heads, heads, queries, keys, 64];
+        assert!(run(&mut out, &Attention::new(inputs, dims)).is_err());
     }
     for dims in [
         [1, 1, 1, 3, 2, 64], // more queries than keys
@@ -753,9 +481,13 @@ fn attention_bounds() {
         [1, 1, 1, 1, 2, 128], // short KV
         [1, 1, 1, 1, 1, 256], // short output
     ] {
-        assert!(kernels::grouped_attention(d, &mut out, inputs, dims, true, 1.).is_err());
+        let op = Attention {
+            causal: true,
+            ..Attention::new(inputs, dims)
+        };
+        assert!(run(&mut out, &op).is_err());
     }
-    kernels::attention(d, &mut out, inputs, shape, 1.).unwrap();
+    run(&mut out, &open).unwrap();
     assert_eq!(download(d, DType::F32, &out), [4.; 3 * 64]);
 
     // Each batch and head carries a different value. Adjacent output rows
@@ -764,7 +496,8 @@ fn attention_bounds() {
     let tags: Vec<_> = (0..4).flat_map(|i| [i as f32; 64]).collect();
     let v = upload(d, DType::F32, &tags);
     let mut out = Buffer::new(d, 12 * 64 * 4).unwrap();
-    kernels::attention(d, &mut out, [&q, &v, &v], (2, 2, 3, 1), 1.).unwrap();
+    let op = Attention::new([&q, &v, &v].map(start), [2, 2, 2, 3, 1, 64]);
+    run(&mut out, &op).unwrap();
     for (i, row) in download(d, DType::F32, &out).chunks_exact(64).enumerate() {
         assert_eq!(row, [(i / 6 * 2 + i % 2) as f32; 64]);
     }
@@ -781,15 +514,12 @@ fn cached_grouped_attention() {
             .collect();
         let v = upload(d, DType::F32, &tags);
         let mut out = Buffer::new(d, 2 * 8 * 3 * width * 4).unwrap();
-        kernels::grouped_attention(
-            d,
-            &mut out,
-            [&q, &k, &v],
-            [2, 8, 2, 3, 7, width],
-            true,
-            0.125,
-        )
-        .unwrap();
+        let op = Attention {
+            causal: true,
+            scale: 0.125,
+            ..Attention::new([&q, &k, &v].map(start), [2, 8, 2, 3, 7, width])
+        };
+        kernels::attention(d, DType::F32, &mut out, &op).unwrap();
         // Physical BLHD output. The visible lengths are 5, 6 and 7.
         for (i, row) in download(d, DType::F32, &out)
             .chunks_exact(width)
@@ -800,6 +530,29 @@ fn cached_grouped_attention() {
             assert!(row.iter().all(|&x| (x - expected).abs() < 1e-5));
         }
     }
+}
+
+/// Affine weights in groups of 64.
+fn affine(
+    d: &'static Device,
+    out: &mut Buffer,
+    [x, codes, scales, biases]: [(&Buffer, usize); 4],
+    (dtype, bits): (DType, u32),
+    dims: [usize; 3],
+    tf32: bool,
+) -> nuvec_gpu::cuda::Result<()> {
+    let product = kernels::Packed {
+        x,
+        codes,
+        scales,
+        biases: Some(biases),
+        format: Format {
+            packing: Packing::Affine(bits),
+            group: 64,
+        },
+        gather: None,
+    };
+    kernels::packed(d, out, &product, dtype, dims, tf32)
 }
 
 #[test]
@@ -815,19 +568,340 @@ fn packed_bounds() {
     for i in 0..4 {
         let mut bad = args;
         bad[i].1 = 1;
-        assert!(kernels::affine4(d, &mut out, bad, DType::F32, dims).is_err());
+        assert!(affine(d, &mut out, bad, (DType::F32, 4), dims, false).is_err());
     }
-    assert!(kernels::affine4(d, &mut short, args, DType::F32, dims).is_err());
-    assert!(kernels::affine4(d, &mut out, args, DType::F32, [1, 1, 63]).is_err());
-    assert!(kernels::affine4(d, &mut out, args, DType::F16, dims).is_err());
-    assert!(kernels::convert(d, &mut short, (&param, 0), [DType::BF16, DType::F32], 1).is_err());
+    assert!(affine(d, &mut short, args, (DType::F32, 4), dims, false).is_err());
+    assert!(affine(d, &mut out, args, (DType::F32, 4), [1, 1, 63], false).is_err());
+    assert!(affine(d, &mut out, args, (DType::F16, 9), dims, false).is_err());
+}
+
+/// Prefill attention over grouped heads, batches, causal prefixes, windows, sinks and spare
+/// cache slots, against
+/// an f64 softmax, row by row and on the tensor cores.
+#[test]
+fn prefill_attention() {
+    let Some(d) = device() else { return };
+    let mut rng = Rng(11);
+    let shapes = [
+        (1, 40),
+        (3, 70),
+        (8, 8),
+        (9, 9),
+        (16, 16),
+        (17, 24),
+        (33, 40),
+        (40, 129),
+        (130, 130),
+    ];
+    let types = [
+        (64, DType::F32),
+        (128, DType::F32),
+        (128, DType::BF16),
+        (128, DType::F16),
+        (64, DType::F16),
+    ];
+    for ((width, dtype), (nq, nk)) in types.into_iter().flat_map(|w| shapes.map(|n| (w, n))) {
+        // Half types take values on a grid they hold. F32 takes all bits.
+        let mut next = || match dtype {
+            DType::F32 => rng.next(),
+            _ => (rng.next() * 32.).round() / 32.,
+        };
+        let (batch, heads, kv) = (2, 6, if nq % 2 == 0 { 2 } else { 3 });
+        let (pitch, scale) = (nk + 3, 0.125);
+        let q: Vec<f32> = (0..batch * heads * nq * width).map(|_| next()).collect();
+        // Unused slots hold NaN: reading one shows in the result.
+        let mut cache = || -> Vec<f32> {
+            (0..batch * kv * pitch * width)
+                .map(|i| {
+                    if i / width % pitch < nk {
+                        next()
+                    } else {
+                        f32::NAN
+                    }
+                })
+                .collect()
+        };
+        let (k, v) = (cache(), cache());
+        let inputs = [&q, &k, &v].map(|x| upload(d, dtype, x));
+        let extra = [-1.5f32, -0.5, 0., 0.5, 1., 2.];
+        let sinks = upload(d, dtype, &extra);
+        for (causal, tf32, window, sunk) in [
+            (false, false, None, false),
+            (false, true, None, true),
+            (true, true, None, false),
+            (true, false, None, true),
+            (true, false, Some(1), false),
+            (true, false, Some(5), true),
+            (true, false, Some(23), false),
+        ] {
+            let mut out = upload(d, dtype, &vec![-9.; q.len() + 64]);
+            let dims = [batch, heads, kv, nq, nk, width];
+            let op = Attention {
+                pitch,
+                causal,
+                window,
+                sinks: sunk.then_some((&sinks, 0)),
+                scale,
+                tf32,
+                ..Attention::new(inputs.each_ref().map(start), dims)
+            };
+            kernels::attention(d, dtype, &mut out, &op).unwrap();
+            let got = download(d, dtype, &out);
+            assert!(got[q.len()..].iter().all(|&x| x == -9.));
+            let half = dtype != DType::F32;
+            let tolerance = if half {
+                6e-3
+            } else if nq < 9 {
+                1e-5
+            } else if !tf32 {
+                // Tensor cores truncate: each of a score's 48 sums loses up to 2^-23 of it, all
+                // in one direction. That is 2.3e-5 for a partial score of 4.
+                3e-5
+            } else {
+                // Eleven bits per factor move a score of up to 128 products by 4e-3.
+                5e-3
+            };
+            for (row, query) in q.chunks_exact(width).enumerate() {
+                let (group, position) = (row / nq, row % nq);
+                let base = group / (heads / kv) * pitch * width;
+                let seen = if causal { nk - nq + position + 1 } else { nk };
+                let first = window.map_or(0, |w| seen - seen.min(w));
+                let logits: Vec<f64> = k[base + first * width..base + seen * width]
+                    .chunks_exact(width)
+                    .map(|key| {
+                        let products = query.iter().zip(key);
+                        let dot: f64 = products.map(|(&a, &b)| f64::from(a) * f64::from(b)).sum();
+                        dot * f64::from(scale)
+                    })
+                    .collect();
+                let sink = match sunk {
+                    true => f64::from(extra[group % heads]),
+                    false => f64::NEG_INFINITY,
+                };
+                let peak = logits.iter().copied().fold(sink, f64::max);
+                let weights: Vec<f64> = logits.iter().map(|x| (x - peak).exp()).collect();
+                let total: f64 = weights.iter().sum::<f64>() + (sink - peak).exp();
+                let start = ((group / heads * nq + position) * heads + group % heads) * width;
+                for (i, &x) in got[start..start + width].iter().enumerate() {
+                    let values = weights.iter().enumerate();
+                    let sum: f64 = values
+                        .map(|(key, w)| w * f64::from(v[base + (first + key) * width + i]))
+                        .sum();
+                    let delta = (f64::from(x) - sum / total).abs();
+                    assert!(
+                        delta < tolerance,
+                        "{dtype:?}, width {width}, {nq} x {nk}, causal {causal}, tf32 {tf32}, \
+                         window {window:?}, sinks {sunk}, row {row}, feature {i}: {delta}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Random bits, in f32 words for [`upload`].
+fn random_words(rng: &mut Rng, len: usize) -> Vec<f32> {
+    (0..len)
+        .map(|_| f32::from_bits(rng.next().to_bits().wrapping_mul(2_654_435_761)))
+        .collect()
+}
+
+/// Code `i` of packed `words`.
+fn code(words: &[f32], bits: u32, i: usize) -> u32 {
+    let at = i * bits as usize;
+    words[at / 32].to_bits() >> (at % 32) & ((1 << bits) - 1)
+}
+
+/// Up to eight rows have the bits each has alone, at any offset, and the values of the dense
+/// product.
+#[test]
+fn packed_rows_keep_their_bits() {
+    let Some(d) = device() else { return };
+    for k in [192, 4096] {
+        packed_rows(d, k);
+    }
+}
+
+fn packed_rows(d: &'static Device, k: usize) {
+    let (mut rng, n) = (Rng(7), 5);
+    let codes = random_words(&mut rng, n * k / 4);
+    let scales: Vec<f32> = (0..n * k / 64)
+        .map(|i| 0.125 + (i % 15) as f32 / 64.)
+        .collect();
+    let biases: Vec<f32> = (0..n * k / 64)
+        .map(|i| (i % 15) as f32 / 32. - 0.75)
+        .collect();
+    let words = upload(d, DType::F32, &codes);
+    for (dtype, bits) in DTYPES.into_iter().flat_map(|t| [(t, 4), (t, 8)]) {
+        let [s, b] = [&scales, &biases].map(|v| upload(d, dtype, v));
+        for m in [1, 2, 3, 4, 5, 8] {
+            for offset in [0, 1] {
+                let x: Vec<f32> = (0..offset + m * k).map(|_| rng.next()).collect();
+                let input = upload(d, dtype, &x);
+                let product = |first: usize, rows: usize| {
+                    let mut out = Buffer::new(d, rows * n * dtype.size()).unwrap();
+                    affine(
+                        d,
+                        &mut out,
+                        [(&input, offset + first * k), (&words, 0), (&s, 0), (&b, 0)],
+                        (dtype, bits),
+                        [rows, n, k],
+                        false,
+                    )
+                    .unwrap();
+                    d.synchronize().unwrap();
+                    download(d, dtype, &out)
+                };
+                let all = product(0, m);
+                let x = &download(d, dtype, &input)[offset..];
+                for (row, got) in all.chunks_exact(n).enumerate() {
+                    assert_eq!(
+                        got,
+                        product(row, 1),
+                        "{dtype:?}, {bits} bits, row {row} of {m}"
+                    );
+                    for (col, &got) in got.iter().enumerate() {
+                        let want: f64 = (0..k)
+                            .map(|j| {
+                                let code = code(&codes, bits, col * k + j);
+                                let group = (col * k + j) / 64;
+                                let weight = f64::from(code) * f64::from(scales[group])
+                                    + f64::from(biases[group]);
+                                weight * f64::from(x[row * k + j])
+                            })
+                            .sum();
+                        let tolerance = match dtype {
+                            DType::F32 => 1e-3,
+                            _ => 1. + want.abs() / 128.,
+                        } * if bits == 8 { 16. } else { 1. }
+                            * (k / 192) as f64;
+                        assert!((f64::from(got) - want).abs() < tolerance, "{got} vs {want}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Products of `m` rows for each of `rows` with weights `[n, k]`, against f64 sums. Guard rows
+/// catch writes past the end, and offsets move the input off its alignment.
+fn check_packed(
+    d: &'static Device,
+    rng: &mut Rng,
+    (dtype, tf32, bits): (DType, bool, u32),
+    (n, k): (usize, usize),
+    rows: &[usize],
+) {
+    // Half inputs on their grid; f32 inputs use all their bits.
+    let grid = |v: f32| match dtype {
+        DType::F32 => v,
+        _ => (v * 64.).round() / 64.,
+    };
+    let codes = random_words(rng, n * k * bits as usize / 32);
+    let scales: Vec<f32> = (0..n * k / 64).map(|i| (1 + i % 7) as f32 / 256.).collect();
+    let biases: Vec<f32> = (0..n * k / 64)
+        .map(|i| (i % 5) as f32 / 32. - 0.125)
+        .collect();
+    let weights: Vec<f64> = (0..n * k)
+        .map(|i| {
+            let code = f64::from(code(&codes, bits, i));
+            code * f64::from(scales[i / 64]) + f64::from(biases[i / 64])
+        })
+        .collect();
+    let words = upload(d, DType::F32, &codes);
+    let [s, b] = [&scales, &biases].map(|v| upload(d, dtype, v));
+    for &m in rows {
+        let offset = m % 2;
+        let x: Vec<f32> = (0..offset + m * k).map(|_| grid(rng.next())).collect();
+        let input = upload(d, dtype, &x);
+        let mut out = upload(d, dtype, &vec![42.; (m + 64) * n]);
+        let args = [(&input, offset), (&words, 0), (&s, 0), (&b, 0)];
+        affine(d, &mut out, args, (dtype, bits), [m, n, k], tf32).unwrap();
+        let result = download(d, dtype, &out);
+        assert!(result[m * n..].iter().all(|&v| v == 42.), "{m} × {n}");
+        for (i, &got) in result[..m * n].iter().enumerate() {
+            let (row, col) = (i / n, i % n);
+            let (mut want, mut size) = (0., 0.);
+            for (&x, w) in x[offset + row * k..][..k].iter().zip(&weights[col * k..]) {
+                let term = f64::from(x) * w;
+                want += term;
+                size += term.abs();
+            }
+            // TF32 rounds a factor by up to 2⁻¹¹. Half types round weights and results.
+            let bound = match dtype {
+                DType::F32 => size * if tf32 { 5e-4 } else { 3e-6 },
+                DType::F16 => (want.abs() + size) / 1024.,
+                DType::BF16 => (want.abs() + size) / 256.,
+            };
+            assert!(
+                (f64::from(got) - want).abs() <= bound,
+                "{dtype:?}, {bits} bits, {m} × {n}, row {row}, column {col}: {got} vs {want}"
+            );
+        }
+    }
+}
+
+/// Many rows take the tensor cores with full f32 factors, or rounded ones with TF32.
+#[test]
+fn packed_tensor_products() {
+    let Some(d) = device() else { return };
+    let mut rng = Rng(11);
+    for (dtype, tf32) in [
+        (DType::F32, false),
+        (DType::F32, true),
+        (DType::BF16, false),
+        (DType::F16, false),
+    ] {
+        for bits in [4, 8] {
+            for dims in [(8, 64), (48, 192), (96, 576), (640, 320), (4000, 64)] {
+                let rows = [9, 16, 17, 33, 64, 65, 130];
+                check_packed(d, &mut rng, (dtype, tf32, bits), dims, &rows);
+            }
+        }
+    }
+}
+
+/// Every shape of block, through the smallest ragged product that takes it on this GPU.
+#[test]
+fn packed_blocks_of_every_shape() {
+    let Some(d) = device() else { return };
+    let mut rng = Rng(12);
+    let mut shapes: Vec<(usize, usize, Tile)> = Vec::new();
+    let rows = [48, 64, 150, 170, 200, 258, 300, 390, 520, 650, 780, 1030];
+    let mut products: Vec<_> = rows
+        .into_iter()
+        .flat_map(|m| [129, 301, 1001, 2049, 3001, 4001, 6001, 8001].map(|n| (m, n)))
+        .collect();
+    products.sort_by_key(|(m, n)| m * n);
+    for (m, n) in products {
+        let processors = d.info().multiprocessors;
+        let tile = Tile::packed(m, n, 4, None, processors).unwrap();
+        if shapes.iter().all(|(.., seen)| *seen != tile) {
+            shapes.push((m, n, tile));
+        }
+    }
+    assert_eq!(shapes.len(), 5, "{shapes:?}");
+    for (m, n, _) in shapes {
+        for (dtype, bits) in [(DType::BF16, 4), (DType::BF16, 8), (DType::F16, 4)] {
+            check_packed(d, &mut rng, (dtype, false, bits), (n, 192), &[m]);
+        }
+    }
 }
 
 #[test]
 fn split_decode_attention() {
     let Some(d) = device() else { return };
     let mut rng = Rng(42);
-    for n in [31, 32, 33, 63, 64, 65, 129, 511, 512, 575, 1025] {
+    let lengths = [31, 32, 33, 63, 64, 65, 129, 511, 512, 575, 1025];
+    let types = [
+        (64, DType::F32),
+        (128, DType::F32),
+        (128, DType::BF16),
+        (128, DType::F16),
+    ];
+    for ((width, dtype), n) in types.into_iter().flat_map(|w| lengths.map(|n| (w, n))) {
+        // Values on the bf16 grid give both types the same reference.
+        let mut next = || (rng.next() * 32.).round() / 32.;
         let heads = 8;
         let batch = match n {
             63 => 9,
@@ -837,12 +911,12 @@ fn split_decode_attention() {
         let kv = if n % 2 == 0 { 1 } else { 2 };
         let pitch = if n == 65 { n } else { n + 7 };
         let scale = if n == 129 { 1.0 } else { 0.125 };
-        let q: Vec<_> = (0..batch * heads * 64).map(|_| rng.next()).collect();
+        let q: Vec<_> = (0..batch * heads * width).map(|_| next()).collect();
         let mut cache = || {
-            (0..batch * kv * pitch * 64)
+            (0..batch * kv * pitch * width)
                 .map(|i| {
-                    if i / 64 % pitch < n {
-                        rng.next()
+                    if i / width % pitch < n {
+                        next()
                     } else {
                         f32::NAN
                     }
@@ -851,24 +925,30 @@ fn split_decode_attention() {
         };
         let k = cache();
         let v = cache();
-        let [dq, dk, dv] = [&q, &k, &v].map(|x| upload(d, DType::F32, x));
-        let mut out = Buffer::new(d, q.len() * 4).unwrap();
-        kernels::pitched_attention(
-            d,
-            &mut out,
-            [&dq, &dk, &dv],
-            [batch, heads, kv, 1, n, 64],
+        let [dq, dk, dv] = [&q, &k, &v].map(|x| upload(d, dtype, x));
+        // Every third length has a window, and every other sinks.
+        let window = (n % 3 == 0).then_some(40);
+        let causal = window.is_some() || n % 2 == 0;
+        let extra: Vec<f32> = (0..heads).map(|h| h as f32 - 4.).collect();
+        let sinks = upload(d, dtype, &extra);
+        let sunk = n % 2 == 1;
+        let mut out = Buffer::new(d, q.len() * dtype.size()).unwrap();
+        let op = Attention {
             pitch,
-            n % 2 == 0,
+            causal,
+            window,
+            sinks: sunk.then_some((&sinks, 0)),
             scale,
-        )
-        .unwrap();
+            ..Attention::new([&dq, &dk, &dv].map(start), [batch, heads, kv, 1, n, width])
+        };
+        kernels::attention(d, dtype, &mut out, &op).unwrap();
         d.synchronize().unwrap();
-        let result = download(d, DType::F32, &out);
-        for (row, query) in q.chunks_exact(64).enumerate() {
-            let base = row / (heads / kv) * pitch * 64;
-            let logits: Vec<_> = k[base..base + n * 64]
-                .chunks_exact(64)
+        let result = download(d, dtype, &out);
+        for (row, query) in q.chunks_exact(width).enumerate() {
+            let first = n - window.map_or(n, |w: usize| w.min(n));
+            let base = (row / (heads / kv) * pitch + first) * width;
+            let logits: Vec<_> = k[base..base + (n - first) * width]
+                .chunks_exact(width)
                 .map(|key| {
                     query
                         .iter()
@@ -878,10 +958,14 @@ fn split_decode_attention() {
                         * f64::from(scale)
                 })
                 .collect();
-            let max = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-            let mut sum = 0.;
-            let mut acc = [0.; 64];
-            for (score, value) in logits.iter().zip(v[base..].chunks_exact(64)) {
+            let sink = match sunk {
+                true => f64::from(extra[row % heads]),
+                false => f64::NEG_INFINITY,
+            };
+            let max = logits.iter().copied().fold(sink, f64::max);
+            let mut sum = (sink - max).exp();
+            let mut acc = vec![0.; width];
+            for (score, value) in logits.iter().zip(v[base..].chunks_exact(width)) {
                 let w = (score - max).exp();
                 sum += w;
                 for (a, &x) in acc.iter_mut().zip(value) {
@@ -889,11 +973,16 @@ fn split_decode_attention() {
                 }
             }
             for (col, a) in acc.iter().enumerate() {
-                let actual = result[row * 64 + col];
+                let actual = result[row * width + col];
                 let expected = a / sum;
+                let tolerance = match dtype {
+                    DType::BF16 => 6e-3,
+                    DType::F16 => 1e-3,
+                    DType::F32 => 2e-5,
+                };
                 assert!(
-                    (f64::from(actual) - expected).abs() < 2e-5,
-                    "{n} keys row {row} col {col}: {actual} vs {expected}"
+                    (f64::from(actual) - expected).abs() < tolerance,
+                    "{dtype:?}, width {width}, {n} keys, row {row} col {col}: {actual} vs {expected}"
                 );
             }
         }

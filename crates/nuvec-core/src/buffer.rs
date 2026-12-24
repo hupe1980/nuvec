@@ -2,7 +2,8 @@
 //!
 //! On a Mac with a GPU, array bytes live in shared Metal buffers from the device's caching
 //! allocator (unified memory): CPU kernels and GPU kernels work on the same bytes, with no
-//! copies. Explicit Linux CUDA arrays use managed allocations. Other arrays use host memory.
+//! copies. Arrays computed or created on CUDA use managed allocations, which the CPU can read;
+//! host arrays move there when CUDA first uses them. Other arrays use host memory.
 
 use bytemuck::{Pod, Zeroable};
 
@@ -33,8 +34,16 @@ fn device() -> Option<&'static nuvec_gpu::Device> {
     nuvec_gpu::Device::shared()
 }
 
+#[cfg(all(feature = "metal", target_os = "macos", not(miri)))]
+fn metal_error(e: nuvec_gpu::GpuError) -> Error {
+    match e {
+        nuvec_gpu::GpuError::OutOfMemory { bytes, free } => Error::OutOfMemory { bytes, free },
+        e => Error::Backend(e.to_string()),
+    }
+}
+
 impl Buffer {
-    /// Only completed, fully initialised CUDA allocations can enter array storage.
+    /// Allocations that submitted work fully initialises; host access waits for that work.
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     pub(crate) fn from_cuda(buffer: impl Into<nuvec_gpu::cuda::ArrayBuffer>) -> Self {
         let buffer = buffer.into();
@@ -50,6 +59,12 @@ impl Buffer {
         }
     }
 
+    /// Whether the bytes live in memory the GPU works on.
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    pub(crate) fn is_cuda(&self) -> bool {
+        matches!(self.storage, Storage::Cuda(_))
+    }
+
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     pub(crate) fn cuda_mut(&mut self) -> Result<&mut nuvec_gpu::cuda::Buffer> {
         match &mut self.storage {
@@ -59,19 +74,14 @@ impl Buffer {
     }
 
     #[cfg(all(feature = "cuda", target_os = "linux"))]
-    fn cuda_read_offset<T: crate::Element>(offset: isize) -> Result<usize> {
-        let offset = usize::try_from(offset)
-            .map_err(|_| Error::Backend("negative CUDA read offset".into()))?;
-        if !crate::cuda_check::storage_supported(T::DTYPE) {
-            return Err(Error::unsupported_dtype("CUDA readback", T::DTYPE));
-        }
-        Ok(offset)
+    fn cuda_read_offset(offset: isize) -> Result<usize> {
+        usize::try_from(offset).map_err(|_| Error::Backend("negative CUDA read offset".into()))
     }
 
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     #[allow(unsafe_code)]
     pub(crate) fn copy_cuda<T: crate::Element>(&self, offset: isize, dst: &mut [T]) -> Result<()> {
-        let offset = Self::cuda_read_offset::<T>(offset)?;
+        let offset = Self::cuda_read_offset(offset)?;
         // SAFETY: published buffers are initialized and immutable. The checked
         // element types accept every bit pattern. The copy is synchronous.
         unsafe { self.cuda()?.read_into(offset, dst) }.map_err(crate::cuda::error)
@@ -84,9 +94,10 @@ impl Buffer {
         offset: isize,
         count: usize,
     ) -> Result<Vec<T>> {
-        let offset = Self::cuda_read_offset::<T>(offset)?;
-        // SAFETY: only completed immutable storage is published. The sealed
-        // f32, f16, bf16 and u32 elements accept every bit pattern. The driver wrapper checks bounds.
+        let offset = Self::cuda_read_offset(offset)?;
+        // SAFETY: only immutable storage is published, and the read waits for its producer. The sealed
+        // element types accept every bit pattern, and kernels write bools as 0 or 1. The driver
+        // wrapper checks bounds.
         unsafe { self.cuda()?.read_to_vec(offset, count) }.map_err(crate::cuda::error)
     }
 
@@ -97,9 +108,7 @@ impl Buffer {
     pub(crate) fn try_alloc_gpu(len: usize) -> Result<Self> {
         match device() {
             Some(device) => {
-                let buffer = device
-                    .new_gpu_buffer(len)
-                    .map_err(|_| Error::OutOfMemory(len))?;
+                let buffer = device.new_gpu_buffer(len).map_err(metal_error)?;
                 Ok(Self::new(Storage::Metal(buffer), len))
             }
             None => Self::try_alloc(len),
@@ -111,15 +120,16 @@ impl Buffer {
     pub(crate) fn try_alloc(len: usize) -> Result<Self> {
         #[cfg(all(feature = "metal", target_os = "macos", not(miri)))]
         if let Some(device) = device() {
-            let buffer = device
-                .new_buffer(len)
-                .map_err(|_| Error::OutOfMemory(len))?;
+            let buffer = device.new_buffer(len).map_err(metal_error)?;
             return Ok(Self::new(Storage::Metal(buffer), len));
         }
         let mut blocks = Vec::new();
         blocks
             .try_reserve_exact(len.div_ceil(64))
-            .map_err(|_| Error::OutOfMemory(len))?;
+            .map_err(|_| Error::OutOfMemory {
+                bytes: len,
+                free: None,
+            })?;
         blocks.resize(len.div_ceil(64), Align64([0; 64]));
         Ok(Self::new(Storage::Host(blocks), len))
     }
@@ -132,7 +142,9 @@ impl Buffer {
             let buffer = device.map_file(path).map_err(|e| match e {
                 // Over the memory limit (`active + mapped`): refused before anything is
                 // wired.
-                nuvec_gpu::GpuError::OutOfMemory(n) => Error::OutOfMemory(n),
+                nuvec_gpu::GpuError::OutOfMemory { bytes, free } => {
+                    Error::OutOfMemory { bytes, free }
+                }
                 e => Error::Io(e.to_string()),
             })?;
             let len = buffer.len();
@@ -157,7 +169,9 @@ impl Buffer {
             let buffer = device
                 .map_file_range(path, offset, len)
                 .map_err(|e| match e {
-                    nuvec_gpu::GpuError::OutOfMemory(n) => Error::OutOfMemory(n),
+                    nuvec_gpu::GpuError::OutOfMemory { bytes, free } => {
+                        Error::OutOfMemory { bytes, free }
+                    }
                     e => Error::Io(e.to_string()),
                 })?;
             let len = buffer.len();
@@ -216,8 +230,10 @@ impl Buffer {
             Storage::Cuda(buffer) => {
                 #[cfg(test)]
                 crate::cuda::tests::READS.set(crate::cuda::tests::READS.get() + 1);
-                // SAFETY: the published allocation is initialized and immutable.
-                unsafe { buffer.as_ref().as_slice() }
+                let buffer = buffer.as_ref();
+                buffer.settle().expect("the CUDA stream completes");
+                // SAFETY: the published allocation is immutable, and its producer completed.
+                unsafe { buffer.as_slice() }
             }
             Storage::Host(blocks) => &bytemuck::cast_slice(blocks)[..self.len],
             #[cfg(all(feature = "metal", target_os = "macos", not(miri)))]

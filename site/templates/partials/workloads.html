@@ -60,8 +60,9 @@
           <p>Look for <samp>metal BF16 cast passed</samp>.</p>
         </div>
         <div data-answer="cuda">
-          <h3>CUDA requires a separate build</h3>
-          <p>Choose CPU to run this check with the standard wheel. For NVIDIA on Linux, see <a href="{{ get_url(path='@/docs/python.md') }}#how-do-i-run-python-on-cuda">CUDA builds</a>.</p>
+          <h3>CUDA · Dense, four-bit and attention</h3>
+          <p>Linux with an <a href="{{ get_url(path='@/docs/python.md') }}#how-do-i-run-python-on-cuda">NVIDIA driver 535 or later</a>.</p>
+          <code>python -m nuvec --check cuda</code>
         </div>
         <p data-answer="unknown" hidden>Choose a listed workload and device.</p>
       </div>

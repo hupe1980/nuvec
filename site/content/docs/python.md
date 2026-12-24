@@ -11,7 +11,7 @@ install = "python -m pip install nuvec"
 
 ## How do I install nuvec for Python?
 
-Use CPython 3.11+. The standard wheel runs on the CPU on Linux and supports Metal on Apple Silicon with macOS 15+. The macOS wheels bundle precompiled Metal shaders. NumPy is optional.
+Use CPython 3.11+. The wheels support CUDA on Linux and Metal on Apple Silicon with macOS 15+. The macOS wheels bundle precompiled Metal shaders. NumPy is optional.
 
 ```sh
 python -m pip install nuvec
@@ -36,7 +36,7 @@ print(c)  # array([6], dtype=float32)
 
 `nuvec.random`, `nuvec.linalg`, `nuvec.fast` and `nuvec.metal` match `mlx.core.random`, `mlx.core.linalg`, `mlx.core.fast` and `mlx.core.metal`, including custom Metal kernels (`fast.metal_kernel`). The `linalg` decompositions also accept a GPU stream (MLX requires `stream=mx.cpu`). `nuvec.nn`, `nuvec.optimizers` and `nuvec.utils` are MLX's training stack, and `nuvec.lm` runs local language models. The [API parity check](https://github.com/hupe1980/nuvec/blob/main/scripts/checks/python_surface.py) compares every name and signature with MLX 0.33.
 
-Not available: distributed communication, custom CUDA kernels, `grouped_mm` (CUDA-only in MLX), DLPack and graph export.
+Not available: distributed communication, custom CUDA kernels, `grouped_mm` (CUDA-only in MLX) and graph export.
 
 ## Run your first calculation
 
@@ -80,7 +80,7 @@ Run `python -m pip hash path/to/nuvec.whl` and compare the SHA-256 with the entr
 
 ## How do I select a device?
 
-`nv.gpu` is Metal on Apple Silicon and CUDA in the CUDA wheel. Set the default for the thread, or scope a block with a stream.
+`nv.gpu` is Metal on Apple Silicon and CUDA on Linux, and the default if it is ready. Set another default for the thread, or scope a block with a stream.
 
 ```python
 import nuvec as nv
@@ -102,8 +102,7 @@ for report in nv.device_report():
 |---|---|
 | `ready` | Array operations can run now. |
 | `not_built` | This wheel lacks the backend. |
-| `kernel_only` | The build includes low-level kernels only. |
-| `no_device` | No device is visible. An empty `CUDA_VISIBLE_DEVICES` hides every NVIDIA GPU. |
+| `no_device` | No driver or device is visible. An empty `CUDA_VISIBLE_DEVICES` hides every NVIDIA GPU. |
 | `unsupported` | The device lacks a required capability. |
 | `driver_error` | Runtime initialization failed. For CUDA, check the NVIDIA driver. |
 
@@ -185,9 +184,27 @@ host = np.array(x.T)
 print(host.shape, host.dtype)  # (3, 2) float32
 ```
 
-Imports copy the host data. `np.array(x)` and `np.asarray(x)` evaluate and copy. As in MLX, NumPy `float64` inputs become `float32` unless you pass `dtype=nv.float64`. With `ml-dtypes` installed (`pip install "nuvec[bf16]"`), bfloat16 arrays convert in both directions.
+`np.asarray(x)` evaluates `x` and shares its memory without a copy; from CUDA, it copies `x` to the host. The view is read-only because Nuvec arrays never change. Use `np.array(x)` for a writable copy. Imports copy the host data. As in MLX, NumPy `float64` inputs become `float32` unless you pass `dtype=nv.float64`. With `ml-dtypes` installed (`pip install "nuvec[bf16]"`), bfloat16 arrays convert in both directions.
 
 Save arrays with `nv.save` (`.npy`), `nv.savez`, `nv.savez_compressed`, `nv.save_safetensors` and `nv.save_gguf`. `nv.load` reads all five formats.
+
+## Share arrays with PyTorch, JAX and other libraries
+
+Nuvec arrays implement [DLPack](https://dmlc.github.io/dlpack/latest/python_spec.html), the Python buffer protocol and the [Array API](https://data-apis.org/array-api/latest/) namespace hook:
+
+```python
+import torch
+
+import nuvec as nv
+
+x = nv.arange(6).reshape(2, 3)
+t = torch.from_dlpack(x)
+y = nv.array(t)  # or nv.from_dlpack(t)
+```
+
+Exports reach other libraries as CPU memory. Consumers that support DLPack 1.0 share it read-only. Older ones receive a private copy. PyTorch cannot mark a tensor read-only: pass `copy=True` to `torch.from_dlpack` before changing one in place. Imports accept CPU tensors and copy them. Arrays on CUDA are copied to the host first.
+
+`x.__array_namespace__()` returns `nuvec`, so libraries written for the Array API can find its functions.
 
 ## Train a model
 
@@ -264,7 +281,7 @@ For decoding, use one `nv.nn.AttentionCache(capacity)` per layer and request. `c
 
 ## How can I check a graph without running it?
 
-`nv.validate(*trees)` checks recorded errors and pending CUDA constraints without starting the computation.
+`nv.validate(*trees)` reports errors recorded while the graph was built, without starting the computation.
 
 ```python
 import nuvec as nv
@@ -273,34 +290,28 @@ with nv.stream(nv.cpu):
     x = nv.array([[1.0, 2.0], [3.0, 4.0]])
     y = x @ x
     nv.validate(y)
-    print(nv.cuda_profile(y).status)  # candidate
-    print(nv.cuda_profile(nv.sin(y)).code)  # unsupported_operation
 ```
-
-`nv.cuda_profile` inspects pending operations offline. `nv.cuda_support(y)` also checks the host. `nv.eval_qualified_cuda(y)` rechecks before dispatch and raises `RuntimeError` on refusal.
 
 ## How do I run Python on CUDA?
 
-Build an x86_64 Linux wheel on an NVIDIA host with CPython 3.11+, Rust 1.97+, libclang and CUDA Toolkit 13.2+ (13.3+ for Hopper). The script creates a fresh environment, runs the GPU tests and saves the wheel.
+The standard Linux wheels include CUDA. They need an NVIDIA driver (535 or later) and an Ampere or newer GPU, and no CUDA toolkit.
 
 ```sh
-bash python/check-cuda.sh --output target/cuda-wheels
-python -m pip install target/cuda-wheels/nuvec-*+cu13-*.whl
+pip install nuvec
 python -m nuvec --check cuda
 ```
 
-The wheel targets glibc 2.28+ and GPU compute capability 8.0+. Both wheels install `nuvec`, so choose one per environment. In the CUDA wheel `nv.gpu` selects CUDA.
+A ready GPU is the default device, `nv.gpu`. Float32 keeps its precision; `nv.set_tf32(True)` trades it for [speed](@/docs/gpu.md#which-precision-does-cuda-use).
 
 ```python
 import nuvec as nv
 
-with nv.stream(nv.gpu):
-    w = nv.array([[3.0], [4.0]])
-    y = nv.maximum(nv.array([[1.0, 2.0]]) @ w, 0)
-    print(y.item())  # 11.0
+w = nv.array([[3.0], [4.0]])
+y = nv.maximum(nv.array([[1.0, 2.0]]) @ w, 0)
+print(nv.default_device(), y.item())  # Device(gpu, 0) 11.0
 ```
 
-CUDA runs float32 matrix products, broadcast arithmetic, maximum, exponentials, sigmoid, row sums, concatenation, RMS normalization, softmax, rotary positions and attention, plus float16 and bfloat16 products with `tileiras` on `PATH`. Unsupported graphs raise an error; check them first with `nv.validate`. [CUDA precision and requirements](@/docs/gpu.md#which-precision-does-cuda-use)
+CUDA runs every basic operation and its gradient, and [the CPU the rest](@/docs/gpu.md#does-nuvec-support-cuda).
 
 ## Fit a regression
 

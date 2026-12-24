@@ -96,7 +96,10 @@ fn dot(a: &[f64], b: &[f64]) -> f64 {
 }
 
 fn vec64(a: &Array) -> Vec<f64> {
-    a.astype(DType::F64).to_vec::<f64>().unwrap()
+    nuvec_core::with_stream(nuvec_core::Device::cpu(), || {
+        a.astype(DType::F64).to_vec::<f64>()
+    })
+    .unwrap()
 }
 
 /// Checks the derivatives of `f` at float64 inputs of `shapes` (values in `[lo, hi)`):

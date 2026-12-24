@@ -10,12 +10,9 @@ license = "MIT OR Apache-2.0"
 [lib]
 crate-type = ["cdylib"]
 
-[features]
-cuda = ["nuvec/cuda"]
-
 [dependencies]
 nuvec-nn = { path = "../../../crates/nuvec-nn" }
-nuvec = { path = "../../../crates/nuvec", default-features = false, features = ["metal", "accelerate"] }
+nuvec = { path = "../../../crates/nuvec", default-features = false, features = ["metal", "accelerate", "cuda"] }
 napi = { version = "3", default-features = false, features = ["napi8"] }
 napi-derive = "3"
 
@@ -23,6 +20,8 @@ napi-derive = "3"
 napi-build = "2"
 
 [profile.release]
+lto = "thin"
+codegen-units = 1
 strip = "symbols"
 
 # Stripping the final Mach-O can misalign its LINKEDIT string table on macOS.

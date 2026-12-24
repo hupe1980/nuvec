@@ -328,7 +328,7 @@ await assert.rejects(v.sum().eval({ device: "gpu" }), /matmul/);
 await assert.rejects(y.eval({ device: "cpu", signal: AbortSignal.abort() }), {
   name: "AbortError",
 });
-await assert.rejects(y.eval({ device: "gpu" }), /native Node archive/);
+await assert.rejects(y.eval({ device: "gpu" }), /cpu device/);
 assert.deepEqual(await y.eval(), Float32Array.of(5, 11));
 // A consumer sharing the signal cannot hide a real abort from an active worker.
 for (const scoped of [false, true]) {
@@ -905,7 +905,7 @@ assert.throws(() => nv.nn.mseLoss(trainX, [2, 4]), /two tensors/);
   for (const layer of [new nv.nn.LayerNorm(), new nv.nn.RMSNorm([1, 1])]) {
     await assert.rejects(
       tokens.add(layer.forward(tokens)).eval({ device: "gpu" }),
-      /native Node archive/,
+      /cpu device/,
     );
   }
   await assert.rejects(
@@ -949,7 +949,7 @@ assert.throws(() => nv.nn.mseLoss(trainX, [2, 4]), /two tensors/);
   assert.throws(() => attend(q, k, []), TypeError);
   await assert.rejects(
     causal(v).eval({ device: "gpu" }),
-    /native Node archive/,
+    /cpu device/,
   );
   await assert.rejects(attend(q, k.relu(), v).eval({ device: "gpu" }), /CPU/);
   const short = nv.array([1], [1, 1, 1, 1]);
@@ -1128,7 +1128,7 @@ for (const options of [{}, { causal: true, scale: 0.5 }]) {
   const features = x.matmul(w.transpose());
   const totals = features.reshape([3, 2]).matmul([[1], [1]]);
   assert.deepEqual(totals.evalSync(), Float32Array.of(3, 6, 11));
-  await assert.rejects(totals.eval({ device: "gpu" }), /native Node archive/);
+  await assert.rejects(totals.eval({ device: "gpu" }), /cpu device/);
   await assert.rejects(features.transpose().eval({ device: "gpu" }), /CPU/);
   await assert.rejects(
     features.reshape([3, 2]).add([1, 2]).eval({ device: "gpu" }),
@@ -1151,7 +1151,7 @@ for (const options of [{}, { causal: true, scale: 0.5 }]) {
   const y = x.add(branch);
   assert.deepEqual(y.evalSync(), Float32Array.of(5, 7));
   for (const graph of [y, branch.add(x)])
-    await assert.rejects(graph.eval({ device: "gpu" }), /native Node archive/);
+    await assert.rejects(graph.eval({ device: "gpu" }), /cpu device/);
   const copy = nv.array([[1, 2]]);
   await assert.rejects(branch.add(copy).eval({ device: "gpu" }), /CPU/);
   await assert.rejects(y.add(x).eval({ device: "gpu" }), /CPU/);
@@ -1180,7 +1180,7 @@ for (const options of [{}, { causal: true, scale: 0.5 }]) {
       .reshape(x.shape),
   );
   assert.deepEqual((await out.eval()).slice(0, 2), Float32Array.of(2, 4));
-  await assert.rejects(out.eval({ device: "gpu" }), /native Node archive/);
+  await assert.rejects(out.eval({ device: "gpu" }), /cpu device/);
 }
 {
   const x = nv.array([[1, -1]]);
@@ -1191,7 +1191,7 @@ for (const options of [{}, { causal: true, scale: 0.5 }]) {
     ]),
     new nv.nn.GELU(),
   ).forward(x);
-  await assert.rejects(y.eval({ device: "gpu" }), /native Node archive/);
+  await assert.rejects(y.eval({ device: "gpu" }), /cpu device/);
   for (const graph of [
     x.gelu(),
     y.gelu(),
@@ -1408,9 +1408,9 @@ for (const traditional of [false, true]) {
     assert.throws(() => nv.rope(x, bad), RangeError);
 }
 {
-  // In Node, the CPU runs Wasm; the GPU needs the native archive.
+  // In Node, the CPU runs Wasm; the GPU needs the optional add-on.
   const { runtime, devices } = await nv.doctor();
   assert.match(runtime, /^node /);
   assert.deepEqual(devices.map(d => [d.backend, d.status]), [["cpu", "ready"], ["gpu", "not_built"]]);
-  assert.match(devices[1].action, /native Node archive/);
+  assert.match(devices[1].action, /cpu device/);
 }

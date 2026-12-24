@@ -1,6 +1,6 @@
 # nuvec
 
-> Nuvec reimplements Apple MLX in pure Rust, with no bindings to MLX or any C/C++ library. It provides lazy arrays, autodiff (grad, vjp, jvp, vmap), graph compilation, neural networks, optimizers and local LLM inference. Rust and Python run on CPU, Metal (Apple Silicon, macOS 15+) and selected CUDA operations on Linux. The JavaScript package runs on Wasm and WebGPU in browsers and natively in Node.js. Licensed MIT OR Apache-2.0.
+> Nuvec reimplements Apple MLX in pure Rust, with no bindings to MLX or any C/C++ library. It provides lazy arrays, autodiff (grad, vjp, jvp, vmap), graph compilation, neural networks, optimizers and local LLM inference. Rust and Python run on CPU, Metal (Apple Silicon, macOS 15+) and CUDA (Linux, NVIDIA driver 535+, no toolkit). The JavaScript package runs on Wasm and WebGPU in browsers and natively in Node.js. Licensed MIT OR Apache-2.0.
 
 - Rust: `cargo add nuvec` (one crate; re-exports `nn`, `optimizers` and `lm`)
 - Python: `pip install nuvec` (CPython 3.11+; follows `mlx.core`'s API)
@@ -23,6 +23,7 @@
 ## GPU
 
 - [Metal, CUDA and GPU profiling](https://hupe1980.github.io/nuvec/docs/gpu/)
+- [Support matrix](https://hupe1980.github.io/nuvec/docs/support/): what runs on CPU, Metal, CUDA and in the browser
 - [Fused and custom Metal kernels](https://hupe1980.github.io/nuvec/docs/kernels/)
 - [Quantization](https://hupe1980.github.io/nuvec/docs/quantization/)
 

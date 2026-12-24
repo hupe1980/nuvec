@@ -1,75 +1,59 @@
-import { selectCheckpoint } from "./checkpoint.js";
-import { loadDecoder } from "nuvec/lm";
+import { checkpoints } from "./checkpoint.js";
+import { deleteModel, listModels, loadDecoder } from "nuvec/lm";
 
-const files = document.querySelector("#files");
-const prompt = document.querySelector("#prompt");
-const generate = document.querySelector("#generate");
-const stop = document.querySelector("#stop");
-const unload = document.querySelector("#unload");
-const status = document.querySelector("#status");
+const [picker, prompt, generate, stop, remove, status] =
+  ["model", "prompt", "generate", "stop", "remove", "status"].map(id => document.getElementById(id));
 const answer = document.querySelector("output");
-const counter = document.querySelector("#bytes");
-let model, selected;
+const megabytes = bytes => Math.round(bytes / 1e6);
+let model;
+
+for (const { id, name } of checkpoints) picker.add(new Option(name, id));
+const selected = () => checkpoints.find(checkpoint => checkpoint.id === picker.value);
+
+function release() {
+  model?.dispose();
+  model = undefined;
+}
+
+// Whether the next completion starts with a download.
+async function describe() {
+  const { name, bytes, chunksSHA256 } = selected();
+  const kept = (await listModels()).some(entry => entry.chunksSHA256 === chunksSHA256 && entry.bytes >= bytes);
+  remove.disabled = !kept;
+  status.textContent = kept ? `${name} is stored in this browser.`
+    : `Complete downloads ${name} once (${megabytes(bytes)} MB).`;
+}
 
 // Leave adapter selection to the worker. A capability check cannot guarantee a device.
-if (!globalThis.isSecureContext || !navigator.gpu) {
-  files.disabled = generate.disabled = true;
-  document.querySelector("#file-help").hidden = true;
-  files.closest("form").before(status);
+if (globalThis.isSecureContext && navigator.gpu) {
+  await describe().catch(error => { status.textContent = error.message; });
+} else {
+  picker.disabled = generate.disabled = true;
   status.textContent = globalThis.isSecureContext
     ? "WebGPU is unavailable. Use a browser with hardware WebGPU enabled."
     : "WebGPU requires a secure page. Use HTTPS or localhost.";
 }
 
-function release() {
-  model?.dispose();
-  model = undefined;
-  unload.disabled = true;
-}
-
-unload.onclick = () => {
+picker.onchange = () => {
   release();
-  status.textContent = "Model unloaded. Complete will load the selected files again.";
+  answer.textContent = "";
+  return describe();
+};
+
+remove.onclick = async () => {
+  release();
+  await deleteModel(selected().chunksSHA256);
+  await describe();
   generate.focus();
 };
 
-files.onchange = () => {
-  release();
-  answer.textContent = status.textContent = "";
-  selected = undefined;
-  files.setCustomValidity("");
-  if (!files.files.length) {
-    status.textContent = "Choose both files to start.";
-    return;
-  }
-  try {
-    selected = selectCheckpoint(files.files);
-    status.textContent = `${selected.checkpoint.name} selected`;
-  } catch (error) {
-    files.setCustomValidity(error.message);
-    status.textContent = error.message;
-  }
-};
-
-const encoder = new TextEncoder();
-function measurePrompt() {
-  const bytes = encoder.encode(prompt.value).length;
-  const over = bytes > 4096;
-  counter.textContent = `${bytes} / 4096 UTF-8 bytes${over ? " · shorten prompt" : ""}`;
-  counter.classList.toggle("over", over);
-  prompt.setAttribute("aria-invalid", String(over));
-  prompt.setCustomValidity(over ? `Prompt uses ${bytes} UTF-8 bytes. Shorten it to 4096 bytes or fewer.` : "");
-}
-prompt.oninput = measurePrompt;
-measurePrompt();
-
 document.querySelector("form").onsubmit = async event => {
   event.preventDefault();
-  if (generate.disabled || !selected) return;
-  const name = selected.checkpoint.name;
+  if (generate.disabled) return;
+  const checkpoint = selected(), { name, weights, tokenizer } = checkpoint;
   const controller = new AbortController();
   const { signal } = controller;
-  files.disabled = generate.disabled = prompt.disabled = unload.disabled = true;
+  picker.disabled = generate.disabled = prompt.disabled = remove.disabled = true;
   stop.disabled = false;
   stop.focus();
   stop.onclick = () => {
@@ -80,15 +64,21 @@ document.querySelector("form").onsubmit = async event => {
   answer.textContent = "";
   try {
     if (!model) {
-      status.textContent = "Loading local files…";
-      model = await loadDecoder({ ...selected, signal });
+      status.textContent = `Loading ${name}…`;
+      model = await loadDecoder({
+        checkpoint, weights, tokenizer, signal,
+        onProgress({ loaded, total }) {
+          status.textContent = loaded === total ? `Verifying ${name}…`
+            : `Downloading ${name}: ${megabytes(loaded)} of ${megabytes(total ?? checkpoint.bytes)} MB`;
+        },
+      });
     }
     status.textContent = `${name} · Processing prompt…`;
     const start = performance.now();
     let first;
     const result = await model.generate(prompt.value, {
       signal,
-      maxTokens: 32,
+      maxTokens: 256,
       onText(chunk) {
         if (first === undefined) {
           first = Math.round(performance.now() - start);
@@ -104,17 +94,12 @@ document.querySelector("form").onsubmit = async event => {
     status.textContent = `Finished · ${name} · ${reason} · ${result.promptTokens} input tokens · ${count} output tokens · ${timing} · ${elapsed} ms total`;
   } catch (error) {
     if (!["context", "cancelled"].includes(error.code)) release();
-    if (error.code === "cancelled") status.textContent = "Stopped";
-    else if (error.code === "context" && error.promptTokens !== undefined) {
-      const excess = error.promptTokens - error.maxPromptTokens;
-      status.textContent = `Remove at least ${excess} token${excess === 1 ? "" : "s"} and retry. Prompt length: ${error.promptTokens} tokens. Limit: ${error.maxPromptTokens}.`;
-    }
-    else status.textContent = error.message;
+    status.textContent = error.code === "cancelled" ? "Stopped" : error.message;
   } finally {
-    files.disabled = generate.disabled = prompt.disabled = false;
+    picker.disabled = generate.disabled = prompt.disabled = false;
     stop.disabled = true;
     stop.onclick = null;
-    unload.disabled = !model;
+    remove.disabled = !model;
     if (document.activeElement === document.body || document.activeElement === stop) prompt.focus();
   }
 };

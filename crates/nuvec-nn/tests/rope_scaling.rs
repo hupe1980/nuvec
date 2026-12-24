@@ -30,7 +30,10 @@ fn get(name: &str) -> &'static Array {
 }
 
 fn values(a: &Array) -> Vec<f64> {
-    a.astype(DType::F64).to_vec::<f64>().unwrap()
+    nuvec::with_stream(nuvec::Device::cpu(), || {
+        a.astype(DType::F64).to_vec::<f64>()
+    })
+    .unwrap()
 }
 
 /// Elements within `tol` of the expected, relative to the larger of 1 and its magnitude.

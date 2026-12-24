@@ -1,9 +1,9 @@
 /** Prepare CPU execution before synchronous reads or gradients in a lazy browser import. */
 export function ready(): Promise<void>;
-/** A backend's state: `ready`, or why not (`not_built`, `no_device`, `driver_error`) and what to do. */
+/** A backend's state: `ready`, or why not (`not_built`, `no_device`, `unsupported`, `driver_error`) and what to do. */
 export interface DeviceStatus {
   backend: "cpu" | "gpu";
-  status: "ready" | "not_built" | "no_device" | "driver_error";
+  status: "ready" | "not_built" | "no_device" | "unsupported" | "driver_error";
   action: string;
   /** The native addon's backend. */
   name?: string;

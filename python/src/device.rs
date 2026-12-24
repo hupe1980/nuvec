@@ -30,7 +30,7 @@ pub(crate) enum DeviceType {
 }
 
 fn gpu() -> Device {
-    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    #[cfg(target_os = "linux")]
     if !nuvec::metal::is_available() {
         return Device {
             kind: DeviceKind::Cuda,
@@ -294,7 +294,7 @@ pub(crate) fn is_available(device: DeviceArg) -> bool {
     match device.0.kind {
         DeviceKind::Cpu => true,
         DeviceKind::Gpu => nuvec::metal::is_available(),
-        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        #[cfg(target_os = "linux")]
         DeviceKind::Cuda => nuvec::device_report()[2].status == nuvec::BackendStatus::Ready,
     }
 }
@@ -328,7 +328,22 @@ pub(crate) fn device_info<'py>(
             gpu.recommended_working_set,
         )?;
         info.set_item("max_buffer_length", gpu.max_buffer_length)?;
-    } else {
+        return Ok(info);
+    }
+    #[cfg(target_os = "linux")]
+    if device.kind == DeviceKind::Cuda {
+        let gpu = nuvec::memory::cuda_device_info().map_err(error)?;
+        let (major, minor) = gpu.compute_capability;
+        info.set_item("device_name", gpu.name)?;
+        info.set_item("uuid", gpu.uuid)?;
+        info.set_item("architecture", format!("sm_{major}{minor}"))?;
+        info.set_item("compute_capability_major", major)?;
+        info.set_item("compute_capability_minor", minor)?;
+        info.set_item("total_memory", gpu.total_bytes)?;
+        info.set_item("free_memory", gpu.free_bytes)?;
+        return Ok(info);
+    }
+    {
         info.set_item("device_name", "cpu")?;
     }
     Ok(info)
@@ -413,6 +428,13 @@ pub(crate) fn set_memory_limit(limit: usize) -> usize {
 #[pyfunction]
 pub(crate) fn set_cache_limit(limit: usize) -> usize {
     nuvec::memory::set_cache_limit(limit)
+}
+
+/// Lets float32 products and attention round their factors to TF32 (ten mantissa bits) where a
+/// GPU multiplies it faster, for the whole process. Returns the setting before. Off by default.
+#[pyfunction]
+pub(crate) fn set_tf32(enabled: bool) -> bool {
+    nuvec::set_tf32(enabled)
 }
 
 /// Sets the wired limit and returns the previous one.

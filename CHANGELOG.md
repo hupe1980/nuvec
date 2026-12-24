@@ -6,6 +6,43 @@ All notable changes to nuvec are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Every Linux build includes CUDA: `pip install nuvec`, `cargo add nuvec` and `npm install nuvec` need only the NVIDIA driver (535 or later), neither a toolkit nor headers.
+- CUDA runs every basic operation and gradient, and every language model family, in the dtype of the checkpoint. Before, it ran float32 arithmetic, reductions and a four-bit Qwen3 decoder. Packed products cover all affine widths and groups, MXFP4, MXFP8 and mixtures of experts.
+- `Batcher` serves on CUDA with paged keys and values. Four requests at once decode 1,214 tokens per second with Qwen3-0.6B-4bit on an A40 (mlx-lm: 443) and 267 with Qwen3-8B-4bit (mlx-lm: 103).
+- `npm install nuvec` adds a Metal or CUDA add-on for Node.js on Apple Silicon and Linux x64 and arm64 as an optional dependency.
+- `loadDecoder` in `nuvec/lm` accepts URLs: it downloads a model once, keeps it in the browser's private file system and verifies it on every load. `onProgress` reports the download; `listModels` and `deleteModel` manage stored models.
+- Python shares arrays, without a copy except from CUDA: the buffer protocol (`np.asarray(x)`, `memoryview(x)`), DLPack 1.x (`x.__dlpack__()`, `nv.from_dlpack`, and `nv.array` of a tensor from another library) and the Array API hook (`x.__array_namespace__()`, `nv.__array_namespace_info__()`).
+- `set_tf32` (Rust and Python) lets float32 matrix products, packed products and attention round their factors to TF32 on CUDA and on M5, as MLX does by default.
+- `Array::host_view` borrows an evaluated array's memory with its strides. `nuvec_cpu::affine_matmul` multiplies by packed affine weights of 1 to 6 or 8 bits. `memory::available_memory` reports the bytes left, and `CudaDeviceInfo` has `uuid` and `free_bytes`.
+
+### Changed
+
+- **Breaking:** on Linux, CUDA is the default device when it is ready, as in MLX. `CUDA_VISIBLE_DEVICES=""` or `with_stream(Device::cpu(), ..)` selects the CPU.
+- **Breaking:** the `cuda` feature is on by default. The `+cu13` wheels, `DeviceReport::array_support`, `BackendStatus::KernelOnly` and the variables `NUVEC_CUDA_TF32` and `NUVEC_CUDA_GEMM_TILES` are gone.
+- **Breaking:** `CudaProfile`, `CudaSupport`, `eval_qualified_cuda`, `fast::plan_cuda_attention` and Python's `cuda_profile`, `cuda_support` and `eval_qualified_cuda` are gone. `validate` reports the errors recorded in a graph.
+- **Breaking:** `Error::OutOfMemory` and `OpErrorKind::OutOfMemory` have the fields `bytes` and `free`, the bytes left under the memory limit.
+- **Breaking:** `np.asarray(x)` returns a read-only view. Use `np.array(x)` for a writable copy.
+- **Breaking:** quantized products on the CPU keep a row's bits independent of the row count only under `with_row_exact`, as on the GPU.
+- **Breaking:** `nuvec_cpu::affine_row` and its variants are replaced by `affine_matmul`, and `graph::Primitive::Broadcast` holds a `Shape`.
+- **Breaking:** browser generation accepts 4,096 positions and prompts of 32,768 bytes, up from 512 positions.
+- CPU and CUDA operations take each other's arrays. On a CUDA host, the CPU runs what has no CUDA kernel (float64, complex64, `linalg`, collectives), as beside Metal. Before, both were refused.
+- The memory functions (`memory::active_memory`, `nv.set_cache_limit`, …), `nv.device_info` and the batcher's and pipeline's memory budgets work on CUDA.
+- CUDA language models: on an A40, a 512-token prompt takes 11.8 ms with Qwen3-0.6B-4bit (MLX 0.33: 15.2) and 102 ms with Qwen3-8B-4bit (MLX: 103). After a 128-token prompt, a token takes 2.8 ms (MLX: 4.5) and 10.6 ms (MLX: 15.7).
+- CUDA matrix products, packed products and attention run on hand-written tensor-core kernels. Bfloat16 products reach 112 TFLOP/s at 4,096 and 110 at 8,192 on an A40 (MLX 0.33: 107 and 110). Float32 attention over 32 heads × 2,048² takes 2.0 ms (MLX with TF32 off: 9.0).
+- CUDA fuses element-wise chains into one kernel, with and without `compile`, and replays repeated kernel sequences as graphs in which independent kernels overlap. It waits only when the host reads a value, at the end of an evaluation and before memory returns to the driver.
+- Quantized CPU products of several rows are 4 to 15× faster, and x86-64 picks AVX2 and FMA at run time.
+- Python calls take 0.93× the time of MLX's on average.
+- Browser generation is faster at every length (Qwen3-0.6B, Chrome, M4 Pro): 5 ms per token instead of 7.1, and a 512-token prompt takes 137 ms. With `shader-f16` the key and value cache takes half the memory.
+- Strided element-wise, cast and copy Metal kernels are 2–3× faster on four-dimensional attention layouts. Masked attention backward goes from 0.91× to 1.03× MLX, a transformer training step from 0.94× to 0.97–0.99×.
+- `just bench-browser` compares the browser decoder with WebLLM.
+
+### Fixed
+
+- Python on CUDA: `nv.maximum(x, 0)` and other operations with a number no longer fail with "mixed devices" after the same number was used on the CPU.
+- Loading a model larger than the memory limit fails before it reads the weights on CUDA too.
+
 ## [0.27.0] - 2026-12-23
 
 ### Added

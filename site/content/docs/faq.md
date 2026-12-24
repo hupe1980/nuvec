@@ -1,6 +1,6 @@
 +++
 title = "Frequently asked questions"
-description = "Answers to common questions about nuvec: how it relates to MLX, mlx-rs, Candle and Burn, supported hardware, Linux, Python, browsers, training, stability and license."
+description = "Answers about nuvec: how it relates to MLX, mlx-rs, Candle and Burn, which hardware it supports, Python, browsers, training, stability and license."
 weight = 150
 [extra]
 group = "Project"
@@ -32,7 +32,7 @@ Apple Silicon (M1 or later) with macOS 15 or newer.
 
 ## Does nuvec run on Linux?
 
-Yes. Rust and Python use the CPU by default. [CUDA builds](@/docs/gpu.md#does-nuvec-support-cuda) support selected NVIDIA operations, including [four-bit Qwen3 inference](@/docs/llm.md). Check available devices with `python -m nuvec` or `nuvec::device_report()`.
+Yes. Rust and Python use the NVIDIA GPU by default if [CUDA is ready](@/docs/gpu.md#does-nuvec-support-cuda), which takes only the driver, and the CPU otherwise. Arrays, gradients and [language models](@/docs/llm.md) run on both. Check available devices with `python -m nuvec` or `nuvec::device_report()`.
 
 ## Can I use it from Python?
 

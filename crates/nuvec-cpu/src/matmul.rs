@@ -98,6 +98,94 @@ pub trait Gemm: Copy + Default + sealed::Sealed + 'static {
     );
 }
 
+#[cfg(all(feature = "accelerate", target_vendor = "apple", not(miri)))]
+#[link(name = "Accelerate", kind = "framework")]
+unsafe extern "C" {
+    #[link_name = "cblas_sgemm$NEWLAPACK"]
+    fn sgemm(
+        order: i32,
+        trans_a: i32,
+        trans_b: i32,
+        m: i32,
+        n: i32,
+        k: i32,
+        alpha: f32,
+        a: *const f32,
+        lda: i32,
+        b: *const f32,
+        ldb: i32,
+        beta: f32,
+        c: *mut f32,
+        ldc: i32,
+    );
+}
+#[cfg(all(feature = "accelerate", target_vendor = "apple", not(miri)))]
+const ROW_MAJOR: i32 = 101;
+#[cfg(all(feature = "accelerate", target_vendor = "apple", not(miri)))]
+const COLUMN_MAJOR: i32 = 102;
+#[cfg(all(feature = "accelerate", target_vendor = "apple", not(miri)))]
+const NO_TRANSPOSE: i32 = 111;
+#[cfg(all(feature = "accelerate", target_vendor = "apple", not(miri)))]
+const TRANSPOSE: i32 = 112;
+
+/// `out[j · m + i] = Σ x[i · k + p] · w[j · k + p]`: contiguous rows by contiguous weight
+/// columns, written column by column.
+#[cfg(not(miri))]
+pub(crate) fn gemm_columns(m: usize, k: usize, x: &[f32], w: &[f32], out: &mut [f32]) {
+    let n = out.len() / m;
+    assert!(x.len() == m * k && w.len() == n * k && out.len() == m * n);
+    #[cfg(all(feature = "accelerate", target_vendor = "apple"))]
+    if let (Ok(m), Ok(n), Ok(k)) = (i32::try_from(m), i32::try_from(n), i32::try_from(k)) {
+        // SAFETY: the lengths were checked above; `beta = 0` overwrites `out`.
+        unsafe {
+            sgemm(
+                COLUMN_MAJOR,
+                TRANSPOSE,
+                NO_TRANSPOSE,
+                m,
+                n,
+                k,
+                1.,
+                x.as_ptr(),
+                k,
+                w.as_ptr(),
+                k,
+                0.,
+                out.as_mut_ptr(),
+                m,
+            );
+        }
+        return;
+    }
+    // SAFETY: the lengths were checked above, and the strides stay within them.
+    unsafe {
+        gemm::gemm::<f32>(
+            m,
+            n,
+            k,
+            out.as_mut_ptr(),
+            m as isize,
+            1,
+            false,
+            x.as_ptr(),
+            1,
+            k as isize,
+            w.as_ptr(),
+            k as isize,
+            1,
+            1.0,
+            1.0,
+            false,
+            false,
+            false,
+            #[cfg(not(target_arch = "wasm32"))]
+            gemm::Parallelism::Rayon(0),
+            #[cfg(target_arch = "wasm32")]
+            gemm::Parallelism::None,
+        );
+    }
+}
+
 // Accept dense weights stored in either orientation without a transpose copy.
 // Keep small, broadcast and reversed products in Rust.
 #[cfg(all(feature = "accelerate", target_vendor = "apple", not(miri)))]
@@ -117,29 +205,6 @@ unsafe fn linear_sgemm(
     let (Ok(m), Ok(n), Ok(k)) = (i32::try_from(m), i32::try_from(n), i32::try_from(k)) else {
         return false;
     };
-    #[link(name = "Accelerate", kind = "framework")]
-    unsafe extern "C" {
-        #[link_name = "cblas_sgemm$NEWLAPACK"]
-        fn sgemm(
-            order: i32,
-            trans_a: i32,
-            trans_b: i32,
-            m: i32,
-            n: i32,
-            k: i32,
-            alpha: f32,
-            a: *const f32,
-            lda: i32,
-            b: *const f32,
-            ldb: i32,
-            beta: f32,
-            c: *mut f32,
-            ldc: i32,
-        );
-    }
-    const ROW_MAJOR: i32 = 101;
-    const NO_TRANSPOSE: i32 = 111;
-    const TRANSPOSE: i32 = 112;
     let (trans_b, ldb) = match (b.row_stride, b.col_stride) {
         (stride, 1) if stride == n as isize => (NO_TRANSPOSE, n),
         (1, stride) if stride == k as isize => (TRANSPOSE, k),

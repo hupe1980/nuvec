@@ -1,9 +1,9 @@
 //! The serving batcher never loses, starves or corrupts a request: one-token
 //! prompts, prompts that can never fit, requests that outgrow the cache, cancellation, and
 //! the paged cache's edge cases. On the tiny fixture models of `tests/lm.rs`; skipped
-//! without a Metal device.
+//! without a Metal or CUDA device.
 
-#![cfg(target_os = "macos")]
+#![cfg(any(target_os = "macos", target_os = "linux"))]
 
 use std::path::PathBuf;
 
@@ -14,12 +14,24 @@ use nuvec_lm::{
 };
 
 fn gpu() -> bool {
-    set_default_stream(Stream::default_for(Device::gpu(0)));
-    let ok = (&Array::from(1.0f32) + 1.0).eval().is_ok();
-    if !ok {
-        eprintln!("skipped: no Metal device");
+    let backend = if cfg!(target_os = "macos") {
+        "metal"
+    } else {
+        "cuda"
+    };
+    let device = Device::from_backend(backend).and_then(|device| {
+        set_default_stream(Stream::default_for(device));
+        (&Array::from(1.0f32) + 1.0).eval()
+    });
+    if let Err(e) = &device {
+        assert_ne!(
+            std::env::var("NUVEC_REQUIRE_GPU").as_deref(),
+            Ok("1"),
+            "{e}"
+        );
+        eprintln!("skipped: {e}");
     }
-    ok
+    device.is_ok()
 }
 
 /// A fixture's model and its prompt.
@@ -121,6 +133,39 @@ fn one_token_prompts_are_served() {
                 Some(FinishReason::Length),
                 "{name}: request {i}"
             );
+        }
+    }
+}
+
+/// Four requests of different lengths at a time yield `generate`'s tokens, in every family with
+/// its own kind of layer.
+#[test]
+fn four_requests_yield_the_tokens_of_each_alone() {
+    if !gpu() {
+        return;
+    }
+    for name in [
+        "qwen3_f32",
+        "qwen3_moe_f32",
+        "gpt_oss_f32",
+        "gemma4_e_f32",
+        "qwen3_5_f32",
+    ] {
+        let (model, prompt) = fixture(name);
+        let options = BatcherOptions {
+            blocks: Some(64),
+            block_size: 4,
+            max_batch: 4,
+            ..Default::default()
+        };
+        let mut batcher = Batcher::new(&model, options).unwrap();
+        let prompts: Vec<&[u32]> = vec![&prompt[..5], &prompt[1..4], &prompt[2..8], &prompt[..1]];
+        for p in &prompts {
+            batcher.submit(p.to_vec(), greedy(12)).unwrap();
+        }
+        let (tokens, _) = run(&mut batcher, prompts.len(), 100);
+        for (p, tokens) in prompts.iter().zip(&tokens) {
+            assert_eq!(tokens, &solo(&model, p, 12), "{name}: {} tokens", p.len());
         }
     }
 }

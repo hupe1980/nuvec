@@ -13,13 +13,11 @@ publish = false
 name = "nuvec_python"
 crate-type = ["cdylib"]
 
-[features]
-cuda = ["nuvec/cuda"]
-
 [dependencies]
 half.workspace = true
-nuvec = { workspace = true, features = ["accelerate", "metal", "lm"] }
+nuvec = { workspace = true, features = ["accelerate", "cuda", "metal", "lm"] }
 numpy = { version = "0.30", features = ["half"] }
+smallvec.workspace = true
 pyo3 = { version = "0.30", features = ["abi3-py311", "experimental-inspect"] }
 
 [lints]

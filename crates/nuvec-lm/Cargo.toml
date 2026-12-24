@@ -1,6 +1,6 @@
 [package]
 name = "nuvec-lm"
-description = "Language model inference and fine-tuning on Apple Silicon: quantized MLX checkpoints, Hugging Face Hub downloads, speculative decoding and batched serving"
+description = "Language model inference and fine-tuning on Metal, CUDA and CPU: quantized MLX checkpoints, Hugging Face Hub downloads, speculative decoding and batched serving"
 exclude.workspace = true
 version.workspace = true
 edition.workspace = true
@@ -11,7 +11,7 @@ authors.workspace = true
 homepage.workspace = true
 documentation = "https://docs.rs/nuvec-lm"
 readme.workspace = true
-keywords = ["mlx", "llm", "inference", "apple-silicon", "metal"]
+keywords = ["mlx", "llm", "inference", "metal", "cuda"]
 categories = ["science", "text-processing"]
 
 [dependencies]

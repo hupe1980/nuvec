@@ -20,6 +20,7 @@ metal = ["nuvec-core/metal"]
 
 [dependencies]
 nuvec-core.workspace = true
+smallvec.workspace = true
 
 [dev-dependencies]
 # Peak memory of compiled checkpointed graphs (tests/checkpoint_memory.rs).

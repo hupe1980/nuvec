@@ -1,6 +1,7 @@
-"""Installed-wheel CUDA checks. Qualification requires a real NVIDIA GPU."""
+"""CUDA through the installed wheel. Skipped without an NVIDIA GPU."""
 
 import os
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 
@@ -25,13 +26,16 @@ def _relu(a: nv.array) -> nv.array:
 
 
 @pytest.fixture(autouse=True)
-def require_cuda() -> None:
+def require_cuda() -> Iterator[None]:
     report = nv.device_report()[2]
     if not report.is_ready:
         if os.environ.get("NUVEC_REQUIRE_GPU") == "1":
             pytest.fail(str(report))
         pytest.skip(str(report))
-    assert _native._current_backend() == "cpu"
+    assert _native._current_backend() == "cuda"
+    # Outside `_use("cuda")` the tests compute references.
+    with _use("cpu"):
+        yield
 
 
 @pytest.mark.parametrize("depth,width,rows_per_request", [(17, 11, (3, 32)), (64, 64, (64, 128))])
@@ -56,8 +60,6 @@ def test_cuda_projection(depth: int, width: int, rows_per_request: tuple[int, in
             np.testing.assert_allclose(actual, expected, rtol=1e-4, atol=1e-4)
             np.testing.assert_allclose(actual, cpu, rtol=1e-4, atol=1e-4)
             np.testing.assert_allclose(total.__array__(), expected.sum(1), rtol=1e-4, atol=1e-4)
-    with pytest.raises(RuntimeError, match="CUDA"), _use("cuda"):
-        nv.eval(nv.sin(w))
     assert _native._current_backend() == "cpu"
     assert nv.array([1.0]).item() == 1.0
 
@@ -72,8 +74,7 @@ def test_cuda_sigmoid() -> None:
             assert _native._backend(actual) == "cuda"
             np.testing.assert_array_max_ulp(actual.__array__(), ref, maxulp=3)
         assert nv.sigmoid(x).__array__()[0, 1] > 0
-        with pytest.raises(RuntimeError, match="mixed devices"):
-            nv.eval(_swiglu(x, cpu))
+        assert _native._backend(_swiglu(x, cpu)) == "cuda"
 
 
 def test_cuda_gated_projection() -> None:
@@ -96,55 +97,13 @@ def test_cuda_gated_projection() -> None:
 
 
 def test_cuda_validation() -> None:
-    cpu = nv.array([[1.0, 2.0]])
     with _use("cuda"):
         x = nv.array([[1.0, 2.0]])
         y = x + x
-        for bad, reason in [(y + cpu, "mixed devices"), (y.sum(axis=0), "axes")]:
-            counters = nv.cuda_stats()
-            report = nv.cuda_profile(bad)
-            assert report.status == "unsupported"
-            assert report.code == (
-                "mixed_device" if reason == "mixed devices" else "unsupported_operation"
-            )
-            assert nv.cuda_support(bad).code == report.code
-            with pytest.raises(RuntimeError, match=report.code):
-                nv.eval_qualified_cuda(bad)
-            with pytest.raises(RuntimeError, match=reason) as rejected:
-                nv.validate(bad)
-            with pytest.raises(RuntimeError) as direct:
-                nv.eval(bad)
-            assert str(rejected.value) == str(direct.value)
-            assert report.code in str(direct.value)
-            assert counters == nv.cuda_stats()
-            assert not _native._is_evaluated(y) and _native._current_backend() == "cuda"
-
-
-def test_strict_cuda_matches_admission() -> None:
-    with _use("cuda"):
-        x = nv.array([[1.0, 2.0], [3.0, 4.0]])
-        y = x @ x
-        before = nv.cuda_stats()
-        decision = nv.cuda_support(y)
-        if decision.status == "qualified":
-            nv.eval_qualified_cuda(y)
-            assert _native._is_evaluated(y)
-        else:
-            assert decision.code in (
-                "untested_host",
-                "math_override",
-                "platform",
-                "missing_identity",
-            )
-            with pytest.raises(RuntimeError, match=decision.code):
-                nv.eval_qualified_cuda(y)
-            assert nv.cuda_stats() == before and not _native._is_evaluated(y)
-        second = x @ x
-        if decision.status == "qualified":
-            nv.eval_qualified_cuda(second)
-            assert _native._is_evaluated(second)
-        for result in (y, second):
-            np.testing.assert_array_equal(result.__array__(), [[7, 10], [15, 22]])
+        counters = nv.cuda_stats()
+        nv.validate(y, y.astype(nv.complex64))
+        assert counters == nv.cuda_stats()
+        assert not _native._is_evaluated(y) and _native._current_backend() == "cuda"
 
 
 def test_cuda_readback() -> None:
@@ -166,6 +125,8 @@ def test_cuda_maximum() -> None:
     a = np.array([[-np.inf, -0.0, np.nan], [np.inf, 1e-40, -2]], np.float32)
     b = np.array([0, np.nan, 3], np.float32)
     cpu = nv.array(a)
+    # A constant that the CPU used first must not reach a CUDA operation.
+    np.testing.assert_array_equal(_relu(cpu).__array__(), np.maximum(a, 0))
     with _use("cuda"):
         x, y = nv.array(a), nv.array(b)
         for actual, ref in [
@@ -182,8 +143,9 @@ def test_cuda_maximum() -> None:
             scalar = nv.array(value).__array__()
             assert scalar.item() == value and np.signbit(scalar) == np.signbit(value)
             assert not np.signbit(_relu(x).__array__()[0, 1])
-        with pytest.raises(RuntimeError, match="mixed devices"):
-            nv.validate(nv.maximum(x, cpu))
+        np.testing.assert_array_equal(
+            nv.maximum(x, cpu).__array__(), np.maximum(x.__array__(), cpu.__array__())
+        )
 
 
 def test_cuda_stats() -> None:
@@ -207,6 +169,14 @@ def test_cuda_stats() -> None:
         assert nv.cuda_stats() == after
         del pending
         released = nv.cuda_stats()
+        assert nv.get_active_memory() == released.active_bytes
+        assert nv.get_peak_memory() == released.peak_bytes
+        info = nv.device_info()
+        assert info["architecture"].startswith("sm_") and info["uuid"].startswith("GPU-")
+        assert 0 < info["free_memory"] <= info["total_memory"]
+        limit = nv.set_cache_limit(0)
+        assert nv.get_cache_memory() == 0
+        assert nv.set_cache_limit(limit) == 0
         assert released.active_bytes == before.active_bytes
         assert released.peak_bytes == after.peak_bytes
         assert released.cached_bytes >= after.cached_bytes
@@ -260,8 +230,9 @@ def test_cuda_concatenate() -> None:
             np.testing.assert_array_equal(
                 z.__array__(), np.concatenate([data[:, ::-1], data], axis)
             )
-        with pytest.raises(RuntimeError, match="mixed devices"):
-            nv.validate(nv.concatenate([x, cpu]))
+        np.testing.assert_array_equal(
+            nv.concatenate([x, cpu]).__array__(), np.concatenate([data, cpu.__array__()])
+        )
 
 
 def test_cuda_rms_norm() -> None:
@@ -280,8 +251,8 @@ def test_cuda_rms_norm() -> None:
                 nv.validate(y)
                 assert _native._backend(y) == "cuda"
                 np.testing.assert_allclose(y.__array__(), expected, rtol=2e-5, atol=1e-6)
-        with pytest.raises(RuntimeError, match="mixed devices"):
-            nv.validate(nv.fast.rms_norm(nv.array([[1.0, 2.0]]), cpu, 1e-5))
+        mixed = nv.fast.rms_norm(nv.array([[3.0, 3.0]]), cpu, 1e-5)
+        np.testing.assert_allclose(mixed.__array__(), [[1.0, 1.0]], rtol=2e-5)
 
 
 def test_cuda_attention() -> None:
@@ -301,15 +272,17 @@ def test_cuda_attention() -> None:
             a, b, c = (x.swapaxes(1, 2).astype(np.float64) for x in data)
             scores = (a @ b.swapaxes(-1, -2)) * (0.125 if scale is None else scale)
             weights = np.exp(scores - scores.max(-1, keepdims=True))
+            # From nine queries the factors keep 21 of 24 bits.
+            atol = 1e-5 if nq < 9 else 1e-4
             np.testing.assert_allclose(
-                y.__array__(), (weights / weights.sum(-1, keepdims=True)) @ c, atol=1e-5, rtol=2e-5
+                y.__array__(), (weights / weights.sum(-1, keepdims=True)) @ c, atol=atol, rtol=2e-5
             )
         short = nv.array(np.ones((1, 1, 1, 32), np.float32))
-        with pytest.raises(ValueError, match="64"):
-            nv.validate(nv.fast.scaled_dot_product_attention(short, short, short, scale=1.0))
+        y = nv.fast.scaled_dot_product_attention(short, short, short, scale=1.0)
+        np.testing.assert_array_equal(y.__array__(), np.ones((1, 1, 1, 32)))
         x = nv.array(np.ones((1, 1, 1, 64), np.float32))
-        with pytest.raises(RuntimeError, match="mixed devices"):
-            nv.validate(nv.fast.scaled_dot_product_attention(x, cpu, x, scale=1.0))
+        mixed = nv.fast.scaled_dot_product_attention(x, cpu, x, scale=1.0)
+        np.testing.assert_array_equal(mixed.__array__(), np.ones((1, 1, 1, 64)))
 
 
 def test_cuda_compiled_outputs() -> None:
@@ -354,8 +327,9 @@ def test_packed_weights() -> None:
         nv.validate(dense)
         assert _native._backend(dense) == "cuda" and not _native._is_evaluated(dense)
         np.testing.assert_array_equal(dense.__array__(), np.tile(np.arange(8) * 0.5 - 1, (1, 8)))
-        with pytest.raises(ValueError):
-            nv.dequantize(*weights, group_size=32, bits=8)
+        dense = nv.dequantize(*weights, group_size=32, bits=8)
+        codes = np.array([0x10, 0x32, 0x54, 0x76])
+        np.testing.assert_array_equal(dense.__array__(), np.tile(codes * 0.5 - 1, (1, 8)))
 
 
 def test_cuda_concurrent_preflight() -> None:
@@ -368,10 +342,10 @@ def test_cuda_concurrent_preflight() -> None:
             start.wait(timeout=30)
             for i in range(500):
                 y = inputs[(i + index) % 2] @ w
-                assert nv.cuda_profile(y).status == "candidate"
+                nv.validate(y)
                 assert not _native._is_evaluated(y)
                 assert np.all(y.__array__() == 2)
-        assert _native._current_backend() == "cpu"
+        assert _native._current_backend() == "cuda"
 
     with _use("cuda"):
         before = nv.cuda_stats()
@@ -403,7 +377,6 @@ def test_cuda_rope(traditional: bool) -> None:
     data = np.random.default_rng(42).normal(size=(2, 3, 5, 64)).astype(np.float32)
     expected = _rope(nv.array(data), traditional).__array__()
     with _use("cuda"):
-        x = nv.array(data)
-    y = _rope(x, traditional)
+        y = _rope(nv.array(data), traditional)
     assert _native._backend(y) == "cuda"
     np.testing.assert_allclose(y.__array__(), expected, atol=1e-5)

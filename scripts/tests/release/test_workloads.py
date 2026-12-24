@@ -22,6 +22,7 @@ class WorkloadGuide(unittest.TestCase):
                 expected.append(f"python -m nuvec --check {device}{suffix}")
                 self.assertIn(f"{device} {label} passed", template)
                 self.assertEqual(template.count(f'data-answer="{work}-{device}"'), 1)
+        expected.append("python -m nuvec --check cuda")
         self.assertEqual(commands, expected)
         for key in ("cuda", "unknown"):
             self.assertEqual(template.count(f'data-answer="{key}"'), 1)

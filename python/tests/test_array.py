@@ -83,8 +83,9 @@ def test_numpy_protocol():
     assert n.dtype == np.int8 and n.tolist() == [[1, 2], [3, 4]]
     assert np.array(a, dtype=np.float64).dtype == np.float64
     assert np.asarray(a.T).tolist() == [[1, 3], [2, 4]]
+    assert np.asarray(a, copy=False).tolist() == a.tolist()
     with pytest.raises(ValueError, match="copy"):
-        np.asarray(a, copy=False)
+        np.asarray(a, dtype=np.float64, copy=False)
     b = nv.array(np.array([1.5, 2.5]).astype(">f4"))
     assert b.tolist() == [1.5, 2.5]
 

@@ -19,9 +19,11 @@ fn memory_functions_track_the_allocator() {
         assert_eq!(memory::physical_memory(), info.physical_memory);
     }
     if !metal::is_available() {
-        // No Metal: every figure is zero and limits change nothing (MLX's CPU build).
-        assert_eq!(memory::stats(), memory::MemoryStats::default());
-        assert_eq!(memory::set_memory_limit(1 << 20), 0);
+        if memory::available_memory().is_none() {
+            // No GPU: every figure is zero and limits change nothing (MLX's CPU build).
+            assert_eq!(memory::stats(), memory::MemoryStats::default());
+            assert_eq!(memory::set_memory_limit(1 << 20), 0);
+        }
         assert_eq!(memory::set_wired_limit(1 << 20), Ok(0));
         assert!(metal::device_info().is_none());
         assert!(!metal::nax().is_active());

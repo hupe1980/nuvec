@@ -24,8 +24,14 @@ fn targets(rng: &mut Rng, n: usize, vocab: usize) -> Array {
 fn assert_close(name: &str, got: &Array, want: &Array, tol: f64) {
     assert_eq!(got.shape(), want.shape(), "{name}: shape");
     assert_eq!(got.dtype(), want.dtype(), "{name}: dtype");
-    let g = got.astype(DType::F64).to_vec::<f64>().unwrap();
-    let w = want.astype(DType::F64).to_vec::<f64>().unwrap();
+    let g = nuvec_core::with_stream(nuvec_core::Device::cpu(), || {
+        got.astype(DType::F64).to_vec::<f64>()
+    })
+    .unwrap();
+    let w = nuvec_core::with_stream(nuvec_core::Device::cpu(), || {
+        want.astype(DType::F64).to_vec::<f64>()
+    })
+    .unwrap();
     let scale = w.iter().fold(0.0f64, |m, v| m.max(v.abs())).max(1e-3);
     for (i, (a, b)) in g.iter().zip(&w).enumerate() {
         assert!(

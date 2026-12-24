@@ -104,7 +104,7 @@ async function run(startup) {
       worst = Math.max(worst, delta);
     }
   }
-  const first = block.start();
+  const first = block.start(65);
   await rejects(() => block.append(first, x.subarray(1)), "shape");
   check(submits === 1, "invalid input dispatched");
   for (let i=0; i<65; i++) await compare(first, i, i+1, decode);
@@ -114,28 +114,28 @@ async function run(startup) {
   block.cancel(first);
   for (const n of [1,32,33,65,32,32,32,32]) {
     const before = bindings;
-    const id = block.start();
+    const id = block.start(65);
     await compare(id, 0, n, prefill);
     if (n < 65) await compare(id, n, n+1, decode);
     check(bindings - before === 2, "only key rotation and attention need new bindings");
     block.cancel(id);
   }
   for (let i=0; i<100; i++) {
-    const old = block.start();
+    const old = block.start(65);
     const pending = block.append(old, x.subarray(1024,2048));
     block.cancel(old);
     await rejects(() => pending, "stale");
-    const id = block.start();
+    const id = block.start(65);
     block.cancel(old);
     await rejects(() => block.append(old, x), "stale");
     await compare(id, 0, 1, []);
     block.cancel(id);
   }
-  const last = block.start();
+  const last = block.start(65);
   device.destroy();
   await device.lost;
   await rejects(() => block.append(last, x), "stale");
-  await rejects(() => block.start(), "disposed");
+  await rejects(() => block.start(65), "disposed");
   block.dispose();
   for (let i=0; i<5; i++) {
     const t = performance.now();

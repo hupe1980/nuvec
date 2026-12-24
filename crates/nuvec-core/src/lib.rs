@@ -39,13 +39,9 @@
 //! Reductions (`sum`, `mean`, `max`, `argmax`, …) work over any axes and layouts;
 //! `matmul` broadcasts batch dimensions and uses a SIMD GEMM on the CPU.
 //!
-//! Linux defaults to CPU. The `cuda` feature enables explicit [`Device::cuda`]
-//! selection for f32 graphs, same-type f16 or bf16 matrix products (cuTile),
-//! and contiguous group-64 affine four-bit products with f32 or bf16 operands.
-//! Half matrix products accumulate in f32 and return the input dtype. Unsupported CUDA operations return an error.
-//!
-//! On Apple Silicon the CPU and Metal share memory. Operations without a Metal
-//! kernel (for example float64) run on the CPU over the same memory.
+//! The default device is Metal on Apple Silicon, and on Linux a CUDA GPU (the `cuda`
+//! feature, [`Device::cuda`]) or else the CPU. Operations without a GPU kernel (for example
+//! float64) run on the CPU, and arrays of every device mix in one graph.
 //!
 //! ```
 //! use nuvec_core::{Device, array, with_stream};
@@ -79,15 +75,12 @@ mod axes;
 mod batching;
 mod buffer;
 mod cast;
+#[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
+mod composed;
 mod conv;
 mod creation;
 #[cfg(all(feature = "cuda", target_os = "linux"))]
 mod cuda;
-mod cuda_check;
-mod cuda_support;
-mod cuda_update;
-pub use cuda_check::CudaProfile;
-pub use cuda_support::CudaSupport;
 mod custom;
 mod derivatives;
 mod device;
@@ -109,6 +102,8 @@ mod products;
     allow(dead_code)
 )]
 mod fused;
+#[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
+mod fusion;
 mod gpu;
 pub mod graph;
 mod index;
@@ -136,7 +131,7 @@ mod view;
 #[doc(hidden)]
 pub use creation::__private;
 
-pub use array::Array;
+pub use array::{Array, HostView};
 pub use axes::{Axes, Axis, IntoShape, ScanOptions, VarOptions};
 pub use custom::{
     CustomFunction, CustomFunctionFlat, checkpoint, checkpoint_flat, custom_function,
@@ -181,7 +176,7 @@ pub mod prelude {
 /// Products with at most this many rows give each row the bits of the same row's
 /// one-row product: dense matrix products in float32, float16 and bfloat16 always, and
 /// quantized and gathered (mixture-of-experts) products built or evaluated under
-/// [`with_row_exact`] (on the CPU always). See the `nuvec` crate's "Determinism" section.
+/// [`with_row_exact`]. See the `nuvec` crate's "Determinism" section.
 pub const ROW_INDEPENDENT_ROWS: usize = 8;
 
 thread_local! {
@@ -206,6 +201,21 @@ pub fn with_row_exact<R>(f: impl FnOnce() -> R) -> R {
     }
     let _restore = Restore(ROW_EXACT.with(|r| r.replace(true)));
     f()
+}
+
+static TF32: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Lets float32 products and attention round their factors to TF32, which keeps ten of the 23
+/// mantissa bits, where a GPU multiplies it faster. Returns the setting before. Off by
+/// default. It applies to the whole process and to everything evaluated afterwards.
+/// [`with_row_exact`] takes precedence, and other types are unaffected.
+pub fn set_tf32(on: bool) -> bool {
+    TF32.swap(on, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether float32 factors may round to TF32 ([`set_tf32`]).
+pub fn tf32() -> bool {
+    TF32.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Whether products evaluated or built on this thread are row-exact

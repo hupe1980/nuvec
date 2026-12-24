@@ -1,12 +1,12 @@
 +++
 title = "Run and fine-tune LLMs in Rust"
-description = "How to load MLX and Hugging Face checkpoints, stream text, serve batched requests, split models across Macs and train LoRA adapters with nuvec::lm and the nuvec command."
+description = "Load MLX and Hugging Face checkpoints, stream text, serve batched requests and train LoRA adapters in Rust on Metal, CUDA and CPU, or with the nuvec command."
 weight = 90
 [extra]
 group = "Libraries"
 +++
 
-`nuvec::lm` (default feature `lm` of the `nuvec` crate) runs mlx-lm's models in Rust on CPU, Metal or CUDA: `LocalModel` for text, `generate` for token IDs, `Batcher` for many requests and `tuner` for LoRA. The `nuvec` command wraps it (`nuvec run`, `nuvec lora`; see [Command line](#command-line)). [Check CUDA support](#run-qwen3-on-cuda) before choosing a model for NVIDIA hardware.
+`nuvec::lm` (default feature `lm` of the `nuvec` crate) runs mlx-lm's models in Rust on CPU, Metal or CUDA: `LocalModel` for text, `generate` for token IDs, `Batcher` for many requests and `tuner` for LoRA. The `nuvec` command wraps it (`nuvec run`, `nuvec lora`; see [Command line](#command-line)). On Linux it [uses an NVIDIA GPU](#run-a-model-on-cuda) when one is ready.
 
 For browser inference, [run four-bit Qwen3-0.6B or Qwen3-0.6B-Base on WebGPU](@/docs/javascript.md#run-qwen3-in-a-browser) with two local files. The model list below covers the Rust runtime.
 
@@ -86,18 +86,15 @@ The example adds a retrieval instruction to the query only. It embeds each text 
 
 For this model, prefer Metal on Apple Silicon. Metal keeps the original bfloat16 weights. CPU converts them once to float32 for inference. Allow room for the original 1.19 GB snapshot, the 2.38 GB CPU weights during conversion and temporary arrays.
 
-## Run Qwen3 on CUDA
+## Run a model on CUDA
 
-From a source checkout on a [supported NVIDIA host](@/docs/gpu.md#can-i-run-a-quantized-decoder-on-cuda), download the checkpoint once. The example reads the downloaded directory.
+On a [supported NVIDIA host](@/docs/gpu.md#does-nuvec-support-cuda) the GPU is the default device, so every command and example on this page uses it:
 
 ```sh
-hf download mlx-community/Qwen3-0.6B-4bit --revision 73e3e38d981303bc594367cd910ea6eb48349da8 --local-dir ./qwen3
-cargo run --release --locked -p nuvec --features cuda --example generate -- \
-  --device cuda --model ./qwen3 --ignore-chat-template \
-  --prompt "The capital of France is" --max-tokens 16
+nuvec run mlx-community/Qwen3-8B-4bit "Write a haiku about Rust"
 ```
 
-Choose `--device cpu` or `--device metal` to run the same prompt elsewhere. Omit the CUDA feature on a Mac. An explicit device request fails if that backend is unavailable.
+To choose a device in the source checkout's example, pass `--device cuda`, `metal` or `cpu`. An explicit request fails if that backend is unavailable.
 
 ## First GPU request
 
@@ -273,7 +270,7 @@ See [benchmarks](@/docs/benchmarks.md) for the numbers and [speculative decoding
 
 ## Batched decoding
 
-For long-running batches, `Batcher::new_quantized(&model, options)` selects eight-bit affine pages with one scale and bias per 64 components. This supports single-device full-attention Qwen3 with head widths 64/128 and query-to-KV head ratios 1/2/4/8. Every request inherits the pool format from its first position. Leave `GenerateOptions::kv_quant` at its default when submitting. `Batcher::new` selects dense pages.
+For long-running batches, `Batcher::new_quantized(&model, options)` selects eight-bit affine pages with one scale and bias per 64 components. This supports single-device full-attention Qwen3 with head widths 64/128 and query-to-KV head ratios 1/2/4/8. Every request inherits the pool format from its first position. Leave `GenerateOptions::kv_quant` at its default when submitting. `Batcher::new` selects dense pages. Quantized pages have kernels on Metal only; use dense ones on CUDA.
 
 For bf16 activations the packed KV arrays require 68 bytes per 64 components, compared with 128 bytes in dense storage. `batcher.kv_capacity_bytes()` reports the configured array payload across its layers. Weights, temporaries and allocator overhead also contribute to whole-run peak. Quantization can change tokens. `row_exact` compares the same quantized format and prompt chunk schedule. With `PagedCache::new_quantized`, insert an empty sequence or import a cache with matching codes, scales and biases. Call `KvCache::to_quantized` before the first forward for the same quantization schedule.
 

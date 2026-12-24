@@ -679,7 +679,7 @@ test("prefill stops at each chunk boundary and preserves the balanced tail", asy
       resume();
     },
   } });
-  const rows = [], tokens = new Uint32Array(210);
+  const rows = [], tokens = new Uint32Array(800);
   const model = { async append(handle, ids, intermediate) {
     assert.equal(handle, 42);
     assert.equal(intermediate, true);
@@ -688,25 +688,25 @@ test("prefill stops at each chunk boundary and preserves the balanced tail", asy
   for (const stop of [1, 2, 3]) {
     turns = rows.length = 0;
     assert.equal(await prefill(model, 42, tokens, () => turns === stop), null);
-    assert.deepEqual(rows, [64, 64, 50].slice(0, stop));
+    assert.deepEqual(rows, [256, 256, 256].slice(0, stop));
   }
   turns = rows.length = 0;
   const tail = await prefill(model, 42, tokens);
-  assert.deepEqual(rows, [64, 64, 50]);
+  assert.deepEqual(rows, [256, 256, 256]);
   assert.equal(tail.length, 32);
   assert.equal(turns, 0);
-  for (let n = 1; n <= 512; n++) {
+  for (let n = 1; n <= 1025; n++) {
     const ids = Uint32Array.from({ length: n }, (_, i) => i);
     let at = 0, calls = 0;
     const rest = await prefill({ async append(_, part) {
-      assert.ok(part.length > 0 && part.length <= 65);
+      assert.ok(part.length > 0 && part.length <= 256);
       assert.deepEqual(part, ids.slice(at, at + part.length));
       at += part.length;
       calls++;
     } }, 42, ids);
     assert.deepEqual(rest, ids.slice(at));
-    assert.ok(rest.length >= 1 && rest.length <= 65);
-    assert.equal(calls + 1, Math.ceil(n / 65));
+    assert.ok(rest.length >= 1 && rest.length <= 256);
+    assert.equal(calls + 1, Math.ceil(n / 256));
   }
   delete globalThis.scheduler;
   let stopped = false;
@@ -752,13 +752,13 @@ test("decoder stop isolates requests and retires an unresponsive worker", async 
 
   const model = await open();
   const before = worker.last;
-  await assert.rejects(model.generate("🙂".repeat(1025)), { code: "context" });
+  await assert.rejects(model.generate("🙂".repeat(8193)), { code: "context" });
   assert.equal(worker.last, before);
-  const over = model.generate("1".repeat(482), { maxTokens: 32 });
-  worker.reply({ overflow: 482 });
-  await assert.rejects(over, { code: "context", promptTokens: 482, maxPromptTokens: 481, maxTokens: 32 });
-  const limit = model.generate("🙂".repeat(1024));
-  assert.equal(worker.last.prompt.byteLength, 4096);
+  const over = model.generate("1".repeat(4066), { maxTokens: 32 });
+  worker.reply({ overflow: 4066 });
+  await assert.rejects(over, { code: "context", promptTokens: 4066, maxPromptTokens: 4065, maxTokens: 32 });
+  const limit = model.generate("🙂".repeat(8192));
+  assert.equal(worker.last.prompt.byteLength, 32768);
   assert.equal(worker.last.cancellable, false);
   worker.reply({ result: { text: "", tokens: [], promptTokens: 1, finishReason: "eos" } });
   assert.equal((await limit).finishReason, "eos");
@@ -839,32 +839,27 @@ test("decoder stop isolates requests and retires an unresponsive worker", async 
     await assert.rejects(fresh.generate("again"), { code: "disposed" });
   }
   const inconsistent = await open();
-  const tooLong = inconsistent.generate("1".repeat(482), { maxTokens: 32 });
-  worker.reply({ result: { ...result, promptTokens: 482 } });
+  const tooLong = inconsistent.generate("1".repeat(4066), { maxTokens: 32 });
+  worker.reply({ result: { ...result, promptTokens: 4066 } });
   await assert.rejects(tooLong, { code: "runtime" });
   await assert.rejects(inconsistent.generate("again"), { code: "disposed" });
 
-  for (const overflow of [481, 481.5, 3 * 482 + 1, "482", Infinity, null]) {
+  for (const overflow of [4065, 4065.5, 3 * 4066 + 1, "4066", Infinity, null]) {
     const bad = await open();
-    const refused = bad.generate("1".repeat(482), { maxTokens: 32 });
+    const refused = bad.generate("1".repeat(4066), { maxTokens: 32 });
     worker.reply({ overflow });
     await assert.rejects(refused, { code: "runtime" });
     await assert.rejects(bad.generate("retry"), { code: "disposed" });
   }
 });
 
-test("the browser example accepts exactly one matching file pair in either order", async () => {
-  const { checkpoints, selectCheckpoint } = await import("../examples/qwen3/checkpoint.js");
-  const tokenizer = { name: "tokenizer.json", size: 1 };
+test("the browser example pins its downloads by revision and digest", async () => {
+  const { checkpoints } = await import("../examples/qwen3/checkpoint.js");
   for (const checkpoint of checkpoints) {
-    const weights = { name: "model.safetensors", size: checkpoint.bytes };
-    for (const files of [[weights, tokenizer], [tokenizer, weights]]) {
-      assert.deepEqual(selectCheckpoint(files), { weights, tokenizer, checkpoint });
-    }
-    for (const files of [[], [weights], [tokenizer], [weights, weights], [weights, tokenizer, tokenizer],
-      [weights, { ...tokenizer, size: 0 }], [{ ...weights, size: 1 }, tokenizer]]) {
-      assert.throws(() => selectCheckpoint(files), /model\.safetensors/);
-    }
+    for (const [key, file] of [["weights", "model.safetensors"], ["tokenizer", "tokenizer.json"]])
+      assert.match(checkpoint[key], RegExp(`^https://huggingface\\.co/mlx-community/[\\w.-]+/resolve/[a-f0-9]{40}/${file}$`));
+    for (const key of ["headerSHA256", "tokenizerSHA256", "chunksSHA256"])
+      assert.match(checkpoint[key], /^[a-f0-9]{64}$/);
   }
 });
 

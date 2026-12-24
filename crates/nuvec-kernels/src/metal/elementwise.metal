@@ -3,9 +3,10 @@
 // Element-wise kernels: unary, binary (including comparisons), select, and strided copy.
 //
 // Variants: `_c` for contiguous operands (each operand is either laid out like the output or
-// a broadcast scalar, chosen by a flag), `_g` for any layout (shape plus signed strides), and
-// `_g3` for layouts of at most three (collapsed) dimensions on a 3-D grid, whose offsets need
-// no divisions (MLX's `_nd1` to `_nd3` kernels), and `_g3s` the same with 32-bit offsets.
+// a broadcast scalar, chosen by a flag) and `_g` for any layout (shape plus signed strides) on
+// a 3-D grid: x and y the two innermost dimensions, z the leading ones, with `NUVEC_ROW`
+// elements of a row per thread and 32-bit offsets. `_g3` is `_g` with 64-bit offsets and one
+// element per thread; copies of 16-byte units also have `_g3s`, its 32-bit form.
 // Every operand also takes an element offset, so views bind their buffer at offset 0.
 
 #include "common.h"
@@ -110,9 +111,14 @@ template <typename T, typename U, typename Op>
     constant int* shape [[buffer(3)]],
     constant long* a_strides [[buffer(4)]],
     constant int& ndim [[buffer(5)]],
-    uint i [[thread_position_in_grid]]) {
+    uint3 p [[thread_position_in_grid]]) {
     a = ew_input<0>(a, out);
-    out[i] = Op()(a[a_off + loc(i, shape, a_strides, ndim)]);
+    array<int, 1> at = row_locs<1>(p, shape, {a_strides}, ndim);
+    int n, o = row_out(p, shape, ndim, n);
+    for (int i = 0; i < n; ++i) {
+        out[o + i] = Op()((a + a_off)[at[0]]);
+        at[0] += int(a_strides[ndim - 1]);
+    }
 }
 
 template <typename T, typename U, typename Op>
@@ -140,10 +146,16 @@ template <typename T, typename U, typename Op>
     constant long* a_strides [[buffer(6)]],
     constant long* b_strides [[buffer(7)]],
     constant int& ndim [[buffer(8)]],
-    uint i [[thread_position_in_grid]]) {
+    uint3 p [[thread_position_in_grid]]) {
     a = ew_input<0>(a, out);
     b = ew_input<1>(b, out);
-    out[i] = Op()(a[a_off + loc(i, shape, a_strides, ndim)], b[b_off + loc(i, shape, b_strides, ndim)]);
+    array<int, 2> at = row_locs<2>(p, shape, {a_strides, b_strides}, ndim);
+    int n, o = row_out(p, shape, ndim, n);
+    for (int i = 0; i < n; ++i) {
+        out[o + i] = Op()((a + a_off)[at[0]], (b + b_off)[at[1]]);
+        at[0] += int(a_strides[ndim - 1]);
+        at[1] += int(b_strides[ndim - 1]);
+    }
 }
 
 // The `_c` kernels with `NUVEC_PER_THREAD` elements per thread: operands offset once per
@@ -265,12 +277,18 @@ template <typename T>
     constant long* a_strides [[buffer(9)]],
     constant long* b_strides [[buffer(10)]],
     constant int& ndim [[buffer(11)]],
-    uint i [[thread_position_in_grid]]) {
+    uint3 p [[thread_position_in_grid]]) {
     c = ew_input<0>(c, out);
     a = ew_input<1>(a, out);
     b = ew_input<2>(b, out);
-    bool take = c[c_off + loc(i, shape, c_strides, ndim)] != 0;
-    out[i] = take ? a[a_off + loc(i, shape, a_strides, ndim)] : b[b_off + loc(i, shape, b_strides, ndim)];
+    array<int, 3> at = row_locs<3>(p, shape, {c_strides, a_strides, b_strides}, ndim);
+    int n, o = row_out(p, shape, ndim, n);
+    for (int i = 0; i < n; ++i) {
+        out[o + i] = (c + c_off)[at[0]] != 0 ? (a + a_off)[at[1]] : (b + b_off)[at[2]];
+        at[0] += int(c_strides[ndim - 1]);
+        at[1] += int(a_strides[ndim - 1]);
+        at[2] += int(b_strides[ndim - 1]);
+    }
 }
 
 template <typename T, typename U, typename Op>
@@ -283,7 +301,7 @@ template <typename T, typename U, typename Op>
     constant int& ndim [[buffer(5)]],
     uint3 p [[thread_position_in_grid]]) {
     a = ew_input<0>(a, out);
-    out[out3(p, shape)] = Op()(a[a_off + loc3(p, a_strides)]);
+    out[out3(p, shape, ndim)] = Op()(a[a_off + loc3(p, shape, a_strides, ndim)]);
 }
 
 template <typename T, typename U, typename Op>
@@ -300,38 +318,7 @@ template <typename T, typename U, typename Op>
     uint3 p [[thread_position_in_grid]]) {
     a = ew_input<0>(a, out);
     b = ew_input<1>(b, out);
-    out[out3(p, shape)] = Op()(a[a_off + loc3(p, a_strides)], b[b_off + loc3(p, b_strides)]);
-}
-
-template <typename T, typename U, typename Op>
-[[kernel]] void unary_g3s(
-    device const T* a [[buffer(0), function_constant(ew_has_input_0)]],
-    device U* out [[buffer(1)]],
-    constant long& a_off [[buffer(2)]],
-    constant int* shape [[buffer(3)]],
-    constant long* a_strides [[buffer(4)]],
-    constant int& ndim [[buffer(5)]],
-    uint3 p [[thread_position_in_grid]]) {
-    a = ew_input<0>(a, out);
-    out[out3s(p, shape)] = Op()((a + a_off)[loc3s(p, a_strides)]);
-}
-
-template <typename T, typename U, typename Op>
-[[kernel]] void binary_g3s(
-    device const T* a [[buffer(0), function_constant(ew_has_input_0)]],
-    device const T* b [[buffer(1), function_constant(ew_has_input_1)]],
-    device U* out [[buffer(2)]],
-    constant long& a_off [[buffer(3)]],
-    constant long& b_off [[buffer(4)]],
-    constant int* shape [[buffer(5)]],
-    constant long* a_strides [[buffer(6)]],
-    constant long* b_strides [[buffer(7)]],
-    constant int& ndim [[buffer(8)]],
-    uint3 p [[thread_position_in_grid]]) {
-    a = ew_input<0>(a, out);
-    b = ew_input<1>(b, out);
-    out[out3s(p, shape)] =
-        Op()((a + a_off)[loc3s(p, a_strides)], (b + b_off)[loc3s(p, b_strides)]);
+    out[out3(p, shape, ndim)] = Op()(a[a_off + loc3(p, shape, a_strides, ndim)], b[b_off + loc3(p, shape, b_strides, ndim)]);
 }
 
 template <typename T>
@@ -343,7 +330,7 @@ template <typename T>
     constant long* a_strides [[buffer(4)]],
     constant int& ndim [[buffer(5)]],
     uint3 p [[thread_position_in_grid]]) {
-    out[out3(p, shape)] = a[a_off + loc3(p, a_strides)];
+    out[out3(p, shape, ndim)] = a[a_off + loc3(p, shape, a_strides, ndim)];
 }
 
 template <typename T>
@@ -355,7 +342,7 @@ template <typename T>
     constant long* a_strides [[buffer(4)]],
     constant int& ndim [[buffer(5)]],
     uint3 p [[thread_position_in_grid]]) {
-    out[out3s(p, shape)] = (a + a_off)[loc3s(p, a_strides)];
+    out[out3s(p, shape, ndim)] = (a + a_off)[loc3s(p, shape, a_strides, ndim)];
 }
 
 // One element broadcast to `n`, 16 bytes per thread (MLX's scalar copy, `copy_s`).
@@ -381,29 +368,6 @@ template <typename T>
 }
 
 template <typename T>
-[[kernel]] void select_g3s(
-    device const uchar* c [[buffer(0), function_constant(ew_has_input_0)]],
-    device const T* a [[buffer(1), function_constant(ew_has_input_1)]],
-    device const T* b [[buffer(2), function_constant(ew_has_input_2)]],
-    device T* out [[buffer(3)]],
-    constant long& c_off [[buffer(4)]],
-    constant long& a_off [[buffer(5)]],
-    constant long& b_off [[buffer(6)]],
-    constant int* shape [[buffer(7)]],
-    constant long* c_strides [[buffer(8)]],
-    constant long* a_strides [[buffer(9)]],
-    constant long* b_strides [[buffer(10)]],
-    constant int& ndim [[buffer(11)]],
-    uint3 p [[thread_position_in_grid]]) {
-    c = ew_input<0>(c, out);
-    a = ew_input<1>(a, out);
-    b = ew_input<2>(b, out);
-    bool take = (c + c_off)[loc3s(p, c_strides)] != 0;
-    out[out3s(p, shape)] =
-        take ? (a + a_off)[loc3s(p, a_strides)] : (b + b_off)[loc3s(p, b_strides)];
-}
-
-template <typename T>
 [[kernel]] void select_g3(
     device const uchar* c [[buffer(0), function_constant(ew_has_input_0)]],
     device const T* a [[buffer(1), function_constant(ew_has_input_1)]],
@@ -421,8 +385,8 @@ template <typename T>
     c = ew_input<0>(c, out);
     a = ew_input<1>(a, out);
     b = ew_input<2>(b, out);
-    bool take = c[c_off + loc3(p, c_strides)] != 0;
-    out[out3(p, shape)] = take ? a[a_off + loc3(p, a_strides)] : b[b_off + loc3(p, b_strides)];
+    bool take = c[c_off + loc3(p, shape, c_strides, ndim)] != 0;
+    out[out3(p, shape, ndim)] = take ? a[a_off + loc3(p, shape, a_strides, ndim)] : b[b_off + loc3(p, shape, b_strides, ndim)];
 }
 
 // Gathers any layout into a contiguous buffer (by element size).
@@ -434,8 +398,13 @@ template <typename T>
     constant int* shape [[buffer(3)]],
     constant long* a_strides [[buffer(4)]],
     constant int& ndim [[buffer(5)]],
-    uint i [[thread_position_in_grid]]) {
-    out[i] = a[a_off + loc(i, shape, a_strides, ndim)];
+    uint3 p [[thread_position_in_grid]]) {
+    array<int, 1> at = row_locs<1>(p, shape, {a_strides}, ndim);
+    int n, o = row_out(p, shape, ndim, n);
+    for (int i = 0; i < n; ++i) {
+        out[o + i] = (a + a_off)[at[0]];
+        at[0] += int(a_strides[ndim - 1]);
+    }
 }
 
 // ── Instantiations (host names: nuvec_<family>_<op>_<dtype>_<variant>) ──────
@@ -446,10 +415,8 @@ template <typename T>
     template [[host_name("nuvec_unary_" #op "_" #name "_cn")]] [[kernel]] void unary_cn<T, U, Op>( \
         device const T*, device U*, constant long&, constant uint&, constant uint&, uint);   \
     template [[host_name("nuvec_unary_" #op "_" #name "_g")]] [[kernel]] void unary_g<T, U, Op>( \
-        device const T*, device U*, constant long&, constant int*, constant long*, constant int&, uint); \
-    template [[host_name("nuvec_unary_" #op "_" #name "_g3")]] [[kernel]] void unary_g3<T, U, Op>( \
         device const T*, device U*, constant long&, constant int*, constant long*, constant int&, uint3); \
-    template [[host_name("nuvec_unary_" #op "_" #name "_g3s")]] [[kernel]] void unary_g3s<T, U, Op>( \
+    template [[host_name("nuvec_unary_" #op "_" #name "_g3")]] [[kernel]] void unary_g3<T, U, Op>( \
         device const T*, device U*, constant long&, constant int*, constant long*, constant int&, uint3);
 
 #define NUVEC_BINARY(op, Op, name, T, U)                                                                \
@@ -460,11 +427,8 @@ template <typename T>
         constant uint&, uint);                                                                          \
     template [[host_name("nuvec_binary_" #op "_" #name "_g")]] [[kernel]] void binary_g<T, U, Op>(      \
         device const T*, device const T*, device U*, constant long&, constant long&, constant int*,     \
-        constant long*, constant long*, constant int&, uint);                                          \
+        constant long*, constant long*, constant int&, uint3);                                          \
     template [[host_name("nuvec_binary_" #op "_" #name "_g3")]] [[kernel]] void binary_g3<T, U, Op>(    \
-        device const T*, device const T*, device U*, constant long&, constant long&, constant int*,     \
-        constant long*, constant long*, constant int&, uint3);                                         \
-    template [[host_name("nuvec_binary_" #op "_" #name "_g3s")]] [[kernel]] void binary_g3s<T, U, Op>(  \
         device const T*, device const T*, device U*, constant long&, constant long&, constant int*,     \
         constant long*, constant long*, constant int&, uint3);
 
@@ -588,20 +552,14 @@ NUVEC_BINARY(ne, Ne, complex64, complex64_t, nbool)
     template [[host_name("nuvec_select_" #bits "_g")]] [[kernel]] void select_g<T>(                \
         device const uchar*, device const T*, device const T*, device T*, constant long&,           \
         constant long&, constant long&, constant int*, constant long*, constant long*,              \
-        constant long*, constant int&, uint);                                                       \
+        constant long*, constant int&, uint3);                                                       \
     template [[host_name("nuvec_select_" #bits "_g3")]] [[kernel]] void select_g3<T>(              \
         device const uchar*, device const T*, device const T*, device T*, constant long&,           \
         constant long&, constant long&, constant int*, constant long*, constant long*,              \
         constant long*, constant int&, uint3);                                                      \
-    template [[host_name("nuvec_select_" #bits "_g3s")]] [[kernel]] void select_g3s<T>(            \
-        device const uchar*, device const T*, device const T*, device T*, constant long&,           \
-        constant long&, constant long&, constant int*, constant long*, constant long*,              \
-        constant long*, constant int&, uint3);                                                      \
     template [[host_name("nuvec_copy_" #bits "_g")]] [[kernel]] void copy_g<T>(                    \
-        device const T*, device T*, constant long&, constant int*, constant long*, constant int&, uint); \
-    template [[host_name("nuvec_copy_" #bits "_g3")]] [[kernel]] void copy_g3<T>(                  \
         device const T*, device T*, constant long&, constant int*, constant long*, constant int&, uint3); \
-    template [[host_name("nuvec_copy_" #bits "_g3s")]] [[kernel]] void copy_g3s<T>(                \
+    template [[host_name("nuvec_copy_" #bits "_g3")]] [[kernel]] void copy_g3<T>(                  \
         device const T*, device T*, constant long&, constant int*, constant long*, constant int&, uint3); \
     template [[host_name("nuvec_fill_" #bits)]] [[kernel]] void fill<T>(                          \
         device const T*, device T*, constant long&, constant uint&, uint);

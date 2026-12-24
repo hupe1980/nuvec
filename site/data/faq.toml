@@ -21,7 +21,7 @@ link = "See all commands"
 
 [[questions]]
 question = "How fast is nuvec compared to MLX?"
-answer = "Throughput depends on the model, prompt length and batch size. The benchmark archive includes matched runs on Apple Silicon."
+answer = "Throughput depends on the model, prompt length and batch size. On an NVIDIA A40, Qwen3-8B-4bit decodes a token in 10.6 ms after a 128-token prompt (MLX 0.33: 15.7). The benchmark archive has matched runs on Apple Silicon."
 page = "benchmarks.md"
 link = "benchmarks"
 
@@ -34,14 +34,14 @@ link = "See cache examples"
 
 [[questions]]
 question = "Can I check a graph before running it?"
-answer = "Yes. Use `Scheduled::validate()` in Rust or `nv.validate()` in Python to check recorded errors and pending CUDA constraints before execution."
+answer = "Yes. Use `Scheduled::validate()` in Rust or `nv.validate()` in Python to find errors such as mismatched shapes before anything runs."
 page = "python.md"
 anchor = "#how-can-i-check-a-graph-without-running-it"
 link = "See an example"
 
 [[questions]]
 question = "Which hardware does nuvec support?"
-answer = "Rust and Python run on CPU and on Apple Silicon with Metal on macOS 15+. Linux x86-64 CUDA builds support selected operations and four-bit Qwen3 inference. Browsers use Wasm on CPU and WebGPU for inference."
+answer = "Rust and Python run on CPU and on Apple Silicon with Metal on macOS 15+. On Linux, CUDA runs arrays, gradients and every language model family with only the NVIDIA driver installed. Browsers use Wasm on CPU and WebGPU for inference."
 page = "gpu.md"
 anchor = "#does-nuvec-support-cuda"
 link = "Check CUDA requirements"

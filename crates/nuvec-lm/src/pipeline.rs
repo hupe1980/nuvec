@@ -415,12 +415,10 @@ fn decide(config: &crate::Config, sizes: &Sizes, group: &Group, split: Split) ->
     })
 }
 
-/// Every rank's budget: its device's recommended working set minus its active memory.
+/// Every rank's budget: what its GPU still holds, or the machine's memory without one.
 fn gather_budgets(group: &Group) -> Result<Vec<u64>> {
-    let own = nuvec::metal::device_info().map_or(0, |d| {
-        d.recommended_working_set
-            .saturating_sub(nuvec::memory::active_memory() as u64)
-    });
+    let own = nuvec::memory::available_memory()
+        .map_or_else(nuvec::memory::physical_memory, |bytes| bytes as u64);
     let all = distributed::all_gather(&Array::from_slice(&[own], [1]), Some(group));
     all.to_vec::<u64>()
 }

@@ -594,7 +594,7 @@ impl Primitive {
                         vec![g.clone()],
                     )?;
                     match x.ndim() {
-                        0 => one(record(Self::Squeeze(vec![0]), vec![rows])),
+                        0 => one(record(Self::Squeeze(smallvec::smallvec![0]), vec![rows])),
                         _ => one(Ok(rows)),
                     }
                 }

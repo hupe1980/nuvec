@@ -9,7 +9,6 @@ malformed config: <dir>/nuvec-errors-bad-json/config.json: JSON: string expected
 invalid hub id: a/b/c: not a Hub id (expected owner/name)
 offline and uncached: nuvec-test/not-downloaded: offline (HF_HUB_OFFLINE) and not in the cache; run `nuvec pull nuvec-test/not-downloaded` with network access
 missing GPU: No backend for device gpu:7: this build or machine has no such Metal or CUDA device. Use the CPU, or run `nuvec doctor` to see the devices.
-memory limit below the weights: I/O error: <dir>/nuvec-errors/model.safetensors: out of memory: loading needs 376832 bytes (mapped or read), 4096 are left under the memory limit; raise it with set_memory_limit, free memory or choose a smaller quantization
 no chat template: this checkpoint has no chat template; use Prompt::Raw, or add chat_template.jinja to the model directory
 empty prompt: generate: empty prompt
 token outside vocabulary: generate: prompt token outside the model vocabulary

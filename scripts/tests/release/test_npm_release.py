@@ -16,6 +16,7 @@ from unittest.mock import patch
 from scripts.checks import version
 from scripts.tests import ROOT
 
+ADDONS = ("-darwin-arm64", "-linux-arm64", "-linux-x64")
 FLOW = (ROOT / ".github/workflows/release.yml").read_text()
 
 
@@ -78,7 +79,7 @@ class NpmRelease(unittest.TestCase):
                 ("python/pyproject.toml", '"version", ', ""),
                 (
                     "python/Cargo.toml",
-                    'nuvec = { workspace = true, features = ["accelerate", "metal", "lm"] }',
+                    'nuvec = { workspace = true, features = ["accelerate", "cuda", "metal", "lm"] }',
                     'nuvec = { path = "../crates/nuvec", features = ["lm"] }',
                 ),
             ]:
@@ -225,6 +226,7 @@ class NpmRelease(unittest.TestCase):
         self.assertTrue((ROOT / "javascript/scripts/pack.sh").is_file())
         self.assertNotIn("permissions:", build)
         self.assertNotIn("npm publish", build)
+        self.assertIn("needs: [check, npm-addons]\n", build)
         # Only the publish jobs may request OIDC tokens.
         for name in re.findall(r"\n  ([a-z][a-z-]*):\n", workflow.split("\njobs:\n", 1)[1]):
             if name not in ("crates", "pypi", "npm", "manifest"):
@@ -239,13 +241,11 @@ class NpmRelease(unittest.TestCase):
         self.assertIn("artifact-ids: ${{ needs.npm-package.outputs.artifact }}", publish)
         self.assertIn("EXPECTED: ${{ needs.npm-package.outputs.digest }}", publish)
         self.assertEqual(publish.count("npm publish "), 1)
-        self.assertIn("name: Check the archive against the package job", publish)
-        self.assertIn('npm publish "./approved/nuvec-$VERSION.tgz"', publish)
+        self.assertIn("name: Check the archives against the package job", publish)
         self.assertLess(
-            publish.index("name: Check the archive against the package job"),
-            publish.index('npm publish "./approved/nuvec-$VERSION.tgz"'),
+            publish.index("name: Check the archives against the package job"),
+            publish.index("npm publish "),
         )
-        self.assertIn("--tag latest", publish)
         self.assertIn("--ignore-scripts --provenance", publish)
         # crates.io (which npm follows) needs every release gate.
         crates = self.job(workflow, "crates")
@@ -258,8 +258,8 @@ class NpmRelease(unittest.TestCase):
     def test_reject_weaker_workflows(self):
         for old, new in [
             ("    if: needs.check.outputs.prerelease == 'false'\n    runs-on: ubuntu-latest\n    timeout-minutes: 10\n    environment: npm", "    runs-on: ubuntu-latest\n    timeout-minutes: 10\n    environment: npm"),
-            ('npm publish "./approved/', 'npm publish "approved/'),
-            ("name: Check the archive against the package job", "name: Skip"),
+            ("needs: [check, npm-addons]", "needs: check"),
+            ("name: Check the archives against the package job", "name: Skip"),
             ("EXPECTED: ${{ needs.npm-package.outputs.digest }}", "EXPECTED: ''"),
             ("needs: [check, npm-package, crates]", "needs: [check, npm-package]"),
             ("needs: [check, api, distributions, manifest]", "needs: [check, api, distributions]"),
@@ -277,13 +277,16 @@ class NpmRelease(unittest.TestCase):
 
     def test_digest_check(self):
         # Exercise only the read-only verification step, with an isolated archive.
-        check = FLOW.split("name: Check the archive against the package job\n", 1)[1]
+        check = FLOW.split("name: Check the archives against the package job\n", 1)[1]
         check = check.split("\n      - name:", 1)[0]
         script = textwrap.dedent(check.split("        run: |\n", 1)[1])
-        digest = hashlib.sha256(b"tested").hexdigest()
+        names = [f"nuvec-1.0.0{suffix}.tgz" for suffix in ("", *ADDONS)]
+        line = hashlib.sha256(b"tested").hexdigest()
+        sums = "".join(f"{line}  {name}\n" for name in names)
+        digest = hashlib.sha256(sums.encode()).hexdigest()
         with tempfile.TemporaryDirectory() as tmp:
-            archive = Path(tmp) / "approved/nuvec-1.0.0.tgz"
-            archive.parent.mkdir()
+            approved = Path(tmp) / "approved"
+            approved.mkdir()
             for data, expected, ok in [
                 (b"tested", digest, True),
                 (b"tested", "", False),
@@ -293,9 +296,12 @@ class NpmRelease(unittest.TestCase):
                 (None, digest, False),
             ]:
                 with self.subTest(data=data, expected=expected):
-                    archive.unlink(missing_ok=True)
+                    for name in names:
+                        (approved / name).write_bytes(b"tested")
+                    # One differing add-on is enough to stop the release.
+                    (approved / names[-1]).unlink()
                     if data is not None:
-                        archive.write_bytes(data)
+                        (approved / names[-1]).write_bytes(data)
                     result = subprocess.run(
                         ["bash", "-eo", "pipefail", "-c", script],
                         cwd=tmp,
@@ -311,4 +317,52 @@ class NpmRelease(unittest.TestCase):
                     )
                     self.assertEqual(result.returncode == 0, ok, result.stderr)
                     if ok:
-                        self.assertIn(digest, result.stdout)
+                        self.assertIn(line, result.stdout)
+
+    def test_publish_order(self):
+        # With a stub npm: the add-ons come first, and a rerun skips what is published.
+        step = FLOW.split("name: Publish the tested archives with provenance\n", 1)[1]
+        script = textwrap.dedent(step.split("        run: |\n", 1)[1].split("\n\n", 1)[0])
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "approved").mkdir()
+            for suffix in ("", *ADDONS):
+                (Path(tmp) / f"approved/nuvec-1.0.0{suffix}.tgz").write_text(suffix)
+            npm = Path(tmp) / "npm"
+            npm.write_text(
+                "#!/bin/bash\n"
+                'if [[ $1 == view ]]; then [[ $2 == "$PUBLISHED" ]] && echo "$SHASUM"; exit; fi\n'
+                'echo "$2 $4"\n'
+            )
+            npm.chmod(0o755)
+            order = [f"./approved/nuvec-1.0.0{s}.tgz {s[1:]}" for s in ADDONS]
+            order.append("./approved/nuvec-1.0.0.tgz latest")
+            shasum = hashlib.sha1(ADDONS[0].encode()).hexdigest()
+            for published, digest, expected in [
+                ("", "", order),
+                (f"nuvec@1.0.0{ADDONS[0]}", shasum, order[1:]),
+                (f"nuvec@1.0.0{ADDONS[0]}", "0" * 40, order),
+            ]:
+                with self.subTest(published=published, digest=digest):
+                    result = subprocess.run(
+                        ["bash", "-eo", "pipefail", "-c", script],
+                        cwd=tmp,
+                        env={
+                            "PATH": f"{tmp}:{os.environ['PATH']}",
+                            "VERSION": "1.0.0",
+                            "PUBLISHED": published,
+                            "SHASUM": digest,
+                        },
+                        text=True,
+                        capture_output=True,
+                        check=True,
+                    )
+                    self.assertEqual(result.stdout.splitlines(), expected)
+
+    def test_addons_are_the_optional_dependencies(self):
+        packer = (ROOT / "javascript/scripts/pack.sh").read_text()
+        loader = (ROOT / "javascript/src/node.js").read_text()
+        # Exact versions of nuvec itself: no other package name can be claimed.
+        self.assertIn("`npm:nuvec@${pkg.version}-${target}`", packer)
+        for name in ADDONS:
+            self.assertIn(f'"{name[1:]}"', packer)
+            self.assertIn(f'"{name[1:]}"', loader)

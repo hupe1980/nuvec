@@ -1,9 +1,10 @@
-//! CUDA kernels generated in Rust. PTX covers elementwise work, attention, row reductions
-//! and default f32 products. The Linux cuTile kernels handle reduced precision and tuned
-//! matrix products. The runtime lives in `nuvec_gpu::cuda`.
+//! CUDA kernels as PTX that nuvec writes: element-wise work, attention, row reductions, matrix
+//! products and packed products. The driver compiles them. The runtime lives in `nuvec_gpu::cuda`.
 
+pub mod arrays;
 mod attention;
+pub mod elementwise;
+pub mod gemm;
+pub mod packed;
 pub mod ptx;
 pub mod sgemm;
-#[cfg(target_os = "linux")]
-pub mod tile;

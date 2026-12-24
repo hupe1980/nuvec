@@ -34,10 +34,23 @@ export interface Checkpoint {
   chunksSHA256: string;
 }
 
-/** Load a tied-embedding four-bit decoder in a WebGPU worker. Aborting a load discards the worker. */
+/**
+ * Load a tied-embedding four-bit decoder in a WebGPU worker.
+ * Files given by URL are downloaded once and kept in the origin's private file system.
+ * Every load verifies them. Damaged files are deleted, so the next load downloads them again.
+ * Aborting discards the worker and any unfinished download.
+ */
 export function loadDecoder(files: {
   checkpoint: Checkpoint;
-  weights: Blob;
-  tokenizer: Blob;
+  weights: Blob | URL | string;
+  tokenizer: Blob | URL | string;
   signal?: AbortSignal;
+  /** Bytes of the weights downloaded so far. Not called for stored weights. */
+  onProgress?: (progress: { loaded: number; total?: number }) => void;
 }): Promise<Decoder>;
+
+/** Models kept by loadDecoder for this origin. */
+export function listModels(): Promise<{ chunksSHA256: string; bytes: number }[]>;
+
+/** Delete a kept model. Unknown digests are ignored. */
+export function deleteModel(chunksSHA256: string): Promise<void>;
