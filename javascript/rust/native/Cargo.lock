@@ -915,7 +915,7 @@ dependencies = [
 
 [[package]]
 name = "nuvec"
-version = "0.27.0"
+version = "0.28.0"
 dependencies = [
  "nuvec-compile",
  "nuvec-core",
@@ -929,7 +929,7 @@ dependencies = [
 
 [[package]]
 name = "nuvec-compile"
-version = "0.27.0"
+version = "0.28.0"
 dependencies = [
  "nuvec-core",
  "smallvec",
@@ -937,7 +937,7 @@ dependencies = [
 
 [[package]]
 name = "nuvec-core"
-version = "0.27.0"
+version = "0.28.0"
 dependencies = [
  "bytemuck",
  "half",
@@ -949,7 +949,7 @@ dependencies = [
 
 [[package]]
 name = "nuvec-cpu"
-version = "0.27.0"
+version = "0.28.0"
 dependencies = [
  "faer",
  "gemm",
@@ -959,7 +959,7 @@ dependencies = [
 
 [[package]]
 name = "nuvec-distributed"
-version = "0.27.0"
+version = "0.28.0"
 dependencies = [
  "chacha20poly1305",
  "half",
@@ -971,7 +971,7 @@ dependencies = [
 
 [[package]]
 name = "nuvec-gpu"
-version = "0.27.0"
+version = "0.28.0"
 dependencies = [
  "block2",
  "dispatch2",
@@ -984,18 +984,18 @@ dependencies = [
 
 [[package]]
 name = "nuvec-io"
-version = "0.27.0"
+version = "0.28.0"
 dependencies = [
  "nuvec-core",
 ]
 
 [[package]]
 name = "nuvec-kernels"
-version = "0.27.0"
+version = "0.28.0"
 
 [[package]]
 name = "nuvec-lm"
-version = "0.27.0"
+version = "0.28.0"
 dependencies = [
  "nuvec-compile",
  "nuvec-core",
@@ -1009,7 +1009,7 @@ dependencies = [
 
 [[package]]
 name = "nuvec-macros"
-version = "0.27.0"
+version = "0.28.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1018,7 +1018,7 @@ dependencies = [
 
 [[package]]
 name = "nuvec-nn"
-version = "0.27.0"
+version = "0.28.0"
 dependencies = [
  "nuvec-compile",
  "nuvec-core",
@@ -1027,7 +1027,7 @@ dependencies = [
 
 [[package]]
 name = "nuvec-node"
-version = "0.27.0"
+version = "0.28.0"
 dependencies = [
  "napi",
  "napi-build",

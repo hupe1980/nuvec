@@ -6,6 +6,8 @@ All notable changes to nuvec are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.28.0] - 2026-12-24
+
 ### Added
 
 - Every Linux build includes CUDA: `pip install nuvec`, `cargo add nuvec` and `npm install nuvec` need only the NVIDIA driver (535 or later), neither a toolkit nor headers.
@@ -1131,7 +1133,8 @@ The first release: MLX's programming model in pure Rust, with an LLM runtime at 
 - Decode at 0.97–1.04× and prefill at a geometric mean of 1.04× of mlx-lm 0.32.2 across
   seven models on an Apple M4 Pro (`just bench-parity`).
 
-[Unreleased]: https://github.com/hupe1980/nuvec/compare/v0.27.0...HEAD
+[Unreleased]: https://github.com/hupe1980/nuvec/compare/v0.28.0...HEAD
+[0.28.0]: https://github.com/hupe1980/nuvec/compare/v0.27.0...v0.28.0
 [0.27.0]: https://github.com/hupe1980/nuvec/compare/v0.26.0...v0.27.0
 [0.26.0]: https://github.com/hupe1980/nuvec/compare/v0.25.0...v0.26.0
 [0.25.0]: https://github.com/hupe1980/nuvec/compare/v0.24.0...v0.25.0
