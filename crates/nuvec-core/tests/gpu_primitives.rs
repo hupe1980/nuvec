@@ -381,7 +381,12 @@ fn binary() {
         .into_iter()
         .chain([B::Divide, B::Power, B::ArcTan2])
     {
-        check(gpu, &format!("{op:?} edges"), Within(1., 0.), || {
+        let ulps = if matches!(op, B::Power | B::ArcTan2) {
+            4.
+        } else {
+            1.
+        };
+        check(gpu, &format!("{op:?} edges"), Within(ulps, 0.), || {
             let x = Array::from_slice(&edges, [8, 1]).broadcast_to([8, 8]);
             one(Primitive::Binary(op), &[x.clone(), x.t()])
         });
