@@ -1,8 +1,8 @@
 //! Managed memory (`cuMemAllocManaged`) through a size-class cache, as MLX's CUDA
 //! allocator sizes its blocks (powers of two below 16 KiB, then 16 KiB pages). The host
-//! can read completed results directly. Slice uploads copy on the device stream and wait
-//! before returning the host borrow; scalars travel in the command and do not wait. A freed
-//! block is reused at once: the queue runs its new uses after the old ones. The driver manages page migration.
+//! can read completed results directly. Uploads are ordered on the device stream and only large
+//! ones are waited for; a read waits for the work that wrote its block. A freed block is reused
+//! at once: the queue runs its new uses after the old ones. The driver manages page migration.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -288,9 +288,9 @@ impl Buffer {
         self.len == 0
     }
 
-    /// Waits for submitted GPU work, before host access.
+    /// Waits for the GPU work that writes this buffer, before the host reads it.
     pub fn settle(&self) -> Result<()> {
-        self.device.settle()
+        self.device.settle_block(self.ptr)
     }
 
     /// Read initialised bytes on the host.
@@ -307,7 +307,7 @@ impl Buffer {
     ///
     /// # Safety
     /// The requested range must contain initialized values valid for `T`.
-    /// Submitted writes complete first; no later writer may race this read.
+    /// Submitted writes to it complete first; no later writer may race this read.
     pub unsafe fn read_to_vec<T: Copy>(&self, offset: usize, count: usize) -> Result<Vec<T>> {
         let (_, bytes) = crate::cuda_bounds::readback(self.len, offset, count, size_of::<T>())
             .ok_or_else(|| CudaError::InvalidArgument("CUDA read exceeds storage".into()))?;
@@ -321,7 +321,7 @@ impl Buffer {
         Ok(host)
     }
 
-    /// Copy a contiguous range into existing host storage, after all submitted work.
+    /// Copy a contiguous range into existing host storage, after the work that writes it.
     /// The offset counts elements of `T`.
     ///
     /// # Safety
@@ -334,14 +334,13 @@ impl Buffer {
         if dst.is_empty() {
             return Ok(());
         }
-        let driver = self.device.driver;
-        self.device.settle()?;
-        self.device.bind()?;
-        // SAFETY: the checked range fits the source and the exclusive destination.
-        // Synchronous DtoH completes before the destination borrow ends.
-        driver.check("cuMemcpyDtoH", unsafe {
-            (driver.cuMemcpyDtoH_v2)(dst.as_mut_ptr().cast(), self.ptr + start as u64, bytes)
-        })
+        self.settle()?;
+        // SAFETY: the checked range fits the source and the exclusive destination, and the
+        // writer of the source has completed.
+        unsafe {
+            self.device
+                .copy_to_host(dst.as_mut_ptr().cast(), self.ptr + start as u64, bytes)
+        }
     }
 
     /// Replace the entire allocation from a borrowed host slice.
@@ -354,36 +353,8 @@ impl Buffer {
                 src.len()
             )));
         }
-        if src.is_empty() {
-            return Ok(());
-        }
-        let driver = self.device.driver;
-        self.device.bind()?;
-        if let Ok(word) = <[u8; 4]>::try_from(src) {
-            // A scalar fits in the command: ordered on the stream, with nothing to wait for.
-            // SAFETY: one exclusively borrowed 32-bit word of a live allocation.
-            driver.check("cuMemsetD32Async", unsafe {
-                (driver.cuMemsetD32Async)(
-                    self.ptr,
-                    u32::from_ne_bytes(word),
-                    1,
-                    self.device.stream(),
-                )
-            })?;
-            self.device.record_submission();
-            return Ok(());
-        }
-        // SAFETY: the source is initialized, the exclusive destination has the same
-        // extent, and both borrows remain live until this stream has completed.
-        driver.check("cuMemcpyHtoDAsync", unsafe {
-            (driver.cuMemcpyHtoDAsync_v2)(
-                self.ptr,
-                src.as_ptr().cast(),
-                src.len(),
-                self.device.stream(),
-            )
-        })?;
-        self.device.synchronize()
+        // SAFETY: an exclusively borrowed live allocation of this length.
+        unsafe { self.device.upload(self.ptr, src) }
     }
 
     /// Wait for prior uses, including cached block reuse, and initialise the

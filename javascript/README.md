@@ -1,6 +1,6 @@
 # nuvec
 
-Lazy arrays, gradients and neural networks for JavaScript and TypeScript. CPU work runs on Wasm SIMD in Node.js and browsers; inference graphs run on WebGPU in the browser, including four-bit Qwen3.
+Lazy arrays, gradients and neural networks for JavaScript and TypeScript. CPU work runs on Wasm SIMD in Node.js and browsers; inference graphs run on WebGPU in the browser, including four-bit Qwen3. Language and speech models run in Node.js on Metal, CUDA and the CPU.
 
 ```sh
 npm install nuvec
@@ -12,7 +12,8 @@ Use ES modules with Node.js 24+ or a browser with WebAssembly SIMD. Full guide: 
 |---|---|
 | `nuvec` | Arrays, gradients, layers and Safetensors with synchronous CPU reads |
 | `nuvec/lazy` | Browser WebGPU inference that [loads the CPU runtime on demand](#how-do-i-avoid-downloading-the-cpu-runtime-for-webgpu) |
-| `nuvec/lm` | [Four-bit Qwen3 text generation](#stream-a-local-completion) in a browser WebGPU worker |
+| `nuvec/lm` | [Text generation](#how-do-i-run-a-language-model-in-nodejs) with any supported model in Node.js, or [four-bit Qwen3](#stream-a-completion-in-the-browser) in a browser WebGPU worker |
+| `nuvec/speech` | [Speech recognition](#how-do-i-transcribe-speech-in-nodejs) with Parakeet or Whisper in Node.js |
 
 [Draw a digit](https://hupe1980.github.io/nuvec/#adapter) to compare a classifier before and after LoRA fine-tuning: Rust trains it on Metal, Python and the browser load the same weights.
 
@@ -28,9 +29,26 @@ console.log(value.item(), gradient.toList()); // 14 [2, 4, 6]
 
 Use `nv.grad(fn)(x)` for the gradient alone. `nv.array` copies scalars, rectangular nested arrays and flat `Float32Array` buffers. `item()` and `toList()` compute synchronously on CPU. [Fit a dense layer](https://hupe1980.github.io/nuvec/docs/javascript/#fit-a-dense-layer).
 
-## Stream a local completion
+## How do I run a language model in Node.js?
 
-`nuvec/lm` runs Qwen3-0.6B or Qwen3-0.6B-Base (four-bit) in a browser with hardware WebGPU. The [example](https://github.com/hupe1980/nuvec/tree/main/javascript/examples/qwen3) has checkpoint descriptors with the download addresses, expected digests and stop token.
+```js
+import { load } from "nuvec/lm"; // Node.js
+
+const model = await load("mlx-community/Qwen3-8B-4bit");
+const messages = [{ role: "user", content: "Why is the sky blue?" }];
+for await (const { text } of model.stream(messages, { maxTokens: 512 })) process.stdout.write(text);
+```
+
+`load` takes a directory or a Hugging Face Hub id of any [supported checkpoint](https://hupe1980.github.io/nuvec/docs/llm/#which-models-are-supported) and runs it on Metal, CUDA or the CPU. The GPU is the default if there is one; `{ device: "cpu" }` chooses the CPU. The first load of a Hub id downloads it into the Hugging Face cache; `onProgress: ({ loaded, total }) => …` reports the bytes and `revision` picks a branch, tag or commit.
+
+- **Prompt:** messages go through the model's chat template, whose variables you set with `{ template: { enable_thinking: false } }`. A string is completed as it is, and a list of token IDs is taken as it is. As in mlx-lm, text that spells a control token such as `<|im_end|>` becomes that token: remove it from messages you do not trust.
+- **Result:** `stream` yields each piece of text with its `tokens` and the speeds so far; the last piece has a `finishReason`. `generate` takes the same arguments and resolves to the whole answer.
+- **Options:** `temperature`, `topP`, `topK`, `minP`, penalties, `logitBias`, `seed` and `stop` mean what they do in mlx-lm. The default is the most likely token. An unknown option is an error.
+- **Stopping:** leave the loop or pass an `AbortSignal` as `signal`. Work runs off the main thread, and one model serves several streams at once. `model.dispose()` releases the weights after running streams end.
+
+## Stream a completion in the browser
+
+In a browser with hardware WebGPU, `nuvec/lm` runs Qwen3-0.6B or Qwen3-0.6B-Base (four-bit). The [example](https://github.com/hupe1980/nuvec/tree/main/javascript/examples/qwen3) has checkpoint descriptors with the download addresses, expected digests and stop token.
 
 ```js
 import { loadDecoder } from "nuvec/lm";
@@ -50,6 +68,20 @@ try {
 ```
 
 The first load downloads 347 MB into the browser's private storage; later ones make no request for it. `listModels` and `deleteModel` manage that storage. Load once and reuse the model; each call starts a new history. Prompts are limited to 32,768 UTF-8 bytes and `promptTokens + maxTokens - 1 ≤ 4,096`. Pass a fresh `AbortSignal` per call to cancel. [Browser guide](https://hupe1980.github.io/nuvec/docs/javascript/#run-qwen3-in-a-browser).
+
+## How do I transcribe speech in Node.js?
+
+```js
+import { load } from "nuvec/speech"; // Node.js
+
+const model = await load("mlx-community/parakeet-tdt-0.6b-v3");
+const { text, words } = await model.transcribe("meeting.wav");
+console.log(text, words[0].start);
+```
+
+`load` takes a directory or a Hugging Face Hub id of a [Parakeet-TDT or Whisper checkpoint](https://hupe1980.github.io/nuvec/docs/speech/). `transcribe` takes the path or file URL of a WAV file, or a `Float32Array` of mono samples in −1..1 with `{ sampleRate }` (default 16,000). It runs off the main thread, on the GPU if there is one; `load(source, { device: "cpu" })` chooses the CPU and `{ language: "de" }` sets Whisper's language. `onProgress` and `revision` work as for [language models](#how-do-i-run-a-language-model-in-nodejs).
+
+The result has the `text`, its `segments`, `words` and `tokens` with `start` and `end` in seconds, and Whisper's `language`. `model.dispose()` releases the weights.
 
 ## How do I run a projection off the main thread?
 

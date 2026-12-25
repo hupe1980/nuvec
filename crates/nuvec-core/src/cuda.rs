@@ -91,7 +91,10 @@ pub(crate) fn supports(op: &Primitive, inputs: &[Array], outputs: &[Output]) -> 
     let mut arrays = outputs.iter().chain(inputs.iter().map(Array::out));
     !matches!(
         op,
-        Primitive::Linalg(_) | Primitive::Collective { .. } | Primitive::MetalKernel(_)
+        Primitive::Linalg(_)
+            | Primitive::Fft(_)
+            | Primitive::Collective { .. }
+            | Primitive::MetalKernel(_)
     ) && arrays.all(|out| {
         storage_supported(out.dtype)
             && out.shape.len() <= nuvec_gpu::cuda::ptx::MAX_DIMS
@@ -1423,6 +1426,21 @@ pub(crate) mod tests {
             assert_eq!(runtime.waits(), waits, "async_eval returns without waiting");
             assert_eq!(y.to_vec::<f32>().unwrap(), [500.; 256]);
             assert_eq!(runtime.waits() - waits, 1);
+
+            // A read goes past the evaluations after the one it needs.
+            let first = chain();
+            crate::async_eval(&first).unwrap();
+            let mut later = crate::ops::ones([4096, 4096], crate::DType::F32);
+            for _ in 0..60 {
+                later = later.matmul(&later) * 1e-4;
+            }
+            crate::async_eval(&later).unwrap();
+            let start = std::time::Instant::now();
+            assert_eq!(first.to_vec::<f32>().unwrap(), [500.; 256]);
+            let read = start.elapsed();
+            runtime.settle().unwrap();
+            let all = start.elapsed();
+            assert!(read * 2 < all, "a read of {read:?} waited for all: {all:?}");
         });
     }
 

@@ -140,6 +140,7 @@ Rearranging, as MLX: `flip`, `roll`, `tile`, `pad` (constant, edge, reflect or s
 - Quantized products: `quantized_matmul`, `gather_qmm`, and `qqmm` and `gather_qqmm`, which quantize the activations too (MXFP4, MXFP8, NVFP4; with a dense weight `qqmm`'s gradients are quantized products, as MLX's).
 - Convolutions: `conv1d`, `conv2d`, `conv3d`, `conv_transpose1d`/`2d`/`3d`, `conv_general` and `convolve`. See [Convolutions](#convolutions).
 - Decompositions (`nuvec::linalg`, MLX's `mx.linalg`): `qr`, `svd`, `eigh`, `eigvalsh`, `eig`, `eigvals`, `lu`, `lu_factor`, `cholesky`, `inv`, `tri_inv`, `cholesky_inv`, `pinv`, `solve`, `solve_triangular`, `det`, `slogdet`, `cross` and `norm`, in float32 and float64, batched; `svd`, `eigh`, `eigvalsh`, `eig` and `eigvals` also take complex64. See [Linear algebra](#linear-algebra).
+- Fourier transforms (`nuvec::fft`, MLX's `mx.fft`): `fft`, `rfft`, `irfft` and the others along one or several axes, `stft`, `spectrogram` and `istft`. See [Fourier transforms](#fourier-transforms).
 - Random numbers (`nuvec::random`): `uniform`, `normal`, `gumbel`, `categorical`, `randint`, `bernoulli`, bit-identical to MLX for the same key.
 
 ```rust
@@ -176,6 +177,31 @@ let _ = (w, v, g, x);
 ```
 
 On Apple targets the `nuvec` crate's default `accelerate` feature uses Accelerate's LAPACK for decompositions and BLAS for large dense f32 projections. Elsewhere, or with default features off, the portable backend uses `faer`, with bidiagonal QR for SVD to keep small singular values on deficient designs. `uv run scripts/benchmarks/linalg.py [--accelerate]` compares either backend with MLX on the same host.
+
+## Fourier transforms
+
+`nuvec::fft` has the functions of MLX's `mx.fft`, plus `stft` and `spectrogram` for spectrograms and `istft` to get the signal back. They take float32 and complex64, any length and any axis, and support `grad`, `jvp` and `vmap`.
+
+```rust
+use nuvec::prelude::*;
+use nuvec::fft::{self, Norm, Stft};
+
+let x = array![1.0f32, 2.0, 3.0, 4.0];
+let half = fft::rfft(&x, None, -1, Norm::Backward);         // 3 frequencies: 0, 1/4, 1/2
+let back = fft::irfft(&half, Some(4), -1, Norm::Backward);  // 4 samples
+
+// One second of sound at 16 kHz: 25 ms windows every 10 ms.
+let sound = nuvec::ops::zeros([16_000], DType::F32);
+let spectrum = fft::stft(&sound, &Stft::new(400).hop(160));
+assert_eq!(spectrum.shape(), [201, 101]);                   // frequencies, frames
+let power = fft::spectrogram(&sound, &Stft::new(400).hop(160)); // |stft|² in one pass, float32
+let _ = (back, power);
+```
+
+- **Lengths:** products of 2, 3, 5, 7, 11 and 13 are the fastest. Other lengths cost two transforms of up to four times the length.
+- **Precision:** the factors are computed in float64. The error is about 1e-7 of the result.
+- **Real input of an odd length:** the GPU transforms two lanes at once, as MLX does, so a NaN in one lane also reaches its neighbour. `with_row_exact` keeps lanes apart.
+- **Devices:** Metal and the CPU. On CUDA the CPU runs them. Lengths above 2²⁴ also run on the CPU.
 
 ## Convolutions
 

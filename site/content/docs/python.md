@@ -34,7 +34,7 @@ mx.eval(c)
 print(c)  # array([6], dtype=float32)
 ```
 
-`nuvec.random`, `nuvec.linalg`, `nuvec.fast` and `nuvec.metal` match `mlx.core.random`, `mlx.core.linalg`, `mlx.core.fast` and `mlx.core.metal`, including custom Metal kernels (`fast.metal_kernel`). The `linalg` decompositions also accept a GPU stream (MLX requires `stream=mx.cpu`). `nuvec.nn`, `nuvec.optimizers` and `nuvec.utils` are MLX's training stack, and `nuvec.lm` runs local language models. The [API parity check](https://github.com/hupe1980/nuvec/blob/main/scripts/checks/python_surface.py) compares every name and signature with MLX 0.33.
+`nuvec.random`, `nuvec.linalg`, `nuvec.fft`, `nuvec.fast` and `nuvec.metal` match `mlx.core.random`, `mlx.core.linalg`, `mlx.core.fft`, `mlx.core.fast` and `mlx.core.metal`, including custom Metal kernels (`fast.metal_kernel`). The `linalg` decompositions also accept a GPU stream (MLX requires `stream=mx.cpu`). `nuvec.nn`, `nuvec.optimizers` and `nuvec.utils` are MLX's training stack, `nuvec.lm` runs local language models and `nuvec.speech` [transcribes speech](@/docs/speech.md) and computes log-mel features. `nuvec.fft` adds `stft`, `istft` and `spectrogram`. The [API parity check](https://github.com/hupe1980/nuvec/blob/main/scripts/checks/python_surface.py) compares every name and signature with MLX 0.33.
 
 Not available: distributed communication, custom CUDA kernels, `grouped_mm` (CUDA-only in MLX) and graph export.
 

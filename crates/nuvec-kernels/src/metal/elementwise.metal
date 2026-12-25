@@ -531,8 +531,31 @@ NUVEC_BINARY(le, Le, bool, nbool, nbool)
 NUVEC_BINARY(gt, Gt, bool, nbool, nbool)
 NUVEC_BINARY(ge, Ge, bool, nbool, nbool)
 
-// complex64: arithmetic, conjugation and equality (ordering is rejected by the ops layer; abs
-// runs on CPU).
+// complex64: arithmetic, conjugation, magnitude and equality (ordering is rejected by the ops
+// layer).
+struct Magnitude {
+    // Scaled by the larger part, so that no square overflows or vanishes.
+    float operator()(complex64_t z) {
+        const float re = abs(z.re), im = abs(z.im);
+        if (isinf(re) || isinf(im)) {
+            return INFINITY;
+        }
+        if (isnan(z.re) || isnan(z.im)) {
+            return NAN;
+        }
+        // The plain form, as MLX's, where neither square leaves the range of floats.
+        const float most = max(re, im), least = min(re, im);
+        if (most < 1e18f && least > 1e-18f) {
+            return sqrt(re * re + im * im);
+        }
+        if (most == 0.0f) {
+            return 0.0f;
+        }
+        const float ratio = least / most;
+        return most * sqrt(1.0f + ratio * ratio);
+    }
+};
+NUVEC_UNARY(abs, Magnitude, complex64, complex64_t, float)
 NUVEC_UNARY(neg, Neg, complex64, complex64_t, complex64_t)
 NUVEC_UNARY(conj, Conj, complex64, complex64_t, complex64_t)
 NUVEC_BINARY(add, Add, complex64, complex64_t, complex64_t)

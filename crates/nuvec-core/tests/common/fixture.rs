@@ -1309,6 +1309,11 @@ fn tolerance(case: &Case, expected: &Tensor, op: &str, input_scale: f64, e: f64)
         | "arcsinh" | "arctan" | "arctanh" | "rsqrt" | "arctan2" => {
             4.0 * eps * e.abs().max(f64::MIN_POSITIVE)
         }
+        // A magnitude on the GPU is the rounded root of a rounded sum of squares; the CPU's
+        // `hypot` rounds once.
+        "abs" if case.inputs[0].dtype == DType::Complex64 => {
+            2.0 * eps * e.abs().max(f64::MIN_POSITIVE)
+        }
         // A sum of the larger operand and log1p(exp(·)): absolute error near zero.
         "logaddexp" => 4.0 * eps * e.abs().max(1.0),
         // Complex division is not exactly rounded (and MLX's C++ build may contract it to

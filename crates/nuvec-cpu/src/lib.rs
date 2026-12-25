@@ -13,6 +13,7 @@
 mod affine;
 #[cfg_attr(miri, allow(dead_code))]
 mod few_rows;
+mod fft;
 #[cfg(all(feature = "accelerate", target_vendor = "apple"))]
 mod lapack;
 #[cfg(not(target_arch = "wasm32"))]
@@ -21,6 +22,7 @@ mod matmul;
 
 pub use affine::{Affine, Factors, affine_matmul};
 pub use few_rows::{EXACT_ROWS, FEW_ROWS};
+pub use fft::{Transform, fft, fft_f64};
 pub use matmul::{Gemm, MatView, MatmulError, matmul};
 
 /// The version of this crate.

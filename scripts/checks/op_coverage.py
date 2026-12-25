@@ -2,7 +2,7 @@
 # requires-python = ">=3.11"
 # dependencies = ["mlx==0.33.0"]
 # ///
-"""`mlx.core`'s and `mlx.core.linalg`'s functions without a nuvec counterpart.
+"""`mlx.core`'s, `mlx.core.linalg`'s and `mlx.core.fft`'s functions without a nuvec counterpart.
 
 Reads nuvec's public functions from the sources (`pub fn`s and the operation macros'
 lists) and prints MLX's array functions that are missing, minus the runtime controls
@@ -35,7 +35,7 @@ RUNTIME = {
     "grad", "value_and_grad", "jvp", "vjp", "vmap",
 }
 # Out of scope: listed, not required.
-LATER: set[str] = set()
+LATER = {"grouped_mm"}  # CUDA only in MLX
 # MLX names nuvec spells otherwise.
 ALIASES = {
     "concat": "concatenate", "pow": "power", "permute_dims": "transpose",
@@ -60,22 +60,33 @@ def nuvec_names() -> set[str]:
 def linalg_names() -> set[str]:
     text = (ROOT / "crates/nuvec-core/src/linalg.rs").read_text()
     names = set(re.findall(r"pub fn ([a-z0-9_]+)", text))
-    # MLX's `svd(a, compute_uv=False)` is nuvec's `svd_values`.
-    return names
+    # MLX's `svd(a, compute_uv=False)` is nuvec's `svd_values`, its `vector_norm` is `norm`.
+    return names | {"vector_norm"}
+
+
+def fft_names() -> set[str]:
+    text = (ROOT / "crates/nuvec-core/src/fft.rs").read_text()
+    names = set(re.findall(r"pub fn ([a-z0-9_]+)", text))
+    names |= set(re.findall(r"^    ([a-z]+)(?:,|: \()", text, re.M))
+    # MLX's `fft2(a)` is `fftn(a, None, [-2, -1], norm)`.
+    return names | {n[:-1] + "2" for n in names if n.endswith("fftn")}
 
 
 def main() -> None:
     have = nuvec_names()
     la = linalg_names()
-    la_missing = [n for n in dir(mx.linalg) if not n.startswith("_") and n not in la]
+    la_missing = [n for n in dir(mx.linalg) if not n.startswith("_") and n not in la | have]
     print(f"{len(dir(mx.linalg))} mx.linalg names; missing: {' '.join(la_missing) or 'none'}")
+    fft = fft_names()
+    fft_missing = [n for n in dir(mx.fft) if not n.startswith("_") and n not in fft]
+    print(f"{len(dir(mx.fft))} mx.fft names; missing: {' '.join(fft_missing) or 'none'}")
     mlx = sorted(n for n in dir(mx) if not n.startswith("_") and callable(getattr(mx, n))
                  and not inspect.isclass(getattr(mx, n)))
     missing = [n for n in mlx if n not in RUNTIME | LATER and n not in have
                and ALIASES.get(n, "~") not in have]
     later = [n for n in mlx if n in LATER and n not in have]
     print(f"{len(mlx)} mlx.core functions; out of scope: {' '.join(later) or 'none'}")
-    if missing or la_missing:
+    if missing or la_missing or fft_missing:
         print(f"missing ({len(missing)}): {' '.join(missing)}")
         sys.exit(1)
     print("every other function has a nuvec counterpart")

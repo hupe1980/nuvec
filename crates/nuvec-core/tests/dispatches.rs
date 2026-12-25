@@ -1,9 +1,13 @@
-//! GPU dispatches of the fused paged-cache operations: one test, so no other evaluation
-//! encodes while it counts; skipped without a Metal device.
+//! GPU dispatches of operations that promise few. The counter is the process's, so the tests
+//! take turns; skipped without a Metal device.
 
 mod common;
 
+use std::sync::{Mutex, PoisonError};
+
 use nuvec_core::{Array, DType, Device, Stream, fast, ops, set_default_stream};
+
+static TURN: Mutex<()> = Mutex::new(());
 
 /// The dispatches evaluating `f`'s result encodes (its inputs evaluated first).
 fn dispatches(inputs: &[&Array], f: impl FnOnce() -> Array) -> u64 {
@@ -17,6 +21,7 @@ fn dispatches(inputs: &[&Array], f: impl FnOnce() -> Array) -> u64 {
 
 #[test]
 fn fused_paged_operations_are_one_dispatch() {
+    let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
     if common::require_gpu().is_none() {
         return;
     }
@@ -124,4 +129,31 @@ fn fused_paged_operations_are_one_dispatch() {
         1,
         "causal_conv1d_slots in place"
     );
+}
+
+#[test]
+fn transforms_are_whole_dispatches() {
+    let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
+    use nuvec_core::fft::{self, Norm, Stft};
+    if common::require_gpu().is_none() {
+        return;
+    }
+    let along = |n: i32, axis: i32| {
+        let shape = if axis == 0 { [n, 6] } else { [6, n] };
+        let x = ops::ones(shape, DType::F32);
+        dispatches(&[&x], || fft::rfft(&x, None, axis, Norm::Ortho))
+    };
+    // One pass, on any axis and with any scale; two past the threadgroup's memory. A
+    // convolution for a length with a large prime factor: one pass, or two transforms.
+    for (n, count) in [(400, 1), (8192, 1), (16_384, 2), (1009, 1), (10_007, 4)] {
+        assert_eq!(along(n, 1), count, "{n}");
+        assert_eq!(along(n, 0), count, "{n} along the first axis");
+    }
+    // Overlapping windows are read where they lie.
+    let (x, w) = (
+        ops::ones([16_000], DType::F32),
+        ops::ones([400], DType::F32),
+    );
+    let options = Stft::new(400).hop(160).window(&w).center(false);
+    assert_eq!(dispatches(&[&x, &w], || fft::stft(&x, &options)), 1);
 }

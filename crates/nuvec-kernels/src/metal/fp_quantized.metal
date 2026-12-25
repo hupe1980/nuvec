@@ -113,3 +113,11 @@
 NUVEC_FP_TYPE(float16, half)
 NUVEC_FP_TYPE(bfloat16, bfloat16_t)
 NUVEC_FP_TYPE(float32, float)
+
+// An expert's rows in tiles of 64, 16 and 8 (`RowPart`), for gpt-oss's mxfp4 experts.
+#define NUVEC_FP_PROMPT(iname, T)                                                         \
+    NUVEC_FP(mxfp4, gather_qmm_rhs, iname, T, 32, 4, "_nt_whole", 64, 32, 32, 2, 2, true, false, 1) \
+    NUVEC_FP(mxfp4, gather_qmm_rhs, iname, T, 32, 4, "_nt_middle", 16, 32, 32, 1, 2, true, false, 2) \
+    NUVEC_FP(mxfp4, gather_qmm_rhs, iname, T, 32, 4, "_nt_last", 8, 32, 32, 1, 2, true, false, 3)
+NUVEC_FP_PROMPT(float16, half)
+NUVEC_FP_PROMPT(bfloat16, bfloat16_t)

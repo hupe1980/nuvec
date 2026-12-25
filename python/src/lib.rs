@@ -6,6 +6,7 @@ mod array;
 mod convert;
 mod device;
 mod dtype;
+mod fft;
 mod format;
 mod index;
 mod interop;
@@ -14,6 +15,7 @@ mod linalg;
 mod ops;
 mod random;
 mod runtime;
+mod speech;
 
 use nuvec::{Array, Error, OpErrorKind};
 use pyo3::exceptions::{PyIndexError, PyMemoryError, PyOSError, PyRuntimeError, PyValueError};
@@ -111,6 +113,26 @@ mod _native {
         use crate::random::{
             bernoulli, categorical, gumbel, key, laplace, multivariate_normal, normal, permutation,
             randint, seed, split, truncated_normal, uniform,
+        };
+    }
+
+    /// Fourier transforms.
+    #[pymodule]
+    mod fft {
+        #[pymodule_export]
+        use crate::fft::{
+            fft, fft2, fftfreq, fftn, fftshift, hfft, ifft, ifft2, ifftn, ifftshift, ihfft, irfft,
+            irfft2, irfftn, istft, rfft, rfft2, rfftfreq, rfftn, spectrogram, stft,
+        };
+    }
+
+    /// Speech: features, WAV files and recognition.
+    #[pymodule]
+    mod speech {
+        #[pymodule_export]
+        use crate::speech::{
+            LogMel, Parakeet, Segment, Token, Transcript, Whisper, Word, load, mel_filters,
+            read_wav, resample,
         };
     }
 

@@ -87,8 +87,8 @@ metal-check:
     # Runtime-compiled kernels give the precompiled results (MLX fixtures, bit-exact fused ops).
     NUVEC_METALLIB=off cargo test -p nuvec-core --test gpu --test back_pressure --test fast --test mlx
     # Out-of-bounds GPU reads and writes do not panic: shader validation turns them into
-    # errors (paged and indexing kernels, random primitives).
-    MTL_SHADER_VALIDATION=1 cargo test -p nuvec-core --test fast --test primitive_fuzz
+    # errors (paged and indexing kernels, Fourier transforms, random primitives).
+    MTL_SHADER_VALIDATION=1 cargo test -p nuvec-core --test fast --test fft --test primitive_fuzz
     MTL_DEBUG_LAYER=1 cargo test -p nuvec-core --test gpu --test back_pressure --test fast --test donation --test determinism
     # Determinism across processes with runtime-compiled kernels (and the hash for
     # `just determinism-xbuild`).

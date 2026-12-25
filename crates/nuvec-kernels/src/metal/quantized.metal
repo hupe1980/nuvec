@@ -130,5 +130,18 @@ NUVEC_QMV_ROWS_GS(float32, float)
 NUVEC_QMV_ROWS_GS(float16, half)
 NUVEC_QMV_ROWS_GS(bfloat16, bfloat16_t)
 
-// Long BF16 prefixes reuse each decoded weight tile across 64 rows.
-NUVEC_Q(qmm_t, bfloat16, bfloat16_t, 64, 4, "_al1_batch0_m64", true, false, false, 64, 32, 32)
+// Prompts in 16-bit floats: a tile of 64 rows reads each weight tile once for twice the
+// rows, and an expert's rows run in tiles of 64, 16 and 8 (`RowPart`): `prompt_tiles` in
+// nuvec-core.
+#define NUVEC_Q_PROMPT(iname, T, gs, b)                                                   \
+    NUVEC_Q(qmm_t, iname, T, gs, b, "_al1_batch0_m64", true, false, false, 64, 32, 32)    \
+    NUVEC_Q(gather_qmm_rhs, iname, T, gs, b, "_nt_whole", 64, 32, 32, 2, 2, true, 1)      \
+    NUVEC_Q(gather_qmm_rhs, iname, T, gs, b, "_nt_middle", 16, 32, 32, 1, 2, true, 2)     \
+    NUVEC_Q(gather_qmm_rhs, iname, T, gs, b, "_nt_last", 8, 32, 32, 1, 2, true, 3)
+#define NUVEC_Q_PROMPT_B(iname, T)                                                        \
+    NUVEC_Q_PROMPT(iname, T, 32, 4) NUVEC_Q_PROMPT(iname, T, 32, 8)                       \
+    NUVEC_Q_PROMPT(iname, T, 64, 2) NUVEC_Q_PROMPT(iname, T, 64, 3)                       \
+    NUVEC_Q_PROMPT(iname, T, 64, 4) NUVEC_Q_PROMPT(iname, T, 64, 5)                       \
+    NUVEC_Q_PROMPT(iname, T, 64, 6) NUVEC_Q_PROMPT(iname, T, 64, 8)
+NUVEC_Q_PROMPT_B(float16, half)
+NUVEC_Q_PROMPT_B(bfloat16, bfloat16_t)

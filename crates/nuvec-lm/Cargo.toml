@@ -1,6 +1,6 @@
 [package]
 name = "nuvec-lm"
-description = "Language model inference and fine-tuning on Metal, CUDA and CPU: quantized MLX checkpoints, Hugging Face Hub downloads, speculative decoding and batched serving"
+description = "Language model inference and fine-tuning on Metal, CUDA and CPU: quantized MLX checkpoints, Hugging Face Hub downloads, speculative decoding, batched serving and speech recognition"
 exclude.workspace = true
 version.workspace = true
 edition.workspace = true

@@ -198,8 +198,8 @@ pub use nuvec_core::{
     value_and_grad_flat, vjp, vjp_flat, vmap, vmap_flat, with_stream,
 };
 pub use nuvec_core::{
-    ROW_INDEPENDENT_ROWS, fast, graph, linalg, ops, random, row_exact, set_tf32, speculative, tf32,
-    tree, with_row_exact,
+    ROW_INDEPENDENT_ROWS, fast, fft, graph, linalg, ops, random, row_exact, set_tf32, speculative,
+    tf32, tree, with_row_exact,
 };
 pub use nuvec_io::{load_into, save};
 
@@ -247,6 +247,11 @@ pub use nuvec_nn::optim as optimizers;
 /// batching, speculative decoding and LoRA training (feature `lm`, on by default).
 #[cfg(feature = "lm")]
 pub use nuvec_lm as lm;
+
+/// Speech: recognition with Parakeet-TDT and Whisper, WAV files and log-mel features
+/// (feature `lm`).
+#[cfg(feature = "lm")]
+pub use nuvec_lm::speech;
 
 /// The `nuvec` command, also run by the Python package's `nuvec` script. Not a public API.
 #[cfg(feature = "lm")]

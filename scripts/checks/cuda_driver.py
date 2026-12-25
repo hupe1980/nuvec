@@ -12,6 +12,8 @@ RUST = Path(__file__).resolve().parents[2] / "crates/nuvec-gpu/src/cuda/sys.rs"
 SCALARS = {
     "c_int": {"int", "CUdevice"},
     "c_uint": {"unsigned int", "CUdevice_attribute", "CUjit_option"},
+    "u8": {"unsigned char"},
+    "u16": {"unsigned short"},
     "u64": {"unsigned long long"},
     "usize": {"size_t"},
     "[u8; 16]": {"CUuuid"},

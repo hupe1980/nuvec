@@ -12,10 +12,14 @@ from ._native import *
 from ._native import __version__ as __version__
 from ._native import array as array
 from ._native import fast as fast
+from ._native import fft as fft
 from ._native import random as random
+from ._native import speech as speech
 
 _sys.modules[__name__ + ".random"] = random
 _sys.modules[__name__ + ".fast"] = fast
+_sys.modules[__name__ + ".fft"] = fft
+_sys.modules[__name__ + ".speech"] = speech
 
 bool_ = Dtype.bool_
 uint8 = Dtype.uint8

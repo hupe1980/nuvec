@@ -278,6 +278,7 @@ def export_sources(dest: Path) -> None:
     optional = [
         "scripts/cuda_projection.py",
         "scripts/benchmarks/packed.py",
+        "scripts/benchmarks/speech_wer.py",
     ]
     # HEAD may predate the forecasting directory. Keep both lists explicit.
     forecasting = (

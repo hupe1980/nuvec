@@ -5,10 +5,14 @@
 //!
 //! In a graph a kernel waits only for those whose memory it needs: that wrote what it reads or
 //! writes, or read what it writes. The rest of the graph may run beside it.
+//!
+//! Submissions are numbered. A block remembers the last that wrote it, and each evaluation ends
+//! with a fence, so that a read waits for its producer and not for the work after it.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::c_void;
 use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use super::error::{CudaError, Result};
@@ -25,6 +29,8 @@ type Set = u128;
 const FEWEST: usize = 3;
 /// Orders of kernels that are remembered.
 const KNOWN: usize = 256;
+/// Evaluations whose end is remembered.
+const FENCES: usize = 8;
 
 /// A kernel, its threads per block, and the launches before it that it waits for.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -43,6 +49,8 @@ struct Order {
     used: HashMap<sys::CUdeviceptr, [Set; 2]>,
     /// Each launch with all that it waits for, directly or not.
     reach: Vec<Set>,
+    /// The last submission that wrote a block.
+    written: HashMap<sys::CUdeviceptr, u64>,
 }
 
 impl Order {
@@ -52,9 +60,9 @@ impl Order {
         (address - start < size as u64).then_some(start)
     }
 
-    /// The launches that the next one waits for, given the addresses it reads and writes. Those
-    /// that another of them waits for are left out.
-    fn next(&mut self, addresses: impl Iterator<Item = (u64, Use)>) -> Set {
+    /// The launches that submission `number` waits for, given the addresses it reads and writes.
+    /// Those that another of them waits for are left out.
+    fn next(&mut self, number: u64, addresses: impl Iterator<Item = (u64, Use)>) -> Set {
         let bit = 1 << self.reach.len();
         let mut waits = 0;
         // All reads before the writes: a kernel may do both to one block.
@@ -70,6 +78,7 @@ impl Order {
             let [writer, readers] = self.used.entry(block).or_default();
             if writes {
                 (*writer, *readers) = (bit, 0);
+                self.written.insert(block, number);
             } else {
                 *readers |= bit;
             }
@@ -168,6 +177,8 @@ struct State {
     refused: bool,
     /// Why a launch failed that no wait has reported yet.
     failed: Option<CudaError>,
+    /// Ends of evaluations, oldest first: the submissions so far, and the event after them.
+    fences: VecDeque<(u64, sys::CUevent)>,
 }
 
 // SAFETY: driver handles that any thread may use once the context is current; the queue's
@@ -178,6 +189,8 @@ pub(crate) struct Queue {
     driver: &'static Driver,
     context: sys::CUcontext,
     stream: sys::CUstream,
+    /// Submissions to the stream.
+    submitted: AtomicU64,
     state: Mutex<State>,
 }
 
@@ -197,6 +210,7 @@ impl Queue {
             driver,
             context,
             stream,
+            submitted: AtomicU64::new(0),
             state,
         }
     }
@@ -212,7 +226,44 @@ impl Queue {
 
     /// Forgets a block before the driver gets it back. Nothing in the queue may use it.
     pub(crate) fn disowns(&self, block: sys::CUdeviceptr) {
-        self.lock().order.blocks.remove(&block);
+        let mut s = self.lock();
+        s.order.blocks.remove(&block);
+        s.order.written.remove(&block);
+    }
+
+    /// Submissions so far.
+    pub(crate) fn submitted(&self) -> u64 {
+        self.submitted.load(Ordering::Acquire)
+    }
+
+    /// [`Queue::flush`] if a launch that waits uses `block`. Other work on the block may go
+    /// before the queue otherwise.
+    pub(crate) fn flush_uses(&self, block: sys::CUdeviceptr) {
+        let mut s = self.lock();
+        if s.order.used.contains_key(&block) {
+            self.start(&mut s);
+        }
+    }
+
+    /// Counts work other than a kernel that wrote `block`, after its submission. Returns its
+    /// number.
+    pub(crate) fn wrote(&self, block: sys::CUdeviceptr) -> u64 {
+        let mut s = self.lock();
+        let number = self.submitted.fetch_add(1, Ordering::AcqRel) + 1;
+        s.order.written.insert(block, number);
+        number
+    }
+
+    /// The last submission that wrote `block`; 0 for none.
+    pub(crate) fn written(&self, block: sys::CUdeviceptr) -> u64 {
+        self.lock().order.written.get(&block).copied().unwrap_or(0)
+    }
+
+    /// The first remembered end of an evaluation after submission `number`: the submissions it
+    /// covers, and its event.
+    pub(crate) fn fence(&self, number: u64) -> Option<(u64, sys::CUevent)> {
+        let s = self.lock();
+        s.fences.iter().find(|(end, _)| *end >= number).copied()
     }
 
     /// Adds a kernel with these arguments.
@@ -240,10 +291,11 @@ impl Queue {
             }
         }
         work.ends.push([work.starts.len(), work.values.len()]);
+        let number = self.submitted.fetch_add(1, Ordering::AcqRel) + 1;
         s.kernels.push(Kernel {
             entry: entry.expose_provenance(),
             block,
-            after: s.order.next(addresses.into_iter()),
+            after: s.order.next(number, addresses.into_iter()),
         });
         if s.kernels.len() >= s.limit.max(FIRST) {
             s.limit = (2 * s.kernels.len()).min(MOST);
@@ -256,11 +308,51 @@ impl Queue {
         self.start(&mut self.lock());
     }
 
-    /// [`Queue::flush`] at the end of an evaluation, or before a wait.
+    /// [`Queue::flush`] before a wait for everything.
     pub(crate) fn finish(&self) {
         let mut s = self.lock();
         self.start(&mut s);
         s.limit = FIRST;
+    }
+
+    /// [`Queue::flush`] at the end of an evaluation, with a fence after it.
+    pub(crate) fn end(&self) {
+        let mut s = self.lock();
+        self.start(&mut s);
+        s.limit = FIRST;
+        let submitted = self.submitted();
+        if s.fences.back().map_or(0, |(end, _)| *end) == submitted {
+            return;
+        }
+        if let Err(e) = self.mark(&mut s, submitted) {
+            s.failed.get_or_insert(e);
+        }
+    }
+
+    fn mark(&self, s: &mut State, submitted: u64) -> Result<()> {
+        // SAFETY: the context lives as long as the process.
+        self.driver.check("cuCtxSetCurrent", unsafe {
+            (self.driver.cuCtxSetCurrent)(self.context)
+        })?;
+        let event = if s.fences.len() < FENCES {
+            let mut event = std::ptr::null_mut();
+            // SAFETY: an out-parameter, with the context current.
+            self.driver.check("cuEventCreate", unsafe {
+                (self.driver.cuEventCreate)(&mut event, sys::CU_EVENT_DISABLE_TIMING)
+            })?;
+            Some(event)
+        } else {
+            // A thread that still waits for the oldest waits for the new one instead: later work
+            // of the same stream.
+            s.fences.pop_front().map(|(_, event)| event)
+        };
+        let Some(event) = event else { return Ok(()) };
+        // SAFETY: a live event and the stream of the same context.
+        self.driver.check("cuEventRecord", unsafe {
+            (self.driver.cuEventRecord)(event, self.stream)
+        })?;
+        s.fences.push_back((submitted, event));
+        Ok(())
     }
 
     /// The failure of a launch, once.
@@ -443,7 +535,7 @@ mod tests {
         order
             .blocks
             .extend([(100, 50), (200, 50), (300, 50), (400, 50)]);
-        let mut next = |uses: &[(u64, Use)]| order.next(uses.iter().copied());
+        let mut next = |uses: &[(u64, Use)]| order.next(1, uses.iter().copied());
         assert_eq!(next(&[(100, Write), (400, Read)]), 0);
         // Another part of a block counts as the block; an address outside of all is none.
         assert_eq!(next(&[(200, Write), (149, Read), (150, Read)]), 0b1);
@@ -457,11 +549,13 @@ mod tests {
         assert_eq!(next(&[(200, Read), (200, Write)]), 0b10_0000);
         assert_eq!(next(&[(200, Read)]), 0b100_0000);
         order.clear();
-        assert_eq!(order.next([(200, Read)].into_iter()), 0);
+        assert_eq!(order.next(2, [(200, Read)].into_iter()), 0);
+        // A read leaves a block's last writer as it was.
+        assert_eq!(order.written[&200], 1);
         // The last bit of a set.
         order.clear();
         for i in 0..MOST {
-            let after = order.next([(100, Write)].into_iter());
+            let after = order.next(3, [(100, Write)].into_iter());
             assert_eq!(after, i.checked_sub(1).map_or(0, |i| 1 << i));
         }
     }

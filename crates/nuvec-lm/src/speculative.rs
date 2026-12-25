@@ -576,7 +576,7 @@ pub fn speculative_generate<'a, D: Drafter>(
         }
         states.extend(cache.iter().flat_map(KvCache::state));
         eval(&states)?;
-        nuvec::memory::clear_cache();
+        crate::generate::release_cache();
         start += n;
     }
     let keys = Keys::new(options.seed);

@@ -626,7 +626,7 @@ impl<'a> Batcher<'a> {
         self.read(flight, next, failed, &mut events)?;
         self.steps += 1;
         if self.steps.is_multiple_of(512) {
-            nuvec::memory::clear_cache();
+            crate::generate::release_cache();
         }
         Ok(events)
     }

@@ -122,7 +122,12 @@ METAL_FUNC void gemm_loop_finalize(
 
 // ── From MLX's kernels/utils.h: the row-tile scheduler of the grouped gather ──
 
-template <int BM>
+// The rows of one expert a tiled kernel computes: all in tiles of BM rows, or (nuvec) in
+// three dispatches: whole tiles of 64, then tiles of 16, then one tile of 8 for a last part
+// of up to 8 rows.
+enum RowPart { ROWS_ALL, ROWS_WHOLE, ROWS_MIDDLE, ROWS_LAST };
+
+template <int BM, int PART = ROWS_ALL>
 METAL_FUNC bool schedule_row_tile(
     const device int32_t* offsets,
     const int num_groups,
@@ -143,6 +148,18 @@ METAL_FUNC bool schedule_row_tile(
       start = offsets[g];
       // end of the experts activations
       end = g + 1 < num_groups ? offsets[g + 1] : M;
+    }
+    if (PART == ROWS_WHOLE) {
+      end = start + (end - start) / BM * BM;
+    } else if (PART != ROWS_ALL) {
+      start += (end - start) / 64 * 64;
+      const int tail = (end - start) % 16;
+      const int last = tail <= 8 ? tail : 0;
+      if (PART == ROWS_MIDDLE) {
+        end -= last;
+      } else {
+        start = end - last;
+      }
     }
     // number of tiles per expert
     const int n = (end - start + BM - 1) / BM;
@@ -2272,7 +2289,8 @@ template <
     int WM,
     int WN,
     bool transpose,
-    bool has_global_scale = false>
+    bool has_global_scale = false,
+    int PART = ROWS_ALL>
 [[kernel]] void fp_gather_qmm_rhs(
     const device T* x,
     const device uint32_t* w,
@@ -2330,7 +2348,7 @@ template <
   int y_row;
   int group;
   short tgp_bm;
-  if (!schedule_row_tile<BM>(
+  if (!schedule_row_tile<BM, PART>(
           offsets, num_groups, M, tid.y, simd_lane_id, y_row, group, tgp_bm)) {
     return;
   }

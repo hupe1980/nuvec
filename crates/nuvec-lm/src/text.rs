@@ -1,6 +1,7 @@
 //! Single-request generation with stop-aware text decoding.
 use crate::{FinishReason, GenerateOptions, Generation, Model, TextStream, Tokenizer, generate};
 use nuvec::{Error, Result};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// An explicit prompt format. Raw text never invokes a template.
@@ -15,7 +16,7 @@ pub enum Prompt<'a> {
 /// A model, tokenizer and optional chat template loaded from one local snapshot.
 pub struct LocalModel {
     model: Model,
-    tokenizer: Tokenizer,
+    tokenizer: Arc<Tokenizer>,
     #[cfg(feature = "chat")]
     template: Result<Option<crate::ChatTemplate>>,
 }
@@ -44,7 +45,7 @@ impl LocalModel {
         });
         Ok(Self {
             model: crate::load_model(dir)?,
-            tokenizer,
+            tokenizer: Arc::new(tokenizer),
             #[cfg(feature = "chat")]
             template,
         })
@@ -112,14 +113,14 @@ impl LocalModel {
     }
     /// Decode a pre-tokenized prompt, for example after rendering a multi-turn chat.
     pub fn stream_ids(&self, ids: &[u32], options: GenerateOptions) -> Result<TextGeneration<'_>> {
-        let decoder = TextStream::new(&self.tokenizer, &options);
+        let decoder = TextStream::shared(self.tokenizer.clone(), &options);
         let start = Instant::now();
         let tokens = generate(&self.model, ids, options)?;
         Ok(TextGeneration {
             tokens,
             decoder,
             prompt_tokens: ids.len(),
-            count: 0,
+            ids: Vec::new(),
             done: false,
             reason: None,
             start,
@@ -146,7 +147,7 @@ impl LocalModel {
         Ok(Completion {
             text,
             prompt_tokens: stream.prompt_tokens,
-            generated_tokens: stream.count,
+            generated_tokens: stream.ids.len(),
             finish_reason,
         })
     }
@@ -166,9 +167,9 @@ pub struct Completion {
 /// UTF-8 stream. A chunk may span several tokens or end inside a decoded token.
 pub struct TextGeneration<'a> {
     tokens: Generation<'a>,
-    decoder: TextStream<'a>,
+    decoder: TextStream<'static>,
     prompt_tokens: usize,
-    count: usize,
+    ids: Vec<u32>,
     done: bool,
     reason: Option<FinishReason>,
     start: Instant,
@@ -186,9 +187,29 @@ impl TextGeneration<'_> {
     pub fn finish_reason(&self) -> Option<&FinishReason> {
         self.reason.as_ref()
     }
-    /// IDs yielded so far, including those whose text is suppressed by string stops.
+    /// Number of [`TextGeneration::token_ids`].
     pub fn generated_tokens(&self) -> usize {
-        self.count
+        self.ids.len()
+    }
+    /// IDs yielded so far, including those whose text is suppressed by string stops.
+    pub fn token_ids(&self) -> &[u32] {
+        &self.ids
+    }
+    /// This stream holding its own handle to the model (the weights are shared), so that it
+    /// can outlive the [`LocalModel`], for example inside a binding's object.
+    pub fn into_owned(self) -> TextGeneration<'static> {
+        TextGeneration {
+            tokens: self.tokens.into_owned(),
+            decoder: self.decoder,
+            prompt_tokens: self.prompt_tokens,
+            ids: self.ids,
+            done: self.done,
+            reason: self.reason,
+            start: self.start,
+            first: self.first,
+            last: self.last,
+            first_text: self.first_text,
+        }
     }
     /// Time from generator creation through first token readback, excluding tokenization.
     pub fn first_token_time(&self) -> Option<Duration> {
@@ -210,8 +231,8 @@ impl TextGeneration<'_> {
     /// tokens have arrived.
     pub fn generation_tps(&self) -> f64 {
         match (self.first, self.last) {
-            (Some(first), Some(last)) if self.count > 1 => {
-                (self.count - 1) as f64 / (last - first).as_secs_f64().max(1e-9)
+            (Some(first), Some(last)) if self.ids.len() > 1 => {
+                (self.ids.len() - 1) as f64 / (last - first).as_secs_f64().max(1e-9)
             }
             _ => 0.0,
         }
@@ -226,7 +247,7 @@ impl Iterator for TextGeneration<'_> {
                     let now = self.start.elapsed();
                     self.first.get_or_insert(now);
                     self.last = Some(now);
-                    self.count += 1;
+                    self.ids.push(id);
                     self.decoder.push(id)
                 }
                 Some(Err(e)) => {

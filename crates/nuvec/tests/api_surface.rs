@@ -1612,7 +1612,7 @@ mod engine_surface {
     // Row-exact products and the grouped-gather rule.
     const ROW_EXACT: fn(fn() -> Array) -> Array = |f| nuvec::with_row_exact(f);
     const IS_ROW_EXACT: fn() -> bool = nuvec::row_exact;
-    const GROUPS: fn(usize, usize) -> bool = nuvec::GatherQmm::groups;
+    const GROUPS: fn(usize, usize, nuvec::Quant, nuvec::DType) -> bool = nuvec::GatherQmm::groups;
     // Fused kernels and attention.
     const _: fn(&Array, &Array, &Array, f32, &AttentionOptions<'_>) -> Array =
         fast::scaled_dot_product_attention;
@@ -1938,4 +1938,73 @@ mod spec_238 {
     ) -> Result<impl ExactSizeIterator<Item = Result<[Array; 2]>> + 'a> {
         Batches::new(4096).read_npy_up_to([x, y], 16 << 20)
     }
+}
+
+mod spec_425 {
+    use nuvec::fft::{self, Norm, Stft};
+    use nuvec::{Array, DType};
+    type One = fn(&Array, Option<i32>, i32, Norm) -> Array;
+    const _: [One; 6] = [
+        fft::fft,
+        fft::ifft,
+        fft::rfft,
+        fft::irfft,
+        fft::hfft,
+        fft::ihfft,
+    ];
+    type Several = fn(&Array, Option<&[i32]>, [i32; 2], Norm) -> Array;
+    const _: [Several; 4] = [fft::fftn, fft::ifftn, fft::rfftn, fft::irfftn];
+    const _: [fn(&Array, [i32; 1]) -> Array; 2] = [fft::fftshift, fft::ifftshift];
+    const _: [fn(i32, f64, DType) -> Array; 2] = [fft::fftfreq, fft::rfftfreq];
+    const _: fn(&Array, &Stft) -> Array = fft::stft;
+    const _: fn(&Array, &Stft, Option<i32>) -> Array = fft::istft;
+    const _: fn(&Array, &Stft) -> Array = fft::spectrogram;
+}
+
+#[cfg(feature = "lm")]
+mod owned_text {
+    use nuvec::lm::TextGeneration;
+    const _: fn(TextGeneration<'_>) -> TextGeneration<'static> = |t| t.into_owned();
+    const _: for<'a> fn(&'a TextGeneration<'static>) -> &'a [u32] = |t| t.token_ids();
+}
+
+#[cfg(feature = "lm")]
+mod speech_features {
+    use nuvec::Array;
+    use nuvec::speech::{self, LogMel};
+    const _: fn(i32) -> LogMel = LogMel::whisper;
+    const _: fn(i32, i32, i32, i32) -> LogMel = LogMel::nemo;
+    const _: fn(&LogMel, &Array) -> Array = LogMel::features;
+    const _: fn(LogMel, f32) -> LogMel = LogMel::guard;
+    const _: fn(i32, i32, i32) -> Array = speech::mel_filters;
+    const _: i32 = speech::SAMPLE_RATE;
+    const _: fn(nuvec::DType) -> nuvec::DType = speech::weight_dtype;
+    const _: fn(&[f32], u32) -> nuvec::Result<Vec<f32>> = speech::resample;
+    const _: fn(&'static str) -> nuvec::Result<Array> = |p| speech::read_wav(p);
+
+    use nuvec::speech::parakeet::{self, Parakeet};
+    use nuvec::speech::whisper::Whisper;
+    use nuvec::speech::{Segment, Token, Transcriber, Transcript, Word};
+    const _: fn(&str) -> nuvec::Result<Parakeet> = Parakeet::from_hub;
+    const _: fn(&'static str, nuvec::DType) -> nuvec::Result<Parakeet> =
+        |p, d| Parakeet::open(p, d);
+    const _: fn(&Parakeet, &Array) -> nuvec::Result<Transcript> = Parakeet::transcribe;
+    const _: fn(&Parakeet, &Array) -> Array = Parakeet::encode;
+    const _: fn(&Parakeet, &Array) -> nuvec::Result<Transcript> = Parakeet::decode;
+    const _: fn(&Parakeet) -> &LogMel = Parakeet::front_end;
+    const _: fn(&Parakeet) -> f32 = Parakeet::frame_seconds;
+    const _: (i32, i32) = (parakeet::WINDOW_SECONDS, parakeet::OVERLAP_SECONDS);
+    const _: fn(Transcript) -> (String, Vec<Segment>, Vec<Word>, Vec<Token>, Option<String>) =
+        |t| (t.text, t.segments, t.words, t.tokens, t.language);
+    const _: fn(&str) -> nuvec::Result<Whisper> = Whisper::from_hub;
+    const _: fn(&'static str, nuvec::DType) -> nuvec::Result<Whisper> = |p, d| Whisper::open(p, d);
+    const _: fn(Whisper, &str) -> nuvec::Result<Whisper> = Whisper::language;
+    const _: fn(&Whisper, &Array) -> nuvec::Result<Transcript> = Whisper::transcribe;
+    const _: fn(&Whisper, &Array) -> Array = Whisper::encode;
+    const _: fn(&Whisper, &Array, &[u32]) -> nuvec::Result<Array> = Whisper::logits;
+    const _: fn(&Whisper) -> &LogMel = Whisper::front_end;
+    const _: fn(&str) -> nuvec::Result<Transcriber> = Transcriber::from_hub;
+    const _: fn(&'static str) -> nuvec::Result<Transcriber> = |p| Transcriber::open(p);
+    const _: fn(&Transcriber, &Array) -> nuvec::Result<Transcript> = Transcriber::transcribe;
+    const _: fn(Transcriber, &str) -> nuvec::Result<Transcriber> = Transcriber::language;
 }

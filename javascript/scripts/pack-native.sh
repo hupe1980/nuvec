@@ -3,6 +3,7 @@
 # From the repository root: bash javascript/scripts/pack-native.sh [OUTPUT_DIRECTORY]
 set -euo pipefail
 cd "$(dirname "$0")/../.."
+root=$PWD
 target=$(node -p 'process.platform+"-"+process.arch')
 case "$target" in
   darwin-arm64) lib=libnuvec_node.dylib backend=metal ;;
@@ -41,7 +42,7 @@ addon=$(cd "$work/package" && npm pack --silent --offline --ignore-scripts)
 
 unset CARGO_ENCODED_RUSTFLAGS
 bash javascript/scripts/pack.sh "$version" "$work"
-cp javascript/tests/{native,gpu}.mjs "$work/consumer/"
+cp javascript/tests/{native,gpu,speech,lm}.mjs "$work/consumer/"
 cd "$work/consumer"
 echo '{"private":true}' >package.json
 npm install --ignore-scripts --offline --no-audit --no-fund \
@@ -55,6 +56,8 @@ console.log(gpu);
 assert.equal(gpu.name, process.argv[2]);
 assert(process.env.CI || gpu.status === "ready", "The GPU is not ready");
 JS
+node speech.mjs "$root/crates/nuvec-lm/tests/fixtures/speech"
+node lm.mjs "$root/crates/nuvec-lm/tests/fixtures/qwen3_f32"
 if [[ -z "${CI:-}" ]]; then node native.mjs "$backend"; fi
 mv "$work/package/$addon" "$work/nuvec-$version.tgz" "$out/"
 echo "$out/$addon"

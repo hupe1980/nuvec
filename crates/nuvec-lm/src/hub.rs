@@ -235,7 +235,12 @@ fn wanted(name: &str) -> bool {
     let ext = name.rsplit_once('.').map_or("", |(_, e)| e);
     match ext {
         "json" | "txt" | "jsonl" | "jinja" | "tiktoken" => true,
-        "safetensors" => name.starts_with("model") || name.starts_with("consolidated"),
+        // `weights.safetensors` is mlx-whisper's name.
+        "safetensors" => {
+            name.starts_with("model")
+                || name.starts_with("consolidated")
+                || name == "weights.safetensors"
+        }
         "model" => name == "tokenizer.model" || name == "tiktoken.model",
         _ => false,
     }
@@ -909,6 +914,9 @@ mod tests {
         ] {
             assert!(!wanted(name), "{name}");
         }
+        // Language models' and Whisper's weights are wanted, other formats are not.
+        assert!(wanted("model.safetensors") && wanted("weights.safetensors"));
+        assert!(!wanted("weights.npz") && !wanted("other.bin"));
         let dir = tempdir("hub-hostile");
         let listing = format!(
             r#"{{"sha":"{}","siblings":[

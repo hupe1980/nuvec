@@ -7,7 +7,7 @@ for dir in javascript{,/src,/src/webgpu,/src/wasm,/rust,/rust/wasm,/rust/wasm/sr
   [[ ! -L "$dir" ]] || exit 1
 done
 for file in LICENSE-APACHE LICENSE-MIT THIRD_PARTY_NOTICES javascript/{README.md,package.json} \
-  javascript/src/{core.js,node.js,index.js,lazy.js,host.js,index.d.ts,lm.js,lm.d.ts,lm-worker.js} \
+  javascript/src/{core.js,node.js,addon.js,speech.js,speech.d.ts,lm-node.js,index.js,lazy.js,host.js,index.d.ts,lm.js,lm.d.ts,lm-worker.js} \
   javascript/src/webgpu/{decoder.js,index.js,worker.js,limits.js} \
   javascript/src/wasm/{index.js,execute.js,worker.js,assets.js,planner.js} \
   javascript/rust/{dense.rs,wasm/Cargo.toml,wasm/Cargo.lock,wasm/src/lib.rs,wasm/src/cpu.rs,wasm/src/planner.rs,wasm/src/language.rs} \
@@ -40,19 +40,20 @@ assert.ok(Array.isArray(pkg.keywords) && pkg.keywords.length &&
   new Set(pkg.keywords).size === pkg.keywords.length, "Expected unique npm keywords");
 assert.equal(pkg.type, "module");
 assert.deepEqual(pkg.exports, {
-  "./lm": { types: "./lm.d.ts", browser:"./lm.js" },
+  "./lm": { types: "./lm.d.ts", node:"./lm-node.js", browser:"./lm.js" },
+  "./speech": { types: "./speech.d.ts", node:"./speech.js" },
   "./lazy": { types: "./index.d.ts", node:"./node.js", default:"./lazy.js" },
   ".": { types: "./index.d.ts", node:"./node.js", default: "./index.js" },
 });
 for (const entry of [pkg.exports["."],pkg.exports["./lazy"]]) assert.deepEqual(Object.keys(entry), ["types","node","default"], "Node must precede default");
-assert.deepEqual(pkg.files, ["core.js","node.js","index.js","lazy.js","host.js","wasm/cpu.wasm", "index.d.ts", "wasm/execute.js", "wasm/index.js", "wasm/worker.js", "webgpu/decoder.js", "webgpu/index.js", "webgpu/limits.js", "webgpu/worker.js", "LICENSE-MIT", "LICENSE-APACHE", "THIRD_PARTY_NOTICES","lm.js","lm.d.ts","lm-worker.js","wasm/language.wasm","wasm/assets.js","wasm/planner.js"]);
+assert.deepEqual(pkg.files, ["core.js","node.js","addon.js","speech.js","speech.d.ts","lm-node.js","index.js","lazy.js","host.js","wasm/cpu.wasm", "index.d.ts", "wasm/execute.js", "wasm/index.js", "wasm/worker.js", "webgpu/decoder.js", "webgpu/index.js", "webgpu/limits.js", "webgpu/worker.js", "LICENSE-MIT", "LICENSE-APACHE", "THIRD_PARTY_NOTICES","lm.js","lm.d.ts","lm-worker.js","wasm/language.wasm","wasm/assets.js","wasm/planner.js"]);
 assert.equal(pkg.repository.url, "git+https://github.com/hupe1980/nuvec.git");
 JS
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 mkdir "$work/package" "$work/consumer"
-cp LICENSE-APACHE LICENSE-MIT THIRD_PARTY_NOTICES javascript/{README.md,package.json} javascript/src/{core.js,node.js,index.js,lazy.js,host.js,index.d.ts,lm.js,lm.d.ts,lm-worker.js} "$work/package/"
+cp LICENSE-APACHE LICENSE-MIT THIRD_PARTY_NOTICES javascript/{README.md,package.json} javascript/src/{core.js,node.js,addon.js,speech.js,speech.d.ts,lm-node.js,index.js,lazy.js,host.js,index.d.ts,lm.js,lm.d.ts,lm-worker.js} "$work/package/"
 bash javascript/scripts/build-wasm.sh
 mkdir "$work/package/wasm" "$work/package/webgpu"
 # The GPU add-ons are platform versions of this package (pack-native.sh).
@@ -120,7 +121,7 @@ for (const path of JSON.parse(readFileSync(dir + "/../package.json")).files) {
   if (!/\.(?:js|ts|wasm)$/.test(path)) continue;
   const code = readFileSync(dir + "/../" + path, "utf8");
   assert.doesNotMatch(code, /qwen|151645|151936|335450584|11422654/i, "Checkpoint-specific code: " + path);
-  if (path.endsWith(".wasm") || path === "node.js") continue;
+  if (path.endsWith(".wasm") || ["node.js","addon.js","speech.js","lm-node.js"].includes(path)) continue;
   assert.doesNotMatch(code, /nuvec\.node|createRequire|node:module|\b(metal|cuda)\b/i,
     "Native GPU code in portable package: " + path);
 }
@@ -136,16 +137,20 @@ package/LICENSE-APACHE
 package/LICENSE-MIT
 package/README.md
 package/THIRD_PARTY_NOTICES
+package/addon.js
 package/core.js
 package/host.js
 package/index.d.ts
 package/index.js
 package/lazy.js
+package/lm-node.js
 package/lm-worker.js
 package/lm.d.ts
 package/lm.js
 package/node.js
 package/package.json
+package/speech.d.ts
+package/speech.js
 package/wasm/assets.js
 package/wasm/cpu.wasm
 package/wasm/execute.js
@@ -163,7 +168,8 @@ while IFS= read -r entry; do
 done < "$work/files"
 cd "$work/consumer"
 echo '{"private":true,"type":"module"}' > package.json
-npm install --ignore-scripts --offline --no-audit --no-fund "../package/$archive"
+# Without the add-on, which npm would take from its cache once this version is published.
+npm install --omit=optional --ignore-scripts --offline --no-audit --no-fund "../package/$archive"
 node portable.mjs
 if [[ -n "${NUVEC_TSC:-}" ]]; then
   "$NUVEC_TSC" --strict --noEmit --module nodenext --target es2022 packed-types.ts

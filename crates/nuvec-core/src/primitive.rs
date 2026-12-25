@@ -515,6 +515,8 @@ pub enum Primitive {
     Fast(crate::fast::imp::FastOp),
     /// A decomposition, inverse or solve (`linalg`), on the CPU.
     Linalg(crate::linalg::imp::LinalgOp),
+    /// A Fourier transform along one axis ([`crate::fft`]).
+    Fft(crate::fft::FftOp),
     /// Element-wise operations fused into one generated kernel ([`crate::graph::Fused`]), as
     /// `compile` builds them. The inputs share the output's shape.
     Compiled(crate::fused::Fused),
@@ -618,6 +620,7 @@ impl Primitive {
             Self::Arange { .. } => "arange",
             Self::Fast(op) => op.name(),
             Self::Linalg(op) => op.name(),
+            Self::Fft(_) => "fft",
             Self::Compiled(_) => "compiled",
             Self::Quantize { .. } => "quantize",
             Self::Dequantize { .. } => "dequantize",
@@ -679,6 +682,7 @@ impl Primitive {
             | Self::QuantizedMatmul { .. }
             | Self::Fast(_)
             | Self::Linalg(_)
+            | Self::Fft(_)
             | Self::Compiled(_)
             | Self::Custom(_)
             | Self::Copy
@@ -1220,6 +1224,10 @@ impl Primitive {
             Self::Arange { len, dtype, .. } => {
                 self.arity::<0>(inputs)?;
                 computed(*dtype, &[*len])
+            }
+            Self::Fft(op) => {
+                let (dtype, shape) = op.output(inputs)?;
+                computed(dtype, &shape)
             }
             Self::Linalg(op) => {
                 return Ok(op

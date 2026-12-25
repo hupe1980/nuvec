@@ -22,7 +22,7 @@
       "softwareVersion": "{{ config.extra.version }}",
       "applicationCategory": "DeveloperApplication",
       "operatingSystem": ["macOS", "Linux"],
-      "keywords": ["machine learning", "MLX", "Rust", "autodiff", "LLM inference", "Metal", "CUDA", "WebGPU", "WebAssembly"],
+      "keywords": ["machine learning", "MLX", "Rust", "autodiff", "LLM inference", "speech recognition", "Whisper", "Metal", "CUDA", "WebGPU", "WebAssembly"],
       "description": {{ config.description | json_encode | safe }},
       "url": "{{ config.base_url }}/",
       "codeRepository": "{{ config.extra.repo }}",
@@ -57,7 +57,7 @@
     <div>
       <p class="eyebrow">Rust · Python · JavaScript · <a href="https://github.com/hupe1980/nuvec/releases">v{{ config.extra.version }}</a></p>
       <h1>Embeddable machine learning for <span class="gradient">local AI</span></h1>
-      <p class="lead">Nuvec reimplements Apple MLX in pure Rust and embeds in native apps and browsers. Train and run language models on the CPU, Metal and CUDA, and run inference in the browser with WebGPU. Python follows MLX's API.</p>
+      <p class="lead">Nuvec reimplements Apple MLX in pure Rust and embeds in native apps and browsers. Train and run language models and transcribe speech on the CPU, Metal and CUDA. Run inference in the browser with WebGPU. Python follows MLX's API.</p>
       <div class="cta">
         <a class="button primary" href="{{ get_url(path='@/docs/_index.md') }}">Get started →</a>
         <a class="button ghost" href="#adapter">Draw a digit</a>
@@ -90,6 +90,14 @@
       <a class="card card-link" href="{{ get_url(path='@/docs/llm.md') }}#command-line">
         <h3>Chat with a local model</h3>
         <p><code>nuvec run mlx-community/Qwen3-0.6B-4bit</code> downloads an MLX checkpoint from the Hugging Face Hub and chats in the terminal.</p>
+      </a>
+      <a class="card card-link" href="{{ get_url(path='@/docs/speech.md') }}">
+        <h3>Transcribe speech</h3>
+        <p><code>nuvec transcribe meeting.wav</code> writes the text of a recording with Parakeet or Whisper. Rust, Python and Node.js also return word times.</p>
+      </a>
+      <a class="card card-link" href="{{ get_url(path='@/docs/javascript.md') }}#how-do-i-run-a-language-model-in-node-js">
+        <h3>Stream text in Node.js</h3>
+        <p><code>nuvec/lm</code> loads a model and yields its answer as it is generated, on Metal, CUDA or the CPU.</p>
       </a>
     </div>
     <p><a class="link-arrow" href="{{ get_url(path='@/docs/architecture.md') }}">Explore the Rust engine</a></p>

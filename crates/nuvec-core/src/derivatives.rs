@@ -795,6 +795,7 @@ impl Primitive {
             }
             Self::Fast(op) => op.vjp(inputs, outputs, cotangents, wanted),
             Self::Linalg(op) => op.vjp(inputs, outputs, cotangents, wanted),
+            Self::Fft(op) => op.vjp(inputs, g, wanted),
             Self::MetalKernel(_) => Err(crate::Error::InvalidArgument("metal_kernel: no derivative or batching rule (wrap the kernel in `custom_function`)".into())),
             Self::Compiled(fused) => fused.vjp(inputs, cotangents, wanted),
             Self::Quantize { .. } => Ok(vec![None]),
@@ -1097,6 +1098,7 @@ impl Primitive {
             }
             Self::Fast(op) => op.jvp(inputs, tangents),
             Self::Linalg(op) => op.jvp(inputs, tangents),
+            Self::Fft(op) => op.jvp(inputs, tangents),
             Self::MetalKernel(_) => Err(crate::Error::InvalidArgument("metal_kernel: no derivative or batching rule (wrap the kernel in `custom_function`)".into())),
             Self::Compiled(fused) => fused.jvp(inputs, tangents),
             Self::Quantize { .. } => outputs.iter().map(zeros_like).collect(),

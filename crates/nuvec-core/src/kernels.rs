@@ -769,37 +769,9 @@ pub(crate) fn matmul(a: Operand<'_>, b: Operand<'_>) -> Result<Buffer> {
         DType::F64 => matmul_typed::<f64, f64>(a, b),
         DType::F16 => matmul_typed::<f16, f16>(a, b),
         DType::Complex64 => matmul_typed::<Complex64, [f32; 2]>(a, b),
-        _ => {
-            // bfloat16 (no GEMM kernel): multiply in float32, round once.
-            let (fa, fb) = (cast(a, DType::F32)?, cast(b, DType::F32)?);
-            let row = |m: &Output| Output {
-                dtype: DType::F32,
-                shape: m.shape.clone(),
-                ishape: Default::default(),
-                strides: shape::row_contiguous_strides(&m.shape),
-                flags: m.flags,
-                size: m.size,
-                slot: Default::default(),
-                handles: Default::default(),
-                inflight: Default::default(),
-            };
-            let (ma, mb) = (row(a.0), row(b.0));
-            let (da, db) = (Data::new(fa), Data::new(fb));
-            let product = matmul_typed::<f32, f32>((&ma, &da), (&mb, &db))?;
-            let mut out = output::<bf16>(product.typed::<f32>().len())?;
-            for (o, &x) in out
-                .typed_mut::<bf16>()
-                .iter_mut()
-                .zip(product.typed::<f32>())
-            {
-                *o = bf16::from_f32(x);
-            }
-            Ok(out)
-        }
+        _ => matmul_typed::<bf16, bf16>(a, b),
     }
 }
-
-// ── Affine quantization (MLX's CPU semantics) ──────────────────────────────
 
 /// The code of value `i` in a little-endian stream of `bits`-bit values.
 fn code(bytes: &[u8], i: usize, bits: usize) -> u32 {

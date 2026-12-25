@@ -42,6 +42,10 @@ Yes. Install with `python -m pip install nuvec` on CPython 3.11+. The [Python gu
 
 Yes. The [JavaScript guide](@/docs/javascript.md#run-a-neural-network) shows a two-layer classifier. Use Wasm for CPU evaluation and gradients. Use WebGPU for supported dense and four-bit networks. You can also [stream Qwen3 completions](@/docs/javascript.md#run-qwen3-in-a-browser) using local weights. Browsers cannot call Metal or CUDA directly.
 
+## Can it transcribe speech?
+
+Yes. [`nuvec transcribe`](@/docs/speech.md) and the Rust, Python and Node.js APIs run Parakeet-TDT and Whisper on Metal, CUDA or the CPU and return the time of each word.
+
 ## Can I train models?
 
 Use [`nuvec::data::Batches`](@/docs/io.md#how-do-i-batch-training-arrays) to shuffle arrays or stream NumPy files. Define layers and optimizers with `nuvec::nn` and `nuvec::optimizers` and compile training steps with `compile_mut`. For a language model, `nuvec lora` supports LoRA, DoRA and full fine-tuning on text, chat or completion data. [Fine-tuning](@/docs/llm.md#fine-tuning)

@@ -428,13 +428,13 @@ impl Default for GatherQmm {
 }
 
 impl GatherQmm {
-    /// Whether a gather of `rows` sorted index rows over `experts` weight batches takes the
-    /// grouped kernel (each expert's rows in tiles), rather than one product per row. Two
+    /// Whether a gather of `rows` sorted index rows over `experts` weight batches of `quant`,
+    /// with activations in `dtype`, takes the grouped kernel (each expert's rows in tiles), rather than one product per row. Two
     /// gathers that take the same kernel give a row the same bits, whatever other rows are
     /// gathered with it: a caller batching gathers keeps each one's bits when its rows and
     /// the batch's agree here.
-    pub fn groups(rows: usize, experts: usize) -> bool {
-        grouped(rows, experts)
+    pub fn groups(rows: usize, experts: usize, quant: Quant, dtype: DType) -> bool {
+        grouped(rows, experts, quant, dtype)
     }
 
     /// Whether the weights are used transposed.
@@ -754,12 +754,13 @@ pub(crate) fn gather_qmm(
     }
     inputs.extend(global_scale.cloned());
     inputs.extend([lhs, rhs.clone()]);
-    // MLX's rule (`GatherQMM::eval_gpu`): the sorted kernel tiles each expert's rows, so it
-    // pays only with at least 16 rows and 4 per expert on average; fewer take one product
-    // per row. nuvec also keeps one product per row up to `ROW_INDEPENDENT_ROWS` tokens of
+    // The sorted kernel tiles each expert's rows, so it pays only with enough of them
+    // (`grouped`); fewer take one product per row. nuvec also keeps one product per row up to `ROW_INDEPENDENT_ROWS` tokens of
     // top-8 routing, so rows stay independent (the row-independence contract).
     let experts: usize = w.dims()[..w.ndim() - 2].iter().product();
-    let sorted = lhs_indices.is_none() && options.sorted_indices && grouped(rhs.size(), experts);
+    let sorted = lhs_indices.is_none()
+        && options.sorted_indices
+        && grouped(rhs.size(), experts, quant, dtype);
     // CUDA's kernel finds the rows of an expert itself.
     let sorted = sorted && crate::default_stream().device.backend() != "cuda";
     let offsets = sorted_offsets(&x, w, &rhs, sorted)?;
@@ -842,16 +843,30 @@ pub(crate) fn gather_qmm_graph(
     astype(&product, x.dtype())
 }
 
+/// Whether the Metal products of `quant` in `dtype` have tiles for prompts: 64 rows in dense
+/// products (affine only), and 64, 16 and 8 of an expert's rows. In float32 they are no faster.
+pub(crate) fn prompt_tiles(quant: Quant, dtype: DType) -> bool {
+    matches!(dtype, DType::F16 | DType::BF16)
+        && match (quant.mode, quant.group_size, quant.bits) {
+            (QuantMode::Affine, 32, bits) => matches!(bits, 4 | 8),
+            (QuantMode::Affine, 64, bits) => bits > 1,
+            (QuantMode::Mxfp4, ..) => true,
+            _ => false,
+        }
+}
+
 /// Whether a gather with `rows` index rows over `experts` weight batches takes the grouped
-/// (sorted) kernel: MLX's rule, at least 16 rows and 4 per expert; row-exact
-/// ([`crate::with_row_exact`]), more rows than the row-independent region (`ROW_TOKENS`).
-pub(crate) fn grouped(rows: usize, experts: usize) -> bool {
+/// (sorted) kernel: at least 16 rows, and 1 per expert where few rows have their own tiles
+/// ([`prompt_tiles`]), else 4 (MLX's rule); row-exact ([`crate::with_row_exact`]), more rows
+/// than the row-independent region (`ROW_TOKENS`).
+pub(crate) fn grouped(rows: usize, experts: usize, quant: Quant, dtype: DType) -> bool {
     let least = if crate::row_exact() {
         ROW_TOKENS + 1
     } else {
         16
     };
-    rows >= least && rows / experts.max(1) >= 4
+    let per_expert = if prompt_tiles(quant, dtype) { 1 } else { 4 };
+    rows >= least && rows / experts.max(1) >= per_expert
 }
 
 /// Gathered rows up to which every row runs as its own product: `ROW_INDEPENDENT_ROWS`

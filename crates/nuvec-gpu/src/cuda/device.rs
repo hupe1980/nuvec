@@ -1,7 +1,7 @@
 //! The process-wide CUDA device: ordinal 0, its context, one stream, its facts and the
 //! kernel function cache.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, CString, c_void};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -103,15 +103,18 @@ pub struct Device {
     ordinal: sys::CUdevice,
     context: sys::CUcontext,
     stream: sys::CUstream,
+    /// Copies to the host, which go past the work on `stream`.
+    reads: sys::CUstream,
     info: DeviceInfo,
     launches: AtomicU64,
-    /// Work submitted to the stream, and how much of it a wait has covered.
-    submitted: AtomicU64,
+    /// Submissions that a wait has covered.
     completed: AtomicU64,
     waits: AtomicU64,
     queue: Arc<Queue>,
     pub(crate) pool: Pool,
     functions: Mutex<HashMap<Program, Arc<Function>>>,
+    /// Host bytes that a copy may still read, with the copy's submission.
+    uploads: Mutex<VecDeque<(u64, Box<[u8]>)>>,
 }
 
 /// An entry point and the module it keeps loaded.
@@ -150,6 +153,10 @@ impl std::fmt::Debug for Device {
             .finish_non_exhaustive()
     }
 }
+
+/// The most bytes of uploads that are kept until their copies have run. A copy of more than a
+/// sixteenth of it is waited for.
+const KEPT_UPLOADS: usize = 16 << 20;
 
 static SHARED: OnceLock<Result<Device>> = OnceLock::new();
 
@@ -244,11 +251,16 @@ impl Device {
         driver.check("cuCtxSetCurrent", unsafe {
             (driver.cuCtxSetCurrent)(context)
         })?;
-        let mut stream = std::ptr::null_mut();
-        // SAFETY: an out-parameter, with the context current.
-        driver.check("cuStreamCreate", unsafe {
-            (driver.cuStreamCreate)(&mut stream, 0)
-        })?;
+        let new_stream = || {
+            let mut stream = std::ptr::null_mut();
+            // SAFETY: an out-parameter, with the context current.
+            driver
+                .check("cuStreamCreate", unsafe {
+                    (driver.cuStreamCreate)(&mut stream, sys::CU_STREAM_NON_BLOCKING)
+                })
+                .map(|()| stream)
+        };
+        let (stream, reads) = (new_stream()?, new_stream()?);
         let queue = Arc::new(Queue::new(driver, context, stream));
         Ok(Self {
             pool: Pool::new(info.total_memory as usize, driver, context, queue.clone()),
@@ -257,12 +269,13 @@ impl Device {
             ordinal,
             context,
             stream,
+            reads,
             info,
             launches: AtomicU64::new(0),
-            submitted: AtomicU64::new(0),
             completed: AtomicU64::new(0),
             waits: AtomicU64::new(0),
             functions: Mutex::default(),
+            uploads: Mutex::default(),
         })
     }
 
@@ -350,7 +363,7 @@ impl Device {
 
     /// Waits for every operation submitted to the stream.
     pub fn synchronize(&self) -> Result<()> {
-        let submitted = self.submitted.load(Ordering::Acquire);
+        let submitted = self.queue.submitted();
         self.waits.fetch_add(1, Ordering::Relaxed);
         self.queue.finish();
         self.bind()?;
@@ -362,19 +375,59 @@ impl Device {
         self.queue.failure()
     }
 
-    /// Waits only if work was submitted since the last completed wait: what host access needs.
-    /// Work on the GPU needs none, as one stream runs in order.
+    /// Waits only if work was submitted since the last completed wait. Work on the GPU needs
+    /// none, as one stream runs in order.
     pub fn settle(&self) -> Result<()> {
-        if self.completed.load(Ordering::Acquire) >= self.submitted.load(Ordering::Acquire) {
+        if self.completed.load(Ordering::Acquire) >= self.queue.submitted() {
             return Ok(());
         }
         self.synchronize()
     }
 
-    /// Starts the kernels that still wait for others to join them, as the end of an evaluation
-    /// does.
+    /// Waits until `block` holds what the last work submitted to it wrote. Later evaluations
+    /// may still run.
+    pub(crate) fn settle_block(&self, block: sys::CUdeviceptr) -> Result<()> {
+        let written = self.queue.written(block);
+        if self.completed.load(Ordering::Acquire) >= written {
+            return Ok(());
+        }
+        let Some((end, event)) = self.queue.fence(written) else {
+            return self.synchronize();
+        };
+        self.waits.fetch_add(1, Ordering::Relaxed);
+        self.bind()?;
+        // SAFETY: events live as long as the process.
+        self.driver.check("cuEventSynchronize", unsafe {
+            (self.driver.cuEventSynchronize)(event)
+        })?;
+        self.completed.fetch_max(end, Ordering::AcqRel);
+        self.queue.failure()
+    }
+
+    /// Copies `bytes` from `from` to the host beside the work that runs.
+    ///
+    /// # Safety
+    /// Both ranges are valid for `bytes`, `to` for writes, and no work writes `from`.
+    pub(crate) unsafe fn copy_to_host(
+        &self,
+        to: *mut c_void,
+        from: sys::CUdeviceptr,
+        bytes: usize,
+    ) -> Result<()> {
+        self.bind()?;
+        // SAFETY: the caller vouches for the ranges, and the wait below ends the copy.
+        self.driver.check("cuMemcpyDtoHAsync", unsafe {
+            (self.driver.cuMemcpyDtoHAsync_v2)(to, from, bytes, self.reads)
+        })?;
+        // SAFETY: the stream is live.
+        self.driver.check("cuStreamSynchronize", unsafe {
+            (self.driver.cuStreamSynchronize)(self.reads)
+        })
+    }
+
+    /// Starts the kernels that still wait for others to join them: the end of an evaluation.
     pub fn flush(&self) {
-        self.queue.finish();
+        self.queue.end();
     }
 
     /// The stream, for work other than kernels: those launched before go first.
@@ -388,9 +441,62 @@ impl Device {
         self.waits.load(Ordering::Relaxed)
     }
 
-    /// Counts work after its submission, so a wait that saw the count covers the work.
-    pub(crate) fn record_submission(&self) {
-        self.submitted.fetch_add(1, Ordering::Release);
+    /// Writes `src` to the start of `block` in stream order.
+    ///
+    /// # Safety
+    /// The block is live, holds `src.len()` bytes and has no other user than submitted work.
+    pub(crate) unsafe fn upload(&self, block: sys::CUdeviceptr, src: &[u8]) -> Result<()> {
+        self.bind()?;
+        self.queue.flush_uses(block);
+        let (driver, stream) = (self.driver, self.stream);
+        // A scalar fits in the command.
+        let scalar = match *src {
+            [] => return Ok(()),
+            // SAFETY: the caller vouches for the block.
+            [a] => Some(unsafe { (driver.cuMemsetD8Async)(block, a, 1, stream) }),
+            [a, b] => {
+                let word = u16::from_ne_bytes([a, b]);
+                // SAFETY: as above.
+                Some(unsafe { (driver.cuMemsetD16Async)(block, word, 1, stream) })
+            }
+            [a, b, c, d] => {
+                let word = u32::from_ne_bytes([a, b, c, d]);
+                // SAFETY: as above.
+                Some(unsafe { (driver.cuMemsetD32Async)(block, word, 1, stream) })
+            }
+            _ => None,
+        };
+        if let Some(r) = scalar {
+            driver.check("cuMemsetAsync", r)?;
+            self.queue.wrote(block);
+            return Ok(());
+        }
+        let copy = |from: &[u8]| {
+            // SAFETY: the caller vouches for the block, and the source outlives the copy: it is
+            // kept, or borrowed until the wait below.
+            driver.check("cuMemcpyHtoDAsync", unsafe {
+                (driver.cuMemcpyHtoDAsync_v2)(block, from.as_ptr().cast(), from.len(), stream)
+            })
+        };
+        if src.len() > KEPT_UPLOADS / 16 {
+            copy(src)?;
+            self.queue.wrote(block);
+            return self.synchronize();
+        }
+        let kept: Box<[u8]> = src.into();
+        copy(&kept)?;
+        let number = self.queue.wrote(block);
+        let bytes = {
+            let mut uploads = lock(&self.uploads);
+            uploads.push_back((number, kept));
+            let completed = self.completed.load(Ordering::Acquire);
+            uploads.retain(|(number, _)| *number > completed);
+            uploads.iter().map(|(_, b)| b.len()).sum::<usize>()
+        };
+        if bytes > KEPT_UPLOADS {
+            self.synchronize()?;
+        }
+        Ok(())
     }
 
     /// Look up the function before generating PTX. Compile outside the cache lock.
@@ -468,13 +574,8 @@ impl Device {
         });
         let grid = [grid.0.max(1), grid.1, grid.2];
         self.queue.push(f.entry, grid, block, values);
-        self.record_launch();
-        Ok(())
-    }
-
-    pub(crate) fn record_launch(&self) {
         self.launches.fetch_add(1, Ordering::Relaxed);
-        self.record_submission();
+        Ok(())
     }
 
     /// Successful nuvec kernel launches on this device across all threads.

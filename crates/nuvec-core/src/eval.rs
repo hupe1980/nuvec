@@ -165,10 +165,13 @@ fn wait(arrays: &[Array]) -> Result<()> {
         }
     }
     #[cfg(all(feature = "cuda", target_os = "linux"))]
-    if (arrays.iter()).any(|a| a.device().kind == DeviceKind::Cuda) {
-        crate::cuda::runtime()?
-            .settle()
-            .map_err(crate::cuda::error)?;
+    for array in arrays {
+        // Work of later evaluations may still run.
+        if let Some(Ok(data)) = array.out().slot.get()
+            && data.buffer.is_cuda()
+        {
+            data.buffer.cuda()?.settle().map_err(crate::cuda::error)?;
+        }
     }
     Ok(())
 }
@@ -967,6 +970,7 @@ fn cpu(primitive: &Primitive, operands: &[Operand<'_>]) -> Result<Vec<Data>> {
         )?),
         Primitive::Fast(op) => op.eval_cpu(operands),
         Primitive::Linalg(op) => op.eval_cpu(operands),
+        Primitive::Fft(op) => op.eval_cpu(operands),
         Primitive::MetalKernel(_) => Err(Error::InvalidArgument(
             "metal_kernel: custom kernels run on the GPU only".into(),
         )),

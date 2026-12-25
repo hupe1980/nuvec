@@ -2,7 +2,7 @@
 
 # ⚡ nuvec
 
-**Lazy arrays, autodiff and local inference for Rust, Python and JavaScript.**
+**Lazy arrays, autodiff, language models and speech recognition for Rust, Python and JavaScript.**
 
 [![CI](https://github.com/hupe1980/nuvec/actions/workflows/ci.yml/badge.svg)](https://github.com/hupe1980/nuvec/actions/workflows/ci.yml)
 [![Docs](https://img.shields.io/badge/docs-hupe1980.github.io%2Fnuvec-blue)](https://hupe1980.github.io/nuvec)
@@ -26,7 +26,7 @@ Nuvec reimplements Apple MLX in pure Rust, for Metal, CUDA, the CPU and the brow
 |---|---|
 | Rust and Python | CPU, [Metal on Apple Silicon](https://hupe1980.github.io/nuvec/docs/gpu/#do-i-need-a-metal-feature-in-cargo) or [CUDA](https://hupe1980.github.io/nuvec/docs/gpu/#does-nuvec-support-cuda) on Linux |
 | Browser | Wasm for CPU arrays and gradients. WebGPU for inference, including [four-bit classifiers](https://hupe1980.github.io/nuvec/docs/javascript/#run-a-four-bit-digit-classifier) and [Qwen3](https://hupe1980.github.io/nuvec/docs/javascript/#run-qwen3-in-a-browser) |
-| Node.js | Wasm on CPU. [Metal or CUDA](javascript/README.md#run-on-metal-or-cuda-in-nodejs) for dense layers, attention and final softmax |
+| Node.js | Wasm on CPU. [Metal or CUDA](javascript/README.md#run-on-metal-or-cuda-in-nodejs) for dense layers, attention and final softmax, and for [language models](javascript/README.md#how-do-i-run-a-language-model-in-nodejs) and [speech recognition](javascript/README.md#how-do-i-transcribe-speech-in-nodejs) |
 
 ## Python quick start
 
@@ -94,9 +94,12 @@ Fit the same dense layer in [Rust](https://hupe1980.github.io/nuvec/docs/neural-
 - [Batch aligned arrays](https://hupe1980.github.io/nuvec/docs/io/#how-do-i-batch-training-arrays) with `nuvec::data::Batches`. [Stream NumPy rows](https://hupe1980.github.io/nuvec/docs/io/#how-do-i-read-numpy-files-larger-than-memory) when the dataset exceeds memory.
 - [Detect objects and estimate human poses](examples/yolo/README.md) with YOLOv8n on CPU or Metal.
 - [Train a digit classifier](crates/nuvec/examples/mnist.rs) with shuffled samples. [Resume Adam training](https://hupe1980.github.io/nuvec/docs/neural-networks/#how-do-i-resume-mnist-training) at the next batch.
+- [Compute a spectrogram](https://hupe1980.github.io/nuvec/docs/arrays/#fourier-transforms) with `fft::stft`, or any other transform of `mx.fft`.
 - [Fit a regression or forecast a time series](https://hupe1980.github.io/nuvec/docs/forecasting/). Use `linalg::lstsq` for least squares or `linalg::weighted_lstsq` for row weights.
 
 ## Models
+
+[Transcribe speech](https://hupe1980.github.io/nuvec/docs/speech/) with Parakeet-TDT or Whisper: text, segments and word times from Rust, Python, Node.js or `nuvec transcribe meeting.wav`.
 
 [Rank local passages with Qwen3 embeddings](https://hupe1980.github.io/nuvec/docs/llm/#how-do-i-rank-local-passages) on CPU or Metal. The Rust [example](crates/nuvec/examples/embed.rs) reads the original checkpoint and returns passage indices and cosine scores.
 
@@ -104,7 +107,7 @@ On CPU, [four-bit projections](https://hupe1980.github.io/nuvec/docs/quantizatio
 
 [Load a named dense layer](https://hupe1980.github.io/nuvec/docs/neural-networks/#how-do-i-load-a-named-dense-layer) from the same Safetensors file in Rust, Python and JavaScript.
 
-One crate holds everything: arrays and transforms, [`nuvec::nn` and `nuvec::optimizers`](https://hupe1980.github.io/nuvec/docs/neural-networks/), and [`nuvec::lm`](https://hupe1980.github.io/nuvec/docs/llm/) for local checkpoints, batched requests and LoRA training. It also installs the `nuvec` command:
+One crate holds everything: arrays and transforms, [`nuvec::nn` and `nuvec::optimizers`](https://hupe1980.github.io/nuvec/docs/neural-networks/), and [`nuvec::lm`](https://hupe1980.github.io/nuvec/docs/llm/) for local checkpoints, batched requests and LoRA training, and [`nuvec::speech`](https://hupe1980.github.io/nuvec/docs/speech/). It also installs the `nuvec` command:
 
 ```sh
 cargo install nuvec
@@ -112,7 +115,7 @@ nuvec run mlx-community/Qwen3-8B-4bit "Write a haiku about Rust"
 nuvec bench mlx-community/Qwen3-8B-4bit -p 2048 -g 128
 ```
 
-`nuvec run` without a prompt starts a chat. Models download once into the Hugging Face cache, which mlx-lm shares; after that everything works offline. `nuvec inspect` checks a checkpoint without loading it, `nuvec lora` fine-tunes adapters with `mlx_lm.lora`'s flags and `nuvec doctor` reports devices. Add `--json` for scripts.
+`nuvec run` without a prompt starts a chat. Models download once into the Hugging Face cache, which mlx-lm shares; after that everything works offline. `nuvec inspect` checks a checkpoint without loading it, `nuvec lora` fine-tunes adapters with `mlx_lm.lora`'s flags, `nuvec transcribe` turns a WAV file into text and `nuvec doctor` reports devices. Add `--json` for scripts.
 
 From Rust, `cargo add nuvec`:
 

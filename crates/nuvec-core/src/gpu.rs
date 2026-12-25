@@ -316,8 +316,10 @@ mod metal {
     use super::*;
     use crate::buffer::Buffer;
     use crate::primitive::{ArgReduceOp, BinaryOp, ReduceOp, UnaryOp};
+    use crate::quantized::prompt_tiles;
     use crate::{Category, DType, DeviceKind, Error};
 
+    mod fft;
     mod reduce;
 
     use crate::fused::Load;
@@ -1778,7 +1780,7 @@ mod metal {
                     not64(d)
                         && match op {
                             UnaryOp::Negative => d != DType::Bool,
-                            UnaryOp::Abs => d != DType::Complex64,
+                            UnaryOp::Abs => true,
                             UnaryOp::Conjugate => d == DType::Complex64,
                             UnaryOp::BitwiseInvert => !is_float(d) && d != DType::Complex64,
                             _ => is_float(d),
@@ -1822,6 +1824,7 @@ mod metal {
                 (Primitive::Quantize { .. }, Some(d)) => is_float(d) && operands[0].0.size > 0,
                 (Primitive::Fast(_), Some(d)) => is_float(d) && operands[0].0.size > 0,
                 (Primitive::Compiled(_), _) => true,
+                (Primitive::Fft(op), _) => fft::supported(op, operands, &outputs[0]),
                 (
                     Primitive::GatherAxis { .. }
                     | Primitive::Concatenate { .. }
@@ -1948,6 +1951,7 @@ mod metal {
                     self.arg_reduce(*op, *axis, operands[0], out, &mut buffer)?
                 }
                 Primitive::Matmul => self.matmul(operands, out, &mut buffer)?,
+                Primitive::Fft(op) => self.fft(op, operands, &mut buffer)?,
                 Primitive::AddMM { .. } => {
                     let (alpha, beta) = primitive.addmm_factors();
                     let c = Some((operands[2], alpha, beta));
@@ -7289,6 +7293,9 @@ mod metal {
                 let t = if transpose { "nt" } else { "nn" };
                 let name = format!("nuvec_{mode}_gather_qmm_rhs_{dtype}_{t}{hgs}");
                 let constants = [(201, n.is_multiple_of(32)), (202, k.is_multiple_of(32))];
+                if transpose && prompt_tiles(quant, out.dtype) {
+                    return self.expert_tiles(&name, &constants, &args, (batch, n, groups));
+                }
                 let pipeline = self.pipeline_with(&name, &constants)?;
                 // Every expert adds at most one partial row tile.
                 let tiles = batch.div_ceil(16) + groups;
@@ -7623,10 +7630,14 @@ mod metal {
                     ];
                     let name = format!("nuvec_affine_qmv_rows_{base}_pr{partial}_r{r}{suffix}");
                     let grid = [rows.div_ceil(r), n.div_ceil(2 * sps), 1];
-                    self.dispatch_groups(&name, &args, grid, [32, 2, 1])?;
+                    let pipeline = self.pipeline(&name)?;
+                    match first {
+                        0 => self.encode_groups(&pipeline, &args, grid, [32, 2, 1])?,
+                        _ => self.encode_groups_beside(&pipeline, &args, grid, [32, 2, 1])?,
+                    }
                     first += rows;
                 }
-                return Ok(());
+                return self.counted();
             }
             if batched {
                 args.extend(batch_info.iter().map(|v| Arg::bytes(v)));
@@ -7696,9 +7707,10 @@ mod metal {
                     Arg::bytes(&gb),
                 ];
                 // On the matrix units (NAX) when active: 64 × 64 tiles within each
-                // expert's rows, for the bit widths whose 32 values fill whole words.
+                // expert's rows, for the bit widths whose 32 values fill whole words. With
+                // fewer than 4 rows per expert most of a tile would be empty.
                 if transpose
-                    && batch >= 64
+                    && batch >= 64.max(4 * groups)
                     && n >= 64
                     && k.is_multiple_of(64)
                     && matches!(bits, 2 | 4 | 8)
@@ -7717,6 +7729,14 @@ mod metal {
                 let orientation = if transpose { "nt" } else { "nn" };
                 let name = format!("nuvec_affine_gather_qmm_rhs_{base}_{orientation}");
                 let constants = [(201, n.is_multiple_of(32)), (202, k.is_multiple_of(32))];
+                if transpose
+                    && prompt_tiles(
+                        crate::Quant::affine(group_size as i32, i32::from(bits)),
+                        out.dtype,
+                    )
+                {
+                    return self.expert_tiles(&name, &constants, &args, (batch, n, groups));
+                }
                 let pipeline = self.pipeline_with(&name, &constants)?;
                 // Every expert adds at most one partial row tile.
                 let tiles = batch.div_ceil(16) + groups;
@@ -7778,6 +7798,37 @@ mod metal {
                 false => format!("nuvec_affine_gather_qmv_{base}"),
             };
             self.dispatch_groups(&name, &args, [m, n.div_ceil(8), batch], [32, 2, 1])
+        }
+
+        /// A sorted expert product (`name`, `rows × n`) in tiles of 64 rows, then of 16, then
+        /// one of 8 for an expert's last part of up to 8 rows: with few rows per expert, most
+        /// of a 16-row tile would compute nothing. Each row keeps its bits.
+        fn expert_tiles(
+            &mut self,
+            name: &str,
+            constants: &[(usize, bool)],
+            args: &[Arg<'_>],
+            (rows, n, experts): (usize, usize, usize),
+        ) -> Result<()> {
+            // At most this many tiles each: a middle tile holds at least 9 rows.
+            let parts = [
+                ("whole", rows / 64, 2),
+                ("middle", (rows / 9).min(4 * experts), 1),
+                ("last", rows.min(experts), 1),
+            ];
+            let mut first = true;
+            for (part, tiles, depth) in parts {
+                if tiles == 0 {
+                    continue;
+                }
+                let pipeline = self.pipeline_with(&format!("{name}_{part}"), constants)?;
+                let (grid, threads) = ([n.div_ceil(32), tiles, 1], [32, 2, depth]);
+                match std::mem::take(&mut first) {
+                    true => self.encode_groups(&pipeline, args, grid, threads)?,
+                    false => self.encode_groups_beside(&pipeline, args, grid, threads)?,
+                }
+            }
+            self.counted()
         }
 
         /// MLX's `GatherMM::eval_gpu` (without the matrix-vector kernels): rows sorted by
@@ -8043,24 +8094,52 @@ mod metal {
                         return self.counted();
                     }
                 }
-                // M4 long prefill. The reduction and output-column tiles stay at 32.
-                if item >= 1024
-                    && k >= 4096
-                    && n >= 1024
+                // M4 prompts: whole tiles of 64 rows read each weight tile once for twice
+                // the rows. A rest of up to 32 rows keeps the 32-row tile.
+                let tall = m >= 64
                     && aligned == 1
-                    && group_size == 64
-                    && bits == Some(4)
-                    && out.dtype == DType::BF16
+                    && bits.is_some_and(|b| {
+                        prompt_tiles(crate::Quant::affine(group_size as i32, b as i32), out.dtype)
+                    })
                     && self
                         .device()
-                        .is_some_and(|d| d.info().generation == Some(16))
-                {
-                    return self.dispatch_groups(
-                        "nuvec_affine_qmm_t_bfloat16_gs64_b4_al1_batch0_m64",
-                        &args,
-                        [n_tiles, m.div_ceil(64), 1],
-                        [32, 2, 2],
-                    );
+                        .is_some_and(|d| d.info().generation == Some(16));
+                if tall {
+                    let rest = if (1..=32).contains(&(m % 64)) {
+                        m % 64
+                    } else {
+                        0
+                    };
+                    let (whole, rb) = (m - rest, ints(rest));
+                    let wb = ints(whole);
+                    let mut args = args;
+                    args[7] = Arg::bytes(&wb);
+                    let name = format!("nuvec_affine_qmm_t_{base}_al1_batch0_m64");
+                    let grid = [n_tiles, whole.div_ceil(64), 1];
+                    let pipeline = self.pipeline(&name)?;
+                    self.encode_groups(&pipeline, &args, grid, [32, 2, 2])?;
+                    if rest == 0 {
+                        return self.counted();
+                    }
+                    let Arg::Read(xb, xo) = x.arg() else {
+                        unreachable!("an operand is read")
+                    };
+                    let size = out.dtype.size();
+                    let output = buffer.metal_mut().expect("device storage");
+                    let args = [
+                        w.arg(),
+                        s.arg(),
+                        b.arg(),
+                        Arg::Read(xb, xo + whole * k * size),
+                        Arg::Write(output, whole * n * size),
+                        Arg::bytes(&kb),
+                        Arg::bytes(&nb),
+                        Arg::bytes(&rb),
+                    ];
+                    let name = format!("nuvec_affine_qmm_t_{base}_al1_batch0");
+                    let pipeline = self.pipeline(&name)?;
+                    self.encode_groups_beside(&pipeline, &args, [n_tiles, 1, 1], [32, 2, 2])?;
+                    return self.counted();
                 }
                 let name = format!("nuvec_affine_qmm_t_{base}_al{aligned}_batch0");
                 return self.dispatch_groups(&name, &args, [n_tiles, m_tiles, 1], [32, 2, 2]);
@@ -8194,6 +8273,23 @@ mod metal {
             // grid sized from the operands' shapes, and guard partial tiles and rows with
             // the sizes bound next to the buffers; the buffers hold those shapes.
             unsafe { cmd.dispatch_groups(pipeline, args, groups, threads) }.map_err(backend)
+        }
+
+        /// [`encode_groups`](Self::encode_groups) for another part of the last dispatch's rows
+        /// (same buffers, other output rows), at the same time.
+        #[allow(unsafe_code)]
+        fn encode_groups_beside(
+            &mut self,
+            pipeline: &nuvec_gpu::Pipeline,
+            args: &[Arg<'_>],
+            groups: [usize; 3],
+            threads: [usize; 3],
+        ) -> Result<()> {
+            let cmd = self.command_buffer()?;
+            super::DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // SAFETY: as in `encode_groups`; the parts of a quantized product bind the same
+            // operands, only read them, and store disjoint rows of the output.
+            unsafe { cmd.dispatch_groups_beside(pipeline, args, groups, threads) }.map_err(backend)
         }
 
         /// [`encode_threads`](Self::encode_threads) in threadgroups the pipeline allows.

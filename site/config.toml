@@ -1,6 +1,6 @@
 base_url = "https://hupe1980.github.io/nuvec"
 title = "nuvec — Local machine learning and LLMs in Rust, Python and JavaScript"
-description = "Nuvec reimplements Apple MLX in pure Rust, with MLX's Python API and a JavaScript package. Train and run models on CPU, Metal and CUDA, and in the browser with WebGPU."
+description = "Nuvec reimplements Apple MLX in pure Rust, with MLX's Python API and a JavaScript package. Run language and speech models on CPU, Metal and CUDA, and in the browser."
 default_language = "en"
 compile_sass = true
 minify_html = true

@@ -95,6 +95,7 @@ As beside Metal, the CPU runs what has no GPU kernel:
 
 - float64 and complex64
 - `linalg` decompositions and solvers
+- Fourier transforms, except spectrograms with windows of up to 1,024 samples
 - distributed collectives
 - arrays of more than 8 dimensions or 2³¹ elements
 

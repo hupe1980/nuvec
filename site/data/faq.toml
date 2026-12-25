@@ -20,8 +20,21 @@ anchor = "#command-line"
 link = "See all commands"
 
 [[questions]]
+question = "Can nuvec transcribe speech?"
+answer = "Yes. `nuvec transcribe meeting.wav` prints the text of a recording. NVIDIA's Parakeet-TDT reads 25 European languages and OpenAI's Whisper reads 100. Rust, Python and Node.js also return the time of each word."
+page = "speech.md"
+link = "Compare the models"
+
+[[questions]]
+question = "Can I run a language model in Node.js without Python?"
+answer = "Yes. After `npm install nuvec`, `load` from `nuvec/lm` downloads an MLX checkpoint and streams text on Metal, CUDA or the CPU."
+page = "javascript.md"
+anchor = "#how-do-i-run-a-language-model-in-node-js"
+link = "See the example"
+
+[[questions]]
 question = "How fast is nuvec compared to MLX?"
-answer = "Throughput depends on the model, prompt length and batch size. On an NVIDIA A40, Qwen3-8B-4bit decodes a token in 10.6 ms after a 128-token prompt (MLX 0.33: 15.7). The benchmark archive has matched runs on Apple Silicon."
+answer = "Throughput depends on the model, prompt length and batch size. On an NVIDIA A40, Qwen3-8B-4bit answers a 128-token prompt after 53 ms and writes a token every 9.5 ms (mlx-lm: 68 and 10.4). The benchmark archive has matched runs on Apple Silicon."
 page = "benchmarks.md"
 link = "benchmarks"
 

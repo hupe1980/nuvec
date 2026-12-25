@@ -339,6 +339,16 @@ pub fn generate<'a>(
     Ok(g)
 }
 
+/// Empties the allocator's cache where mlx-lm does. On CUDA only once it holds more than an
+/// eighth of the memory: the driver takes about 40 ms to give a prompt's blocks back and to map
+/// them again for the next one.
+pub(crate) fn release_cache() {
+    let limit = nuvec::memory::stats().memory_limit;
+    if !nuvec::memory::cuda_stats().is_some_and(|s| s.cached_bytes <= limit / 8) {
+        nuvec::memory::clear_cache();
+    }
+}
+
 /// Runs `tokens` through the model in chunks of `step`, extending `cache` (the logits are
 /// never computed).
 pub(crate) fn prefill(
@@ -379,7 +389,7 @@ pub(crate) fn prefill_rows(
         let _ = model.forward(&chunk, cache).check()?;
         eval(&cache.iter().flat_map(KvCache::state).collect::<Vec<_>>())?;
         // The chunk's intermediates leave the allocator's cache, as mlx-lm's prefill.
-        nuvec::memory::clear_cache();
+        release_cache();
         start += n;
     }
     Ok(())
@@ -474,7 +484,7 @@ impl Iterator for Generation<'_> {
     fn next(&mut self) -> Option<Result<u32>> {
         let y = self.next.take()?;
         if clears_before(self.produced) {
-            nuvec::memory::clear_cache();
+            release_cache();
         }
         self.produced += 1;
         let mut next = None;

@@ -97,6 +97,8 @@ pub struct CommandBuffer {
     /// Buffers read and written since the last barrier.
     reads: Vec<usize>,
     writes: Vec<usize>,
+    /// The next dispatch writes other elements than the last one (`dispatch_groups_beside`).
+    beside: bool,
     barriers: usize,
     /// One in-flight guard per buffer used, whether this command buffer writes it, and the
     /// buffers themselves (kept alive).
@@ -128,6 +130,7 @@ impl Device {
             encoder: None,
             reads: Vec::new(),
             writes: Vec::new(),
+            beside: false,
             barriers: 0,
             guards: Vec::new(),
             uses: HashMap::default(),
@@ -254,6 +257,28 @@ impl CommandBuffer {
         })
     }
 
+    /// [`dispatch_groups`](Self::dispatch_groups) of another part of the last dispatch's
+    /// work, without a barrier between them: both may run at the same time.
+    ///
+    /// # Safety
+    ///
+    /// As for [`dispatch`](Self::dispatch). It also binds the buffers of the last dispatch,
+    /// each for the same use, and touches no element that the last dispatch, or one that ran
+    /// beside it, writes.
+    pub unsafe fn dispatch_groups_beside(
+        &mut self,
+        pipeline: &Pipeline,
+        args: &[Arg<'_>],
+        groups: [usize; 3],
+        group: [usize; 3],
+    ) -> Result<()> {
+        self.beside = true;
+        // SAFETY: the caller's contract includes that of `dispatch_groups`.
+        let encoded = unsafe { self.dispatch_groups(pipeline, args, groups, group) };
+        self.beside = false;
+        encoded
+    }
+
     /// Encodes `pipeline` over exactly `grid` threads in up to three dimensions, in
     /// threadgroups of `group` threads (the edge threadgroups are partial).
     ///
@@ -312,7 +337,7 @@ impl CommandBuffer {
                 false => pipeline.name.clone(),
             });
         }
-        if self.conflicts(args) {
+        if !self.beside && self.conflicts(args) {
             self.encoder()?
                 .memoryBarrierWithScope(MTLBarrierScope::Buffers);
             self.barriers += 1;

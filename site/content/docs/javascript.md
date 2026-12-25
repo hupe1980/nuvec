@@ -1,21 +1,22 @@
 +++
 title = "JavaScript and TypeScript"
-description = "Use nuvec from JavaScript and TypeScript: lazy arrays and gradients on Wasm, neural networks on WebGPU, Metal and CUDA, and Qwen3 in the browser."
+description = "Use nuvec from JavaScript and TypeScript: arrays and gradients on Wasm, language and speech models in Node.js on Metal or CUDA, and Qwen3 on WebGPU."
 weight = 12
 [extra]
 group = "Start"
 install = "npm install nuvec"
 +++
 
-The [`nuvec` npm package](https://www.npmjs.com/package/nuvec) runs lazy arrays and gradients in Node.js 24+ and browsers through Rust compiled to Wasm SIMD, and runs inference graphs on WebGPU in the browser. Use ES modules. It has three entry points:
+The [`nuvec` npm package](https://www.npmjs.com/package/nuvec) runs lazy arrays and gradients in Node.js 24+ and browsers through Rust compiled to Wasm SIMD, and runs inference graphs on WebGPU in the browser. Use ES modules. It has four entry points:
 
 | Import | Use it for |
 |---|---|
 | `nuvec` | Arrays, gradients, layers and Safetensors with synchronous CPU reads |
 | `nuvec/lazy` | Browser WebGPU inference that [loads the CPU runtime on demand](#how-do-i-avoid-downloading-the-cpu-runtime-for-webgpu) |
-| `nuvec/lm` | [Four-bit Qwen3 text generation](#run-qwen3-in-a-browser) in a browser WebGPU worker |
+| `nuvec/lm` | [Text generation](#how-do-i-run-a-language-model-in-node-js) with any supported model in Node.js, or [four-bit Qwen3](#run-qwen3-in-a-browser) in a browser WebGPU worker |
+| `nuvec/speech` | [Speech recognition](#how-do-i-transcribe-speech-in-node-js) with Parakeet or Whisper in Node.js |
 
-[Run a classifier](#run-a-four-bit-digit-classifier) · [Stream Qwen3](#run-qwen3-in-a-browser) · [Build a neural network](#run-a-neural-network)
+[Run a classifier](#run-a-four-bit-digit-classifier) · [Chat in Node.js](#how-do-i-run-a-language-model-in-node-js) · [Stream Qwen3 in a browser](#run-qwen3-in-a-browser) · [Build a neural network](#run-a-neural-network)
 
 ## How do I use arrays and gradients in JavaScript?
 
@@ -32,6 +33,25 @@ console.log(value.item(), gradient.toList()); // 14 [2, 4, 6]
 ```
 
 Use `nv.grad(fn)(x)` for the gradient alone. `nv.array` copies scalars, rectangular nested arrays and flat `Float32Array` buffers. Reading `item()` or `toList()` computes the result synchronously on CPU.
+
+## How do I run a language model in Node.js?
+
+```js
+import { load } from "nuvec/lm"; // Node.js
+
+const model = await load("mlx-community/Qwen3-8B-4bit");
+const messages = [{ role: "user", content: "Why is the sky blue?" }];
+for await (const { text } of model.stream(messages, { maxTokens: 512 })) process.stdout.write(text);
+```
+
+`load` takes a directory or a Hugging Face Hub id of any [supported checkpoint](@/docs/llm.md#which-models-are-supported) and runs it on Metal, CUDA or the CPU. The GPU is the default if there is one; `{ device: "cpu" }` chooses the CPU. The first load of a Hub id downloads it into the Hugging Face cache; `onProgress: ({ loaded, total }) => …` reports the bytes and `revision` picks a branch, tag or commit.
+
+- **Prompt:** messages go through the model's chat template, whose variables you set with `{ template: { enable_thinking: false } }`. A string is completed as it is, and a list of token IDs is taken as it is. As in mlx-lm, text that spells a control token such as `<|im_end|>` becomes that token: remove it from messages you do not trust.
+- **Result:** `stream` yields each piece of text with its `tokens` and the speeds so far; the last piece has a `finishReason`. `generate` takes the same arguments and resolves to the whole answer.
+- **Options:** `temperature`, `topP`, `topK`, `minP`, penalties, `logitBias`, `seed` and `stop` mean what they do in mlx-lm. The default is the most likely token. An unknown option is an error.
+- **Stopping:** leave the loop or pass an `AbortSignal` as `signal`. Work runs off the main thread, and one model serves several streams at once. `model.dispose()` releases the weights after running streams end.
+
+On an M4 Pro, Node.js decodes Qwen3-0.6B-4bit at 410 tokens per second and Qwen3-8B-4bit at 52, as fast as Rust (409 and 52); mlx-lm 0.32.2 reaches 379 and 52. These are medians of eight runs of 256 tokens after a 64-token prompt.
 
 ## Run Qwen3 in a browser
 
@@ -132,6 +152,20 @@ try {
 ```
 
 Reload the model after a timeout, a worker failure or an exception in `onText`.
+
+## How do I transcribe speech in Node.js?
+
+```js
+import { load } from "nuvec/speech"; // Node.js
+
+const model = await load("mlx-community/parakeet-tdt-0.6b-v3");
+const { text, words } = await model.transcribe("meeting.wav");
+console.log(text, words[0].start);
+```
+
+`load` takes a directory or a Hugging Face Hub id of a [Parakeet-TDT or Whisper checkpoint](@/docs/speech.md). `transcribe` takes the path or file URL of a WAV file, or a `Float32Array` of mono samples in −1..1 with `{ sampleRate }` (default 16,000). It runs off the main thread, on the GPU if there is one; `load(source, { device: "cpu" })` chooses the CPU and `{ language: "de" }` sets Whisper's language. `onProgress` and `revision` work as for [language models](#how-do-i-run-a-language-model-in-node-js).
+
+The result has the `text`, its `segments`, `words` and `tokens` with `start` and `end` in seconds, and Whisper's `language`. `model.dispose()` releases the weights.
 
 ## How do I run a Metal-trained layer in the browser?
 
@@ -667,7 +701,7 @@ Serve the workers and `.wasm` from the same build and origin over HTTPS or loopb
 
 ## Run on Metal or CUDA in Node.js
 
-`npm install nuvec` adds the GPU add-on for your platform as an optional dependency: Metal on Apple Silicon (28 MB), CUDA on Linux with an NVIDIA driver 535 or later. The same `eval({ device: "gpu" })` code runs there. For CPU only, install with `npm install nuvec --omit=optional`. Use one `nv.withDevice("gpu", ...)` scope for many batches with the same model.
+`npm install nuvec` adds the GPU add-on for your platform as an optional dependency: Metal on Apple Silicon (30 MB), CUDA on Linux with an NVIDIA driver 535 or later. The same `eval({ device: "gpu" })` code runs there. For CPU only, install with `npm install nuvec --omit=optional`. Use one `nv.withDevice("gpu", ...)` scope for many batches with the same model.
 
 `await nv.doctor()` reports the runtime and the `cpu` and `gpu` backends, each with a `status` (`ready`, `not_built`, `no_device`, `unsupported`, `driver_error`) and, unless ready, an `action`.
 

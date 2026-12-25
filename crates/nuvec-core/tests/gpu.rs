@@ -1644,3 +1644,44 @@ fn reusable_readback_matches_metal_views() {
         assert_eq!(y.i((1, 0)).item::<f32>().unwrap(), 6.);
     });
 }
+
+/// The magnitude of complex values on the GPU: as the CPU's `hypot`, without overflow, through
+/// strides.
+#[test]
+fn complex_magnitudes_match_the_cpu() {
+    use nuvec_core::{Complex64, Device, with_stream};
+    let parts = [
+        0.0f32,
+        -0.0,
+        1.0,
+        -3.0,
+        4.0,
+        1e-30,
+        3e30,
+        -2.5e38,
+        2e-37,
+        f32::INFINITY,
+        f32::NAN,
+    ];
+    let mut values = Vec::new();
+    for &re in &parts {
+        for &im in &parts {
+            values.push(Complex64::new(re, im));
+        }
+    }
+    let n = values.len() as i32;
+    let z = Array::from_slice(&values, [n]);
+    for view in [z.clone(), z.i((..).step(-2)), z.reshape([11, 11]).t()] {
+        let got = view.abs();
+        assert_eq!(got.dtype(), DType::F32);
+        let got = got.to_vec::<f32>().unwrap();
+        let want = with_stream(Device::cpu(), || view.abs().to_vec::<f32>().unwrap());
+        for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+            let close = (g - w).abs() <= 2.0 * f32::EPSILON * w.abs();
+            assert!(
+                g.to_bits() == w.to_bits() || close || (g.is_nan() && w.is_nan()),
+                "{i}: {g} and {w}"
+            );
+        }
+    }
+}

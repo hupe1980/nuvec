@@ -1,27 +1,8 @@
 import { PlanPool } from "./webgpu/limits.js";
 import { host } from "./host.js";
-import { createRequire } from "node:module";
+import { binding, load, missing } from "./addon.js";
 import { createAPI, lowerWasm, sameLayers, packProjection, writeSteps } from "./core.js";
 
-const require = createRequire(import.meta.url);
-const target = `${process.platform}-${process.arch}`;
-let addon;
-// npm installs the add-on for this platform as an optional dependency.
-function load() {
-  try {
-    return (addon ??= require(`nuvec-${target}`));
-  } catch (e) {
-    if (e.code !== "MODULE_NOT_FOUND") throw e;
-  }
-}
-const missing = ["darwin-arm64", "linux-x64", "linux-arm64"].includes(target)
-  ? `Reinstall nuvec with optional dependencies to add nuvec-${target}, or use the cpu device.`
-  : `Nuvec has no GPU add-on for ${target}. Use the cpu device.`;
-function binding() {
-  const found = load();
-  if (!found) throw Object.assign(new Error(missing), { code: "not_built" });
-  return found;
-}
 function openGPU() {
   const caches = new Map();
   const { Dense, Cache, BACKEND: backend } = binding();
@@ -98,7 +79,7 @@ export const {
   openGPU,
   host,
   steps => load()
-    ? addon.lowerDense(writeSteps(steps, new Uint32Array(steps.length * 4)))
+    ? load().lowerDense(writeSteps(steps, new Uint32Array(steps.length * 4)))
     : lowerWasm(steps),
   async () => {
     try {

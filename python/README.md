@@ -1,6 +1,6 @@
 # nuvec for Python
 
-The `mlx.core` Python API implemented in pure Rust: lazy arrays, automatic differentiation, compilation, random keys and local inference on CPU, Apple Metal and CUDA.
+The `mlx.core` Python API implemented in pure Rust: lazy arrays, automatic differentiation, compilation, language models and speech recognition on CPU, Apple Metal and CUDA.
 
 Requires CPython 3.11+. Apple Silicon wheels include precompiled Metal shaders for macOS 15+. NumPy is optional. [Verify a downloaded wheel](https://hupe1980.github.io/nuvec/docs/python/#how-do-i-verify-a-downloaded-wheel) before installing it manually.
 

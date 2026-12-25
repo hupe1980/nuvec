@@ -220,12 +220,30 @@ impl StopState {
     }
 }
 
+/// A tokenizer borrowed from the caller, or shared with its model.
+#[derive(Debug, Clone)]
+enum Held<'t> {
+    Borrowed(&'t Tokenizer),
+    Shared(Arc<Tokenizer>),
+}
+
+impl std::ops::Deref for Held<'_> {
+    type Target = Tokenizer;
+
+    fn deref(&self) -> &Tokenizer {
+        match self {
+            Held::Borrowed(t) => t,
+            Held::Shared(t) => t,
+        }
+    }
+}
+
 /// Text of a token stream that never shows a stop string: [`crate::StreamDecoder`] that
 /// also holds back any ending that could begin one of the request's stop strings, and cuts
 /// the text at the first one. Push the tokens a generation emits, then [`Self::finish`].
 #[derive(Debug, Clone)]
 pub struct TextStream<'t> {
-    tokenizer: &'t Tokenizer,
+    tokenizer: Held<'t>,
     stop: Stop,
     min_tokens: usize,
     state: StopState,
@@ -238,6 +256,14 @@ pub struct TextStream<'t> {
 impl<'t> TextStream<'t> {
     /// A stream for a generation with `options` (its stop strings and `min_tokens`).
     pub fn new(tokenizer: &'t Tokenizer, options: &GenerateOptions) -> Self {
+        Self::with(Held::Borrowed(tokenizer), options)
+    }
+
+    pub(crate) fn shared(tokenizer: Arc<Tokenizer>, options: &GenerateOptions) -> Self {
+        Self::with(Held::Shared(tokenizer), options)
+    }
+
+    fn with(tokenizer: Held<'t>, options: &GenerateOptions) -> Self {
         Self {
             tokenizer,
             stop: options.stop.clone(),

@@ -6,6 +6,29 @@ All notable changes to nuvec are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `nuvec::fft` and Python's `nuvec.fft`: the 20 functions of `mlx.core.fft` with gradients and `vmap`, for any length and axis. One Metal kernel runs them without intermediate copies. On an M4 Pro `stft` takes 0.37–0.47× the time of MLX, one-dimensional transforms take 0.75–1.1×, and the error is 2–4× smaller.
+- `fft::spectrogram` (`nuvec.fft.spectrogram`): the power of each window's spectrum, written by one kernel without storing the complex spectrum.
+- `nuvec::speech` and Python's `nuvec.speech`: speech recognition on Metal, CUDA and the CPU, for recordings of any length, with segments, words and their times. `nuvec transcribe recording.wav [model] [--language CODE]` runs it from a shell and `nuvec/speech` in Node.js.
+  - `Parakeet` runs NVIDIA's Parakeet-TDT with parakeet-mlx's word error rate (LibriSpeech test-clean: 2.17 % against 2.14 %) at 1.9 to 3.7 times its speed: 211 times real time on an M4 Pro and 387 on an A40 for recordings of several minutes.
+  - `Whisper` runs OpenAI's models with language detection and mlx-whisper's word error rate (2.00 % against 1.99 %) at twice its speed with word times on an M4 Pro (41 times real time) and four times on an A40 (118; faster-whisper: 99). Recordings of several minutes do not start repeating loops.
+  - `Transcriber` (`nuvec.speech.load`) opens either kind of checkpoint.
+- `nuvec/lm` runs language models in Node.js on Metal, CUDA and the CPU: `load` takes every checkpoint the Rust loader does, `stream` yields text as it is generated, `generate` returns the whole answer, with chat templates, mlx-lm's sampling options, stop strings and `AbortSignal`. It decodes as fast as Rust. `onProgress` reports a download, also in `nuvec/speech`.
+- `TextGeneration::into_owned` gives a stream that outlives its `LocalModel` and moves between threads; `token_ids` returns the IDs generated so far.
+- `speech::read_wav` and `speech::resample`: WAV files and samples of any rate as 16 kHz mono samples.
+- `nuvec::speech::LogMel` and Python's `nuvec.speech.LogMel`: the log-mel features of Whisper and of NeMo models such as Parakeet, on Metal, CUDA and the CPU, with `speech::mel_filters` (librosa's Slaney filters, bit for bit). On an M4 Pro, 30 s of sound take 0.29 ms for Whisper (mlx-whisper: 0.34) and 0.35 ms for Parakeet (parakeet-mlx: 0.46).
+
+### Changed
+
+- Language models on CUDA decode up to 1.5× faster and read prompts up to 2.5× faster. A read waits only for the work it needs, so the next token is computed while the host reads the last. Half-precision constants no longer wait for the GPU, and a prompt's memory stays mapped for the next one. On an A40, a 512-token prompt takes 19 ms with Qwen3-0.6B-4bit (mlx-lm: 28) and 119 ms with Qwen3-8B-4bit (mlx-lm: 195).
+- Half-precision matrix products on the CPU convert whole rows at once: up to 15× faster in float16 and 7× in bfloat16.
+- `abs` of complex64 runs on Metal: 0.11 ms for 3,000 × 201 values on an M4 Pro (before, on the CPU: 0.62; MLX: 0.12).
+- `ops::pad` with the edge, reflect and symmetric modes copies the array and gathers only the ends: 0.26 ms instead of 2.0 for 8 × 480,000 samples on an M4 Pro.
+- **Breaking:** `GatherQmm::groups` also takes the quantization and the dtype of the activations.
+- Short prompts on mixture-of-experts models reach the first token up to 1.9× sooner on Metal. On an M4 Pro, 32 tokens take 78 ms with gpt-oss-20b (mlx-lm: 156) and 84 ms with Qwen3-30B-A3B-4bit (mlx-lm: 116). An expert's rows run in tiles of 64, 16 and 8 rows, and rows are grouped by expert from one row per expert instead of four.
+- Prompts of 128 to 961 tokens run 4–11% faster on M4: quantized products in float16 and bfloat16 use tiles of 64 rows from 64 rows on, at every bit width from 2.
+
 ## [0.28.0] - 2026-12-24
 
 ### Added

@@ -1,15 +1,72 @@
 //! Node-API owns the JS boundary. Only owned buffers and Rust arrays enter a task.
 use napi::{
-    Env, Error, Result, Task,
-    bindgen_prelude::{AsyncTask, Float32Array, Uint32Array},
+    Env, Error, Result, Status, Task,
+    bindgen_prelude::{AsyncTask, Float32Array, FnArgs, Uint32Array},
+    threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode},
 };
 use napi_derive::napi;
 use nuvec::{Array, Device, DeviceReport, with_stream};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
 #[path = "../../dense.rs"]
 mod dense;
+mod lm;
+mod speech;
 use dense::{DensePlan, GELU, SKIP, SOFTMAX, SWIGLU, dense_plan};
+
+fn error(e: impl std::fmt::Display) -> Error {
+    Error::from_reason(e.to_string())
+}
+
+/// The device a model is loaded on: the GPU if there is one, unless named.
+fn choose(device: Option<&str>) -> Result<Device> {
+    match device {
+        None => Ok(nuvec::default_device()),
+        Some("gpu") => Device::from_backend(BACKEND).map_err(error),
+        Some("cpu") => Ok(Device::cpu()),
+        Some(other) => Err(error(format!("device must be cpu or gpu, not {other}"))),
+    }
+}
+
+/// Receives the bytes downloaded so far and the bytes of all files.
+type OnProgress = ThreadsafeFunction<FnArgs<(f64, f64)>, (), FnArgs<(f64, f64)>, Status, false>;
+
+/// A checkpoint: a directory, or a repository on the Hugging Face Hub.
+struct Source {
+    name: String,
+    revision: Option<String>,
+    progress: Option<Arc<OnProgress>>,
+}
+
+impl Source {
+    fn new(name: String, revision: Option<String>, progress: Option<OnProgress>) -> Self {
+        Self {
+            name,
+            revision,
+            progress: progress.map(Arc::new),
+        }
+    }
+
+    /// Its directory, after downloading what the cache does not have.
+    fn fetch(&mut self) -> Result<PathBuf> {
+        let dir = PathBuf::from(&self.name);
+        if dir.is_dir() {
+            return Ok(dir);
+        }
+        let mut options = nuvec::lm::hub::Options::default();
+        if let Some(revision) = self.revision.take() {
+            options.revision = revision;
+        }
+        if let Some(call) = self.progress.take() {
+            options.progress = Some(Arc::new(move |p| {
+                let bytes = (p.done as f64, p.total as f64);
+                call.call(bytes.into(), ThreadsafeFunctionCallMode::NonBlocking);
+            }));
+        }
+        nuvec::lm::hub::download(&self.name, &options).map_err(error)
+    }
+}
 
 /// The GPU backend of this platform.
 const CUDA: bool = cfg!(target_os = "linux");
@@ -17,6 +74,12 @@ const CUDA: bool = cfg!(target_os = "linux");
 /// Compiled route only. Device discovery runs when the task executes.
 #[napi]
 pub const BACKEND: &str = if CUDA { "cuda" } else { "metal" };
+
+/// Bytes of the arrays alive in this process.
+#[napi]
+pub fn active_memory() -> f64 {
+    nuvec::memory::active_memory() as f64
+}
 
 /// Whether the GPU can run, and what to do if it cannot.
 #[napi(object, object_from_js = false)]
@@ -185,8 +248,7 @@ fn validate(stages: &[Stage]) -> Result<[usize; 2]> {
                 return Err(invalid());
             }
             let length = m / batch / heads;
-            if CUDA
-                && (k != n || !matches!(k, 64 | 128 | 256) || (mode & 1 != 0 && length > keys))
+            if CUDA && (k != n || !matches!(k, 64 | 128 | 256) || (mode & 1 != 0 && length > keys))
             {
                 return Err(Error::from_reason(
                     "CUDA attention requires matching widths of 64, 128 or 256 and enough causal keys. Use CPU for other shapes.",
@@ -371,11 +433,7 @@ impl Layer<Vec<f32>> {
             } else if self.transpose {
                 let t = Array::from_slice(&w, [n, k]).t();
                 // The CUDA product requires a dense right operand. Pack it once.
-                if CUDA {
-                    t.contiguous()
-                } else {
-                    t
-                }
+                if CUDA { t.contiguous() } else { t }
             } else {
                 Array::from_slice(&w, [k, n])
             }

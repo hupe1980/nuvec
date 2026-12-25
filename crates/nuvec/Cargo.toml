@@ -1,6 +1,6 @@
 [package]
 name = "nuvec"
-description = "MLX in pure Rust: lazy arrays, automatic differentiation, neural networks and language models on Apple Metal, CUDA and CPU, plus the `nuvec` command"
+description = "MLX in pure Rust: lazy arrays, automatic differentiation, neural networks, language and speech models on Apple Metal, CUDA and CPU, plus the `nuvec` command"
 exclude.workspace = true
 version.workspace = true
 edition.workspace = true

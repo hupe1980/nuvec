@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use half::f16;
+use half::{bf16, f16, slice::HalfFloatSliceExt};
 
 /// Why [`matmul`] refused its operands (before touching any memory).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -302,49 +302,84 @@ macro_rules! impl_gemm {
 impl_gemm!(f32, f32, |acc, a, b| acc + a * b, 1.0, few_rows);
 impl_gemm!(f64, f64, |acc, a, b| acc + a * b, 1.0);
 
-impl sealed::Sealed for f16 {}
-impl Gemm for f16 {
-    fn mul_add(acc: Self, a: Self, b: Self) -> Self {
-        f16::from_f32(acc.to_f32() + a.to_f32() * b.to_f32())
+/// `v` as `f32`: in the order it is stored where its elements lie side by side, else row by
+/// row. Returns the elements with their row and column strides.
+#[cfg(not(miri))]
+fn widen<T: Copy>(
+    v: MatView<'_, T>,
+    rows: usize,
+    cols: usize,
+    convert: impl Fn(&[T], &mut [f32]),
+) -> (Vec<f32>, isize, isize) {
+    let mut out = vec![0.0f32; rows * cols];
+    let at = |i: usize, j: usize| {
+        (v.offset + i as isize * v.row_stride + j as isize * v.col_stride) as usize
+    };
+    let dense = |along: isize, across: isize, len: usize| along == 1 && across == len as isize;
+    if dense(v.col_stride, v.row_stride, cols) || dense(v.row_stride, v.col_stride, rows) {
+        convert(&v.data[at(0, 0)..][..rows * cols], &mut out);
+        return (out, v.row_stride, v.col_stride);
     }
-
-    /// As MLX: widened to `f32`, multiplied with `f32` accumulation, rounded once (the
-    /// `gemm` crate's f16 kernel accumulates in f16, losing bits over a long `k`).
-    #[cfg(not(miri))]
-    unsafe fn gemm(
-        m: usize,
-        n: usize,
-        k: usize,
-        dst: &mut [Self],
-        a: MatView<'_, Self>,
-        b: MatView<'_, Self>,
-    ) {
-        let widen = |v: MatView<'_, Self>, rows: usize, cols: usize| -> Vec<f32> {
-            (0..rows)
-                .flat_map(|i| {
-                    (0..cols).map(move |j| {
-                        let at = v.offset + i as isize * v.row_stride + j as isize * v.col_stride;
-                        v.data[at as usize].to_f32()
-                    })
-                })
-                .collect()
-        };
-        let (a32, b32) = (widen(a, m, k), widen(b, k, n));
-        let view = |data, cols: usize| MatView {
-            data,
-            offset: 0,
-            row_stride: cols as isize,
-            col_stride: 1,
-        };
-        let mut out = vec![0.0f32; m * n];
-        // SAFETY: `a32` (`m × k`) and `b32` (`k × n`) are row-contiguous and hold exactly
-        // the elements the views reach, and `out` holds `m·n` elements.
-        unsafe { f32::gemm(m, n, k, &mut out, view(&a32, k), view(&b32, n)) };
-        for (d, v) in dst.iter_mut().zip(out) {
-            *d = f16::from_f32(v);
+    for (i, row) in out.chunks_exact_mut(cols).enumerate() {
+        if v.col_stride == 1 {
+            convert(&v.data[at(i, 0)..][..cols], row);
+        } else {
+            for (j, x) in row.iter_mut().enumerate() {
+                convert(&v.data[at(i, j)..][..1], std::slice::from_mut(x));
+            }
         }
     }
+    (out, cols as isize, 1)
 }
+
+/// Half precision as in MLX: widened to `f32`, multiplied with `f32` accumulation, rounded
+/// once (the `gemm` crate's f16 kernel accumulates in f16, losing bits over a long `k`).
+macro_rules! impl_half_gemm {
+    ($t:ty) => {
+        impl sealed::Sealed for $t {}
+        impl Gemm for $t {
+            fn mul_add(acc: Self, a: Self, b: Self) -> Self {
+                <$t>::from_f32(acc.to_f32() + a.to_f32() * b.to_f32())
+            }
+
+            #[cfg(not(miri))]
+            unsafe fn gemm(
+                m: usize,
+                n: usize,
+                k: usize,
+                dst: &mut [Self],
+                a: MatView<'_, Self>,
+                b: MatView<'_, Self>,
+            ) {
+                let convert = |x: &[Self], y: &mut [f32]| x.convert_to_f32_slice(y);
+                let (a, a_row, a_col) = widen(a, m, k, convert);
+                let (b, b_row, b_col) = widen(b, k, n, convert);
+                let view = |data, row_stride, col_stride| MatView {
+                    data,
+                    offset: 0,
+                    row_stride,
+                    col_stride,
+                };
+                let mut out = vec![0.0f32; m * n];
+                // SAFETY: `a` (`m × k`) and `b` (`k × n`) hold exactly the elements the
+                // views reach, stored by rows or by columns, and `out` holds `m·n`.
+                unsafe {
+                    f32::gemm(
+                        m,
+                        n,
+                        k,
+                        &mut out,
+                        view(&a, a_row, a_col),
+                        view(&b, b_row, b_col),
+                    )
+                };
+                dst.convert_from_f32_slice(&out);
+            }
+        }
+    };
+}
+impl_half_gemm!(f16);
+impl_half_gemm!(bf16);
 impl_gemm!(
     [f32; 2],
     gemm::c32,
@@ -574,6 +609,68 @@ mod tests {
             matmul(3, 1, 1, negative, v, &mut out),
             Err(MatmulError::Overflow)
         );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "half's f16 conversions use inline assembly")]
+    fn half_precision_reads_every_layout() {
+        fn check<T: Gemm + PartialEq + std::fmt::Debug>(from: fn(f32) -> T) {
+            let (m, k, n) = (3usize, 5usize, 4usize);
+            // Small integers: every sum is exact.
+            let value = |i: usize, j: usize| ((i * 7 + j * 3) % 5) as f32 - 2.0;
+            // Row and column strides of an `r × c` matrix: stored by rows, by columns, with
+            // gaps in either, reversed, and one row for all.
+            let layouts = |r: isize, c: isize| {
+                [
+                    (c, 1),
+                    (1, r),
+                    (c + 2, 1),
+                    (2 * c, 2),
+                    (-c, -1),
+                    (-(c + 1), 1),
+                    (0, 1),
+                ]
+            };
+            for a in layouts(m as isize, k as isize) {
+                for b in layouts(k as isize, n as isize) {
+                    let store = |(row, col): (isize, isize), r: usize, c: usize| {
+                        let last = |s: isize, len: usize| s * (len as isize - 1);
+                        let (lo, hi) = (
+                            last(row, r).min(0) + last(col, c).min(0),
+                            last(row, r).max(0) + last(col, c).max(0),
+                        );
+                        let mut data = vec![from(f32::NAN); (hi - lo + 1) as usize];
+                        for i in 0..r {
+                            for j in 0..c {
+                                let at = -lo + i as isize * row + j as isize * col;
+                                data[at as usize] = from(value(if row == 0 { 0 } else { i }, j));
+                            }
+                        }
+                        (data, -lo)
+                    };
+                    let ((da, oa), (db, ob)) = (store(a, m, k), store(b, k, n));
+                    let view = |data, offset, (row_stride, col_stride)| MatView {
+                        data,
+                        offset,
+                        row_stride,
+                        col_stride,
+                    };
+                    let mut out = vec![from(0.0); m * n];
+                    matmul(m, n, k, view(&da, oa, a), view(&db, ob, b), &mut out).unwrap();
+                    for i in 0..m {
+                        for j in 0..n {
+                            let row = |s: isize, i: usize| if s == 0 { 0 } else { i };
+                            let want: f32 = (0..k)
+                                .map(|x| value(row(a.0, i), x) * value(row(b.0, x), j))
+                                .sum();
+                            assert_eq!(out[i * n + j], from(want), "{a:?} · {b:?} at {i}, {j}");
+                        }
+                    }
+                }
+            }
+        }
+        check(f16::from_f32);
+        check(bf16::from_f32);
     }
 
     #[test]

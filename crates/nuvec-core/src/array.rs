@@ -927,9 +927,7 @@ impl Array {
         };
         #[cfg(all(feature = "cuda", target_os = "linux"))]
         if data.buffer.is_cuda() {
-            crate::cuda::runtime()?
-                .settle()
-                .map_err(crate::cuda::error)?;
+            data.buffer.cuda()?.settle().map_err(crate::cuda::error)?;
         }
         Ok(data)
     }

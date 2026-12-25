@@ -41,6 +41,12 @@ pub(crate) fn ints(obj: &Bound<'_, PyAny>) -> PyResult<IntList> {
 /// `None`, an axis, or a sequence of axes.
 pub(crate) struct AxesArg(pub IntList);
 
+impl AxesArg {
+    pub(crate) fn last_two() -> Self {
+        Self([-2, -1].into_iter().collect())
+    }
+}
+
 impl<'a, 'py> FromPyObject<'a, 'py> for AxesArg {
     type Error = PyErr;
     const INPUT_TYPE: pyo3::inspect::PyStaticExpr = type_hint_union!(

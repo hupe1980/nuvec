@@ -1,6 +1,6 @@
 # What runs where. A cell names the tests that prove it; scripts/checks/support_matrix.py
 # refuses names that no longer exist and writes site/content/docs/support.md.
-columns = ["Rust CPU", "Rust Metal", "Rust CUDA", "Python", "Browser"]
+columns = ["Rust CPU", "Rust Metal", "Rust CUDA", "Python", "Node.js", "Browser"]
 
 [[row]]
 name = "Arrays and element-wise math"
@@ -9,6 +9,7 @@ link = "@/docs/arrays.md"
 "Rust Metal" = ["crates/nuvec-core/tests/gpu.rs::elementwise_matches_cpu_on_random_layouts"]
 "Rust CUDA" = ["crates/nuvec-core/tests/gpu_primitives.rs::unary", "crates/nuvec-core/tests/gpu_primitives.rs::binary", "crates/nuvec-core/tests/gpu_primitives.rs::reductions"]
 "Python" = ["python/tests/test_ops.py::test_binary_broadcasting"]
+"Node.js" = { limit = "Selected operations", tests = ["javascript/tests/native.mjs"] }
 "Browser" = { limit = "Selected operations", tests = ["javascript/tests/gpu.mjs"] }
 
 [[row]]
@@ -66,6 +67,7 @@ link = "@/docs/llm.md"
 "Rust Metal" = ["crates/nuvec-lm/tests/lm.rs::fp_quantized_models_match_mlx_lm"]
 "Rust CUDA" = ["crates/nuvec-lm/tests/cuda_models.rs::families_match_mlx_lm"]
 "Python" = ["python/tests/test_runtime.py::test_mlx_lm_api"]
+"Node.js" = ["javascript/tests/lm.mjs"]
 "Browser" = { limit = "Qwen3-0.6B-4bit", tests = ["javascript/tests/qwen.mjs"] }
 
 [[row]]
@@ -78,3 +80,29 @@ link = "@/docs/llm.md"
 name = "Sharing arrays with NumPy and DLPack"
 link = "@/docs/python.md#share-arrays-with-pytorch-jax-and-other-libraries"
 "Python" = ["python/tests/test_interop.py::test_numpy_shares_every_layout"]
+
+[[row]]
+name = "Fourier transforms"
+link = "@/docs/arrays.md#fourier-transforms"
+"Rust CPU" = ["crates/nuvec-core/tests/fft.rs::lengths_on_the_gpu_agree_with_the_cpu", "crates/nuvec-core/tests/fft.rs::gradients_agree_with_differences"]
+"Rust Metal" = ["crates/nuvec-core/tests/fft.rs::lengths_on_the_gpu_agree_with_the_cpu", "crates/nuvec-core/tests/fft.rs::any_axis_and_batch"]
+"Rust CUDA" = { limit = "Spectrograms; others on the CPU", tests = ["crates/nuvec-core/tests/fft.rs::lengths_on_the_gpu_agree_with_the_cpu"] }
+"Python" = ["python/tests/test_fft.py::test_one_axis", "python/tests/test_fft.py::test_short_time"]
+
+[[row]]
+name = "Speech recognition (Parakeet-TDT)"
+link = "@/docs/speech.md"
+"Rust CPU" = ["crates/nuvec-lm/tests/parakeet.rs::the_encoder_matches_parakeet_mlx", "crates/nuvec-lm/tests/parakeet.rs::greedy_decoding_matches_parakeet_mlx"]
+"Rust Metal" = ["crates/nuvec-lm/tests/parakeet.rs::the_encoder_matches_parakeet_mlx", "crates/nuvec-lm/tests/parakeet.rs::greedy_decoding_matches_parakeet_mlx"]
+"Rust CUDA" = ["crates/nuvec-lm/tests/parakeet.rs::the_encoder_matches_parakeet_mlx", "crates/nuvec-lm/tests/parakeet.rs::greedy_decoding_matches_parakeet_mlx"]
+"Python" = ["python/tests/test_speech.py::test_parakeet_transcribes_with_times"]
+"Node.js" = ["javascript/tests/speech.mjs"]
+
+[[row]]
+name = "Speech recognition (Whisper)"
+link = "@/docs/speech.md"
+"Rust CPU" = ["crates/nuvec-lm/tests/whisper.rs::the_encoder_and_the_logits_match_mlx_whisper", "crates/nuvec-lm/tests/whisper.rs::greedy_decoding_follows_openais_rules"]
+"Rust Metal" = ["crates/nuvec-lm/tests/whisper.rs::the_encoder_and_the_logits_match_mlx_whisper", "crates/nuvec-lm/tests/whisper.rs::greedy_decoding_follows_openais_rules"]
+"Rust CUDA" = ["crates/nuvec-lm/tests/whisper.rs::the_encoder_and_the_logits_match_mlx_whisper", "crates/nuvec-lm/tests/whisper.rs::greedy_decoding_follows_openais_rules"]
+"Python" = ["python/tests/test_speech.py::test_whisper_transcribes_with_segments_and_times"]
+"Node.js" = ["javascript/tests/speech.mjs"]

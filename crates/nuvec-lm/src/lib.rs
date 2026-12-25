@@ -22,6 +22,10 @@
 //!   [`lora`] replaces projections by path with LoRA layers and reads and writes mlx-lm's
 //!   adapter directories; [`tuner`] trains on mlx-lm's text, chat and completion data.
 //!
+//! - **Speech:** [`speech::Transcriber`] transcribes recordings with word times, with
+//!   NVIDIA's Parakeet-TDT ([`speech::parakeet::Parakeet`]) or OpenAI's Whisper
+//!   ([`speech::whisper::Whisper`]); [`speech::LogMel`] computes their log-mel features.
+//!
 //! - **Hub:** [`hub::download`] fetches a model at a pinned commit into the Hugging Face
 //!   cache shared with mlx-lm, verified, over parallel ranges, resumable.
 //!
@@ -93,6 +97,7 @@ pub mod quant;
 pub mod sample;
 pub mod sparse_mla;
 pub mod speculative;
+pub mod speech;
 pub mod stop;
 mod suffix;
 mod text;

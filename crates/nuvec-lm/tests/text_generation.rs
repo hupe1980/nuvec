@@ -62,6 +62,44 @@ fn raw() {
     });
 }
 
+/// An owned stream moves to other threads and outlives its model's handle.
+#[test]
+fn owned() {
+    let d = Fixture::new("owned");
+    nuvec::with_stream(nuvec::Device::cpu(), || {
+        let m = LocalModel::open(d.path()).unwrap();
+        let options = || GenerateOptions {
+            max_tokens: 6,
+            ignore_eos: true,
+            ..Default::default()
+        };
+        let whole = m.generate_text(Prompt::Raw("a"), options()).unwrap();
+        let ids = nuvec_lm::generate(m.model(), &[3], options()).unwrap();
+        let ids = ids.collect::<nuvec::Result<Vec<_>>>().unwrap();
+        let mut stream = m
+            .stream_text(Prompt::Raw("a"), options())
+            .unwrap()
+            .into_owned();
+        drop(m);
+        let mut text = String::new();
+        loop {
+            let (part, rest) = std::thread::spawn(move || {
+                nuvec::with_stream(nuvec::Device::cpu(), || (stream.next(), stream))
+            })
+            .join()
+            .unwrap();
+            stream = rest;
+            match part {
+                Some(part) => text.push_str(&part.unwrap()),
+                None => break,
+            }
+        }
+        assert_eq!(text, whole.text);
+        assert_eq!(stream.token_ids(), ids);
+        assert_eq!(stream.finish_reason(), Some(&FinishReason::Length));
+    });
+}
+
 #[cfg(feature = "chat")]
 #[test]
 fn frozen_template() {

@@ -17,7 +17,13 @@ Used in: nuvec-lm (model definitions, sampling, generation), nuvec-nn
 SPDX-License-Identifier: MIT
 
 --------------------------------------------------------------------------------
-Both projects are distributed under the following license:
+mlx-whisper
+https://github.com/ml-explore/mlx-examples (version 0.4.3)
+Used in: nuvec-lm (Whisper model definition and word alignment)
+SPDX-License-Identifier: MIT
+
+--------------------------------------------------------------------------------
+These three projects are distributed under the following license:
 
 MIT License
 
@@ -77,4 +83,24 @@ Chronos Forecasting
 https://github.com/amazon-science/chronos-forecasting (version 2.3.2)
 Used in: nuvec-nn Chronos-2 inference example (Rust adaptation for a fixed workload)
 Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+SPDX-License-Identifier: Apache-2.0 (see LICENSE-APACHE)
+
+--------------------------------------------------------------------------------
+Whisper
+https://github.com/openai/whisper
+Used in: nuvec-lm (Whisper vocabulary, decoding rules and word alignment)
+Copyright (c) 2022 OpenAI
+SPDX-License-Identifier: MIT (the license text above, with this copyright notice)
+
+--------------------------------------------------------------------------------
+parakeet-mlx
+https://github.com/senstella/parakeet-mlx (version 0.8.2)
+Used in: nuvec-lm (Parakeet-TDT model definition and decoding)
+SPDX-License-Identifier: Apache-2.0 (see LICENSE-APACHE)
+
+--------------------------------------------------------------------------------
+NeMo
+https://github.com/NVIDIA/NeMo
+Used in: nuvec-lm (log-mel features of NeMo models)
+Copyright (c) NVIDIA Corporation
 SPDX-License-Identifier: Apache-2.0 (see LICENSE-APACHE)

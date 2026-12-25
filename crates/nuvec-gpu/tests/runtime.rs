@@ -208,6 +208,41 @@ fn barriers_only_for_dependencies() {
     assert!(outs.iter().all(|o| read_f32(o).iter().all(|&v| v == 2.0)));
 }
 
+/// Two halves of one output run without a barrier between them; what reads it waits.
+#[test]
+fn parts_of_one_output_run_beside_each_other() {
+    let Some(device) = device() else { return };
+    let (n, half) = (4096usize, 2048usize);
+    let one = device.buffer_from(&f32s(&vec![1.0; n])).unwrap();
+    let mut out = device.new_buffer(n * 4).unwrap();
+    let mut sum = device.new_buffer(n * 4).unwrap();
+    let pipeline = device.pipeline("nuvec_add_f32").unwrap();
+    let count = (half as u32).to_le_bytes();
+    let mut cmd = device.command_buffer().unwrap();
+    for part in 0..2 {
+        let args = [
+            Arg::Read(&one, part * half * 4),
+            Arg::Read(&one, 0),
+            Arg::Write(&mut out, part * half * 4),
+            Arg::bytes(&count),
+        ];
+        let (groups, threads) = ([half / 32, 1, 1], [32, 1, 1]);
+        let done = if part == 0 {
+            // SAFETY: the kernel reads and writes `half` elements from each binding's offset.
+            unsafe { cmd.dispatch_groups(&pipeline, &args, groups, threads) }
+        } else {
+            // SAFETY: as above, and this part writes the half the first one leaves alone.
+            unsafe { cmd.dispatch_groups_beside(&pipeline, &args, groups, threads) }
+        };
+        done.unwrap();
+    }
+    assert_eq!(cmd.barriers(), 0);
+    add(&mut cmd, &device, &out, &one, &mut sum, n as u32);
+    assert_eq!(cmd.barriers(), 1);
+    cmd.commit().wait().unwrap();
+    assert!(read_f32(&sum).iter().all(|&v| v == 3.0));
+}
+
 #[test]
 fn write_after_read_needs_a_barrier() {
     let Some(device) = device() else { return };
@@ -421,7 +456,10 @@ fn cpu_reads_may_overlap_gpu_reads_but_not_gpu_writes() {
     let mut a = device.buffer_from(&f32s(&vec![1.0; n])).unwrap();
     let mut out = device.new_buffer(n * 4).unwrap();
     let mut cmd = device.command_buffer().unwrap();
-    add(&mut cmd, &device, &a, &a, &mut out, n as u32);
+    // Enough passes that the work is still running when the checks below look.
+    for _ in 0..400 {
+        add(&mut cmd, &device, &a, &a, &mut out, n as u32);
+    }
     let submitted = cmd.commit();
     assert!(a.contents().is_ok(), "a is only read by the GPU");
     assert!(

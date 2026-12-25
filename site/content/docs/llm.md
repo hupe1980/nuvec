@@ -8,7 +8,7 @@ group = "Libraries"
 
 `nuvec::lm` (default feature `lm` of the `nuvec` crate) runs mlx-lm's models in Rust on CPU, Metal or CUDA: `LocalModel` for text, `generate` for token IDs, `Batcher` for many requests and `tuner` for LoRA. The `nuvec` command wraps it (`nuvec run`, `nuvec lora`; see [Command line](#command-line)). On Linux it [uses an NVIDIA GPU](#run-a-model-on-cuda) when one is ready.
 
-For browser inference, [run four-bit Qwen3-0.6B or Qwen3-0.6B-Base on WebGPU](@/docs/javascript.md#run-qwen3-in-a-browser) with two local files. The model list below covers the Rust runtime.
+From JavaScript, [run the same models in Node.js](@/docs/javascript.md#how-do-i-run-a-language-model-in-node-js) or [run four-bit Qwen3-0.6B or Qwen3-0.6B-Base on WebGPU](@/docs/javascript.md#run-qwen3-in-a-browser) in the browser. The model list below applies to Rust, Python and Node.js.
 
 ## Which models are supported?
 
@@ -479,6 +479,7 @@ nuvec generate mlx-community/Qwen3-8B-4bit "fn main() {"   # raw prompt, no temp
 nuvec bench mlx-community/Qwen3-8B-4bit -p 2048 -g 128    # as mlx_lm.benchmark
 nuvec lora --model mlx-community/Qwen3-0.6B-4bit --data data --train   # as mlx_lm.lora
 nuvec inspect mlx-community/Qwen3-8B-4bit
+nuvec transcribe meeting.wav                  # speech to text (Parakeet-TDT, or name a Whisper model)
 nuvec doctor
 ```
 

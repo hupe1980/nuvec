@@ -370,7 +370,10 @@ function example(heading) {
   assert.ok(code, heading);
   return code[1];
 }
-await assert.rejects(import("nuvec/lm"), { code: "ERR_PACKAGE_PATH_NOT_EXPORTED" });
+// Without the native add-on, the Node entry points say what to install.
+for (const { load } of [await import("nuvec/lm"), await import("nuvec/speech")]) {
+  await assert.rejects(load("model"), { code: "not_built" });
+}
 execFileSync(process.execPath, ["--conditions=browser", "--input-type=module", "-e", `
   import assert from "node:assert/strict";
   import { loadDecoder } from "nuvec/lm";

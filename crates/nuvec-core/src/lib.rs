@@ -90,6 +90,7 @@ mod dtype;
 mod error;
 mod eval;
 pub mod fast;
+pub mod fft;
 mod file;
 mod fp8;
 mod hadamard;

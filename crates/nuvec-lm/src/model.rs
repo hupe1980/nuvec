@@ -2156,17 +2156,31 @@ pub(crate) enum SwitchBase {
 }
 
 impl SwitchProjection {
-    /// Whether a batch of `b` items of `pairs` (token, expert) pairs each takes the
-    /// kernels each item takes alone, so every row keeps its bits: the sorted path from 64
-    /// pairs on (`SwitchGlu::forward`) and the grouped gather (quantized experts; dense
-    /// ones are not batched).
-    fn batches_like_items(&self, b: usize, pairs: usize) -> bool {
-        let Self::Base(SwitchBase::Quantized { weight, .. }) = self else {
+    /// Whether `pairs` (token, expert) pairs are sorted by expert: from 64 on (mlx-lm's
+    /// rule), or as soon as the grouped gather takes them.
+    fn sorts(&self, pairs: usize, dtype: DType) -> bool {
+        pairs >= 64 || self.groups(pairs, dtype)
+    }
+
+    /// Whether sorted pairs take the grouped gather (quantized experts).
+    fn groups(&self, pairs: usize, dtype: DType) -> bool {
+        let base = match self {
+            Self::Base(base) => base,
+            Self::Lora(lora) => &lora.linear,
+        };
+        let SwitchBase::Quantized { weight, quant, .. } = base else {
             return false;
         };
         let experts = weight.shape().first().copied().unwrap_or(1).max(1) as usize;
-        let path = |n: usize| (n >= 64, n >= 64 && GatherQmm::groups(n, experts));
-        path(pairs) == path(b * pairs)
+        GatherQmm::groups(pairs, experts, *quant, dtype)
+    }
+
+    /// Whether a batch of `b` items of `pairs` (token, expert) pairs each takes the
+    /// kernels each item takes alone, so every row keeps its bits (quantized experts; dense
+    /// ones are not batched).
+    fn batches_like_items(&self, b: usize, pairs: usize, dtype: DType) -> bool {
+        let path = |n: usize| (self.sorts(n, dtype), self.groups(n, dtype));
+        matches!(self, Self::Base(SwitchBase::Quantized { .. })) && path(pairs) == path(b * pairs)
     }
 
     #[track_caller]
@@ -2298,14 +2312,14 @@ impl SwitchGlu {
             && nuvec::row_exact()
             && ![&self.gate_proj, &self.up_proj, &self.down_proj]
                 .iter()
-                .all(|p| p.batches_like_items(b as usize, (l * k) as usize))
+                .all(|p| p.batches_like_items(b as usize, (l * k) as usize, x.dtype()))
         {
             let items: Vec<Array> = (0..b)
                 .map(|i| self.forward(&x.i(i..i + 1), &indices.i(i..i + 1)))
                 .collect();
             return ops::concatenate(&items, 0);
         }
-        if indices.size() < 64 {
+        if !self.gate_proj.sorts(indices.size(), x.dtype()) {
             let x = x.expand_dims([-3, -2]); // [B, L, 1, 1, D]
             return self.through(&x, indices, false).squeeze(-2);
         }

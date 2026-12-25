@@ -1,0 +1,155 @@
+// Run against the installed Node package: node lm.mjs FIXTURE, with the tiny random Qwen3
+// checkpoint of crates/nuvec-lm/tests/fixtures/qwen3_f32.
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { doctor } from "nuvec";
+import { load } from "nuvec/lm";
+import { createRequire } from "node:module";
+
+const { activeMemory } = createRequire(import.meta.url)(`nuvec-${process.platform}-${process.arch}`);
+
+const dir = join(process.cwd(), "qwen3");
+cpSync(process.argv[2], dir, { recursive: true });
+// One letter per token, so that text and tokens correspond.
+const vocab = Object.fromEntries(Array.from({ length: 256 }, (_, i) => [String.fromCodePoint(0x4e00 + i), i]));
+delete vocab[String.fromCodePoint(0x4e03)], delete vocab[String.fromCodePoint(0x4e1b)];
+Object.assign(vocab, { a: 3, b: 27 });
+writeFileSync(join(dir, "tokenizer.json"), JSON.stringify({
+  pre_tokenizer: { type: "ByteLevel" }, model: { type: "BPE", vocab, merges: [] },
+}));
+writeFileSync(join(dir, "chat_template.jinja"),
+  "{% for m in messages %}{{ m.content }}{% endfor %}{% if flag %}a{% endif %}");
+
+const gpu = (await doctor()).devices[1].status === "ready";
+for (const device of gpu ? ["cpu", "gpu"] : ["cpu"]) {
+  const model = await load(device === "cpu" ? dir : pathToFileURL(dir), { device });
+  assert.deepEqual(model.encode("ab"), [3, 27]);
+  assert.equal(model.decode([3, 27]), "ab");
+  const maxTokens = 12;
+  const whole = await model.generate("a", { maxTokens });
+  assert.equal(whole.promptTokens, 1);
+  assert.equal(whole.tokens[0], 27); // As the Rust and Python tests of this checkpoint.
+  assert(whole.text.startsWith("b"));
+  assert(["length", "eos"].includes(whole.finishReason));
+  assert(whole.promptTps > 0 && whole.generationTps >= 0);
+  // A stream, ids and messages say the same, also side by side and through onText.
+  const stream = async (prompt, options) => {
+    let text = "", chunks = [];
+    for await (const chunk of model.stream(prompt, { maxTokens, ...options })) chunks.push(chunk), text += chunk.text;
+    assert(chunks.slice(0, -1).every(c => c.finishReason === undefined && c.text));
+    assert.equal(chunks.at(-1).finishReason, whole.finishReason);
+    return [text, chunks.flatMap(c => c.tokens)];
+  };
+  const said = [whole.text, whole.tokens];
+  const message = [{ role: "user", content: "a" }];
+  for (const got of await Promise.all([stream("a"), stream([3]), stream(message), stream("a")])) {
+    assert.deepEqual(got, said);
+  }
+  assert.equal((await model.generate(message, { maxTokens: 1, template: { flag: true } })).promptTokens, 2);
+  let heard = "";
+  await model.generate("a", { maxTokens, onText: text => { heard += text; } });
+  assert.equal(heard, whole.text);
+  // Seeds repeat, their absence does not.
+  const drawn = seed => model.generate("a", { maxTokens: 30, temperature: 5, seed }).then(r => r.tokens.join());
+  assert.equal(await drawn(7), await drawn(7));
+  assert.equal(new Set(await Promise.all(Array.from({ length: 6 }, () => drawn()))).size, 6);
+  const stopped = await model.generate("a", { stop: "b" });
+  assert.deepEqual([stopped.text, stopped.finishReason, stopped.tokens], ["", "stop", [27]]);
+  const biased = await model.generate("a", { maxTokens: 1, logitBias: { 3: 1e6 } });
+  assert.equal(biased.text, "a");
+  assert.equal((await model.generate("a", { maxTokens: 0 })).text, "");
+  // Leaving, aborting and failing callbacks end a generation; the model stays usable.
+  for await (const _ of model.stream("a", { maxTokens })) break;
+  const controller = new AbortController();
+  await assert.rejects(async () => {
+    for await (const _ of model.stream("a", { maxTokens: 1000, signal: controller.signal })) controller.abort();
+  }, { name: "AbortError" });
+  await assert.rejects(model.generate("a", { signal: AbortSignal.abort() }), { name: "AbortError" });
+  await assert.rejects(model.generate("a", { onText() { throw new RangeError("mine"); } }), /mine/);
+  assert.deepEqual(await stream("a"), said);
+  // Streams that are left, aborted or fail release their caches.
+  const before = activeMemory();
+  const open = Array.from({ length: 8 }, () => model.stream("a", { maxTokens: 1000 }));
+  await Promise.all(open.map(s => s.next()));
+  assert(device === "cpu" || activeMemory() > before);
+  await Promise.all(open.map(s => s.return()));
+  for (let i = 0; i < 30; i++) {
+    for await (const _ of model.stream("a", { maxTokens: 1000 })) break;
+    await model.generate("a", { onText() { throw new RangeError("mine"); } }).catch(() => {});
+  }
+  assert.equal(activeMemory(), before);
+  // Wrong input names what is wrong.
+  for (const [options, message] of [
+    [{ max_tokens: 3 }, /Unknown option max_tokens/], [{ maxTokens: "3" }, /maxTokens must be a number/],
+    [{ maxTokens: -1 }, /maxTokens/], [{ maxTokens: 1.5 }, /maxTokens/], [{ topK: NaN }, /topK/],
+    [{ temperature: -1 }, /temperature/], [{ temperature: NaN }, /temperature/], [{ topP: 2 }, /top_p/],
+    [{ seed: 2 ** 60 }, /seed/], [{ stop: "" }, /stop/], [{ logitBias: { a: 1 } }, /logitBias/],
+    [{ template: { flag: true } }, /template/],
+  ]) await assert.rejects(model.generate("a", options), message);
+  for (const prompt of ["", [], 3, null, [1.5], [-1], [1e9]]) await assert.rejects(model.generate(prompt));
+  await assert.rejects(model.stream([{ content: "a" }], { template: { flag: "x".repeat(3) }, maxTokens: -1 }).next());
+  // A disposed model finishes what it started.
+  const running = model.stream("a", { maxTokens });
+  let text = (await running.next()).value.text;
+  model.dispose();
+  for await (const chunk of running) text += chunk.text;
+  assert.equal(text, whole.text);
+  await assert.rejects(model.generate("a"), /disposed/);
+}
+await assert.rejects(load(join(dir, "missing")), Error);
+await assert.rejects(load(dir, { device: "tpu" }), /cpu or gpu/);
+await assert.rejects(load(undefined), TypeError);
+const bare = join(process.cwd(), "qwen3-bare");
+cpSync(dir, bare, { recursive: true });
+rmSync(join(bare, "chat_template.jinja"), { force: true });
+const plain = await load(bare, { device: "cpu" });
+await assert.rejects(plain.generate([{ role: "user", content: "a" }]), /no chat template/);
+assert.equal((await plain.generate("a", { maxTokens: 1 })).tokens[0], 27);
+
+// A download, from a local server that answers as the Hub does.
+const commit = "0123456789abcdef0123456789abcdef01234567";
+const names = ["config.json", "tokenizer.json", "chat_template.jinja", "model.safetensors"];
+const files = new Map(names.map(name => [name, readFileSync(join(dir, name))]));
+const siblings = names.map(rfilename => {
+  const data = files.get(rfilename), size = data.length;
+  const blobId = createHash("sha1").update(`blob ${size}\0`).update(data).digest("hex");
+  return { rfilename, size, blobId };
+});
+const server = createServer((request, response) => {
+  if (request.url.startsWith("/api/models/o/m/revision/v1")) return response.end(JSON.stringify({ sha: commit, siblings }));
+  const data = files.get(request.url.split(`/o/m/resolve/${commit}/`)[1]);
+  if (!data) return response.writeHead(404).end();
+  const range = /bytes=(\d+)-(\d+)/.exec(request.headers.range ?? "");
+  if (!range) return response.end(data);
+  const [from, to] = [Number(range[1]), Math.min(Number(range[2]), data.length - 1)];
+  response.writeHead(206, { "Content-Range": `bytes ${from}-${to}/${data.length}` }).end(data.subarray(from, to + 1));
+});
+await new Promise(done => server.listen(0, "127.0.0.1", done));
+process.env.HF_ENDPOINT = `http://127.0.0.1:${server.address().port}`;
+process.env.HF_HUB_CACHE = mkdtempSync(join(tmpdir(), "nuvec-hub-"));
+delete process.env.HF_HUB_OFFLINE;
+const options = { revision: "v1", device: "cpu" }, total = siblings.reduce((sum, file) => sum + file.size, 0);
+await assert.rejects(load("o/m", { ...options, onProgress: 3 }), /onProgress must be a function/);
+await assert.rejects(load("o/m", { ...options, onProgress() { throw new RangeError("mine"); } }), /mine/);
+process.env.HF_HUB_CACHE = mkdtempSync(join(tmpdir(), "nuvec-hub-"));
+const seen = [];
+const fetched = await load("o/m", { ...options, onProgress: progress => seen.push(progress) });
+assert.deepEqual(seen.at(-1), { loaded: total, total });
+assert.equal((await fetched.generate("a", { maxTokens: 1 })).tokens[0], 27);
+const calls = seen.length;
+await load("o/m", { ...options, onProgress: progress => seen.push(progress) });
+assert.equal(seen.length, calls); // Cached.
+await assert.rejects(load("o/none", options), /o\/none/);
+// Bytes that do not match the listed digest never become a model.
+process.env.HF_HUB_CACHE = mkdtempSync(join(tmpdir(), "nuvec-hub-"));
+const changed = Buffer.from(files.get("config.json"));
+changed[changed.length - 2] ^= 1;
+files.set("config.json", changed);
+await assert.rejects(load("o/m", options), /config\.json/);
+server.close();
+console.log(`Language models run on ${gpu ? "the CPU and the GPU" : "the CPU"}`);

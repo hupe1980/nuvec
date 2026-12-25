@@ -1,7 +1,7 @@
 {
   "name": "nuvec",
   "version": "0.28.0",
-  "description": "Lazy arrays, autodiff and neural networks for JavaScript and TypeScript. Run Wasm SIMD on CPU and stream four-bit Qwen3 with browser WebGPU.",
+  "description": "Lazy arrays, autodiff and neural networks for JavaScript and TypeScript. Run Wasm SIMD on CPU and stream four-bit Qwen3 with browser WebGPU. Run language and speech models in Node.js on Metal and CUDA.",
   "keywords": [
     "mlx",
     "machine-learning",
@@ -16,7 +16,9 @@
     "wasm",
     "simd",
     "safetensors",
-    "llm"
+    "llm",
+    "speech-recognition",
+    "whisper"
   ],
   "license": "(MIT OR Apache-2.0)",
   "repository": {
@@ -40,12 +42,21 @@
     },
     "./lm": {
       "types": "./lm.d.ts",
-      "browser": "./lm.js"
+      "browser": "./lm.js",
+      "node": "./lm-node.js"
+    },
+    "./speech": {
+      "types": "./speech.d.ts",
+      "node": "./speech.js"
     }
   },
   "files": [
     "core.js",
     "node.js",
+    "addon.js",
+    "speech.js",
+    "speech.d.ts",
+    "lm-node.js",
     "index.js",
     "lazy.js",
     "host.js",

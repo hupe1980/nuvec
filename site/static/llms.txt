@@ -1,17 +1,17 @@
 # nuvec
 
-> Nuvec reimplements Apple MLX in pure Rust, with no bindings to MLX or any C/C++ library. It provides lazy arrays, autodiff (grad, vjp, jvp, vmap), graph compilation, neural networks, optimizers and local LLM inference. Rust and Python run on CPU, Metal (Apple Silicon, macOS 15+) and CUDA (Linux, NVIDIA driver 535+, no toolkit). The JavaScript package runs on Wasm and WebGPU in browsers and natively in Node.js. Licensed MIT OR Apache-2.0.
+> Nuvec reimplements Apple MLX in pure Rust, with no bindings to MLX or any C/C++ library. It provides lazy arrays, autodiff (grad, vjp, jvp, vmap), graph compilation, neural networks, optimizers, local LLM inference and speech recognition. Rust and Python run on CPU, Metal (Apple Silicon, macOS 15+) and CUDA (Linux, NVIDIA driver 535+, no toolkit). The JavaScript package runs on Wasm and WebGPU in browsers and natively in Node.js. Licensed MIT OR Apache-2.0.
 
-- Rust: `cargo add nuvec` (one crate; re-exports `nn`, `optimizers` and `lm`)
+- Rust: `cargo add nuvec` (one crate; includes `nn`, `optimizers`, `lm` and `speech`)
 - Python: `pip install nuvec` (CPython 3.11+; follows `mlx.core`'s API)
 - JavaScript: `npm install nuvec`
-- Command line: `cargo install nuvec` or `pip install nuvec`, then `nuvec run mlx-community/Qwen3-0.6B-4bit`
+- Command line: `cargo install nuvec` or `pip install nuvec`, then `nuvec run mlx-community/Qwen3-0.6B-4bit` or `nuvec transcribe meeting.wav`
 
 ## Start
 
 - [Getting started with Rust](https://hupe1980.github.io/nuvec/docs/getting-started/): install, compute a gradient, run a model
 - [Python](https://hupe1980.github.io/nuvec/docs/python/): MLX-compatible Python API, NumPy exchange, CUDA wheels
-- [JavaScript and TypeScript](https://hupe1980.github.io/nuvec/docs/javascript/): Wasm, WebGPU and native Node.js
+- [JavaScript and TypeScript](https://hupe1980.github.io/nuvec/docs/javascript/): Wasm, WebGPU, and language and speech models in Node.js
 - [Classify handwritten digits](https://hupe1980.github.io/nuvec/docs/first-prediction/): load one four-bit classifier in Rust, Python and JavaScript
 
 ## Core
@@ -31,6 +31,7 @@
 
 - [Neural networks](https://hupe1980.github.io/nuvec/docs/neural-networks/)
 - [LLM inference and fine-tuning](https://hupe1980.github.io/nuvec/docs/llm/): supported models, generation, batching, LoRA, command line
+- [Speech recognition](https://hupe1980.github.io/nuvec/docs/speech/): Parakeet-TDT and Whisper with word times, log-mel features
 - [Speculative decoding](https://hupe1980.github.io/nuvec/docs/speculative-decoding/)
 - [Training data and checkpoints](https://hupe1980.github.io/nuvec/docs/io/): Safetensors, GGUF, NumPy files
 - [Distributed computing](https://hupe1980.github.io/nuvec/docs/distributed/)

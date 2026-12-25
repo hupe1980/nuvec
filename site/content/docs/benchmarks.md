@@ -10,22 +10,56 @@ Time a fresh result that you wait for, run each engine in its own process and al
 
 ## How fast are language models on CUDA?
 
-On an NVIDIA A40 (driver 595.112.07), nuvec 0.28.0 and MLX 0.33.0 with four-bit checkpoints, in milliseconds:
+On an NVIDIA A40, nuvec 0.29.0 and mlx-lm 0.32.2 on MLX 0.33.0 with four-bit checkpoints, the better of two runs in turns, in milliseconds:
 
 | Model | Prompt tokens | First token: nuvec | MLX | Each later token: nuvec | MLX |
 |---|---:|---:|---:|---:|---:|
-| Qwen3-0.6B | 5 | 4.9 | 7.1 | 2.7 | 4.6 |
-| Qwen3-0.6B | 128 | 5.5 | 10.4 | 2.8 | 4.5 |
-| Qwen3-0.6B | 512 | 11.8 | 15.2 | 3.0 | 6.3 |
-| Qwen3-8B | 5 | 23.1 | 46.8 | 10.4 | 15.4 |
-| Qwen3-8B | 128 | 37.0 | 49.6 | 10.6 | 15.7 |
-| Qwen3-8B | 512 | 101.9 | 102.7 | 10.8 | 16.2 |
+| Qwen3-0.6B | 5 | 8.3 | 15.2 | 2.2 | 4.7 |
+| Qwen3-0.6B | 128 | 13.6 | 19.2 | 2.2 | 4.7 |
+| Qwen3-0.6B | 512 | 18.7 | 28.4 | 2.2 | 5.6 |
+| Qwen3-8B | 5 | 23.3 | 55.4 | 9.4 | 10.1 |
+| Qwen3-8B | 128 | 53.3 | 68.3 | 9.5 | 10.4 |
+| Qwen3-8B | 512 | 119.3 | 195.4 | 9.9 | 10.8 |
 
 To compare on your own GPU, alternate the two commands:
 
 ```sh
 nuvec bench mlx-community/Qwen3-8B-4bit -p 512 -g 128 -n 5
 mlx_lm.benchmark --model mlx-community/Qwen3-8B-4bit -p 512 -g 128 -n 5
+```
+
+## How fast is the first token on a Mac?
+
+On an M4 Pro (20 GPU cores, 48 GB), nuvec 0.29.0 against mlx-lm 0.32.2 on MLX 0.33.0, best of 4 to 10 runs in fresh processes with alternating order, in milliseconds:
+
+| Prompt tokens | gpt-oss-20b (MXFP4): nuvec | mlx-lm | Qwen3-30B-A3B (4 bits): nuvec | mlx-lm | Qwen3-8B (4 bits): nuvec | mlx-lm |
+|---:|---:|---:|---:|---:|---:|---:|
+| 32 | 78 | 156 | 84 | 116 | 96 | 108 |
+| 128 | 177 | 197 | 182 | 209 | 283 | 307 |
+| 512 | 528 | 580 | 529 | 576 | 1,027 | 1,091 |
+
+Mixture-of-experts models gain most on short prompts, where each expert sees only a few tokens. nuvec sizes its matrix tiles by those rows.
+
+## How fast are Fourier transforms on a Mac?
+
+Milliseconds for 32 MB of input on an M4 Pro (20 GPU cores), float32 and complex64, against MLX 0.33.0. Spectrograms are of 8 signals of 480,000 samples.
+
+| Transform | nuvec | MLX | Relative error, nuvec | MLX |
+|---|---:|---:|---:|---:|
+| `fft`, 400 values | 0.33 | 0.33 | 1.1e-7 | 3.4e-7 |
+| `fft`, 1,024 | 0.33 | 0.33 | 1.1e-7 | 3.0e-7 |
+| `rfft`, 1,024 | 0.33 | 0.33 | 1.1e-7 | 2.9e-7 |
+| `rfft`, 1,009 (a prime) | 0.42 | 0.46 | 1.8e-7 | 5.1e-7 |
+| `irfft`, 65,536 | 1.02 | 1.36 | 1.2e-7 | 2.7e-7 |
+| `fft2`, 1,024 × 1,024 | 0.70 | 0.66 | 1.6e-7 | 4.6e-7 |
+| `stft`, 400 every 160 | 0.54 | 1.16 | | |
+| `stft`, 2,048 every 512 | 0.60 | 1.59 | | |
+
+Transforms up to 4,096 values take as long as copying the array: memory bandwidth is the limit for both libraries.
+
+```sh
+python scripts/benchmarks/fft.py            # every case
+python scripts/benchmarks/fft.py "stft 400"
 ```
 
 ## How do I measure a completed prediction?

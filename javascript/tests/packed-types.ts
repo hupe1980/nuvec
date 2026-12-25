@@ -66,3 +66,27 @@ withDevice("gpu", async (device) => {
   cache.truncate(cache.length - 1);
   cache.clear();
 });
+
+import { load } from "nuvec/speech";
+import { load as loadModel } from "nuvec/lm";
+const speech = await load("mlx-community/whisper-large-v3-turbo", { language: "de", device: "gpu" });
+const heard = await speech.transcribe(new Float32Array(16_000), { sampleRate: 48_000 });
+const spoken: string | undefined = heard.language;
+const begin: number = heard.words[0].start + heard.tokens[0].id;
+(await speech.transcribe(new URL("file:///clip.wav"))).segments.map(s => s.text);
+// @ts-expect-error A WAV file has its own sample rate.
+await speech.transcribe("clip.wav", { sampleRate: 48_000 });
+// @ts-expect-error Devices are cpu or gpu.
+await load("model", { device: "metal" });
+void [spoken, begin];
+speech.dispose();
+
+const lm = await loadModel("mlx-community/Qwen3-0.6B-4bit", { revision: "main", device: "gpu" });
+for await (const { text, tokens, finishReason } of lm.stream([{ role: "user", content: "Hi" }], { topP: 0.9, stop: "." })) {
+  const seen: [string, number[], "length" | "eos" | "stop" | undefined] = [text, tokens, finishReason];
+  void seen;
+}
+const ended: "length" | "eos" | "stop" = (await lm.generate(lm.encode("Hi"), { onText: t => t.trim() })).finishReason;
+void ended;
+// @ts-expect-error Options are in camel case.
+await lm.generate("Hi", { max_tokens: 3 });

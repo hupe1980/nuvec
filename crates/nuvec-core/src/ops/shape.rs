@@ -353,16 +353,15 @@ pub fn pad(
                     if size == 0 {
                         return Err(invalid("pad", "a non-constant pad of an empty axis"));
                     }
-                    if mode == PadMode::Reflect && size == 1 {
-                        // NumPy and MLX: a reflection of one element repeats it.
-                        let idx = vec![0; (i64::from(before) + 1 + i64::from(after)) as usize];
-                        out = take(&out, &idx, d)?;
-                        continue;
-                    }
-                    let idx: Vec<i32> = (-i64::from(before)..size + i64::from(after))
-                        .map(|i| pad_index(mode, i, size) as i32)
-                        .collect();
-                    take(&out, &idx, d)?
+                    // Only the ends are gathered; the axis itself is copied.
+                    let ends = |range: std::ops::Range<i64>| -> Result<Array> {
+                        let idx: Vec<i32> =
+                            range.map(|i| pad_index(mode, i, size) as i32).collect();
+                        take(&out, &idx, d)
+                    };
+                    let start = ends(-i64::from(before)..0)?;
+                    let end = ends(size..size + i64::from(after))?;
+                    super::concatenate(&[start, out.clone(), end], d as i32).into_result()?
                 }
             };
         }
@@ -374,6 +373,8 @@ pub fn pad(
 fn pad_index(mode: PadMode, i: i64, n: i64) -> i64 {
     match mode {
         PadMode::Edge => i.clamp(0, n - 1),
+        // NumPy and MLX: a reflection of one element repeats it.
+        PadMode::Reflect if n == 1 => 0,
         PadMode::Reflect => {
             let period = 2 * (n - 1);
             let j = i.rem_euclid(period);

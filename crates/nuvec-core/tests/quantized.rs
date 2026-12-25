@@ -441,6 +441,115 @@ mod gpu {
         });
     }
 
+    /// `x [M, K]` times the quantized `q` in parts of 32 rows, each its own product. More than
+    /// 256 output tiles keep K in one part, as in the products under test.
+    fn in_short_parts(x: &Array, q: &Quantized) -> Vec<u32> {
+        let rows = x.shape()[0];
+        (0..rows)
+            .step_by(32)
+            .flat_map(|r| {
+                let part = x.i((r..(r + 32).min(rows), ..));
+                // Whole parts: the matrix-vector kernels round differently.
+                let missing = 32 - part.shape()[0];
+                let padded = nuvec_core::ops::pad(
+                    &part,
+                    &[(0, missing), (0, 0)],
+                    nuvec_core::ops::PadMode::Constant,
+                    0.0,
+                );
+                let product = padded.quantized_matmul(q, true);
+                bits_of(&product.i((..32 - missing, ..)))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn prompt_tiles_keep_the_bits_of_short_products() {
+        if crate::common::require_gpu().is_none() {
+            return;
+        }
+        on(Device::gpu(0), || {
+            let mut rng = Rng::new(0x424);
+            for (dtype, gs, bits) in [
+                (DType::BF16, 64, 4),
+                (DType::BF16, 32, 8),
+                (DType::BF16, 64, 2),
+                (DType::BF16, 64, 3),
+                (DType::F16, 64, 5),
+                (DType::F16, 64, 6),
+                (DType::F16, 32, 4),
+                (DType::F16, 64, 8),
+            ] {
+                let q = aq(&random(&mut rng, &[8256, 256], dtype), gs, bits);
+                for rows in [63, 64, 65, 96, 97, 128, 160, 961] {
+                    let x = random(&mut rng, &[rows, 256], dtype);
+                    let whole = bits_of(&x.quantized_matmul(&q, true));
+                    assert!(
+                        whole == in_short_parts(&x, &q),
+                        "{dtype:?} group {gs}, {bits} bits, {rows} rows"
+                    );
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn expert_tiles_keep_the_bits_of_each_experts_product() {
+        if crate::common::require_gpu().is_none() {
+            return;
+        }
+        on(Device::gpu(0), || {
+            let mut rng = Rng::new(0x425);
+            // Every rest a tile of 64, 16 or 8 rows can leave, and experts without rows.
+            let counts = [0, 1, 8, 9, 15, 0, 16, 17, 24, 25, 63, 64, 65, 130, 0];
+            let ids: Vec<u32> = (0u32..)
+                .zip(counts)
+                .flat_map(|(e, c)| std::iter::repeat_n(e, c as usize))
+                .collect();
+            let experts = counts.len() as i32;
+            let affine = |w: &Array, gs, bits| aq(w, gs, bits);
+            let mxfp4 = |w: &Array, _, _| w.quantize(QuantMode::Mxfp4);
+            type Pack<'a> = &'a dyn Fn(&Array, i32, i32) -> Quantized;
+            let formats: [(Pack<'_>, DType, i32, i32); 10] = [
+                (&affine, DType::BF16, 64, 2),
+                (&affine, DType::F16, 64, 3),
+                (&affine, DType::BF16, 64, 5),
+                (&affine, DType::BF16, 64, 6),
+                (&affine, DType::BF16, 64, 4),
+                (&affine, DType::BF16, 32, 8),
+                (&affine, DType::F16, 64, 8),
+                (&affine, DType::F16, 32, 4),
+                (&mxfp4, DType::BF16, 32, 4),
+                (&mxfp4, DType::F16, 32, 4),
+            ];
+            for (pack, dtype, gs, bits) in formats {
+                for n in [8256, 8250] {
+                    let w = random(&mut rng, &[experts, n, 256], dtype);
+                    let x = random(&mut rng, &[ids.len() as i32, 1, 256], dtype);
+                    let rhs = Array::from_slice(&ids, [ids.len() as i32]);
+                    let options = GatherQmm::default().sorted_indices(true);
+                    let got =
+                        bits_of(&x.gather_qmm(&pack(&w, gs, bits), None, Some(&rhs), options));
+                    let mut want = Vec::new();
+                    let mut row = 0;
+                    for (e, c) in (0..).zip(counts) {
+                        if c > 0 {
+                            let q = pack(&w.i(e), gs, bits);
+                            want.extend(in_short_parts(&x.i((row..row + c, 0, ..)), &q));
+                        }
+                        row += c;
+                    }
+                    let first = got.iter().zip(&want).position(|(a, b)| a != b);
+                    assert_eq!(
+                        (got.len(), first),
+                        (want.len(), None),
+                        "{dtype:?} {bits} bits, {n} outputs"
+                    );
+                }
+            }
+        });
+    }
+
     #[test]
     fn quantized_matmul_matches_the_cpu_across_kernels() {
         if crate::common::require_gpu().is_none() {
@@ -1515,6 +1624,19 @@ mod fp_gpu {
         let mut missing = Vec::new();
         for family in &variants {
             if family.contains("_fast0_pr1") {
+                continue;
+            }
+            // An expert's rows in tiles of 64, 16 and 8: mxfp4 in 16-bit floats only.
+            if ["_whole", "_middle", "_last"]
+                .iter()
+                .any(|part| family.ends_with(part))
+            {
+                for dtype in ["float16", "bfloat16"] {
+                    let name = family.replacen("{m}", "mxfp4", 1).replacen("{t}", dtype, 1);
+                    if !names.contains(&name) {
+                        missing.push(name);
+                    }
+                }
                 continue;
             }
             let nvfp4_only = family.contains("_hgs")

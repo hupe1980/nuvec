@@ -42,6 +42,8 @@ minijinja = { version = "3.0.1", default-features = false, features = ["builtins
 minijinja-contrib = { version = "3.0.1", default-features = false, features = ["pycompat"] }
 unicode-normalization = { version = "0.1", default-features = false, features = ["std"] }
 # Dense decompositions (QR, SVD, eigensolvers, LU, Cholesky) for `linalg`, pure Rust.
+realfft = "3.5"
+rustfft = "6.4"
 faer = { version = "0.24.4", default-features = false, features = ["std", "linalg", "rayon"] }
 rayon = "1.12"
 gemm = { version = "0.19", default-features = false, features = ["std"] }

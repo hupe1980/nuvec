@@ -1,5 +1,5 @@
 //! The `nuvec` command: run, generate, pull, inspect, bench, lora and doctor for local
-//! language models. No server: for an OpenAI- or Anthropic-compatible endpoint, use mrun.
+//! language models, and transcribe for speech. No server: for an OpenAI- or Anthropic-compatible endpoint, use mrun.
 //!
 //! `main` takes the arguments after the program name and returns the exit code, so
 //! other front ends (the Python wheel's console script) run the same command.
@@ -27,6 +27,8 @@ Usage:
                                     Prompt and generation speed (mlx_lm.benchmark's flags)
   nuvec lora --model <model> --data <dir> --train
                                     Fine-tune an adapter (mlx_lm.lora's flags; --help)
+  nuvec transcribe <recording.wav> [model] [--language CODE]
+                                    Speech to text with Parakeet-TDT (default) or Whisper
   nuvec doctor                      Version, devices and backends
 
 <model> is a Hub id (mlx-community/Qwen3-0.6B-4bit) or a local directory.
@@ -39,6 +41,7 @@ Options:
                    Exclude top choices (XTC)
   --repetition-penalty X --presence-penalty X --frequency-penalty X
                    Penalties over the last 20 tokens
+  --language CODE  The spoken language for Whisper, such as de (default: detected)
   --revision REV   Branch, tag or commit for Hub ids (default main)
   --json           Machine-readable output
   -h, --help       Show this help
@@ -74,6 +77,7 @@ struct Cli {
     positional: Vec<String>,
     json: bool,
     revision: Option<String>,
+    language: Option<String>,
     max_tokens: Option<usize>,
     temp: Option<f32>,
     top_p: Option<f32>,
@@ -121,6 +125,12 @@ impl Cli {
                             .ok_or_else(|| invalid("--revision needs a value"))?,
                     )
                 }
+                "--language" => {
+                    cli.language = Some(
+                        args.next()
+                            .ok_or_else(|| invalid("--language needs a value"))?,
+                    )
+                }
                 "--max-tokens" => cli.max_tokens = Some(number(&arg, args.next())?),
                 "--temp" => cli.temp = Some(number(&arg, args.next())?),
                 "--top-p" => cli.top_p = Some(number(&arg, args.next())?),
@@ -165,10 +175,67 @@ impl Cli {
             "inspect" => self.inspect(),
             "bench" => self.bench(),
             "doctor" => self.doctor(),
+            "transcribe" => self.transcribe(),
             other => Err(invalid(format!(
-                "unknown command {other:?}; commands: run, generate, pull, inspect, bench, lora, doctor"
+                "unknown command {other:?}; commands: run, generate, pull, inspect, bench, lora, transcribe, doctor"
             ))),
         }
+    }
+
+    /// The text of a WAV file; with `--json`, also each word with its start and end in seconds.
+    fn transcribe(&self) -> Result<()> {
+        use nuvec::speech::{self, Transcriber};
+        let recording = self
+            .positional
+            .first()
+            .ok_or_else(|| invalid("`nuvec transcribe` needs a recording: a WAV file"))?;
+        // Read the recording first: a wrong path should not cost a download.
+        let samples = speech::read_wav(recording)?;
+        let name = self
+            .positional
+            .get(1)
+            .map_or("mlx-community/parakeet-tdt-0.6b-v3", String::as_str);
+        let dir = match Path::new(name).is_dir() {
+            true => name.into(),
+            false => hub::download(name, &self.options())?,
+        };
+        if std::io::stderr().is_terminal() && !self.json {
+            eprint!("\r\x1b[2K");
+        }
+        let model = Transcriber::open(dir)?;
+        let model = match &self.language {
+            Some(code) => model.language(code)?,
+            None => model,
+        };
+        let transcript = model.transcribe(&samples)?;
+        if !self.json {
+            println!("{}", transcript.text);
+            return Ok(());
+        }
+        let timed = |text: &str, start: f32, end: f32| {
+            format!(
+                "{{\"text\":{},\"start\":{start:.2},\"end\":{end:.2}}}",
+                quote(text)
+            )
+        };
+        let segments: Vec<String> = transcript
+            .segments
+            .iter()
+            .map(|s| timed(&s.text, s.start, s.end))
+            .collect();
+        let words: Vec<String> = transcript
+            .words
+            .iter()
+            .map(|w| timed(&w.text, w.start, w.end))
+            .collect();
+        println!(
+            "{{\"text\":{},\"language\":{},\"segments\":[{}],\"words\":[{}]}}",
+            quote(&transcript.text),
+            transcript.language.as_deref().map_or("null".into(), quote),
+            segments.join(","),
+            words.join(",")
+        );
+        Ok(())
     }
 
     fn model_arg(&self) -> Result<&str> {
@@ -584,6 +651,17 @@ mod tests {
             "x\u{fffd}[2Jy\u{fffd}]0;t\u{fffd}"
         );
         assert_eq!(printable("\u{9b}31m"), "\u{fffd}31m");
+    }
+
+    #[test]
+    fn transcribe_reads_the_recording_before_any_model() {
+        let err = parse(&["transcribe"]).unwrap().run().unwrap_err();
+        assert!(err.to_string().contains("needs a recording"), "{err}");
+        let err = parse(&["transcribe", "/no/such/clip.wav", "/no/such/model"])
+            .unwrap()
+            .run()
+            .unwrap_err();
+        assert!(err.to_string().contains("/no/such/clip.wav"), "{err}");
     }
 
     #[test]

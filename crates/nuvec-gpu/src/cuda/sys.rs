@@ -15,6 +15,7 @@ pub(crate) type CUcontext = *mut c_void;
 pub(crate) type CUmodule = *mut c_void;
 pub(crate) type CUfunction = *mut c_void;
 pub(crate) type CUstream = *mut c_void;
+pub(crate) type CUevent = *mut c_void;
 pub(crate) type CUgraph = *mut c_void;
 pub(crate) type CUgraphNode = *mut c_void;
 pub(crate) type CUgraphExec = *mut c_void;
@@ -54,6 +55,8 @@ pub(crate) const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: c_uint = 76;
 pub(crate) const CU_DEVICE_ATTRIBUTE_CONCURRENT_MANAGED_ACCESS: c_uint = 89;
 pub(crate) const CU_MEM_ATTACH_GLOBAL: c_uint = 1;
 pub(crate) const CU_MEM_LOCATION_TYPE_DEVICE: c_uint = 1;
+pub(crate) const CU_STREAM_NON_BLOCKING: c_uint = 1;
+pub(crate) const CU_EVENT_DISABLE_TIMING: c_uint = 2;
 pub(crate) const CU_JIT_ERROR_LOG_BUFFER: c_uint = 5;
 pub(crate) const CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES: c_uint = 6;
 
@@ -120,6 +123,9 @@ driver! {
     cuModuleGetFunction(*mut CUfunction, CUmodule, *const c_char);
     cuStreamCreate(*mut CUstream, c_uint);
     cuStreamSynchronize(CUstream);
+    cuEventCreate(*mut CUevent, c_uint);
+    cuEventRecord(CUevent, CUstream);
+    cuEventSynchronize(CUevent);
     cuLaunchKernel(CUfunction, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint, CUstream, *mut *mut c_void, *mut *mut c_void);
     cuGraphCreate(*mut CUgraph, c_uint);
     cuGraphAddKernelNode_v2(*mut CUgraphNode, CUgraph, *const CUgraphNode, usize, *const CUDA_KERNEL_NODE_PARAMS);
@@ -130,8 +136,10 @@ driver! {
     cuGraphDestroy(CUgraph);
     cuMemAllocManaged(*mut CUdeviceptr, usize, c_uint);
     cuMemFree_v2(CUdeviceptr);
-    cuMemcpyDtoH_v2(*mut c_void, CUdeviceptr, usize);
+    cuMemcpyDtoHAsync_v2(*mut c_void, CUdeviceptr, usize, CUstream);
     cuMemcpyHtoDAsync_v2(CUdeviceptr, *const c_void, usize, CUstream);
+    cuMemsetD8Async(CUdeviceptr, u8, usize, CUstream);
+    cuMemsetD16Async(CUdeviceptr, u16, usize, CUstream);
     cuMemsetD32Async(CUdeviceptr, c_uint, usize, CUstream);
     cuMemPrefetchAsync_v2(CUdeviceptr, usize, CUmemLocation, c_uint, CUstream);
 }

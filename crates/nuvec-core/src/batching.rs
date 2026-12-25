@@ -226,6 +226,7 @@ impl Primitive {
             }
             Self::Fast(op) => op.vmap(inputs, axes),
             Self::Linalg(op) => op.vmap(inputs, axes),
+            Self::Fft(op) => op.vmap(inputs, axes),
             Self::MetalKernel(_) => Err(crate::Error::InvalidArgument("metal_kernel: no derivative or batching rule (wrap the kernel in `custom_function`)".into())),
             Self::Compiled(fused) => fused.vmap(inputs, axes),
             Self::Quantize { quant } => {
