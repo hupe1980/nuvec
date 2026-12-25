@@ -2,7 +2,9 @@
 
 use std::fmt;
 
-use half::{bf16, f16, slice::HalfFloatSliceExt};
+#[cfg(not(miri))]
+use half::slice::HalfFloatSliceExt;
+use half::{bf16, f16};
 
 /// Why [`matmul`] refused its operands (before touching any memory).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

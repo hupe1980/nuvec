@@ -61,8 +61,8 @@ test-stable:
 # Miri on the library unit tests (graph logic, CPU kernels, parsers; needs nightly's miri).
 miri:
     # Without the flag, Miri varies the last bits of functions such as `tanh` between calls.
-    MIRIFLAGS="-Zmiri-deterministic-floats" cargo +nightly miri test -p nuvec-core --lib
-    MIRIFLAGS="-Zmiri-disable-isolation" cargo +nightly miri test -p nuvec-io -p nuvec-cpu --lib
+    RUSTFLAGS="-D warnings" MIRIFLAGS="-Zmiri-deterministic-floats" cargo +nightly miri test -p nuvec-core --lib
+    RUSTFLAGS="-D warnings" MIRIFLAGS="-Zmiri-disable-isolation" cargo +nightly miri test -p nuvec-io -p nuvec-cpu --lib
 
 # Miri on every CPU test, integration suites included (slow; run before releases).
 miri-full:

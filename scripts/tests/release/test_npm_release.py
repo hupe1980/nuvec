@@ -360,7 +360,7 @@ class NpmRelease(unittest.TestCase):
 
     def test_addons_are_the_optional_dependencies(self):
         packer = (ROOT / "javascript/scripts/pack.sh").read_text()
-        loader = (ROOT / "javascript/src/node.js").read_text()
+        loader = (ROOT / "javascript/src/addon.js").read_text()
         # Exact versions of nuvec itself: no other package name can be claimed.
         self.assertIn("`npm:nuvec@${pkg.version}-${target}`", packer)
         for name in ADDONS:
