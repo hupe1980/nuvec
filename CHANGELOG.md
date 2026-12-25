@@ -6,6 +6,8 @@ All notable changes to nuvec are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.29.0] - 2026-12-25
+
 ### Added
 
 - `nuvec::fft` and Python's `nuvec.fft`: the 20 functions of `mlx.core.fft` with gradients and `vmap`, for any length and axis. One Metal kernel runs them without intermediate copies. On an M4 Pro `stft` takes 0.37–0.47× the time of MLX, one-dimensional transforms take 0.75–1.1×, and the error is 2–4× smaller.
@@ -1156,7 +1158,8 @@ The first release: MLX's programming model in pure Rust, with an LLM runtime at 
 - Decode at 0.97–1.04× and prefill at a geometric mean of 1.04× of mlx-lm 0.32.2 across
   seven models on an Apple M4 Pro (`just bench-parity`).
 
-[Unreleased]: https://github.com/hupe1980/nuvec/compare/v0.28.0...HEAD
+[Unreleased]: https://github.com/hupe1980/nuvec/compare/v0.29.0...HEAD
+[0.29.0]: https://github.com/hupe1980/nuvec/compare/v0.28.0...v0.29.0
 [0.28.0]: https://github.com/hupe1980/nuvec/compare/v0.27.0...v0.28.0
 [0.27.0]: https://github.com/hupe1980/nuvec/compare/v0.26.0...v0.27.0
 [0.26.0]: https://github.com/hupe1980/nuvec/compare/v0.25.0...v0.26.0
