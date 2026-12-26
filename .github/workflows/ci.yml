@@ -72,7 +72,7 @@ jobs:
           else
             echo "No Metal device on this runner: GPU numerics verified locally only." >> "${GITHUB_STEP_SUMMARY}"
           fi
-      - run: cargo test --workspace --all-targets --all-features
+      - run: cargo test --workspace --all-targets --all-features --no-fail-fast
       - run: cargo test --workspace --doc --all-features # `--all-targets` skips doctests
 
   miri:

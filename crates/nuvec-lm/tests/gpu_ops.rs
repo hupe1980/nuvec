@@ -38,11 +38,10 @@ fn check(name: &str) -> (f32, String) {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures")
         .join(name);
-    let prompt = nuvec_io::load_safetensors(dir.join("expected.safetensors"))
-        .unwrap()
-        .tensors["prompt"]
-        .to_vec::<u32>()
-        .unwrap();
+    let recorded = nuvec_io::load_safetensors(dir.join("expected.safetensors")).unwrap();
+    let prompts = ["prompt", "long_prompt"].map(|key| recorded.tensors.get(key));
+    let prompt = prompts.into_iter().flatten().next().expect("a prompt");
+    let prompt = prompt.astype(DType::U32).to_vec::<u32>().unwrap();
     let model = load_model(&dir).unwrap();
     let tokens = Array::from_slice(&prompt, [1, prompt.len()]);
     let out = model.forward(&tokens, &mut model.new_cache());
@@ -107,7 +106,7 @@ fn quantized_models_match_the_cpu_operation_by_operation() {
         return;
     }
     // Every model before failing: one run shows each one's worst operations.
-    let reports: Vec<_> = ["gemma4_moe_q4", "gpt_oss_q4", "llama_gptq"]
+    let reports: Vec<_> = ["gemma4_moe_q4", "gpt_oss_q4", "llama_gptq", "qwen4_moe_q4"]
         .into_iter()
         .map(check)
         .collect();
