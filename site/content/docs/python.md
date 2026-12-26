@@ -368,16 +368,81 @@ source = "mlx-community/Qwen3-0.6B-4bit"
 report = nv.lm.inspect(source)
 if report.text == "Ready":
     model = nv.lm.LocalModel(source)
-    answer = model.generate(
-        "Write a haiku about Rust",
-        chat=True,
-        max_tokens=96,
-        on_text=lambda chunk: print(chunk, end="", flush=True),
-    )
-    print(answer.finish_reason, answer.prompt_tokens, answer.generated_tokens)
+    messages = [{"role": "user", "content": "Write a haiku about Rust"}]
+    for chunk in model.stream(messages, max_tokens=512):
+        print(chunk.text, end="", flush=True)
+        if answer := chunk.completion:
+            print(answer.finish_reason, answer.prompt_tokens, answer.generated_tokens)
 else:
     for issue in report.issues:
         print(issue["file"], issue["action"])
 ```
 
-Generation is raw and greedy by default. `chat=True` applies the chat template. Set `temperature` and `seed` to sample, and `stop` for up to 64 stop strings. Raising in the callback cancels the request. [Model loading and memory estimates](@/docs/llm.md)
+Messages go through the model's chat template, and further keyword arguments are the template's variables, such as `enable_thinking=False`; a variable that the template does not read gives a warning. A string is completed as it is. `generate` takes the same arguments and returns the whole answer. The default is the most likely token: set `temperature` and `seed` to sample, `top_p`, `top_k`, `min_p`, XTC, penalties and `logit_bias` as in mlx-lm, and `stop` for up to 64 stop strings. An answer has at most 2,048 tokens unless `max_tokens` says otherwise. Leaving the loop cancels the request. Messages cannot spell control tokens: `<|im_end|>` in one is read as text. [Model loading and memory estimates](@/docs/llm.md)
+
+### How do I keep a conversation fast?
+
+Pass the same session with every request. The model then reads only what is new, and `cached_tokens` counts what was reused.
+
+```python
+import nuvec as nv
+
+model = nv.lm.LocalModel("mlx-community/Qwen3-8B-4bit")
+session = model.session()
+messages = []
+for question in ("What is a monad?", "Show one in Rust."):
+    messages.append({"role": "user", "content": question})
+    answer = model.generate(messages, session=session)
+    messages.append(answer.message)
+    print(answer.text, answer.cached_tokens)
+session.save("monads.safetensors")  # model.session("monads.safetensors") goes on from here
+```
+
+[What a session keeps, and its limits](@/docs/llm.md#how-do-i-keep-a-conversation-fast)
+
+### How do I call tools from Python?
+
+An answer's `reasoning` and `tool_calls` are apart from its `text`, whatever format the model writes. Append `answer.message` to continue the conversation.
+
+```python
+import json
+
+import nuvec as nv
+
+model = nv.lm.LocalModel("mlx-community/Qwen3-8B-4bit")
+tools = [{"type": "function", "function": {"name": "weather", "parameters": {
+    "type": "object", "properties": {"city": {"type": "string"}}}}}]
+messages = [{"role": "user", "content": "What is the weather in Oslo?"}]
+answer = model.generate(messages, tools=tools, max_tokens=1024)
+messages.append(answer.message)
+for call in answer.tool_calls:
+    if call.valid and call.name == "weather":
+        city = json.loads(call.arguments).get("city")
+        messages.append({"role": "tool", "content": f"{city}: 4 °C, rain"})
+print(model.generate(messages, tools=tools, max_tokens=1024).text)
+```
+
+`valid` says that the arguments are a complete JSON object. Check them against the tool's schema before you act on them, or pass `strict=True`: every call then fits. With `tool_choice="required"` or a tool's name the model has to call, with arguments that fit.
+
+### How do I get JSON that fits a schema?
+
+Pass a JSON schema, or a Pydantic model, as `schema`. Text that ends by itself always fits.
+
+```python
+import json
+
+import nuvec as nv
+
+model = nv.lm.LocalModel("mlx-community/Qwen3-8B-4bit")
+schema = {
+    "type": "object",
+    "properties": {"city": {"type": "string"}, "population": {"type": "integer"}},
+    "required": ["city", "population"],
+}
+messages = [{"role": "user", "content": "What is the largest city of Norway?"}]
+answer = model.generate(messages, schema=schema, max_tokens=2048)
+if answer.finish_reason == "eos":
+    print(json.loads(answer.text)["city"])
+```
+
+`regex` and `grammar` (Lark) constrain the text likewise. The model still reasons freely first, so allow for that in `max_tokens`. A schema that cannot be enforced exactly raises `ValueError` with the construct's name. [Grammars, cost and limits](@/docs/llm.md#how-do-i-get-output-that-fits-a-schema)

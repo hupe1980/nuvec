@@ -1,0 +1,3 @@
+
+<function name="f"><param name="s">Tōkyō "2"
+East</param><param name="i">3</param><param name="scale">0.5</param><param name="metric">true</param><param name="o">{"lat": 1.5, "tags": ["a", null]}</param><param name="tags">["x", "y z"]</param></function>

@@ -10,12 +10,16 @@ pub(crate) fn fixture(name: &str) -> (PathBuf, Vec<u32>, Vec<f32>, Vec<i32>, Vec
     let expected = nuvec_io::load_safetensors(dir.join("expected.safetensors"))
         .unwrap()
         .tensors;
-    let logits = &expected["logits"];
-    (
-        dir,
-        expected["prompt"].to_vec::<u32>().unwrap(),
-        logits.to_vec::<f32>().unwrap(),
-        logits.shape().to_vec(),
-        expected["greedy"].to_vec::<u32>().unwrap(),
-    )
+    // Qwen 4's fixtures hold two prompts; the long one passes its attention index's budget.
+    let of = |name: &str, long: &str| expected.get(name).unwrap_or_else(|| &expected[long]);
+    let logits = of("logits", "long_logits");
+    let ids = |a: &nuvec::Array| a.astype(nuvec::DType::U32).to_vec::<u32>().unwrap();
+    let prompt = ids(of("prompt", "long_prompt"));
+    // One batch row, which Qwen 4's fixtures leave out.
+    let shape = logits
+        .reshape([1, prompt.len() as i32, -1])
+        .shape()
+        .to_vec();
+    let greedy = ids(of("greedy", "long_tokens"));
+    (dir, prompt, logits.to_vec::<f32>().unwrap(), shape, greedy)
 }

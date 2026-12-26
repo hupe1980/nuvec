@@ -31,7 +31,6 @@ mod backend;
 mod hostfile;
 #[cfg(feature = "jaccl")]
 pub mod jaccl;
-mod json;
 mod keepalive;
 mod pool;
 mod reduce;

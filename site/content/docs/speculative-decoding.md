@@ -10,12 +10,21 @@ group = "Libraries"
 
 ## How do I use it?
 
+A checkpoint that ships its multi-token-prediction (MTP) head, such as `mlx-community/Qwen4-35B-A3B-oQ4e-mtp`, needs nothing: `Model::generate`, `LocalModel`, the `nuvec` command, Python and Node.js draft with the head for as long as that is faster than plain decoding. A request that must repeat never drafts: one with a seed and a temperature, or with `row_exact`. `draft_stats()` on the generation counts the drafted and accepted tokens.
+
+| `Qwen4-35B-A3B-oQ4e-mtp`, M4 Pro, 256 tokens | Plain tokens/s | Drafting tokens/s | Accepted / drafted |
+|---|---:|---:|---:|
+| Prose | 46 | **60** | 162 / 265 |
+| Code | 41 | **73** | 175 / 226 |
+
+To choose the drafter, or to attach a head stored elsewhere:
+
 ```rust,no_run
 use nuvec::lm::{DraftPolicy, GenerateOptions, MtpDrafter, load, speculative_generate};
 
 fn main() -> nuvec::Result<()> {
     let (mut model, tokenizer) = load("mlx-community/Qwen3.5-9B-4bit")?;
-    // mlx-community conversions drop the MTP head: attach it from the original checkpoint
+    // This conversion has no MTP head: attach it from the original checkpoint
     // (`uv run scripts/extract_mtp.py Qwen/Qwen3.5-9B` downloads only those tensors).
     model.attach_mtp("Qwen--Qwen3.5-9B.safetensors")?;
     let prompt = tokenizer.encode("Write a story about a lighthouse keeper.");
@@ -33,7 +42,7 @@ fn main() -> nuvec::Result<()> {
 }
 ```
 
-Stops, `ignore_eos` and `min_tokens` apply as in `generate` (see [stops](@/docs/llm.md#stops)), and a stop inside an accepted draft ends generation at that token; `generation.finish_reason()` says why it ended.
+A [session](@/docs/llm.md) works with drafts: only the new part of a prompt is read, by the model and by the drafter. Stops, `ignore_eos` and `min_tokens` apply as in `generate` (see [stops](@/docs/llm.md#stops)), and a stop inside an accepted draft ends generation at that token; `generation.finish_reason()` says why it ended.
 
 Verification routes products as MLX's, so greedy output can differ from plain greedy decoding's in its low bits (and, at a near tie, in a token), as mlx-lm's can; a verification checks up to 15 draft tokens. With `GenerateOptions { row_exact: true, .. }`, greedy output is the model's own greedy output, **bit for bit**: drafts only decide how many tokens a step produces, never which. Each verified row is then computed as serial decoding computes it (row-exact products, `nuvec::with_row_exact`, and the attention planner's serial rule), on the GPU and on the CPU, with at most 7 draft tokens per verification, at some cost in speed.
 
@@ -42,13 +51,13 @@ Verification routes products as MLX's, so greedy output can differ from plain gr
 | Drafter | Needs | Drafts well on |
 |---|---|---|
 | `DFlashDrafter` | a DFlash, DFlash 2 or DSpark drafter trained for the model (z-lab's: Qwen 3–3.8, Gemma 4, gpt-oss, Llama 3.1, …; DeepSeek's DSpark: Qwen3 4B–14B) | any text, best on reasoning and math |
-| `MtpDrafter` | the model's multi-token-prediction head (Qwen 3.5, 3.6, 3.8) | any text: the head predicts the model's next-but-one token |
+| `MtpDrafter` | the model's multi-token-prediction head (Qwen 3.5, 3.6, 3.8, 4) | any text: the head predicts the model's next-but-one token |
 | `PromptLookup` | nothing | output that repeats its input: code edits, quotes, summaries, tool calls |
 | `SuffixDecoding` | nothing; remembers earlier requests | agent loops that repeat earlier prompts and outputs |
 
 - **DFlash** (arXiv 2602.06036) drafts a whole block in one forward pass of a small block-diffusion model that reads the target's hidden states from several layers. **DFlash 2** (e.g. `z-lab/Qwen3.8-27B-DFlash2`) adds convolutions over the block around each attention and MLP, and picks the draft with a candidate selector that rescores each position's top tokens against the previous choice. `DFlashDrafter::load(dir, &model)` loads either from a drafter directory in its bfloat16 weights; `load_quantized(dir, &model, Quant::affine(64, 4))` quantizes them on load (about twice as fast to draft). It shares the target's embeddings and output head, follows the drafter's RoPE (YaRN for gpt-oss), attention biases, embedding scale and logit soft cap (Gemma 4), and refuses drafters for another model. Not on pipelined models.
 - **DSpark** (arXiv 2607.05147, DeepSeek's DeepSpec checkpoints such as `deepseek-ai/dspark_qwen3_8b_block7`) is the DFlash backbone with two small heads: every block slot predicts the next token, one after another with a low-rank bias from the previous token (the Markov head), and a confidence head scores each drafted token (`DFlashDrafter::last_confidence`). `DFlashDrafter::load` reads it; its copies of the target's embeddings and head are not loaded.
-- **MTP.** The head (one decoder layer) takes the next token's embedding and the model's hidden state, and predicts the token after. Its first draft token comes from the last verified position; further ones reuse its own hidden state and are accepted less often. After each verification its cache is re-fed with the model's real hidden states, so it never drifts. `Model::attach_mtp` quantizes the head like the body (an 8-bit router stays 8-bit).
+- **MTP.** The head (one decoder layer) takes the next token's embedding and the model's hidden state, and predicts the token after. Its first draft token comes from the last verified position; further ones reuse its own hidden state and are accepted less often, except with Qwen 4, whose head is trained for three. After each verification its cache is re-fed with the model's real hidden states, so it never drifts. `Model::attach_mtp` quantizes the head like the body (an 8-bit router stays 8-bit).
 - **SuffixDecoding** (arXiv 2411.04975) matches the longest suffix of the context in the prompt and a bounded store of earlier sequences, and drafts the most frequent continuation. Pass `&mut SuffixDecoding` and call `remember` after each request to keep its store across requests.
 - Write your own by implementing `Drafter::draft` (and `observe`, to follow the context; `needs_hidden`, to receive the model's hidden states; `candidates`, to draft trees).
 
@@ -104,4 +113,4 @@ For repeated tool calls and file edits, replay a multi-turn trace with the `benc
 
 ## Scope
 
-Speculation runs at batch 1 on the contiguous cache, for every supported model (draft trees on attention-only models): Gated DeltaNet, Mamba-2 and short-convolution layers keep each verified position's state and roll back to the last accepted one, and Mamba-2 verifies with decoding's one-step update, so with `row_exact` the tokens are plain decoding's. The `Batcher` and paged caches do not speculate.
+Speculation runs at batch 1 on the contiguous cache, for every supported model (draft trees on attention-only models): Gated DeltaNet, Mamba-2 and short-convolution layers keep each verified position's state and roll back to the last accepted one, and Mamba-2 verifies with decoding's one-step update, so with `row_exact` the tokens are plain decoding's. `Batcher` does not speculate.

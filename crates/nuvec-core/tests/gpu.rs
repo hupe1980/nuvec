@@ -183,6 +183,66 @@ fn large_flat_elementwise_matches_cpu() {
     }
 }
 
+/// Operations on operands that all repeat one element, as gradients make them (`b − 1` in the
+/// power's): every element is the operation on the single elements, at sizes with one and with
+/// several elements per thread.
+#[test]
+fn operations_on_repeated_elements_give_one_value() {
+    if crate::common::require_gpu().is_none() {
+        return;
+    }
+    type Op = fn(&Array, &Array) -> Array;
+    let arithmetic: [(&str, Op); 19] = [
+        ("add", |a, b| a.add(b)),
+        ("subtract", |a, b| a.subtract(b)),
+        ("multiply", |a, b| a.multiply(b)),
+        ("divide", |a, b| a.divide(b)),
+        ("maximum", |a, b| a.maximum(b)),
+        ("minimum", |a, b| a.minimum(b)),
+        ("logaddexp", |a, b| ops::logaddexp(a, b)),
+        ("floor_divide", |a, b| a.floor_divide(b)),
+        ("power", |a, b| a.power(b)),
+        ("remainder", |a, b| a.remainder(b)),
+        ("arctan2", |a, b| ops::arctan2(a, b)),
+        ("equal", |a, b| a.equal(b)),
+        ("less", |a, b| a.less(b)),
+        ("greater_equal", |a, b| a.greater_equal(b)),
+        ("select", |a, b| a.greater(b).select(a, b)),
+        ("exp", |a, _| a.exp()),
+        ("cast", |a, _| a.astype(DType::I32)),
+        ("and", |a, b| {
+            a.astype(DType::I32).bitwise_and(b.astype(DType::I32))
+        }),
+        ("shift", |a, b| {
+            ops::left_shift(a.astype(DType::I32), b.astype(DType::I32))
+        }),
+    ];
+    on(Device::gpu(0), || {
+        for n in [1000, 1 << 16, (1 << 16) + 3] {
+            for dtype in [DType::F32, DType::BF16, DType::I64, DType::U8] {
+                let one = |v: f32| Array::from(v).astype(dtype);
+                let (a, b) = (one(7.0), one(3.0));
+                let repeat = |x: &Array| ops::broadcast_to(x, [n]);
+                for (name, op) in arithmetic {
+                    let value = |x: Array| x.astype(DType::F32).to_vec::<f32>().unwrap();
+                    let want = value(op(&a, &b))[0];
+                    let got = value(op(&repeat(&a), &repeat(&b)));
+                    let wrong = got.iter().position(|g| *g != want);
+                    assert_eq!(wrong, None, "{name} {dtype:?} {n}: not {want}");
+                }
+            }
+            let x = ops::full([n], 2.0f32);
+            let g = grad(|x: &Array| x.power(3.0).sum(..))(&x).unwrap();
+            let g = g.to_vec::<f32>().unwrap();
+            assert!(
+                g.iter().all(|g| (g - 12.0).abs() < 1e-4),
+                "{n}: {:?}",
+                &g[..4]
+            );
+        }
+    });
+}
+
 /// Integer `floor_divide` where MLX leaves it undefined, the same on both devices: 0 for a
 /// zero divisor, `MIN // -1` wraps; and rounding toward negative infinity for every type.
 #[test]
@@ -606,6 +666,13 @@ fn steel_gemm_matches_the_cpu_over_shapes_layouts_batches_and_dtypes() {
         (vec![3, 70, 40], vec![3, 40, 90], "", ""),
         (vec![3, 70, 40], vec![40, 90], "", ""),
         (vec![2, 3, 20, 30], vec![3, 2, 30, 10], "batch-t", ""),
+        // Split-K: fewer full K tiles than partitions, a remainder of tiles, a partial tile.
+        (vec![16, 130], vec![130, 16], "", ""),
+        (vec![16, 272], vec![16, 272], "", "t"),
+        (vec![273, 16], vec![273, 20], "t", ""),
+        (vec![32, 1008], vec![1008, 32], "", ""),
+        (vec![33, 1023], vec![1023, 31], "", ""),
+        (vec![1009, 64], vec![70, 1009], "t", "t"),
     ];
     let present = |x: &Array, how: &str| -> Array {
         match how {
@@ -1485,6 +1552,54 @@ fn gather_mv_matches_the_cpu() {
         assert_eq!(got.len(), want.len(), "{name}");
         for (i, (g, w)) in got.iter().zip(&want).enumerate() {
             assert!((g - w).abs() <= 1e-5, "{name} {i}: {g} vs {w}");
+        }
+    }
+}
+
+/// Indices past the end, and negative ones, take the last matrix on both devices (class
+/// indices clamp too): a shader does not read outside its buffers.
+#[test]
+fn indices_past_the_end_stay_in_bounds() {
+    if crate::common::require_gpu().is_none() {
+        return;
+    }
+    let scale =
+        |n: usize| ops::arange_as(1.0, n as f64 + 1.0, 1.0, DType::F32).reshape([n as i32, 1, 1]);
+    let w = ops::ones([4, 64, 64], DType::F32) * scale(4);
+    let grouped = w.reshape([2, 2, 64, 64]);
+    let logits = ops::arange_as(0.0, 16.0, 1.0, DType::F32).reshape([2, 8]);
+    for i in [3, 4, 5, 40, -1, -9, 1_000_000] {
+        let index = Array::from([0, i]);
+        for (rows, sorted) in [(1, false), (3, false), (40, false), (1, true)] {
+            let x = ops::ones([2, rows, 64], DType::F32) * scale(2);
+            let check = |name: &str, f: &dyn Fn() -> Array| {
+                let got = on(Device::gpu(0), f).to_vec::<f32>().unwrap();
+                let want = on(Device::cpu(), f).to_vec::<f32>().unwrap();
+                assert_eq!(got, want, "{name} {i} {rows} {sorted}");
+            };
+            let lhs = (!sorted).then_some(&index);
+            for w in [&w, &grouped] {
+                check("gather_mm", &|| x.gather_mm(w, lhs, Some(&index), sorted));
+                for quant in [Quant::affine(64, 4), Quant::new(QuantMode::Mxfp4)] {
+                    let mut options = GatherQmm::default();
+                    options.sorted_indices = sorted;
+                    check("gather_qmm", &|| {
+                        x.gather_qmm(&ops::quantize(w, quant), lhs, Some(&index), options)
+                    });
+                }
+            }
+        }
+        let loss = |x: &Array| fast::cross_entropy(x, &index);
+        let run = |d| {
+            let gradient = on(d, || grad(|x: &Array| loss(x).sum(..))(&logits).unwrap());
+            (
+                on(d, || loss(&logits)).to_vec::<f32>().unwrap(),
+                gradient.to_vec::<f32>().unwrap(),
+            )
+        };
+        let ((got, dg), (want, dw)) = (run(Device::gpu(0)), run(Device::cpu()));
+        for (g, w) in got.iter().zip(&want).chain(dg.iter().zip(&dw)) {
+            assert!((g - w).abs() < 1e-5, "cross_entropy {i}: {g} vs {w}");
         }
     }
 }

@@ -162,7 +162,9 @@ fn adapter_config(o: &Options) -> nuvec::Result<AdapterConfig> {
         scale: lora_number("scale", f64::from(d.scale))? as f32,
         dropout: lora_number("dropout", f64::from(d.dropout))? as f32,
     };
-    let mut config = AdapterConfig::new(o.number("num_layers", 16)?, params).fine_tune_type(kind);
+    // mlx-lm's -1 is every layer.
+    let layers = usize::try_from(o.number("num_layers", 16i64)?).unwrap_or(usize::MAX);
+    let mut config = AdapterConfig::new(layers, params).fine_tune_type(kind);
     if let Some(keys) = lp
         .and_then(|l| l.get("keys"))
         .filter(|v| !matches!(v, Json::Null))
@@ -271,7 +273,7 @@ Use --grad-checkpoint to recompute activations, --max-seq-length N to bound cont
     set_default_stream(Stream::default_for(Device::gpu(0)));
     let mut model = load_model(&model_dir)?;
     let text_data = if let Some(dir) = data {
-        let tokenizer = Tokenizer::from_file(model_dir.join("tokenizer.json"))?;
+        let tokenizer = Tokenizer::from_dir(&model_dir)?;
         let eos = tuner::eos_token_id(
             &tokenizer,
             &TokenizerConfig::from_dir(&model_dir)?,
@@ -308,7 +310,11 @@ Use --grad-checkpoint to recompute activations, --max-seq-length N to bound cont
             .transpose()
     };
     if train {
-        let config = adapter_config(&o)?;
+        let mut config = adapter_config(&o)?;
+        config.num_layers = match config.num_layers {
+            usize::MAX => model.config.num_hidden_layers,
+            n => n,
+        };
         if model.config.num_hidden_layers < config.num_layers {
             return Err(nuvec::Error::InvalidArgument(format!(
                 "requested to train {} layers but the model only has {} layers",

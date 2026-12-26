@@ -31,7 +31,7 @@ fn main() -> nuvec::Result<()> {
     let target = logits.argmax(-1).to_vec::<u32>()?;
     let pairs = nuvec::Array::from_slice(&tokens[1..], [1, l - 1]);
     let h = hidden.i((.., 0..l - 1, ..));
-    let mtp = model.logits(&model.mtp_forward(&pairs, &h, &mut model.new_mtp_cache()));
+    let mtp = model.mtp_logits(&model.mtp_forward(&pairs, &h, &mut model.new_mtp_cache()));
     let mtp = mtp.argmax(-1).to_vec::<u32>()?;
     let n = tokens.len() - 2;
     let agree = (0..n).filter(|&i| mtp[i] == target[i + 1]).count();

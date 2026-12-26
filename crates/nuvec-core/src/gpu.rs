@@ -239,13 +239,20 @@ mod stub {
         ) -> Result<Data> {
             unreachable!("nothing is writable without Metal")
         }
-        pub(crate) fn paged_write_in_place(
+        pub(crate) fn addressable(&self, _: Operand<'_>) -> bool {
+            false
+        }
+        pub(crate) fn copied(&mut self, _: Operand<'_>) -> Result<Data> {
+            unreachable!("no GPU on this target")
+        }
+        pub(crate) fn attention_step(
             &mut self,
-            _: Data,
+            _: &crate::fast::imp::FastOp,
             _: &[Operand<'_>],
-            _: &Output,
-        ) -> Result<Data> {
-            unreachable!("nothing is writable without Metal")
+            _: (Vec<Data>, &[&[usize]]),
+            _: &[Output],
+        ) -> Result<Vec<Data>> {
+            unreachable!("no GPU on this target")
         }
         pub(crate) fn softmax_in_place(
             &mut self,
@@ -254,25 +261,6 @@ mod stub {
             _: Option<usize>,
             _: bool,
         ) -> Result<Data> {
-            unreachable!("nothing is writable without Metal")
-        }
-        pub(crate) fn gated_delta_slots_in_place(
-            &mut self,
-            _: &[Operand<'_>],
-            _: &Output,
-            _: Data,
-            _: &[Output],
-        ) -> Result<Vec<Data>> {
-            unreachable!("nothing is writable without Metal")
-        }
-        pub(crate) fn conv_slots_in_place(
-            &mut self,
-            _: &[Operand<'_>],
-            _: &Output,
-            _: Data,
-            _: &[Output],
-            _: bool,
-        ) -> Result<Vec<Data>> {
             unreachable!("nothing is writable without Metal")
         }
         pub(crate) fn elementwise_in_place(
@@ -1563,30 +1551,6 @@ mod metal {
             );
             body.replace(from, to)
         })
-    }
-
-    /// The state handling of a gated delta kernel.
-    #[derive(Clone, Copy)]
-    enum DeltaMode {
-        /// The final state, from its own input.
-        Final,
-        /// Every step's state (`[B, T, ...]`).
-        Steps,
-        /// States at `slots[b]` of a pool, read and written in place.
-        Slots,
-    }
-
-    /// A gated delta kernel body reading and writing sequence `b`'s state at slot
-    /// `slots[b]` of a state pool (`[slots, Hv, Dv, Dk]`): each thread reads its state
-    /// elements first and writes the same ones last, so the pool is updated in place.
-    fn at_slots(body: &str) -> String {
-        let from = "(n * Dv + dv_idx) * Dk";
-        let to = "((slots[b_idx] * Hv + hv_idx) * Dv + dv_idx) * Dk";
-        assert!(
-            body.matches(from).count() == 2,
-            "gated delta kernel source changed"
-        );
-        body.replace(from, to)
     }
 
     /// A gated delta kernel body that stores the state after every step (`[B, T, Hv, Dv,
@@ -3128,8 +3092,13 @@ mod metal {
                 2,
             );
             let tiles = m.div_ceil(32) * n.div_ceil(32);
-            let partitions = ((k / 16) / tiles).next_power_of_two().clamp(2, 32);
-            let iterations = (k / bk) / partitions;
+            // Not more partitions than full K tiles: the kernel gives each the same number of
+            // them or one more.
+            let blocks = k / bk;
+            let partitions = (blocks / tiles)
+                .next_power_of_two()
+                .clamp(2, blocks.min(32));
+            let iterations = blocks / partitions;
             let mut partial = Buffer::try_alloc_gpu(partitions * m * n * 4)?;
             let name = format!(
                 "nuvec_gemm_splitk_{}{}_{}_bm{bm}_bn{bn}_MN_{}_K_{}",
@@ -4661,9 +4630,6 @@ mod metal {
             if let FastOp::GatedDelta { steps } = *op {
                 return self.gated_delta(operands, outputs, steps);
             }
-            if *op == FastOp::GatedDeltaSlots {
-                return self.gated_delta_slots(operands, outputs);
-            }
             if let FastOp::AttentionVjp { scale, causal } = *op {
                 return self.attention_vjp(operands, outputs, f32::from_bits(scale), causal);
             }
@@ -4673,11 +4639,8 @@ mod metal {
             if *op == FastOp::WeightedSum {
                 return self.weighted_sum(operands, &outputs[0]);
             }
-            if let FastOp::ConvSlots { silu } = *op {
-                let mut pool = Buffer::try_alloc_gpu(outputs[1].size * outputs[1].dtype.size())?;
-                self.copy(operands[2], &mut pool)?;
-                let y = self.conv_slots_into(operands, outputs, &mut pool, silu)?;
-                return Ok(vec![y, Data::new(pool)]);
+            if let FastOp::CausalConv { silu } = *op {
+                return self.causal_conv(operands, outputs, silu);
             }
             if let FastOp::GatherQmm {
                 quant,
@@ -4739,16 +4702,6 @@ mod metal {
             if let FastOp::Hadamard { scale } = *op {
                 return self.hadamard(operands[0], &outputs[0], f32::from_bits(scale));
             }
-            if let FastOp::PagedQuantizedAttention { scale } = *op {
-                let mut out = alloc(&outputs[0])?;
-                self.quantized_attention(
-                    operands,
-                    (f32::from_bits(scale), 64, 8, false),
-                    true,
-                    &mut out,
-                )?;
-                return Ok(vec![Data::new(out)]);
-            }
             if let FastOp::QuantizedAttention {
                 scale,
                 group_size,
@@ -4758,24 +4711,7 @@ mod metal {
             {
                 let mut out = alloc(&outputs[0])?;
                 let options = (f32::from_bits(scale), group_size, bits, sinks);
-                self.quantized_attention(operands, options, false, &mut out)?;
-                return Ok(vec![Data::new(out)]);
-            }
-            if let FastOp::PagedAttention {
-                scale,
-                window,
-                sinks,
-            } = *op
-            {
-                let mut out = alloc(&outputs[0])?;
-                let options = (f32::from_bits(scale), window, sinks);
-                self.paged_attention(operands, options, &mut out)?;
-                return Ok(vec![Data::new(out)]);
-            }
-            if *op == FastOp::PagedWrite {
-                let mut out = alloc(&outputs[0])?;
-                self.copy(operands[0], &mut out)?;
-                self.paged_write_into(&operands[1..], &outputs[0].shape, &mut out)?;
+                self.quantized_attention(operands, options, &mut out)?;
                 return Ok(vec![Data::new(out)]);
             }
             if let FastOp::NormRope { cache, .. } = *op {
@@ -5004,15 +4940,12 @@ mod metal {
                 | FastOp::SegmentedMm
                 | FastOp::BlockMaskedMm { .. }
                 | FastOp::QuantizeDequantize { .. }
-                | FastOp::PagedAttention { .. }
-                | FastOp::PagedQuantizedAttention { .. }
                 | FastOp::QuantizedAttention { .. }
-                | FastOp::PagedWrite
+                | FastOp::AttentionStep { .. }
                 | FastOp::MoeRoute { .. }
                 | FastOp::WeightedSum
-                | FastOp::ConvSlots { .. }
+                | FastOp::CausalConv { .. }
                 | FastOp::GatedDelta { .. }
-                | FastOp::GatedDeltaSlots
                 | FastOp::GatherQmm { .. }
                 | FastOp::AttentionVjp { .. }
                 | FastOp::GatherMm => {
@@ -5309,7 +5242,6 @@ mod metal {
             &mut self,
             operands: &[Operand<'_>],
             (scale, group_size, bits, sinks): (f32, u32, u32, bool),
-            paged: bool,
             buffer: &mut Buffer,
         ) -> Result<()> {
             // Threads per threadgroup (the kernel's tile of keys).
@@ -5318,18 +5250,11 @@ mod metal {
             let (b, hq, d) = (q.shape[0], q.shape[1], q.shape[3]);
             let shape = &operands[1].0.shape;
             let hkv = shape[1];
-            let lk = if paged {
-                shape[2] * operands[7].0.shape[1]
-            } else {
-                shape[2]
-            };
+            let lk = shape[2];
             let gqa = hq / hkv;
             // Each (batch, key head) a whole stride apart, positions a stride apart, the
             // last axis contiguous.
             let ok = |m: &Output| {
-                if paged {
-                    return false;
-                }
                 m.strides[3] == 1
                     && (m.shape[0] == 1
                         || m.shape[1] == 1
@@ -5393,26 +5318,11 @@ mod metal {
                     Some(s) => args.push(s.arg()),
                     None => args.push(q.arg()),
                 }
-                let (table, lengths, layout);
-                if paged {
-                    table = self.packed(operands[7], true)?;
-                    lengths = self.packed(operands[8], true)?;
-                    layout = [
-                        shape[2].trailing_zeros() as i32,
-                        table.shape[1] as i32,
-                        shape[0] as i32,
-                    ];
-                    args.extend([
-                        table.arg(),
-                        lengths.arg(),
-                        Arg::bytes(bytemuck::bytes_of(&layout)),
-                    ]);
-                }
                 let name = format!(
                     "nuvec_sdpa_vector_q_2pass_1_{dtn}_{d}_b{bits}_gs{group_size}_g{gqa}{}",
                     if sinks.is_some() { "_sinks" } else { "" }
                 );
-                let pipeline = self.pipeline_with(&name, &[(48, paged)])?;
+                let pipeline = self.pipeline(&name)?;
                 self.encode_groups(&pipeline, &args, [hkv, b, blocks], [TG, 1, 1])?;
                 self.counted()?;
             }
@@ -5428,207 +5338,190 @@ mod metal {
             self.dispatch_groups(&name, &args, [b * hq, 1, 1], [1024, 1, 1])
         }
 
-        /// [`crate::fast::FastOp::PagedAttention`]: one threadgroup of 32 SIMD-groups per
-        /// (sequence, query head, query), as MLX's single-pass vector attention.
-        fn paged_attention(
+        /// A new row-major copy of `operand`.
+        pub(crate) fn copied(&mut self, operand: Operand<'_>) -> Result<Data> {
+            let mut copy = Buffer::try_alloc_gpu(operand.0.size * operand.0.dtype.size())?;
+            self.copy(operand, &mut copy)?;
+            Ok(Data::new(copy))
+        }
+
+        /// Whether a kernel finds the elements in order from the start of the buffer.
+        pub(crate) fn addressable(&self, (out, data): Operand<'_>) -> bool {
+            data.buffer.metal().is_some() && data.offset == 0 && out.flags.row_contiguous
+        }
+
+        /// [`crate::fast::FastOp::AttentionStep`] over `(q[, k, v][, sinks])` and its caches,
+        /// each the only handle of its buffer if it is written. The kernels find the caches by
+        /// address.
+        pub(crate) fn attention_step(
             &mut self,
+            op: &crate::fast::imp::FastOp,
             operands: &[Operand<'_>],
-            (scale, window, sinks): (f32, u32, bool),
-            buffer: &mut Buffer,
-        ) -> Result<()> {
+            (mut caches, kv_shapes): (Vec<Data>, &[&[usize]]),
+            outputs: &[Output],
+        ) -> Result<Vec<Data>> {
             use nuvec_gpu::Constant;
-            let ins = operands
-                .iter()
-                .map(|&o| self.packed(o, true))
-                .collect::<Result<Vec<_>>>()?;
-            let constants = [
-                (40, Constant::Bool(sinks)),
-                (41, Constant::Bool(window > 0)),
-            ];
-            let wb = (window as i32).to_le_bytes();
-            // The windowed kernels (`_w`).
-            let w = if window > 0 { "_w" } else { "" };
-            let (q, cache, tables) = (operands[0].0, operands[1].0, operands[3].0);
-            let (b, hq, lq, d) = (q.shape[0], q.shape[1], q.shape[2], q.shape[3]);
-            let (num_blocks, hkv, block_size) = (cache.shape[0], cache.shape[1], cache.shape[2]);
-            let max_blocks = tables.shape[1];
-            let as_i32 = |v: usize| {
-                i32::try_from(v)
-                    .map_err(|_| Error::InvalidArgument("paged_attention: too large".into()))
+            let crate::fast::imp::FastOp::AttentionStep {
+                scale,
+                writes,
+                sinks,
+                spans,
+            } = op
+            else {
+                unreachable!("an attention step")
             };
-            // The kernels clamp positions to the capacity in `int`s, with headroom for the
-            // key loops' strides.
-            let capacity = max_blocks * block_size;
-            as_i32(capacity.saturating_mul(2).saturating_add(1 << 16))?;
-            let shift = block_size.trailing_zeros() as usize;
-            let sc = scale.to_le_bytes();
-            let dtn = q.dtype.name();
-            // Two passes as MLX's vector attention would take over the keys read (the
-            // lengths are not known here: the table's capacity, or the window's keys), with
-            // its key partitions.
+            /// `StepLane` (attention_step.metal).
+            #[repr(C)]
+            #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+            struct Lane {
+                keys: u64,
+                values: u64,
+                first: i32,
+                last: i32,
+                capacity: i32,
+                row: i32,
+            }
+            /// Sequences per dispatch (their `Lane`s are inline bytes, at most 4 KiB).
+            const LANES: usize = 128;
+            let q = self.packed(operands[0], true)?;
+            let sink = match sinks {
+                true => Some(self.packed(operands[operands.len() - 1], true)?),
+                false => None,
+            };
+            let kv = &kv_shapes[0];
+            let (hq, hkv, d) = (q.shape[1], kv[1], q.shape[3]);
+            let dtype = operands[0].0.dtype;
+            let dtn = dtype.name();
+            let mut lanes = Vec::with_capacity(spans.len());
+            for (i, (pair, &(first, last))) in caches.chunks(2).zip(spans).enumerate() {
+                let address = |data: &Data| data.buffer.metal().map_or(0, |b| b.gpu_address());
+                lanes.push(Lane {
+                    keys: address(&pair[0]),
+                    values: address(&pair[1]),
+                    first: first as i32,
+                    last: last as i32,
+                    capacity: kv_shapes[2 * i][2] as i32,
+                    row: i as i32,
+                });
+            }
+            let mut out = Buffer::try_alloc_gpu(outputs[0].size * dtype.size())?;
+            // Written everywhere first, then attended to: one barrier for the step.
+            if *writes {
+                let (k, v) = (
+                    self.view_if(operands[1], true)?,
+                    self.view_if(operands[2], true)?,
+                );
+                let strides =
+                    |p: &Packed<'_>| [p.strides[0], p.strides[1], p.strides[3]].map(|s| s as i64);
+                let (ks, vs) = (strides(&k), strides(&v));
+                let db = (d as i32).to_le_bytes();
+                let write = self.pipeline(&format!("nuvec_attention_step_write_{dtn}"))?;
+                for (lanes, caches) in lanes.chunks(LANES).zip(caches.chunks_mut(2 * LANES)) {
+                    let mut args = vec![
+                        k.arg(),
+                        v.arg(),
+                        Arg::bytes(bytemuck::cast_slice(lanes)),
+                        Arg::bytes(bytemuck::bytes_of(&ks)),
+                        Arg::bytes(bytemuck::bytes_of(&vs)),
+                        Arg::bytes(&db),
+                    ];
+                    for data in caches {
+                        let buffer = Arc::get_mut(&mut data.buffer).expect("the only handle");
+                        args.push(Arg::ReachMut(buffer.metal_mut().expect("device storage")));
+                    }
+                    self.encode_grid(&write, &args, [d, hkv, lanes.len()])?;
+                    self.counted()?;
+                }
+            }
             let class = self
                 .device()
                 .and_then(|dev| dev.info().class)
                 .unwrap_or('g');
+            let constants = [(40, Constant::Bool(*sinks))];
+            let sc = scale.to_le_bytes();
             let gqa = hq / hkv;
-            let span = match window {
-                0 => capacity,
-                w => capacity.min(w as usize + lq - 1),
+            // One pass or two, and the blocks of two, as each sequence has alone: the same
+            // bits. The order of the sequences in a dispatch is free.
+            let plan = |lane: &Lane| {
+                let keys = (lane.last - lane.first + 1) as usize;
+                crate::fast::plan::vector_two_pass(class, keys, hkv < hq)
+                    .then(|| crate::fast::plan::vector_blocks(class, keys, gqa))
             };
-            if crate::fast::plan::vector_two_pass(class, span, hkv < hq) && 32 * gqa * lq <= 1024 {
-                let blocks = crate::fast::plan::vector_blocks(class, span, gqa * lq);
-                let rows = b * hq * lq;
-                let mut partial = Buffer::try_alloc_gpu(rows * blocks * d * q.dtype.size())?;
-                let mut sums = Buffer::try_alloc_gpu(rows * blocks * 4)?;
-                let mut maxs = Buffer::try_alloc_gpu(rows * blocks * 4)?;
-                let params = [
-                    as_i32(hkv)?,
-                    as_i32(lq)?,
-                    as_i32(shift)?,
-                    as_i32(max_blocks)?,
-                    as_i32(blocks)?,
-                    as_i32(num_blocks)?,
-                ];
-                {
-                    let mut args: Vec<Arg<'_>> = ins.iter().take(3).map(Packed::arg).collect();
-                    args.extend([
-                        Arg::write(partial.metal_mut().expect("device storage")),
-                        Arg::write(sums.metal_mut().expect("device storage")),
-                        Arg::write(maxs.metal_mut().expect("device storage")),
-                        ins[3].arg(),
-                        ins[4].arg(),
+            lanes.sort_by_key(plan);
+            for lanes in lanes
+                .chunk_by(|a, b| plan(a) == plan(b))
+                .flat_map(|same| same.chunks(LANES))
+            {
+                let b = lanes.len();
+                let blocks = plan(&lanes[0]);
+                let reach = lanes
+                    .iter()
+                    .flat_map(|lane| &caches[2 * lane.row as usize..][..2])
+                    .map(|c| Arg::Reach(c.buffer.metal().expect("device storage")));
+                let params = [hq as i32, hkv as i32, blocks.unwrap_or(0) as i32];
+                let bound = |out| {
+                    vec![
+                        q.arg(),
+                        out,
+                        Arg::bytes(bytemuck::cast_slice(lanes)),
                         Arg::bytes(bytemuck::bytes_of(&params)),
                         Arg::bytes(&sc),
-                    ]);
-                    if sinks {
-                        args.push(ins[5].arg());
-                    }
-                    if window > 0 {
-                        while args.len() < 11 {
-                            args.push(Arg::bytes(&wb));
-                        }
-                        args.push(Arg::bytes(&wb));
-                    }
-                    let name = format!("nuvec_paged_attention_2pass_1_{dtn}_{d}{w}");
-                    let pipeline = self
-                        .device()
+                        sink.as_ref().map_or(Arg::Unused, Packed::arg),
+                    ]
+                };
+                let mut pipeline = |pass| {
+                    let device = self.device();
+                    let name = format!("nuvec_attention_step_{pass}{dtn}_{d}");
+                    device
                         .ok_or(Error::UnsupportedDevice(Device::gpu(0)))?
                         .pipeline_with_constants(&name, &constants)
-                        .map_err(backend)?;
-                    self.encode_groups(&pipeline, &args, [hkv, b, blocks], [32, gqa, lq])?;
+                        .map_err(backend)
+                };
+                let Some(blocks) = blocks else {
+                    let pipeline = pipeline("")?;
+                    let mut args = bound(Arg::write(out.metal_mut().expect("device storage")));
+                    args.extend(reach);
+                    self.encode_groups(&pipeline, &args, [b * hq, 1, 1], [1024, 1, 1])?;
                     self.counted()?;
-                }
-                let bl = as_i32(blocks)?.to_le_bytes();
-                let args = [
-                    Arg::read(partial.metal().expect("device storage")),
-                    Arg::read(sums.metal().expect("device storage")),
-                    Arg::read(maxs.metal().expect("device storage")),
-                    Arg::write(buffer.metal_mut().expect("device storage")),
-                    Arg::bytes(&bl),
-                ];
+                    continue;
+                };
+                let pipeline = pipeline("2pass_1_")?;
+                // The partials are laid out by row of the whole step.
+                let rows = spans.len() * hq;
+                let mut partial = Buffer::try_alloc_gpu(rows * blocks * d * dtype.size())?;
+                let mut sums = Buffer::try_alloc_gpu(rows * blocks * 4)?;
+                let mut maxs = Buffer::try_alloc_gpu(rows * blocks * 4)?;
+                let mut args = bound(Arg::write(partial.metal_mut().expect("device storage")));
+                args.push(Arg::write(sums.metal_mut().expect("device storage")));
+                args.push(Arg::write(maxs.metal_mut().expect("device storage")));
+                args.extend(reach);
+                self.encode_groups(&pipeline, &args, [hkv, b, blocks], [32, gqa, 1])?;
+                drop(args);
+                self.counted()?;
+                let bl = (blocks as i32).to_le_bytes();
                 let name = format!("nuvec_sdpa_vector_2pass_2_{dtn}_{d}");
-                return self.dispatch_groups(&name, &args, [b * hq, lq, 1], [1024, 1, 1]);
-            }
-            let params = [
-                as_i32(hq)?,
-                as_i32(hkv)?,
-                as_i32(lq)?,
-                as_i32(shift)?,
-                as_i32(max_blocks)?,
-                as_i32(num_blocks)?,
-            ];
-            let mut args: Vec<Arg<'_>> = ins.iter().take(3).map(Packed::arg).collect();
-            args.push(Arg::write(buffer.metal_mut().expect("device storage")));
-            args.extend([ins[3].arg(), ins[4].arg()]);
-            args.extend([Arg::bytes(bytemuck::bytes_of(&params)), Arg::bytes(&sc)]);
-            if sinks {
-                args.push(ins[5].arg());
-            }
-            if window > 0 {
-                while args.len() < 9 {
-                    args.push(Arg::bytes(&wb));
+                // The second pass takes neighbouring rows.
+                for lanes in lanes.chunk_by(|a, b| a.row + 1 == b.row) {
+                    let first = lanes[0].row as usize * hq;
+                    let (part, stat) = (first * blocks * d * dtype.size(), first * blocks * 4);
+                    let args = [
+                        Arg::Read(partial.metal().expect("device storage"), part),
+                        Arg::Read(sums.metal().expect("device storage"), stat),
+                        Arg::Read(maxs.metal().expect("device storage"), stat),
+                        Arg::Write(
+                            out.metal_mut().expect("device storage"),
+                            first * d * dtype.size(),
+                        ),
+                        Arg::bytes(&bl),
+                    ];
+                    self.dispatch_groups(&name, &args, [lanes.len() * hq, 1, 1], [1024, 1, 1])?;
                 }
-                args.push(Arg::bytes(&wb));
             }
-            let name = format!("nuvec_paged_attention_{dtn}_{d}{w}");
-            let pipeline = self
-                .device()
-                .ok_or(Error::UnsupportedDevice(Device::gpu(0)))?
-                .pipeline_with_constants(&name, &constants)
-                .map_err(backend)?;
-            self.encode_groups(&pipeline, &args, [b * hq, lq, 1], [1024, 1, 1])?;
-            self.counted()
-        }
-
-        /// [`crate::fast::FastOp::PagedWrite`]'s kernel over `(new, slots)` into a cache
-        /// buffer of `cache_shape`: one thread per element of `new` (`[T, H, D]` or
-        /// `[B, T, H, D]`), read through its strides.
-        fn paged_write_into(
-            &mut self,
-            operands: &[Operand<'_>],
-            cache_shape: &[usize],
-            buffer: &mut Buffer,
-        ) -> Result<()> {
-            let (new, slots) = (
-                self.view_if(operands[0], true)?,
-                self.packed(operands[1], true)?,
-            );
-            let (b, s) = match new.shape.len() {
-                3 => (1, [0, new.strides[0], new.strides[1], new.strides[2]]),
-                _ => (
-                    new.shape[0],
-                    [
-                        new.strides[0],
-                        new.strides[1],
-                        new.strides[2],
-                        new.strides[3],
-                    ],
-                ),
-            };
-            let r = new.shape.len();
-            let (t, hkv, d) = (new.shape[r - 3], new.shape[r - 2], new.shape[r - 1]);
-            if b * t == 0 {
-                return Ok(());
+            if !*writes {
+                caches.clear();
             }
-            // Slots past `num_blocks · block_size` are skipped by the kernel.
-            let as_i32 = |v: usize| {
-                i32::try_from(v)
-                    .map_err(|_| Error::InvalidArgument("paged_write: too large".into()))
-            };
-            let params = [
-                as_i32(hkv)?,
-                as_i32(cache_shape[2])?,
-                as_i32(d)?,
-                as_i32(cache_shape[0])?,
-                as_i32(t)?,
-            ];
-            as_i32(b * t)?;
-            let strides = s.map(|v| v as i64);
-            let args = [
-                new.arg(),
-                slots.arg(),
-                Arg::write(buffer.metal_mut().expect("device storage")),
-                Arg::bytes(bytemuck::bytes_of(&params)),
-                Arg::bytes(bytemuck::bytes_of(&strides)),
-            ];
-            let name = format!("nuvec_paged_write_{}", operands[0].0.dtype.name());
-            let pipeline = self.pipeline(&name)?;
-            let grid = [d, hkv, b * t];
-            self.encode_grid(&pipeline, &args, grid)?;
-            self.counted()
-        }
-
-        /// [`crate::fast::FastOp::PagedWrite`] into its cache's own buffer (donated as for
-        /// `slice_update`): only the new positions are written.
-        pub(crate) fn paged_write_in_place(
-            &mut self,
-            mut base: Data,
-            operands: &[Operand<'_>],
-            out: &Output,
-        ) -> Result<Data> {
-            let buffer = Arc::get_mut(&mut base.buffer).expect("donated data has one handle");
-            self.paged_write_into(operands, &out.shape, buffer)?;
-            Ok(base)
+            caches.insert(0, Data::new(out));
+            Ok(caches)
         }
 
         /// [`crate::fast::FastOp::NormRope`] into its cache's own buffer (`base`, donated
@@ -5645,11 +5538,10 @@ mod metal {
             Ok(base)
         }
 
-        /// [`crate::fast::FastOp::NormRope`]'s kernel over `([slots,] x, w[, positions]
-        /// [, freqs])`, writing rows of a row-contiguous `[B, H, rows, D]` output
-        /// (`out_shape`) from row `offset` (a cache) or 0, or of a pool `[blocks, H,
-        /// block_size, D]` at their slots: one threadgroup per row, reading `x` through its
-        /// strides.
+        /// [`crate::fast::FastOp::NormRope`]'s kernel over `(x, w[, positions][,
+        /// freqs])`, writing rows of a row-contiguous `[B, H, rows, D]` output (`out_shape`)
+        /// from row `offset` (a cache) or 0: one threadgroup per row, reading `x` through
+        /// its strides.
         fn norm_rope_into(
             &mut self,
             op: &crate::fast::imp::FastOp,
@@ -5666,30 +5558,24 @@ mod metal {
                 offset,
                 cache,
                 positions,
-                paged,
             } = *op
             else {
                 unreachable!("a norm_rope")
             };
-            let at = usize::from(paged);
-            let (meta, _) = operands[at];
+            let (meta, _) = operands[0];
             let (b, h, l, d) = (meta.shape[0], meta.shape[1], meta.shape[2], meta.shape[3]);
             if b * h * l == 0 {
                 return Ok(());
             }
-            let x = self.view_if(operands[at], d == 1 || meta.strides[3] == 1)?;
-            let w = self.packed(operands[at + 1], true)?;
-            let at_freqs = at + 2 + usize::from(positions);
+            let x = self.view_if(operands[0], d == 1 || meta.strides[3] == 1)?;
+            let w = self.packed(operands[1], true)?;
+            let at_freqs = 2 + usize::from(positions);
             let freqs = match operands.get(at_freqs) {
                 Some(&f) => Some(self.packed(f, true)?),
                 None => None,
             };
             let per_row = match positions {
-                true => Some(self.packed(operands[at + 2], true)?),
-                false => None,
-            };
-            let slots = match paged {
-                true => Some(self.packed(operands[0], true)?),
+                true => Some(self.packed(operands[2], true)?),
                 false => None,
             };
             let name = format!(
@@ -5698,8 +5584,7 @@ mod metal {
                 if freqs.is_some() { "freqs_" } else { "" },
                 meta.dtype.name()
             );
-            let pipeline =
-                self.pipeline_with(&name, &[(22, traditional), (25, positions), (26, paged)])?;
+            let pipeline = self.pipeline_with(&name, &[(22, traditional), (25, positions)])?;
             let rows = out_shape[2];
             let x_strides: [i64; 3] = [
                 x.strides[0] as i64,
@@ -5710,11 +5595,9 @@ mod metal {
             let sizes: [i32; 4] = [h as i32, l as i32, d as i32, dims as i32];
             let e = f32::from_bits(eps.unwrap_or(0)).to_le_bytes();
             let at_row = (offset as i32).to_le_bytes();
-            let write_at = (if cache && !paged { offset as i32 } else { 0 }).to_le_bytes();
+            let write_at = (if cache { offset as i32 } else { 0 }).to_le_bytes();
             let sc = scale.to_le_bytes();
             let log_base = f32::from_bits(base).log2().to_le_bytes();
-            // The pool's positions per block and blocks.
-            let pool: [i32; 2] = [rows as i32, out_shape[0] as i32];
             let unused = [0u8; 4];
             let mut args = vec![
                 x.arg(),
@@ -5737,11 +5620,6 @@ mod metal {
                 Some(p) => p.arg(),
                 None => Arg::bytes(&unused),
             });
-            args.push(match &slots {
-                Some(s) => s.arg(),
-                None => Arg::bytes(&unused),
-            });
-            args.push(Arg::bytes(bytemuck::bytes_of(&pool)));
             self.dispatch_rows(&pipeline, &args, b * h * l, row_threads(d, 4))
         }
 
@@ -5773,60 +5651,37 @@ mod metal {
             Ok(vec![Data::new(indices), Data::new(scores)])
         }
 
-        /// [`crate::fast::FastOp::ConvSlots`] into its donated pool (`base`): `operands` are
-        /// all inputs but the pool (its metadata is `pool_meta`).
-        pub(crate) fn conv_slots_in_place(
+        /// [`crate::fast::FastOp::CausalConv`]: one thread per channel and sequence.
+        fn causal_conv(
             &mut self,
             operands: &[Operand<'_>],
-            pool_meta: &Output,
-            mut base: Data,
             outputs: &[Output],
             silu: bool,
         ) -> Result<Vec<Data>> {
-            let buffer = Arc::get_mut(&mut base.buffer).expect("donated data has one handle");
-            let empty = Data::new(Buffer::try_alloc(0)?);
-            let all = [operands[0], operands[1], (pool_meta, &empty), operands[2]];
-            let y = self.conv_slots_into(&all, outputs, buffer, silu)?;
-            Ok(vec![y, base])
-        }
-
-        /// The convolution at `slots` of `pool` (read and written in place); returns the
-        /// outputs. `operands[2]` gives only the pool's metadata.
-        fn conv_slots_into(
-            &mut self,
-            operands: &[Operand<'_>],
-            outputs: &[Output],
-            pool: &mut Buffer,
-            silu: bool,
-        ) -> Result<Data> {
             let mut y = Buffer::try_alloc_gpu(outputs[0].size * outputs[0].dtype.size())?;
-            let (x, w, slots) = (
+            let mut next = Buffer::try_alloc_gpu(outputs[1].size * outputs[1].dtype.size())?;
+            let (x, w, state) = (
                 self.packed(operands[0], true)?,
                 self.packed(operands[1], true)?,
-                self.packed(operands[3], true)?,
+                self.packed(operands[2], true)?,
             );
             let (b, l, c) = (x.shape[0], x.shape[1], x.shape[2]);
-            let (k, s) = (w.shape[1], operands[2].0.shape[0]);
-            if b * c == 0 || (s == 0 && k > 1) {
-                return Ok(Data::new(y));
+            if b * c > 0 {
+                let sizes = [l, c, w.shape[1], usize::from(silu)].map(|n| n as i32);
+                let args = [
+                    x.arg(),
+                    w.arg(),
+                    state.arg(),
+                    Arg::write(next.metal_mut().expect("device storage")),
+                    Arg::write(y.metal_mut().expect("device storage")),
+                    Arg::bytes(bytemuck::bytes_of(&sizes)),
+                ];
+                let name = format!("nuvec_causal_conv1d_{}", operands[0].0.dtype.name());
+                let pipeline = self.pipeline(&name)?;
+                self.encode_grid(&pipeline, &args, [c, b, 1])?;
+                self.counted()?;
             }
-            let sizes = [l as i32, c as i32, k as i32, s.max(1) as i32];
-            let flag = i32::from(silu).to_le_bytes();
-            let args = [
-                x.arg(),
-                w.arg(),
-                Arg::write(pool.metal_mut().expect("device storage")),
-                slots.arg(),
-                Arg::write(y.metal_mut().expect("device storage")),
-                Arg::bytes(bytemuck::bytes_of(&sizes)),
-                Arg::bytes(&flag),
-            ];
-            let name = format!("nuvec_causal_conv1d_slots_{}", operands[0].0.dtype.name());
-            let pipeline = self.pipeline(&name)?;
-            let grid = [c, b, 1];
-            self.encode_grid(&pipeline, &args, grid)?;
-            self.counted()?;
-            Ok(Data::new(y))
+            Ok(vec![Data::new(y), Data::new(next)])
         }
 
         /// [`crate::fast::FastOp::WeightedSum`]: one thread per output element.
@@ -5875,94 +5730,18 @@ mod metal {
                 }
                 return Ok(vec![Data::new(y), Data::new(s)]);
             }
-            let mode = if steps {
-                DeltaMode::Steps
-            } else {
-                DeltaMode::Final
-            };
             let metas: Vec<&Output> = operands.iter().map(|(m, _)| *m).collect();
-            self.gated_delta_into(
-                &ins[..5],
-                Some(&ins[5]),
-                &metas,
-                None,
-                mode,
-                (&mut y, &mut s),
-            )?;
+            self.gated_delta_into(&ins, &metas, steps, (&mut y, &mut s))?;
             Ok(vec![Data::new(y), Data::new(s)])
         }
 
-        /// [`crate::fast::FastOp::GatedDeltaSlots`] into a copy of the state pool.
-        fn gated_delta_slots(
-            &mut self,
-            operands: &[Operand<'_>],
-            outputs: &[Output],
-        ) -> Result<Vec<Data>> {
-            let mut pool = Buffer::try_alloc_gpu(outputs[1].size * outputs[1].dtype.size())?;
-            self.copy(operands[5], &mut pool)?;
-            let y = self.gated_delta_slots_into(operands, outputs, &mut pool)?;
-            Ok(vec![y, Data::new(pool)])
-        }
-
-        /// [`crate::fast::FastOp::GatedDeltaSlots`] into its donated state pool (`base`):
-        /// `operands` are all inputs but the pool (its metadata is `pool_meta`).
-        pub(crate) fn gated_delta_slots_in_place(
-            &mut self,
-            operands: &[Operand<'_>],
-            pool_meta: &Output,
-            mut base: Data,
-            outputs: &[Output],
-        ) -> Result<Vec<Data>> {
-            let buffer = Arc::get_mut(&mut base.buffer).expect("donated data has one handle");
-            let mut all: Vec<Operand<'_>> = operands[..5].to_vec();
-            // The pool's metadata for the kernel's types; its data is the output buffer.
-            let empty = Data::new(Buffer::try_alloc(0)?);
-            all.push((pool_meta, &empty));
-            all.push(operands[5]);
-            let y = self.gated_delta_slots_into(&all, outputs, buffer)?;
-            Ok(vec![y, base])
-        }
-
-        /// The gated delta rule over the states at `slots` of `pool` (read and written in
-        /// place); returns the outputs. `operands[5]` gives only the pool's metadata.
-        fn gated_delta_slots_into(
-            &mut self,
-            operands: &[Operand<'_>],
-            outputs: &[Output],
-            pool: &mut Buffer,
-        ) -> Result<Data> {
-            let mut y = Buffer::try_alloc_gpu(outputs[0].size * outputs[0].dtype.size())?;
-            if operands[0].0.shape[1] == 0 {
-                return Ok(Data::new(y));
-            }
-            let ins = operands[..5]
-                .iter()
-                .map(|&o| self.packed(o, true))
-                .collect::<Result<Vec<_>>>()?;
-            let slots = self.packed(operands[6], true)?;
-            let metas: Vec<&Output> = operands[..6].iter().map(|(m, _)| *m).collect();
-            self.gated_delta_into(
-                &ins,
-                None,
-                &metas,
-                Some(&slots),
-                DeltaMode::Slots,
-                (&mut y, pool),
-            )?;
-            Ok(Data::new(y))
-        }
-
         /// The gated delta kernel (mlx-lm's, generated per head size; transformed for every
-        /// step's state or for states at slots of a pool) over `ins` (q, k, v, g, beta),
-        /// with the state read from `state` (or, without, from `out.1` in place).
-        #[allow(clippy::too_many_arguments)]
+        /// step's state) over `ins` (q, k, v, g, beta, state).
         fn gated_delta_into(
             &mut self,
             ins: &[Packed<'_>],
-            state: Option<&Packed<'_>>,
             metas: &[&Output],
-            slots: Option<&Packed<'_>>,
-            mode: DeltaMode,
+            every: bool,
             (y, s): (&mut Buffer, &mut Buffer),
         ) -> Result<()> {
             let (q, v, g, st) = (metas[0], metas[2], metas[3], metas[5]);
@@ -5980,11 +5759,7 @@ mod metal {
                 "nuvec_gated_delta{}{}{}_{}_{}_{}_{}_dk{dk}_dv{dv}_hk{hk}_hv{hv}",
                 if packed { "_packed" } else { "" },
                 if vector { "_vecg" } else { "" },
-                match mode {
-                    DeltaMode::Final => "",
-                    DeltaMode::Steps => "_steps",
-                    DeltaMode::Slots => "_slots",
-                },
+                if every { "_steps" } else { "" },
                 types[0],
                 types[3],
                 types[4],
@@ -5999,27 +5774,18 @@ mod metal {
                     (false, false) => (GATED_DELTA.to_owned(), GENERIC_STORE, GENERIC_STATE),
                     (false, true) => (vector_gates(GATED_DELTA), GENERIC_STORE, GENERIC_STATE),
                 };
-                let body = match mode {
-                    DeltaMode::Final => base,
-                    DeltaMode::Steps => every_step(&base, store, state_ptr),
-                    DeltaMode::Slots => at_slots(&base).replace("state_in +", "state_out +"),
-                };
-                let state_param = match mode {
-                    DeltaMode::Slots => String::new(),
-                    _ => format!("const device {}* state_in [[buffer(5)]],", types[5]),
-                };
-                let slots_param = match mode {
-                    DeltaMode::Slots => "const device int* slots [[buffer(9)]],\n",
-                    _ => "",
+                let body = match every {
+                    true => every_step(&base, store, state_ptr),
+                    false => base,
                 };
                 format!(
                     "#include <metal_stdlib>\nusing namespace metal;\n\
                      [[kernel]] void {name}(\n\
                      const device {in_t}* q [[buffer(0)]], const device {in_t}* k [[buffer(1)]],\n\
                      const device {in_t}* v [[buffer(2)]], const device {g_t}* g [[buffer(3)]],\n\
-                     const device {b_t}* beta [[buffer(4)]], {state_param}\n\
+                     const device {b_t}* beta [[buffer(4)]], const device {st_t}* state_in [[buffer(5)]],\n\
                      device {in_t}* y [[buffer(6)]], device {st_t}* state_out [[buffer(7)]],\n\
-                     constant int& T [[buffer(8)]],\n{slots_param}\
+                     constant int& T [[buffer(8)]],\n\
                      uint3 thread_position_in_grid [[thread_position_in_grid]],\n\
                      uint3 thread_position_in_threadgroup [[thread_position_in_threadgroup]],\n\
                      uint thread_index_in_simdgroup [[thread_index_in_simdgroup]]) {{\n\
@@ -6037,19 +5803,11 @@ mod metal {
                 .map_err(backend)?;
             let steps = (t as i32).to_le_bytes();
             let mut args: Vec<Arg<'_>> = ins.iter().map(Packed::arg).collect();
-            // The state input: its own buffer, or (slots) the pool written in place.
-            args.push(match state {
-                Some(state) => state.arg(),
-                None => Arg::Unused,
-            });
             args.extend([
                 Arg::write(y.metal_mut().expect("device storage")),
                 Arg::write(s.metal_mut().expect("device storage")),
                 Arg::bytes(&steps),
             ]);
-            if let Some(slots) = slots {
-                args.push(slots.arg());
-            }
             let (grid, group) = if packed {
                 ([32, dv / 8, b * hv], [32, 2, 1])
             } else {
@@ -6830,9 +6588,6 @@ mod metal {
             let m = if flat { out.size / n } else { x.shape[nd - 2] };
             let batch = out.size / m / n;
             let batched = batch > 1;
-            // Routed by one item's rows (`[B, L, K]`'s L), as the affine path: prompts
-            // prefilled together take the kernels each takes alone.
-            let item = if flat && nd >= 3 { x.shape[nd - 2] } else { m };
             let info = self
                 .device()
                 .map(|d| d.info())
@@ -6896,6 +6651,12 @@ mod metal {
             // Row-exact (built or evaluated inside `with_row_exact`): matrix-vector products
             // up to `rows` rows; else MLX's routing, with `qmv_wide` from 2 rows.
             let exact = built_exact || crate::row_exact();
+            // The rows that choose the kernel, as on the affine path.
+            let item = if exact && flat && nd >= 3 {
+                x.shape[nd - 2]
+            } else {
+                m
+            };
             if transpose && !exact && !vector_rows && flat && (6..=16).contains(&m) {
                 // MLX `main`'s `qmv_mma` for the floating-point modes (`use_qmv_mma` without
                 // the Neural Accelerators): from 6 rows, large aligned matrices; Ultra parts
@@ -6916,7 +6677,7 @@ mod metal {
                     && n.is_multiple_of(16)
                     && k.is_multiple_of(128)
                     && offset(&x).is_multiple_of(8 * size)
-                    && offset(&w).is_multiple_of(16)
+                    && offset(&w).is_multiple_of(4)
                     && offset(&s).is_multiple_of(2)
                 {
                     let tm = if m > 8 { 2 } else { 1 };
@@ -6943,8 +6704,7 @@ mod metal {
                     qmv_batch_limit(k, n, generation, class)
                 };
                 if item >= limit {
-                    // As the affine path: MLX splits K only for one batch item.
-                    if !batched && (exact || item == m) {
+                    if !batched {
                         return self.fp_qmm_splitk(
                             [&w, &s, &x],
                             (m, n, k, item),
@@ -7458,18 +7218,19 @@ mod metal {
             let dtype = out.dtype.name();
             let base = format!("{dtype}_gs{group_size}_b{bits}");
             let batched = batch > 1;
-            // Routed by one item's rows (`[B, L, K]`'s L), not all of them: prompts prefilled
-            // together then take the kernel each takes alone, so each keeps its bits (with
-            // all rows, two prompts below the matrix-vector limit could cross it together).
-            let item = if flat && nd >= 3 { x.shape[nd - 2] } else { m };
-            // MLX splits K only for one batch item (`B == 1`); row-exact, every item's rows
-            // are partitioned as alone (`item`), so prompts prefilled together keep their
-            // solo bits.
-            let split = !batched && (exact || item == m);
+            // The rows that choose the kernel: all of them, as in MLX, whose batch of rows is one
+            // matrix. Row-exact, those of one item (`[B, L, K]`'s L), so that prompts read
+            // together and sequences decoded together keep the bits each has alone.
+            let item = if exact && flat && nd >= 3 {
+                x.shape[nd - 2]
+            } else {
+                m
+            };
             if transpose && !exact && flat && m <= 16 {
-                // MLX's `qmv_mma` (`use_qmv_mma`, without the Neural Accelerators; with
-                // ml-explore/mlx#4890): 4 and 8 bits, from 3 rows (4 from generation 15 and
-                // on M1/M2 Ultra), large aligned matrices, not on M3 Ultra and newer.
+                // MLX's `qmv_mma` (`use_qmv_mma`, without the Neural Accelerators): 2 to 8
+                // bits but 7, from 3 rows (4 from generation 15 and on Ultra), aligned
+                // matrices from 2^21 weights (2^20 from generation 15; M3 Ultra and newer
+                // 4096 by 4096).
                 let nax = crate::NAX_ROUTE.with(std::cell::Cell::get)
                     && self.device().is_some_and(|d| d.nax().is_active());
                 let offset = |p: &Packed<'_>| match p.arg() {
@@ -7478,17 +7239,19 @@ mod metal {
                 };
                 let size = out.dtype.size();
                 let ultra = class == 'd';
+                let large = match (generation >= 15, ultra) {
+                    (true, true) => n >= 4096 && k >= 4096,
+                    (true, false) => n >= 512 && k >= 512 && n * k >= 1 << 20,
+                    (false, _) => n >= 512 && k >= 512 && n * k >= 1 << 21,
+                };
                 if !nax
-                    && !(ultra && generation >= 15)
+                    && large
                     && m >= if ultra || generation >= 15 { 4 } else { 3 }
                     && k.is_multiple_of(128)
                     && offset(&x).is_multiple_of(8 * size)
-                    && offset(&w).is_multiple_of(16)
+                    && offset(&w).is_multiple_of(4)
                     && offset(&s).is_multiple_of(2)
-                    && matches!(bits, 4 | 8)
-                    && n >= 512
-                    && k >= 512
-                    && n * k >= 1 << 21
+                    && matches!(bits, 2..=6 | 8)
                     && n.is_multiple_of(16)
                 {
                     let tm = if m > 8 { 2 } else { 1 };
@@ -7514,10 +7277,8 @@ mod metal {
                     return self.dispatch_groups(&name, &args, [n / bn, 1, 1], [32, 4, 1]);
                 }
             }
-            if item >= limit && transpose && split {
-                // The K partitions are chosen from one item's rows (`x`'s second-to-last
-                // dimension), not from all of them: each item of `[B, L, K]` then gets the
-                // bits of its product alone (`B = 1`, as MLX chooses).
+            if item >= limit && transpose && !batched {
+                // The K partitions follow from `item` too.
                 return self.qmm_splitk(
                     [&w, &s, &b, &x],
                     (m, n, k, item),

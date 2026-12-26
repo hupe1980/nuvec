@@ -112,7 +112,7 @@ pub(crate) fn normalize_slice(shape: &[usize], args: &[SliceArg]) -> Result<Vec<
                 start - stop
             };
             let len = if span > 0 {
-                (span + arg.step.abs() - 1) / arg.step.abs()
+                (span as usize - 1) / arg.step.unsigned_abs() + 1
             } else {
                 0
             };
@@ -125,8 +125,9 @@ pub(crate) fn normalize_slice(shape: &[usize], args: &[SliceArg]) -> Result<Vec<
             } else {
                 DimSlice {
                     start: start as usize,
-                    step: arg.step,
-                    len: len as usize,
+                    // A single element is not stepped from: its step must not overflow.
+                    step: if len == 1 { 1 } else { arg.step },
+                    len,
                 }
             })
         })
@@ -341,7 +342,7 @@ mod tests {
         assert_eq!(slices(5, Some(1), Some(100), 2), d(1, 2, 2));
         assert_eq!(slices(5, None, Some(-6), -2), d(4, -2, 3));
         assert_eq!(slices(5, Some(3), Some(1), 1).len, 0);
-        assert_eq!(slices(5, Some(0), Some(5), 10), d(0, 10, 1));
+        assert_eq!(slices(5, Some(0), Some(5), 10), d(0, 1, 1));
         assert!(normalize_slice(&[5], &[SliceArg::new(None, None, 0)]).is_err());
         assert!(normalize_slice(&[5, 2], &[SliceArg::full()]).is_err());
     }

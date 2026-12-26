@@ -1,7 +1,7 @@
 .visible .entry rotate_pairs(.param .u64 dst, .param .u64 src, .param .u64 position,
     .param .u32 pairs, .param .u32 half_width, .param .u32 length,
     .param .f32 exponent, .param .f32 factor, .param .u32 interleaved,
-    .param .u32 row_stride, .param .u32 head_stride, .param .u64 freqs)
+    .param .u32 row_stride, .param .u32 head_stride, .param .u64 freqs, .param .u32 sharing)
 {
     .reg .u32 i, t, size, w, len, row, col, pos, from;
     .reg .u64 x, y, p, off;
@@ -19,12 +19,17 @@
     ld.param.u64 x, [src];
     ld.param.u64 y, [dst];
     ld.param.u64 p, [position];
-    ld.global.u32 pos, [p];
     div.u32 row, i, w;
     rem.u32 col, i, w;
     rem.u32 t, row, len;
     // The input rows of a head, and its heads, can be apart. The output is contiguous.
     div.u32 from, row, len;
+    // So many heads in a row share a position.
+    ld.param.u32 size, [sharing];
+    div.u32 pos, from, size;
+    mul.wide.u32 off, pos, 4;
+    add.u64 p, p, off;
+    ld.global.u32 pos, [p];
     ld.param.u32 size, [head_stride];
     mul.lo.u32 from, from, size;
     ld.param.u32 size, [row_stride];

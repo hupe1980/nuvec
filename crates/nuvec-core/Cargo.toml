@@ -86,10 +86,6 @@ name = "rows"
 harness = false
 
 [[bench]]
-name = "paged"
-harness = false
-
-[[bench]]
 name = "creation"
 harness = false
 

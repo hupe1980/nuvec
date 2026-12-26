@@ -21,7 +21,7 @@ evaluation mode (`expected.safetensors`).
 Usage: `just lm-fixtures` records the standard suite. Use `just lm-fixtures --only packed`
 to rebuild the three seeded AWQ and GPTQ fixtures, or `--help` for other groups.
 
-`--only hybrids` records Granite 4 and LFM2 models; `--only lfm2_moe` records LFM2-MoE models; `--only kv_quant` records mlx-lm's quantized KV caches (generation and a prompt cache) on the
+`--only families` records Gemma 2, Gemma 3 and Ministral 3 models; `--only heads` records Qwen 3, Gemma 3 and Gemma 4 with heads of 64; `--only hybrids` records Granite 4 and LFM2 models; `--only lfm2_moe` records LFM2-MoE models; `--only kv_quant` records mlx-lm's quantized KV caches (generation and a prompt cache) on the
 head-32 models.
 
 `--cached [repo…]` records, for each model of `CACHED` in the local Hugging Face cache (or
@@ -170,7 +170,8 @@ def main() -> None:
         "ops": ops_fixtures, "gpt_oss": gpt_oss_models, "gemma4": gemma4_models,
         "o200k": o200k_splits, "spm": spm_tokenizers, "mtp": mtp_heads,
         "ssm": ssm, "prompt_cache": prompt_caches, "kv_quant": kv_quant,
-        "hybrids": hybrids, "lfm2_moe": lfm2_moe_models,
+        "hybrids": hybrids, "lfm2_moe": lfm2_moe_models, "families": families,
+        "heads": wide_heads,
     }
     parser = argparse.ArgumentParser(description="Record reference fixtures with mlx-lm.",
                                      allow_abbrev=False)
@@ -902,6 +903,78 @@ GEMMA4_D512 = dict(GEMMA4, num_hidden_layers=3, num_attention_heads=16, global_h
                    layer_types=["sliding_attention", "sliding_attention", "full_attention"])
 
 
+# Gemma 3 (the `gemma3` wrapper with a linear scaling of the full layers' RoPE, float32; the
+# text model alone, bfloat16) with one full layer in three, Gemma 2 (grouped heads under the
+# attention soft cap, small enough to bend the scores) and Ministral 3 in the `mistral3`
+# wrapper, whose query factor steps every 6 positions: inside the prompt and while decoding.
+GEMMA3 = {"model_type": "gemma3_text", "hidden_size": 64, "num_hidden_layers": 4,
+          "intermediate_size": 64, "num_attention_heads": 4, "num_key_value_heads": 2,
+          "head_dim": 16, "rms_norm_eps": 1e-6, "vocab_size": 128, "query_pre_attn_scalar": 24,
+          "sliding_window": 4, "sliding_window_pattern": 3, "rope_theta": 1e6,
+          "rope_local_base_freq": 1e4}
+GEMMA2 = {"model_type": "gemma2", "hidden_size": 64, "num_hidden_layers": 3,
+          "intermediate_size": 64, "num_attention_heads": 4, "num_key_value_heads": 2,
+          "head_dim": 16, "rms_norm_eps": 1e-6, "vocab_size": 128, "query_pre_attn_scalar": 24,
+          "attn_logit_softcapping": 2.0, "final_logit_softcapping": 30.0}
+MINISTRAL3 = {"model_type": "ministral3", "hidden_size": 64, "num_hidden_layers": 2,
+              "intermediate_size": 128, "num_attention_heads": 4, "num_key_value_heads": 2,
+              "head_dim": 16, "rms_norm_eps": 1e-5, "vocab_size": 128,
+              "max_position_embeddings": 512, "tie_word_embeddings": False,
+              "rope_parameters": {"rope_type": "yarn", "type": "yarn", "rope_theta": 1e6,
+                                  "factor": 8.0, "beta_fast": 32.0, "beta_slow": 1.0,
+                                  "mscale": 1.0, "mscale_all_dim": 1.0,
+                                  "llama_4_scaling_beta": 0.5,
+                                  "original_max_position_embeddings": 6}}
+
+
+def wide_heads() -> None:
+    """Heads of 64, the smallest the vector attention kernels take: Qwen 3, Gemma 3 (sliding
+    windows) and Gemma 4 E (layers that share keys), float32, two query heads to one of the
+    keys."""
+    from mlx_lm.models import gemma3_text
+
+    heads = {"num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": 64}
+    for family, name, cfg in (
+        (qwen3, "qwen3_h64_f32", dict(CASES["qwen3_f32"][1], **heads)),
+        (gemma3_text, "gemma3_h64_f32", dict(GEMMA3, **heads)),
+        (gemma4_text, "gemma4_e_h64_f32", dict(GEMMA4, global_head_dim=64, **heads)),
+    ):
+        mx.random.seed(20261226)
+        model = family.Model(family.ModelArgs.from_dict(cfg))
+        model.update(tree_map_random(model.parameters()))
+        weights = {k: v for k, v in tree_flatten(model.parameters())
+                   if family is not gemma3_text or "lm_head" not in k}
+        mx.eval(weights)
+        record(model, OUT / name, cfg, model.sanitize(weights))
+
+
+def families() -> None:
+    from mlx_lm.models import gemma2, gemma3, gemma3_text, mistral3
+
+    def build(family, cfg, dtype, name):
+        mx.random.seed(20261225)
+        model = family.Model(family.ModelArgs.from_dict(json.loads(json.dumps(cfg))))
+        model.update(tree_map_random(model.parameters()))
+        model.set_dtype(dtype)
+        weights = {k: v for k, v in tree_flatten(model.parameters())
+                   if family not in (gemma3, gemma3_text) or "lm_head" not in k}
+        weights = dict(model.sanitize(weights)) if hasattr(model, "sanitize") else weights
+        mx.eval(weights)
+        record(model, OUT / name, cfg, weights)
+
+    scaled = {k: v for k, v in GEMMA3.items() if k != "vocab_size"}
+    scaled["rope_scaling"] = {"rope_type": "linear", "factor": 8.0}
+    build(gemma3, {"model_type": "gemma3", "vocab_size": 128, "text_config": scaled},
+          mx.float32, "gemma3_f32")
+    build(gemma3_text, GEMMA3, mx.bfloat16, "gemma3_text_bf16")
+    build(gemma2, GEMMA2, mx.float32, "gemma2_f32")
+    build(gemma2, GEMMA2, mx.bfloat16, "gemma2_bf16")
+    build(mistral3, {"model_type": "mistral3", "text_config": MINISTRAL3},
+          mx.float32, "ministral3_f32")
+    build(mistral3, {"model_type": "mistral3", "text_config": MINISTRAL3},
+          mx.bfloat16, "ministral3_bf16")
+
+
 def gemma4_models() -> None:
     """The mixture-of-experts models from the first seed from 20261024 whose half-precision
     routers have no near tie on the prompt (top-k margins above 2^-8, about two ulps at
@@ -1114,8 +1187,7 @@ def eos() -> None:
     """End-of-sequence ids with a `generation_config.json` (`eos/`): a Llama 3 style
     config (`eos_token_id` 128001) and a generation config adding `<|eot_id|>` (128009).
     `expected.json` holds the ids mlx-lm's `load_config` reads; mlx-lm's tokenizer wrapper
-    also adds the tokenizer's own `eos_token_id` (128001 for Llama 3), so its stop set is the
-    union of both files, as nuvec's."""
+    also adds the tokenizer's own `eos_token_id`, as nuvec's `load` does."""
     from mlx_lm.utils import load_config
 
     out = OUT / "eos"

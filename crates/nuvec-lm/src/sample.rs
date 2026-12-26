@@ -71,8 +71,8 @@ pub fn apply_top_k(logprobs: &Array, top_k: usize) -> Result<Array> {
 
 /// Exclude Top Choices (XTC): with probability `probability`, every token more likely than
 /// `threshold` except the least likely of them is removed, sparing `special` tokens
-/// (mlx-lm's `apply_xtc`). `key` draws the coin, or the next key of this thread's
-/// sequence without.
+/// (mlx-lm's `apply_xtc`). Each row tosses its own coin, with `key` or the next key of this
+/// thread's sequence.
 pub fn apply_xtc(
     logits: &Array,
     probability: f32,
@@ -100,7 +100,11 @@ pub fn apply_xtc(
         let ids = Array::from_slice(special, [special.len() as i32]);
         mask = mask.at((nuvec::Ellipsis, ids)).set(false);
     }
-    let coin = random::uniform(0.0, 1.0, [0i32; 0], DType::F32, key);
+    let mut coins = logits.shape().to_vec();
+    if let Some(last) = coins.last_mut() {
+        *last = 1;
+    }
+    let coin = random::uniform(0.0, 1.0, coins, DType::F32, key);
     coin.greater(f64::from(probability))
         .select(logits, mask.select(f64::NEG_INFINITY, logits))
         .check()
@@ -157,8 +161,8 @@ pub struct Sampler {
     pub xtc_probability: f32,
     /// The probability above which XTC counts a token as a top choice, in [0, 0.5].
     pub xtc_threshold: f32,
-    /// Tokens XTC never removes (mlx-lm's command line passes the newline and
-    /// end-of-sequence tokens).
+    /// Tokens XTC never removes. If there are none, [`LocalModel`](crate::LocalModel) puts in
+    /// the line break and the end-of-sequence tokens, as mlx-lm's command.
     pub xtc_special_tokens: Vec<u32>,
 }
 
@@ -248,7 +252,7 @@ impl Sampler {
     }
 
     /// The distribution [`Sampler::sample`] draws from, `[..., vocab]` float32: the
-    /// filters (top-p, min-p, XTC, top-k, in mlx-lm's order; XTC's coin is drawn), then the softmax at the
+    /// filters (top-p, min-p, XTC, top-k, in mlx-lm's order; XTC's coins are drawn), then the softmax at the
     /// temperature (a one-hot argmax at temperature 0). Speculative decoding verifies
     /// against it.
     pub fn probabilities(&self, logprobs: &Array) -> Result<Array> {
@@ -460,5 +464,12 @@ mod tests {
         let out = apply_xtc(&lp, 0.0, 0.1, &[], None).unwrap();
         assert_eq!(out.to_vec::<f32>().unwrap(), [0.0, -0.5, -1.0, -3.0, -4.0]);
         assert!(apply_xtc(&lp, 1.0, 0.6, &[], None).is_err());
+        // Every row tosses its own coin.
+        let rows = lp.broadcast_to([64, lp.shape()[1]]);
+        let key = random::key(3);
+        let out = apply_xtc(&rows, 0.5, 0.1, &[], Some(&key)).unwrap();
+        let cut = out.equal(f64::NEG_INFINITY).any(-1);
+        let cut = cut.astype(DType::I32).sum(..).item::<i32>().unwrap();
+        assert!((16..=48).contains(&cut), "{cut} of 64 rows cut");
     }
 }

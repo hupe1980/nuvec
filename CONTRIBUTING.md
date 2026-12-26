@@ -14,7 +14,7 @@ set `NUVEC_REQUIRE_CUDA=1` to require an NVIDIA device.
 
 Include a minimal reproducer, expected output and the tests you ran in your pull request.
 For performance changes, report the hardware, input shape and time through completion.
-For compiler work on Metal, [compare Adam updates](https://hupe1980.github.io/nuvec/docs/benchmarks/#does-compilation-make-an-adam-step-faster) with `just bench-compile --adam`.
+For compiler work on Metal, [compare Adam updates](https://hupe1980.github.io/nuvec/docs/benchmarks/#which-command-measures-what) with `just bench-compile --adam`.
 Keep device-specific checks optional for contributors without that hardware.
 
 ## Native Node.js builds

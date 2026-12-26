@@ -791,6 +791,7 @@ dependencies = [
  "hmac",
  "libc",
  "nuvec-core",
+ "nuvec-io",
  "sha2",
 ]
 

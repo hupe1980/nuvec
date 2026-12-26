@@ -51,7 +51,7 @@ use smallvec::SmallVec;
 
 use crate::axes::{self, Axes, AxesSpec, Axis, IntoShape, ScanOptions, VarOptions};
 use crate::primitive::{BinaryOp, ScatterReduce};
-use crate::scalar::{Scalar, ScalarOrArray};
+use crate::scalar::{Scalar, ScalarOrArray, resolve};
 use crate::{
     Array, Category, DType, Error, GatherQmm, Quant, QuantMode, Quantized, Result, at_least_float,
 };
@@ -79,21 +79,6 @@ fn arrays_of<'a>(a: &'a ScalarOrArray, b: &'a ScalarOrArray) -> SmallVec<[&'a Ar
         .collect()
 }
 
-/// Both operands of a binary operation as arrays (MLX's `to_arrays`): a weak scalar adapts
-/// to the other operand's dtype; two scalars take their default dtypes.
-fn resolve_pair(a: &ScalarOrArray, b: &ScalarOrArray) -> Result<(Array, Array)> {
-    let like = |x: &ScalarOrArray| match x {
-        ScalarOrArray::Array(a) => Some(a.dtype()),
-        ScalarOrArray::Scalar(_) => None,
-    };
-    let (la, lb) = (like(a), like(b));
-    let conv = |x: &ScalarOrArray, other: Option<DType>| match x {
-        ScalarOrArray::Array(a) => Ok(a.clone()),
-        ScalarOrArray::Scalar(s) => s.to_array(other),
-    };
-    Ok((conv(a, lb)?, conv(b, la)?))
-}
-
 #[inline]
 fn binary_op(
     name: &'static str,
@@ -109,7 +94,7 @@ fn binary_op(
         (a, b) => {
             let ins = arrays_of(&a, &b);
             Array::sticky(name, at, &ins, || {
-                let (x, y) = resolve_pair(&a, &b)?;
+                let (x, y) = resolve(a.clone(), b.clone())?;
                 imp::binary(op, &x, &y)
             })
         }
@@ -202,8 +187,8 @@ unary_ops!(
 );
 
 /// Element-wise rounding to `decimals` decimal places, ties to even (MLX's `round`:
-/// `round(a · 10^d) · 10^−d` in `a`'s dtype for `d ≠ 0`); integers and booleans are returned
-/// unchanged.
+/// `round(a · 10^d) · 10^−d` in `a`'s dtype for `d ≠ 0`). Integers change only with negative
+/// `decimals`, which round them in float32.
 ///
 /// ```
 /// use nuvec_core::{array, ops};
@@ -214,13 +199,13 @@ unary_ops!(
 #[track_caller]
 pub fn round(a: &Array, decimals: i32) -> Array {
     Array::sticky("round", Location::caller(), &[a], || {
-        if decimals == 0 || !matches!(a.dtype().category(), Category::Float) {
+        let float = matches!(a.dtype().category(), Category::Float);
+        if decimals == 0 || (decimals > 0 && !float) {
             return imp::round(a);
         }
-        imp::multiply(
-            &imp::round(&imp::multiply(a, 10f64.powi(decimals))?)?,
-            10f64.powi(-decimals),
-        )
+        let x = imp::astype(a, crate::at_least_float(a.dtype()))?;
+        let rounded = imp::round(&imp::multiply(&x, 10f64.powi(decimals))?)?;
+        imp::astype(&imp::multiply(&rounded, 10f64.powi(-decimals))?, a.dtype())
     })
 }
 
@@ -260,7 +245,7 @@ pub fn where_(
         }
     }
     Array::sticky("where", Location::caller(), &ins, || {
-        let (a, b) = resolve_pair(&a, &b)?;
+        let (a, b) = resolve(a.clone(), b.clone())?;
         let condition = condition.clone().into_array(None)?;
         imp::where_(condition, a, b)
     })
@@ -2659,7 +2644,8 @@ methods! {
         /// `split × M × N × 4` bytes, `split = min(512 / tiles, K / max(group, 32))`
         /// reduced until it divides `K` (`tiles = ⌈M/32⌉·⌈N/32⌉`).
         fn quantized_matmul(&self, w: &Quantized, transpose: bool) -> Array;
-        /// Quantized products of gathered matrices (MLX's `gather_qmm`). Up to
+        /// Quantized products of gathered matrices (MLX's `gather_qmm`). Indices count from
+        /// 0, and one past the end takes the last matrix. Up to
         /// `ROW_INDEPENDENT_ROWS` tokens of up to 8 experts run one product per row, sorted
         /// or not, each with the bits of its own product.
         ///
@@ -2693,7 +2679,8 @@ methods! {
         fn to_fp8(&self) -> Array;
         /// E4M3 bytes (uint8) as `dtype` floats (MLX's `from_fp8`).
         fn from_fp8(&self, dtype: DType) -> Array;
-        /// Products of gathered matrices (MLX's `gather_mm`). One row per output batch
+        /// Products of gathered matrices (MLX's `gather_mm`). Indices count from 0, and one
+        /// past the end takes the last matrix. One row per output batch
         /// (up to `ROW_INDEPENDENT_ROWS` tokens of up to 8 experts) runs MLX's gathered
         /// matrix-vector kernels, each row with the bits of its own product.
         ///

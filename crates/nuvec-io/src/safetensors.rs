@@ -493,7 +493,7 @@ pub fn safetensors_header(prefix: &[u8], file_len: usize) -> Result<Vec<TensorIn
 }
 
 /// Validate the same prefix as [`safetensors_header`] and retain file metadata.
-pub fn safetensors_header_with_metadata(
+fn safetensors_header_with_metadata(
     prefix: &[u8],
     file_len: usize,
 ) -> Result<(Vec<TensorInfo>, BTreeMap<String, String>)> {
@@ -580,6 +580,75 @@ pub fn safetensors_layout(
 /// naming the file, with nothing mapped or allocated.
 pub fn load_safetensors(path: impl AsRef<Path>) -> Result<SafeTensors> {
     load_safetensors_filtered(path, |_| true)
+}
+
+/// A safetensors file whose tensors are read when they are evaluated, each to its own memory,
+/// while the GPU works on what comes before them: for state that is used layer by layer. The
+/// file may be replaced meanwhile, not written to.
+///
+/// ```
+/// # fn main() -> nuvec_core::Result<()> {
+/// # if cfg!(miri) { return Ok(()); }
+/// use nuvec_core::array;
+///
+/// let path = std::env::temp_dir().join("nuvec-lazy-doc.safetensors");
+/// nuvec_io::save_safetensors(&path, &[("a", &array![1.0, 2.0])], &[("step", "3")])?;
+/// let file = nuvec_io::LazySafetensors::open(&path)?;
+/// assert_eq!(file.metadata()["step"], "3");
+/// assert_eq!(file.tensor("a")?.to_vec::<f32>()?, [1.0, 2.0]);
+/// assert_eq!(file.tensor_with_room("a", (0, 3))?.to_vec::<f32>()?, [1.0, 2.0, 0.0]);
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Debug, Clone)]
+pub struct LazySafetensors {
+    file: nuvec_core::LazyFile,
+    tensors: BTreeMap<String, TensorInfo>,
+    metadata: BTreeMap<String, String>,
+}
+
+impl LazySafetensors {
+    /// Reads and checks the header.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        let (file, mut header, _) = open_header(path)?;
+        let metadata = std::mem::take(&mut header.metadata);
+        let tensors = tensor_info(header).into_iter();
+        Ok(Self {
+            file: nuvec_core::LazyFile::from_file(file, path)?,
+            tensors: tensors.map(|t| (t.name.clone(), t)).collect(),
+            metadata,
+        })
+    }
+
+    /// The file's metadata.
+    pub fn metadata(&self) -> &BTreeMap<String, String> {
+        &self.metadata
+    }
+
+    /// Where a tensor is, its shape and dtype. `None` if the file has none of the name.
+    pub fn info(&self, name: &str) -> Option<&TensorInfo> {
+        self.tensors.get(name)
+    }
+
+    /// A tensor.
+    pub fn tensor(&self, name: &str) -> Result<Array> {
+        let t = self.known(name)?;
+        self.file.array(t.offset as u64, t.dtype, &t.shape)
+    }
+
+    /// A tensor with zeros behind it up to a length of `n` along `axis`, to be written later
+    /// without copying it.
+    pub fn tensor_with_room(&self, name: &str, (axis, n): (usize, usize)) -> Result<Array> {
+        let t = self.known(name)?;
+        self.file
+            .array_with_room(t.offset as u64, t.dtype, &t.shape, (axis, n))
+    }
+
+    fn known(&self, name: &str) -> Result<&TensorInfo> {
+        self.info(name)
+            .ok_or_else(|| invalid(format!("no tensor `{name}`")))
+    }
 }
 
 /// Read all or selected tensors into shared owned storage from one open file.
@@ -807,34 +876,11 @@ pub fn load_safetensors_filtered(
 
 /// The array's elements as little-endian bytes, row-major.
 pub(crate) fn array_bytes(a: &Array) -> Result<Vec<u8>> {
-    macro_rules! le {
-        ($t:ty) => {
-            a.to_vec::<$t>()?
-                .iter()
-                .flat_map(|v| v.to_le_bytes())
-                .collect()
-        };
+    match a.dtype() {
+        DType::Bool => Ok(a.to_vec::<bool>()?.into_iter().map(u8::from).collect()),
+        // The memory of the little-endian machines that nuvec runs on.
+        _ => a.reshape([-1]).view(DType::U8).to_vec::<u8>(),
     }
-    Ok(match a.dtype() {
-        DType::Bool => a.to_vec::<bool>()?.iter().map(|&b| u8::from(b)).collect(),
-        DType::U8 => a.to_vec::<u8>()?,
-        DType::U16 => le!(u16),
-        DType::U32 => le!(u32),
-        DType::U64 => le!(u64),
-        DType::I8 => le!(i8),
-        DType::I16 => le!(i16),
-        DType::I32 => le!(i32),
-        DType::I64 => le!(i64),
-        DType::F16 => le!(nuvec_core::f16),
-        DType::BF16 => le!(nuvec_core::bf16),
-        DType::F32 => le!(f32),
-        DType::F64 => le!(f64),
-        _ => a
-            .to_vec::<nuvec_core::Complex64>()?
-            .iter()
-            .flat_map(|z| [z.re.to_le_bytes(), z.im.to_le_bytes()].concat())
-            .collect(),
-    })
 }
 
 /// The file's bytes for `tensors` (evaluating them) and `metadata`, byte for byte as MLX
@@ -846,64 +892,93 @@ pub fn encode_safetensors(
     tensors: &[(&str, &Array)],
     metadata: &[(&str, &str)],
 ) -> Result<Vec<u8>> {
-    let mut sorted: Vec<&(&str, &Array)> = tensors.iter().collect();
-    sorted.sort_by(|(ln, la), (rn, ra)| ra.dtype().size().cmp(&la.dtype().size()).then(ln.cmp(rn)));
-    let mut entries: BTreeMap<&str, String> = BTreeMap::new();
-    let map: BTreeMap<String, String> = metadata
-        .iter()
-        .map(|(k, v)| (k.to_string(), v.to_string()))
-        .collect();
-    let meta = if map.is_empty() {
-        "null".to_owned()
-    } else {
-        json::object(&map)
-    };
-    entries.insert("__metadata__", meta);
-    let mut len = 0usize;
-    for &(name, a) in &sorted {
-        if *name == "__metadata__" || name.starts_with(PAD) || entries.contains_key(name) {
-            return Err(invalid(format!(
-                "reserved or duplicate tensor name `{name}`"
-            )));
-        }
-        let end = len
-            .checked_add(a.nbytes())
-            .ok_or_else(|| invalid("payload too large"))?;
-        let shape: Vec<String> = a.shape().iter().map(i32::to_string).collect();
-        entries.insert(
-            name,
-            format!(
-                "{{\"data_offsets\":[{len},{end}],\"dtype\":\"{}\",\"shape\":[{}]}}",
-                name_of(a.dtype()),
-                shape.join(",")
-            ),
-        );
-        len = end;
-    }
-    let header: Vec<String> = entries
-        .iter()
-        .map(|(k, v)| format!("{}:{v}", json::quote(k)))
-        .collect();
-    let mut header = format!("{{{}}}", header.join(",")).into_bytes();
-    header.resize(header.len().next_multiple_of(8), b' ');
-    if header.len() > MAX_HEADER {
-        return Err(invalid("header larger than 100 MB"));
-    }
-    let total = len
-        .checked_add(8 + header.len())
-        .ok_or_else(|| invalid("file too large"))?;
+    let file = Encoded::new(tensors, metadata)?;
     let mut out = Vec::new();
-    out.try_reserve_exact(total)
+    out.try_reserve_exact(file.len)
         .map_err(|_| Error::OutOfMemory {
-            bytes: total,
+            bytes: file.len,
             free: None,
         })?;
-    out.extend((header.len() as u64).to_le_bytes());
-    out.extend(header);
-    for (_, a) in sorted {
-        out.extend(array_bytes(a)?);
-    }
+    file.write(&mut out)?;
     Ok(out)
+}
+
+/// A safetensors file about to be written: its size and header, and its tensors in order.
+struct Encoded<'a> {
+    head: Vec<u8>,
+    tensors: Vec<&'a Array>,
+    len: usize,
+}
+
+impl Encoded<'_> {
+    /// One tensor at a time, so that a large file is never in memory as a whole.
+    fn write(&self, out: &mut dyn std::io::Write) -> Result<()> {
+        let io = |e: std::io::Error| Error::Io(e.to_string());
+        out.write_all(&self.head).map_err(io)?;
+        for a in &self.tensors {
+            out.write_all(&array_bytes(a)?).map_err(io)?;
+        }
+        Ok(())
+    }
+
+    /// The header and the order of `tensors`, checked.
+    fn new<'a>(tensors: &[(&str, &'a Array)], metadata: &[(&str, &str)]) -> Result<Encoded<'a>> {
+        let mut sorted: Vec<&(&str, &Array)> = tensors.iter().collect();
+        sorted.sort_by(|(ln, la), (rn, ra)| {
+            ra.dtype().size().cmp(&la.dtype().size()).then(ln.cmp(rn))
+        });
+        let mut entries: BTreeMap<&str, String> = BTreeMap::new();
+        let map: BTreeMap<String, String> = metadata
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        let meta = if map.is_empty() {
+            "null".to_owned()
+        } else {
+            json::object(&map)
+        };
+        entries.insert("__metadata__", meta);
+        let mut len = 0usize;
+        for &(name, a) in &sorted {
+            if *name == "__metadata__" || name.starts_with(PAD) || entries.contains_key(name) {
+                return Err(invalid(format!(
+                    "reserved or duplicate tensor name `{name}`"
+                )));
+            }
+            let end = len
+                .checked_add(a.nbytes())
+                .ok_or_else(|| invalid("payload too large"))?;
+            let shape: Vec<String> = a.shape().iter().map(i32::to_string).collect();
+            entries.insert(
+                name,
+                format!(
+                    "{{\"data_offsets\":[{len},{end}],\"dtype\":\"{}\",\"shape\":[{}]}}",
+                    name_of(a.dtype()),
+                    shape.join(",")
+                ),
+            );
+            len = end;
+        }
+        let header: Vec<String> = entries
+            .iter()
+            .map(|(k, v)| format!("{}:{v}", json::quote(k)))
+            .collect();
+        let mut header = format!("{{{}}}", header.join(",")).into_bytes();
+        header.resize(header.len().next_multiple_of(8), b' ');
+        if header.len() > MAX_HEADER {
+            return Err(invalid("header larger than 100 MB"));
+        }
+        let total = len
+            .checked_add(8 + header.len())
+            .ok_or_else(|| invalid("file too large"))?;
+        let mut head = (header.len() as u64).to_le_bytes().to_vec();
+        head.extend(header);
+        Ok(Encoded {
+            head,
+            tensors: sorted.into_iter().map(|&(_, a)| a).collect(),
+            len: total,
+        })
+    }
 }
 
 /// The name prefix of the padding tensors [`align_safetensors`] writes between tensors
@@ -930,7 +1005,10 @@ pub fn align_safetensors(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> Result
     // (file offset in src, length, offset in dst's data section) of each tensor.
     let mut copies = Vec::new();
     let mut at = 0usize;
-    for (i, (begin, end, name, dtype, shape)) in header.ranges.iter().enumerate() {
+    let tensors = header.ranges.iter();
+    // The padding of a file that is aligned already is replaced.
+    let tensors = tensors.filter(|(_, _, name, _, _)| !name.starts_with(PAD));
+    for (i, (begin, end, name, dtype, shape)) in tensors.enumerate() {
         let pad = at.next_multiple_of(TENSOR_ALIGN) - at;
         if pad > 0 {
             entries.push(format!(
@@ -1044,20 +1122,23 @@ pub fn load_safetensors_cached(
     load_safetensors_filtered(&copy, keep)
 }
 
-/// Writes `bytes` to `path` atomically: to `path.tmp`, renamed over `path` on success.
-pub(crate) fn write_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
+/// Writes a file atomically: to `path.tmp`, renamed over `path` once `write` succeeded.
+pub(crate) fn write_atomically(
+    path: &Path,
+    write: impl FnOnce(&mut std::fs::File) -> Result<()>,
+) -> Result<()> {
     let io = |e: std::io::Error| Error::Io(format!("{}: {e}", path.display()));
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = std::path::PathBuf::from(tmp);
-    if let Err(e) = std::fs::write(&tmp, bytes) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(io(e));
-    }
-    std::fs::rename(&tmp, path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        io(e)
-    })
+    let written = std::fs::File::create(&tmp)
+        .map_err(io)
+        .and_then(|mut file| write(&mut file).map_err(|e| named(path, e)));
+    written
+        .and_then(|()| std::fs::rename(&tmp, path).map_err(io))
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })
 }
 
 /// Saves `tensors` (evaluating them) and `metadata` as a safetensors file, written to
@@ -1071,7 +1152,8 @@ pub fn save_safetensors(
     tensors: &[(&str, &Array)],
     metadata: &[(&str, &str)],
 ) -> Result<()> {
-    write_atomically(path.as_ref(), &encode_safetensors(tensors, metadata)?)
+    let file = Encoded::new(tensors, metadata)?;
+    write_atomically(path.as_ref(), |out| file.write(out))
 }
 
 /// A background safetensors write ([`save_safetensors_async`]). [`SaveHandle::wait`]
@@ -1148,7 +1230,8 @@ pub fn save_safetensors_async(
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
-        write_atomically(&path, &encode_safetensors(&tensors, &metadata)?)
+        let file = Encoded::new(&tensors, &metadata)?;
+        write_atomically(&path, |out| file.write(out))
     });
     SaveHandle {
         thread: Some(thread),

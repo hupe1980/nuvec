@@ -403,6 +403,8 @@ pub enum Primitive {
         /// The number of groups (weight batches).
         groups: usize,
     },
+    /// The rows of a table in files at int64 indices.
+    FileRows(crate::file_rows::FileRows),
     /// `(base, update)`: a copy of `base` whose region selected as by `Slice` is replaced by
     /// `update` (of shape `len`).
     SliceUpdate {
@@ -604,6 +606,7 @@ impl Primitive {
             Self::View(_) => "view",
             Self::ToFp8 => "to_fp8",
             Self::SortedOffsets { .. } => "sorted_offsets",
+            Self::FileRows(_) => "file_rows",
             Self::FromFp8(_) => "from_fp8",
             Self::SliceUpdate { .. } => "slice_update",
             Self::Reduce { op, .. } => op.name(),
@@ -667,6 +670,7 @@ impl Primitive {
             | Self::ToFp8
             | Self::FromFp8(_)
             | Self::SortedOffsets { .. }
+            | Self::FileRows(_)
             | Self::Reduce { .. }
             | Self::ArgReduce { .. }
             | Self::GatherAxis { .. }
@@ -942,6 +946,13 @@ impl Primitive {
                 let mut shape = a.dims()[..a.ndim() - 1].to_vec();
                 shape.push(*groups);
                 computed(DType::I32, &shape)
+            }
+            Self::FileRows(table) => {
+                let [a] = self.arity::<1>(inputs)?;
+                if a.dtype() != DType::I64 {
+                    return Err(Error::unsupported_dtype("file_rows", a.dtype()));
+                }
+                computed(table.dtype(), &table.taken(a.dims()))
             }
             Self::ToFp8 => {
                 let [a] = self.arity::<1>(inputs)?;

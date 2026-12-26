@@ -12,9 +12,7 @@
 //! Later calls replay the simplified graph without running the function again.
 //! On Metal and CUDA, eligible element-wise chains fuse into a generated kernel. Scalar
 //! constants become literals. Fused `power` can differ in the low bits because
-//! it uses Metal's fast math. A CUDA kernel has the bits of its separate steps, and fuses
-//! addition, multiplication, division, maximum, `exp`, `erf` and `sigmoid` in float32 and
-//! bfloat16. The CPU replays without this fusion pass.
+//! it uses Metal's fast math. A CUDA kernel has the bits of its separate steps. The CPU replays without this fusion pass.
 //!
 //! ```
 //! use nuvec_compile::compile;

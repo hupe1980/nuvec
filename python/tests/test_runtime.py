@@ -1,6 +1,7 @@
 """nuvec's own services: least squares, language models, device reports and CUDA checks."""
 
 import itertools
+import json
 import shutil
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -74,9 +75,12 @@ def test_lm(tmp_path):
 
     assert main(["--check", "cpu", "--model", str(tmp_path)]) == 0
     model = nv.lm.LocalModel(tmp_path)
-    chunks = []
-    reply = model.generate("hi", chat=True, max_tokens=1, on_text=chunks.append)
-    assert reply.text == "b" and chunks == ["b"] and reply.finish_reason == "length"
+    ask = [{"role": "user", "content": "hi"}]
+    chunks = list(model.stream(ask, max_tokens=1))
+    reply = chunks[-1].completion
+    assert reply.text == "b" and [c.text for c in chunks] == ["b", ""]
+    assert reply.finish_reason == "length" and reply.reasoning == "" and reply.tool_calls == ()
+    assert reply.message == {"role": "assistant", "content": "b"}
     assert reply.prompt_tokens == reply.generated_tokens == 1
     assert model.generate("aaa", max_tokens=1).prompt_tokens == 3
     assert reply.first_text_time >= reply.first_token_time >= 0
@@ -89,13 +93,158 @@ def test_lm(tmp_path):
     )
     with pytest.raises(ValueError, match="64"):
         model.generate("a", stop=itertools.repeat("end"))
-
-    def fail(_):
-        raise LookupError("cancel")
-
-    with pytest.raises(LookupError, match="cancel"):
-        model.generate("a", on_text=fail)
+    with pytest.raises(TypeError, match="tools, flag needs messages"):
+        model.generate("a", tools=[{}], flag=1)
+    with pytest.raises(ValueError, match="list"):
+        sampler, penalties = nv.lm.Sampler()._native(), nv.lm.LogitsProcessors()._native()
+        model._model.chunks(None, "{}", "{}", 1, 0, sampler, penalties, None, [], None, None)
+    with pytest.raises(ValueError, match="takes no tools"):
+        model.generate(ask, tools=[{"name": "f"}])
+    with pytest.warns(UserWarning, match="does not read max_token$") as caught:
+        model.generate(ask, max_token=1, max_tokens=1)
+    with pytest.warns(UserWarning, match="does not read flag$") as also:
+        model.stream(ask, flag=1, max_tokens=1)
+    assert {w.filename for w in [*caught, *also]} == {__file__}
+    for _ in model.stream("a", max_tokens=1000):
+        break
     assert model.generate("a", max_tokens=1).text == "b"
+    # A session reads only what is new, also from a file and after a stream was left.
+    session = model.session()
+    assert (session.tokens, reply.cached_tokens) == (0, 0)
+    for _ in model.stream("aaaa", max_tokens=1000, session=session):
+        break
+    fresh = model.generate("aaaab", max_tokens=3)
+    again = model.generate("aaaab", max_tokens=3, session=session)
+    assert (again.message, again.prompt_tokens, again.cached_tokens) == (fresh.message, 5, 4)
+    session.save(tmp_path / "talk.safetensors")
+    loaded = model.session(tmp_path / "talk.safetensors")
+    assert loaded.tokens == session.tokens >= 5
+    longer = model.generate("aaaaba", max_tokens=3, session=loaded)
+    assert longer.message == model.generate("aaaaba", max_tokens=3).message
+    assert longer.cached_tokens == 5
+    with pytest.raises(ValueError, match="another model"):
+        nv.lm.LocalModel(tmp_path).generate("a", session=session)
+    running = model.stream("aaaa", max_tokens=1000, session=session)
+    next(running)
+    with pytest.raises(ValueError, match="another answer"):
+        model.generate("a", session=session)
+
+
+def test_sampling_options(tmp_path):
+    """Every sampling option gives the tokens that `stream_generate` gives."""
+    base = Path(__file__).resolve().parents[2] / "crates/nuvec-lm/tests/fixtures/qwen3_f32"
+    for file in ("config.json", "model.safetensors"):
+        shutil.copy(base / file, tmp_path / file)
+    # Every token is one ASCII character, in the names that byte-level tokenizers give them.
+    names = [chr(256 + i) if i < 33 else chr(i) for i in range(127)] + [chr(289)]
+    tokenizer = {
+        "pre_tokenizer": {"type": "ByteLevel"},
+        "model": {"type": "BPE", "vocab": {c: i for i, c in enumerate(names)}, "merges": []},
+    }
+    (tmp_path / "tokenizer.json").write_text(json.dumps(tokenizer))
+    (tmp_path / "generation_config.json").write_text('{"eos_token_id": 5}')
+    model, tokenizer = nv.lm.load(tmp_path)
+    prompt = "a"
+
+    def ours(**options):
+        return model.generate(prompt, max_tokens=24, seed=5, **options).text
+
+    def theirs(sampler, penalties=None):
+        ids = [
+            r.token
+            for r in nv.lm.stream_generate(
+                model,
+                tokenizer,
+                prompt,
+                max_tokens=24,
+                seed=5,
+                sampler=nv.lm.make_sampler(**sampler),
+                logits_processors=nv.lm.make_logits_processors(**(penalties or {})),
+            )
+            if r.finish_reason != "stop"
+        ]
+        return tokenizer.decode(ids)
+
+    hot = {"temp": 3.0}
+    plain, greedy = theirs(hot), theirs({})
+    assert ours(temperature=3.0) == plain
+    for option in ({"top_p": 0.5}, {"top_k": 3}, {"min_p": 0.3}):
+        assert ours(temperature=3.0, **option) == theirs(hot | option) != plain, option
+    for option in (
+        {"repetition_penalty": 9.0},
+        {"presence_penalty": 50.0},
+        {"frequency_penalty": 50.0},
+        {"logit_bias": {9: 1e6}},
+    ):
+        assert ours(**option) == theirs({}, option) != greedy, option
+    xtc = {"xtc_probability": 1.0, "xtc_threshold": 0.001}
+    special = [5]
+    assert model._model.eos_token_ids == special
+    want = theirs(hot | xtc | {"xtc_special_tokens": [10, *special]})
+    assert ours(temperature=3.0, **xtc) == want != plain
+    long = model.generate(
+        prompt, min_tokens=8, max_tokens=8, logit_bias=dict.fromkeys(special, 1e6)
+    )
+    assert long.generated_tokens == 8
+    with pytest.raises(ValueError, match="top_k"):
+        model.generate(prompt, top_k=-1)
+
+
+def test_reasoning_and_tool_calls(tmp_path):
+    """The checkpoint's tokens after `a`, named so that they spell an answer."""
+    base = Path(__file__).resolve().parents[2] / "crates/nuvec-lm/tests/fixtures/qwen3_f32"
+    for file in ("config.json", "model.safetensors"):
+        shutil.copy(base / file, tmp_path / file)
+    call = '{"name":"ls","arguments":{"path":"/"}}'
+    pieces = {"plan": 27, "ok": 51, call: 107}
+    markers = {"<think>": 3, "</think>": 83, "<tool_call>": 19, "</tool_call>": 39}
+    tokenizer = {
+        "added_tokens": [{"id": i, "content": c} for c, i in markers.items()],
+        "pre_tokenizer": {"type": "ByteLevel"},
+        "model": {"type": "BPE", "vocab": pieces, "merges": []},
+    }
+    (tmp_path / "tokenizer.json").write_text(json.dumps(tokenizer))
+    (tmp_path / "chat_template.jinja").write_text(
+        "{# <tool_call> tool_call.name #}{% if tools %}{% endif %}<think>"
+    )
+    model = nv.lm.LocalModel(tmp_path)
+    tools = [{"name": "ls", "parameters": {"properties": {"path": {"type": "string"}}}}]
+    ask = [{"role": "user", "content": "list"}]
+    chunks = list(model.stream(ask, tools=tools, max_tokens=6))
+    assert "".join(c.reasoning for c in chunks) == "plan"
+    assert "".join(c.text for c in chunks) == "ok"
+    reply = model.generate(ask, tools=tools, max_tokens=6)
+    assert (reply.reasoning, reply.text) == ("plan", "ok")
+    (made,) = reply.tool_calls
+    assert (made.name, json.loads(made.arguments), made.valid) == ("ls", {"path": "/"}, True)
+    assert reply.message["tool_calls"][0]["function"]["name"] == "ls"
+    # Only the closing marker is missing.
+    assert model.generate(ask, tools=tools, max_tokens=5).tool_calls == (made,)
+    # Reasoning stays free, and the answer after it is what was asked for.
+    forced = model.generate(ask, tools=tools, tool_choice="ls", max_tokens=99)
+    assert (forced.reasoning, forced.text, forced.finish_reason) == ("plan", "", "eos")
+    assert forced.tool_calls == (made,)
+    schema = {"type": "object", "properties": {"name": {"const": "ls"}, "arguments": {}}}
+    shaped = model.generate(ask, schema=schema, max_tokens=99)
+    assert (shaped.reasoning, json.loads(shaped.text)) == ("plan", json.loads(call))
+    assert model.generate(ask, regex="(ok){3}", max_tokens=99).text == "okokok"
+    assert model.generate(ask, grammar='start: "ok"', max_tokens=99).text == "ok"
+    with pytest.raises(ValueError, match="uniqueItems"):
+        model.stream(ask, schema={"type": "array", "uniqueItems": True})
+    with pytest.raises(ValueError, match="'rm'|\"rm\""):
+        model.stream(ask, tools=tools, tool_choice="rm")
+    # A call that fits is made as without a constraint, and one that would not fit is mended.
+    strict = model.generate(ask, tools=tools, strict=True, max_tokens=6)
+    assert strict.message == reply.message
+    strict = model.generate(ask, tools=tools, strict=True, max_tokens=20)
+    assert (strict.text, strict.tool_calls[0]) == ("ok", made)
+    assert call in model.generate(ask, tools=tools, max_tokens=20).text
+    with pytest.raises(TypeError, match="strict needs tools"):
+        model.stream(ask, strict=True)
+    with pytest.raises(TypeError, match="only one"):
+        model.stream(ask, schema=schema, regex="a")
+    with pytest.raises(TypeError, match="needs tools"):
+        model.stream(ask, tool_choice="required")
 
 
 def test_mlx_lm_api(tmp_path):

@@ -83,6 +83,30 @@ for (const device of gpu ? ["cpu", "gpu"] : ["cpu"]) {
     await model.generate("a", { onText() { throw new RangeError("mine"); } }).catch(() => {});
   }
   assert.equal(activeMemory(), before);
+  // A session reads only what is new, also from a file and after a stream was left.
+  const session = await model.session();
+  assert.deepEqual([session.tokens, whole.cachedTokens], [0, 0]);
+  for await (const _ of model.stream("aaaa", { maxTokens: 1000, session })) break;
+  const again = await model.generate("aaaab", { maxTokens, session });
+  assert.deepEqual(again.tokens, (await model.generate("aaaab", { maxTokens })).tokens);
+  assert.deepEqual([again.promptTokens, again.cachedTokens], [5, 4]);
+  const file = join(process.cwd(), `talk-${device}.safetensors`);
+  await session.save(pathToFileURL(file));
+  const loaded = await model.session(file);
+  assert.equal(loaded.tokens, session.tokens);
+  const longer = await model.generate("aaaaba", { maxTokens, session: loaded });
+  assert.deepEqual(longer.tokens, (await model.generate("aaaaba", { maxTokens })).tokens);
+  assert.equal(longer.cachedTokens, 5);
+  const busy = model.stream("aaaa", { maxTokens: 1000, session });
+  await busy.next();
+  await assert.rejects(model.generate("a", { session }), /another answer/);
+  await busy.return();
+  const other = await load(dir, { device });
+  await assert.rejects(other.generate("a", { session }), /another model/);
+  await assert.rejects(model.generate("a", { session: {} }), /model.session/);
+  await assert.rejects(model.session(join(dir, "missing")));
+  await assert.rejects(model.generate(message, { tools: [{ name: "f" }] }), /takes no tools/);
+  assert.throws(() => model.stream("a", { onText() {} }), /loop over stream/);
   // Wrong input names what is wrong.
   for (const [options, message] of [
     [{ max_tokens: 3 }, /Unknown option max_tokens/], [{ maxTokens: "3" }, /maxTokens must be a number/],
@@ -110,6 +134,53 @@ rmSync(join(bare, "chat_template.jinja"), { force: true });
 const plain = await load(bare, { device: "cpu" });
 await assert.rejects(plain.generate([{ role: "user", content: "a" }]), /no chat template/);
 assert.equal((await plain.generate("a", { maxTokens: 1 })).tokens[0], 27);
+
+// The checkpoint's tokens after `a`, named so that they spell reasoning, text and a tool call.
+const talk = join(process.cwd(), "qwen3-tools");
+cpSync(dir, talk, { recursive: true });
+const markers = { "<think>": 3, "</think>": 83, "<tool_call>": 19, "</tool_call>": 39 };
+writeFileSync(join(talk, "tokenizer.json"), JSON.stringify({
+  added_tokens: Object.entries(markers).map(([content, id]) => ({ id, content })),
+  pre_tokenizer: { type: "ByteLevel" },
+  model: { type: "BPE", vocab: { plan: 27, ok: 51, '{"name":"ls","arguments":{"path":"/"}}': 107 }, merges: [] },
+}));
+writeFileSync(join(talk, "chat_template.jinja"), "{# <tool_call> tool_call.name #}{% if tools %}{% endif %}<think>");
+const agent = await load(talk, { device: "cpu" });
+const ask = [{ role: "user", content: "list" }];
+const tools = [{ name: "ls", parameters: { properties: { path: { type: "string" } } } }];
+const reply = await agent.generate(ask, { tools, maxTokens: 6 });
+assert.deepEqual([reply.reasoning, reply.text], ["plan", "ok"]);
+assert.equal(reply.toolCalls.length, 1);
+assert.equal(reply.toolCalls[0].name, "ls");
+assert.deepEqual(JSON.parse(reply.toolCalls[0].arguments), { path: "/" });
+assert.equal(reply.toolCalls[0].valid, true);
+assert.equal(reply.message.tool_calls[0].function.name, "ls");
+let thought = "", spoken = "", called = [];
+for await (const chunk of agent.stream(ask, { tools, maxTokens: 6 })) {
+  thought += chunk.reasoning ?? "", spoken += chunk.text ?? "";
+  if (chunk.toolCall) called.push(chunk.toolCall);
+}
+assert.deepEqual([thought, spoken, called], ["plan", "ok", reply.toolCalls]);
+// Only the closing marker is missing.
+assert.deepEqual((await agent.generate(ask, { tools, maxTokens: 5 })).toolCalls, reply.toolCalls);
+// Reasoning stays free, and the answer after it is what was asked for.
+const forced = await agent.generate(ask, { tools, toolChoice: "ls", maxTokens: 99 });
+assert.deepEqual([forced.reasoning, forced.text, forced.finishReason], ["plan", "", "eos"]);
+assert.deepEqual(forced.toolCalls, reply.toolCalls);
+// One or more calls: this model repeats its own until the tokens run out.
+const several = (await agent.generate(ask, { tools, toolChoice: "required", maxTokens: 9 })).toolCalls;
+assert.ok(several.length > 1);
+for (const call of several) assert.deepEqual(JSON.parse(call.arguments), { path: "/" });
+const schema = { type: "object", properties: { name: { const: "ls" }, arguments: {} } };
+const shaped = await agent.generate(ask, { schema, maxTokens: 99 });
+assert.deepEqual([shaped.reasoning, JSON.parse(shaped.text).name], ["plan", "ls"]);
+assert.equal((await agent.generate(ask, { regex: /(ok){3}/, maxTokens: 99 })).text, "okokok");
+assert.equal((await agent.generate(ask, { grammar: 'start: "ok"', maxTokens: 99 })).text, "ok");
+await assert.rejects(agent.generate(ask, { schema: { type: "array", uniqueItems: true } }), /uniqueItems/);
+await assert.rejects(agent.generate(ask, { tools, toolChoice: "rm" }), /rm/);
+await assert.rejects(agent.generate(ask, { schema, regex: "a" }), /Only one/);
+await assert.rejects(agent.generate(ask, { toolChoice: "required" }), /needs tools/);
+await assert.rejects(agent.generate(ask, { strict: true }), /strict needs tools/);
 
 // A download, from a local server that answers as the Hub does.
 const commit = "0123456789abcdef0123456789abcdef01234567";

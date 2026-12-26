@@ -20,7 +20,7 @@ fn dispatches(inputs: &[&Array], f: impl FnOnce() -> Array) -> u64 {
 }
 
 #[test]
-fn fused_paged_operations_are_one_dispatch() {
+fn fused_decode_operations_are_one_dispatch() {
     let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
     if common::require_gpu().is_none() {
         return;
@@ -38,40 +38,11 @@ fn fused_paged_operations_are_one_dispatch() {
     let x = ops::ones([b, 1, h, d], DType::BF16).transpose([0, 2, 1, 3]);
     let w = ops::ones([d], DType::BF16);
     let positions = Array::from([3i32, 9, 0, 17]);
-    let slots = Array::from_slice(&[1i32, 6, 11, 30], [b, 1]);
-    let pool = ops::zeros([8, h, 4, d], DType::BF16);
-    let ins = [&x, &w, &positions, &slots];
+    let ins = [&x, &w, &positions];
     let n = dispatches(&ins, || {
-        fast::norm_rope_at(&x, Some((&w, 1e-6)), rotation, &positions, None)
+        fast::norm_rope_at(&x, Some((&w, 1e-6)), rotation, &positions)
     });
     assert_eq!(n, 1, "norm_rope_at");
-    let n = dispatches(&[&ins[..], &[&pool]].concat(), || {
-        fast::norm_rope_at(&x, Some((&w, 1e-6)), rotation, &positions, (&pool, &slots))
-    });
-    // A pool another array holds is copied first.
-    assert_eq!(n, 2, "norm_rope_at into a held pool");
-    // A batch-3 prefill cache's positions 1..4 as rows `[B, T, H, D]`: no packing copy.
-    let prefill = ops::ones([3, h, 6, d], DType::BF16);
-    let rows = prefill.i((.., .., 1..4)).transpose([0, 2, 1, 3]);
-    let slots = Array::from_slice(&(0..9).collect::<Vec<i32>>(), [3, 3]);
-    let n = dispatches(&[&prefill, &slots, &pool], || {
-        fast::paged_write(&pool, &rows, &slots)
-    });
-    assert_eq!(n, 2, "paged_write into a held pool");
-    // Owned pools are written in place: one dispatch each.
-    for dtype in [DType::BF16, DType::U32] {
-        let owned = ops::zeros([8, h, 4, d], dtype);
-        let rows = rows.astype(dtype);
-        for a in [&owned, &rows, &slots] {
-            a.eval().unwrap();
-        }
-        let before = nuvec_core::__gpu_dispatches();
-        let out = fast::paged_write(&owned, &rows, &slots);
-        drop(owned);
-        out.eval().unwrap();
-        let n = nuvec_core::__gpu_dispatches() - before;
-        assert_eq!(n, 1, "paged_write in place for {dtype:?}");
-    }
     // A Qwen 3 MoE layer's glue at one token (128 experts, 8 per token, bfloat16): the
     // routing and the weighting are one kernel each, where the composition takes 6.
     let probs = ops::ones([1, 1, 128], DType::BF16).softmax(-1);
@@ -111,24 +82,16 @@ fn fused_paged_operations_are_one_dispatch() {
         n, 5,
         "composed: rms_norm, add, multiply, rms_norm, and the add"
     );
-    // Gated DeltaNet's convolution at pool slots, in place: one kernel.
+    // Gated DeltaNet's convolution at one token: one kernel for the outputs and the state.
     let x = ops::ones([4, 1, 64], DType::BF16);
     let w = ops::ones([64, 4, 1], DType::BF16);
-    let slots = Array::from([3i32, 0, 5, 1]);
-    for a in [&x, &w, &slots] {
-        a.eval().unwrap();
-    }
-    let pool = ops::zeros([6, 3, 64], DType::BF16);
-    pool.eval().unwrap();
-    let before = nuvec_core::__gpu_dispatches();
-    let (y, next) = fast::causal_conv1d_slots(&x, &w, &pool, &slots, true);
-    drop(pool);
-    nuvec_core::eval(&[y, next]).unwrap();
-    assert_eq!(
-        nuvec_core::__gpu_dispatches() - before,
-        1,
-        "causal_conv1d_slots in place"
-    );
+    let state = ops::zeros([4, 3, 64], DType::BF16);
+    let n = dispatches(&[&x, &w, &state], || {
+        let (y, state) = fast::causal_conv1d(&x, &w, &state, true);
+        nuvec_core::eval(&[y.clone(), state]).unwrap();
+        y
+    });
+    assert_eq!(n, 1, "causal_conv1d");
 }
 
 #[test]
@@ -156,4 +119,53 @@ fn transforms_are_whole_dispatches() {
     );
     let options = Stft::new(400).hop(160).window(&w).center(false);
     assert_eq!(dispatches(&[&x, &w], || fft::stft(&x, &options)), 1);
+}
+
+/// However many sequences a step has, their caches are written in one dispatch and attended
+/// to in another (two for long ones), also when some leave: none is copied.
+#[test]
+fn an_attention_step_is_one_write_and_one_attention() {
+    let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
+    if common::require_gpu().is_none() {
+        return;
+    }
+    set_default_stream(Stream::default_for(Device::gpu(0)));
+    let cache = |n: i32| [(); 2].map(|()| ops::zeros([1, 2, n, 64], DType::BF16));
+    let mut caches: Vec<[Array; 2]> = (0..5).map(|_| cache(256)).collect();
+    for c in caches.iter().flatten() {
+        c.eval().unwrap();
+    }
+    let mut left = Vec::new();
+    for step in 0..6usize {
+        if step == 3 {
+            left.push(caches.remove(1)); // held, and no longer part of the steps
+        }
+        let new = ops::ones([caches.len() as i32, 2, 1, 64], DType::BF16);
+        let spans = vec![0..=step; caches.len()];
+        let mut written = Vec::new();
+        let n = dispatches(&[&new], || {
+            let taken = std::mem::take(&mut caches);
+            let (out, next) =
+                fast::attention_step(&new, Some([&new; 2]), taken, &spans, 0.125, None);
+            written = next;
+            nuvec_core::async_eval(&written).unwrap();
+            out
+        });
+        assert_eq!(n, 2, "step {step}");
+        caches = written;
+    }
+    let steps_in = |cache: &Array| {
+        let sum = cache.i((0, 0, .., 0)).sum(..).astype(DType::F32);
+        sum.item::<f32>().unwrap()
+    };
+    assert_eq!(steps_in(&left[0][0]), 3.0, "the one that left");
+    // A cache that someone still holds, as an array or a view, keeps its content; the others
+    // of the step are its siblings and do not matter.
+    let (held, view) = (caches[0][0].clone(), caches[1][1].i((.., 1..)));
+    let new = ops::ones([4, 2, 1, 64], DType::BF16);
+    let spans = vec![0..=6; 4];
+    let (out, next) = fast::attention_step(&new, Some([&new; 2]), caches, &spans, 0.125, None);
+    nuvec_core::eval(&(out, next.clone())).unwrap();
+    assert_eq!((steps_in(&held), steps_in(&next[0][0])), (6.0, 7.0));
+    assert_eq!((steps_in(&view), steps_in(&next[1][1])), (6.0, 7.0));
 }

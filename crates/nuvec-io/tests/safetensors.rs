@@ -595,3 +595,23 @@ fn owned_selection_is_exact_and_outlives_the_file() {
     assert_eq!(full.tensors["a"].to_vec::<u8>().unwrap(), [1, 2, 3]);
     assert_eq!(part.tensors["a.b"].to_vec::<f32>().unwrap(), [42.0]);
 }
+
+/// Aligning a file that is aligned already gives the same tensors again.
+#[test]
+fn aligning_twice_changes_nothing() {
+    let dir = std::env::temp_dir().join(format!("nuvec-align-twice-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = |name: &str| dir.join(name);
+    let tensors: Vec<(String, Array)> = (1..5i32)
+        .map(|n| (format!("t{n}"), ops::full([n], 1.5f32)))
+        .collect();
+    let named: Vec<(&str, &Array)> = tensors.iter().map(|(n, a)| (n.as_str(), a)).collect();
+    save_safetensors(path("a.safetensors"), &named, &[]).unwrap();
+    nuvec_io::align_safetensors(path("a.safetensors"), path("b.safetensors")).unwrap();
+    nuvec_io::align_safetensors(path("b.safetensors"), path("c.safetensors")).unwrap();
+    let read = |name: &str| std::fs::read(path(name)).unwrap();
+    assert_eq!(read("b.safetensors"), read("c.safetensors"));
+    let loaded = nuvec_io::load_safetensors(path("c.safetensors")).unwrap();
+    assert_eq!(loaded.tensors.len(), 4);
+    let _ = std::fs::remove_dir_all(&dir);
+}

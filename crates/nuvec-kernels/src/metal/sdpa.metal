@@ -12,7 +12,7 @@
 // constant in the loops costs the windowless kernels 8%. The vector kernels count
 // a window's keys from its first key, so a row's result is MLX's over exactly those keys
 // (`keys[lo..=last]`), and the same for any cache layout holding them (a compacted
-// buffer, a paged cache).
+// buffer, for instance).
 //
 // Copyright © 2024-26 Apple Inc. Licensed under the MIT License:
 // https://github.com/ml-explore/mlx/blob/main/LICENSE

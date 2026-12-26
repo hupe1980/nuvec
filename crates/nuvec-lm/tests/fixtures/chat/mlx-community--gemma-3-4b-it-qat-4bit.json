@@ -1,0 +1,451 @@
+{
+ "repo": "mlx-community/gemma-3-4b-it-qat-4bit",
+ "special_tokens": {
+  "bos_token": "<bos>",
+  "eos_token": "<eos>",
+  "unk_token": "<unk>",
+  "pad_token": "<pad>",
+  "mask_token": "<mask>",
+  "boi_token": "<start_of_image>",
+  "eoi_token": "<end_of_image>",
+  "image_token": "<image_soft_token>"
+ },
+ "templates": [
+  "default"
+ ],
+ "cases": [
+  {
+   "conversation": "user",
+   "add_generation_prompt": false,
+   "enable_thinking": null,
+   "text": "<bos><start_of_turn>user\nHello, who are you?<end_of_turn>\n"
+  },
+  {
+   "conversation": "user",
+   "add_generation_prompt": false,
+   "enable_thinking": false,
+   "text": "<bos><start_of_turn>user\nHello, who are you?<end_of_turn>\n"
+  },
+  {
+   "conversation": "user",
+   "add_generation_prompt": true,
+   "enable_thinking": null,
+   "text": "<bos><start_of_turn>user\nHello, who are you?<end_of_turn>\n<start_of_turn>model\n",
+   "ids": [
+    2,
+    105,
+    2364,
+    107,
+    9259,
+    236764,
+    1015,
+    659,
+    611,
+    236881,
+    106,
+    107,
+    105,
+    4368,
+    107
+   ]
+  },
+  {
+   "conversation": "user",
+   "add_generation_prompt": true,
+   "enable_thinking": false,
+   "text": "<bos><start_of_turn>user\nHello, who are you?<end_of_turn>\n<start_of_turn>model\n"
+  },
+  {
+   "conversation": "system",
+   "add_generation_prompt": false,
+   "enable_thinking": null,
+   "text": "<bos><start_of_turn>user\nYou are a concise assistant.\n\nName three primes.<end_of_turn>\n"
+  },
+  {
+   "conversation": "system",
+   "add_generation_prompt": false,
+   "enable_thinking": false,
+   "text": "<bos><start_of_turn>user\nYou are a concise assistant.\n\nName three primes.<end_of_turn>\n"
+  },
+  {
+   "conversation": "system",
+   "add_generation_prompt": true,
+   "enable_thinking": null,
+   "text": "<bos><start_of_turn>user\nYou are a concise assistant.\n\nName three primes.<end_of_turn>\n<start_of_turn>model\n",
+   "ids": [
+    2,
+    105,
+    2364,
+    107,
+    3048,
+    659,
+    496,
+    63510,
+    16326,
+    236761,
+    108,
+    1567,
+    1806,
+    70761,
+    236761,
+    106,
+    107,
+    105,
+    4368,
+    107
+   ]
+  },
+  {
+   "conversation": "system",
+   "add_generation_prompt": true,
+   "enable_thinking": false,
+   "text": "<bos><start_of_turn>user\nYou are a concise assistant.\n\nName three primes.<end_of_turn>\n<start_of_turn>model\n"
+  },
+  {
+   "conversation": "turns",
+   "add_generation_prompt": false,
+   "enable_thinking": null,
+   "text": "<bos><start_of_turn>user\nWhat is 2 + 2?<end_of_turn>\n<start_of_turn>model\n2 + 2 = 4.<end_of_turn>\n<start_of_turn>user\nAnd times three?<end_of_turn>\n"
+  },
+  {
+   "conversation": "turns",
+   "add_generation_prompt": false,
+   "enable_thinking": false,
+   "text": "<bos><start_of_turn>user\nWhat is 2 + 2?<end_of_turn>\n<start_of_turn>model\n2 + 2 = 4.<end_of_turn>\n<start_of_turn>user\nAnd times three?<end_of_turn>\n"
+  },
+  {
+   "conversation": "turns",
+   "add_generation_prompt": true,
+   "enable_thinking": null,
+   "text": "<bos><start_of_turn>user\nWhat is 2 + 2?<end_of_turn>\n<start_of_turn>model\n2 + 2 = 4.<end_of_turn>\n<start_of_turn>user\nAnd times three?<end_of_turn>\n<start_of_turn>model\n",
+   "ids": [
+    2,
+    105,
+    2364,
+    107,
+    3689,
+    563,
+    236743,
+    236778,
+    900,
+    236743,
+    236778,
+    236881,
+    106,
+    107,
+    105,
+    4368,
+    107,
+    236778,
+    900,
+    236743,
+    236778,
+    578,
+    236743,
+    236812,
+    236761,
+    106,
+    107,
+    105,
+    2364,
+    107,
+    3133,
+    2782,
+    1806,
+    236881,
+    106,
+    107,
+    105,
+    4368,
+    107
+   ]
+  },
+  {
+   "conversation": "turns",
+   "add_generation_prompt": true,
+   "enable_thinking": false,
+   "text": "<bos><start_of_turn>user\nWhat is 2 + 2?<end_of_turn>\n<start_of_turn>model\n2 + 2 = 4.<end_of_turn>\n<start_of_turn>user\nAnd times three?<end_of_turn>\n<start_of_turn>model\n"
+  },
+  {
+   "conversation": "tools",
+   "add_generation_prompt": false,
+   "enable_thinking": null,
+   "error": "Conversation roles must alternate user/assistant/user/assistant/..."
+  },
+  {
+   "conversation": "tools",
+   "add_generation_prompt": false,
+   "enable_thinking": false,
+   "error": "Conversation roles must alternate user/assistant/user/assistant/..."
+  },
+  {
+   "conversation": "tools",
+   "add_generation_prompt": true,
+   "enable_thinking": null,
+   "error": "Conversation roles must alternate user/assistant/user/assistant/..."
+  },
+  {
+   "conversation": "tools",
+   "add_generation_prompt": true,
+   "enable_thinking": false,
+   "error": "Conversation roles must alternate user/assistant/user/assistant/..."
+  },
+  {
+   "conversation": "tools_string_arguments",
+   "add_generation_prompt": false,
+   "enable_thinking": null,
+   "error": "Conversation roles must alternate user/assistant/user/assistant/..."
+  },
+  {
+   "conversation": "tools_string_arguments",
+   "add_generation_prompt": false,
+   "enable_thinking": false,
+   "error": "Conversation roles must alternate user/assistant/user/assistant/..."
+  },
+  {
+   "conversation": "tools_string_arguments",
+   "add_generation_prompt": true,
+   "enable_thinking": null,
+   "error": "Conversation roles must alternate user/assistant/user/assistant/..."
+  },
+  {
+   "conversation": "tools_string_arguments",
+   "add_generation_prompt": true,
+   "enable_thinking": false,
+   "error": "Conversation roles must alternate user/assistant/user/assistant/..."
+  },
+  {
+   "conversation": "tools_short_ids",
+   "add_generation_prompt": false,
+   "enable_thinking": null,
+   "error": "Conversation roles must alternate user/assistant/user/assistant/..."
+  },
+  {
+   "conversation": "tools_short_ids",
+   "add_generation_prompt": false,
+   "enable_thinking": false,
+   "error": "Conversation roles must alternate user/assistant/user/assistant/..."
+  },
+  {
+   "conversation": "tools_short_ids",
+   "add_generation_prompt": true,
+   "enable_thinking": null,
+   "error": "Conversation roles must alternate user/assistant/user/assistant/..."
+  },
+  {
+   "conversation": "tools_short_ids",
+   "add_generation_prompt": true,
+   "enable_thinking": false,
+   "error": "Conversation roles must alternate user/assistant/user/assistant/..."
+  },
+  {
+   "conversation": "reasoning",
+   "add_generation_prompt": false,
+   "enable_thinking": null,
+   "text": "<bos><start_of_turn>user\nWhat is 2 + 2?<end_of_turn>\n<start_of_turn>model\n4<end_of_turn>\n<start_of_turn>user\nAnd 3 + 3?<end_of_turn>\n<start_of_turn>model\n6<end_of_turn>\n"
+  },
+  {
+   "conversation": "reasoning",
+   "add_generation_prompt": false,
+   "enable_thinking": false,
+   "text": "<bos><start_of_turn>user\nWhat is 2 + 2?<end_of_turn>\n<start_of_turn>model\n4<end_of_turn>\n<start_of_turn>user\nAnd 3 + 3?<end_of_turn>\n<start_of_turn>model\n6<end_of_turn>\n"
+  },
+  {
+   "conversation": "reasoning",
+   "add_generation_prompt": true,
+   "enable_thinking": null,
+   "text": "<bos><start_of_turn>user\nWhat is 2 + 2?<end_of_turn>\n<start_of_turn>model\n4<end_of_turn>\n<start_of_turn>user\nAnd 3 + 3?<end_of_turn>\n<start_of_turn>model\n6<end_of_turn>\n<start_of_turn>model\n",
+   "ids": [
+    2,
+    105,
+    2364,
+    107,
+    3689,
+    563,
+    236743,
+    236778,
+    900,
+    236743,
+    236778,
+    236881,
+    106,
+    107,
+    105,
+    4368,
+    107,
+    236812,
+    106,
+    107,
+    105,
+    2364,
+    107,
+    3133,
+    236743,
+    236800,
+    900,
+    236743,
+    236800,
+    236881,
+    106,
+    107,
+    105,
+    4368,
+    107,
+    236825,
+    106,
+    107,
+    105,
+    4368,
+    107
+   ]
+  },
+  {
+   "conversation": "reasoning",
+   "add_generation_prompt": true,
+   "enable_thinking": false,
+   "text": "<bos><start_of_turn>user\nWhat is 2 + 2?<end_of_turn>\n<start_of_turn>model\n4<end_of_turn>\n<start_of_turn>user\nAnd 3 + 3?<end_of_turn>\n<start_of_turn>model\n6<end_of_turn>\n<start_of_turn>model\n"
+  },
+  {
+   "conversation": "parts",
+   "add_generation_prompt": false,
+   "enable_thinking": null,
+   "text": "<bos><start_of_turn>user\nDescribe a cat.<end_of_turn>\n"
+  },
+  {
+   "conversation": "parts",
+   "add_generation_prompt": false,
+   "enable_thinking": false,
+   "text": "<bos><start_of_turn>user\nDescribe a cat.<end_of_turn>\n"
+  },
+  {
+   "conversation": "parts",
+   "add_generation_prompt": true,
+   "enable_thinking": null,
+   "text": "<bos><start_of_turn>user\nDescribe a cat.<end_of_turn>\n<start_of_turn>model\n",
+   "ids": [
+    2,
+    105,
+    2364,
+    107,
+    82858,
+    496,
+    5866,
+    236761,
+    106,
+    107,
+    105,
+    4368,
+    107
+   ]
+  },
+  {
+   "conversation": "parts",
+   "add_generation_prompt": true,
+   "enable_thinking": false,
+   "text": "<bos><start_of_turn>user\nDescribe a cat.<end_of_turn>\n<start_of_turn>model\n"
+  },
+  {
+   "conversation": "unusual",
+   "add_generation_prompt": false,
+   "enable_thinking": null,
+   "text": "<bos><start_of_turn>user\nGrüße, 世界 🌍 <tag> & 'single' \"double\" \\ back\ttab<end_of_turn>\n"
+  },
+  {
+   "conversation": "unusual",
+   "add_generation_prompt": false,
+   "enable_thinking": false,
+   "text": "<bos><start_of_turn>user\nGrüße, 世界 🌍 <tag> & 'single' \"double\" \\ back\ttab<end_of_turn>\n"
+  },
+  {
+   "conversation": "unusual",
+   "add_generation_prompt": true,
+   "enable_thinking": null,
+   "text": "<bos><start_of_turn>user\nGrüße, 世界 🌍 <tag> & 'single' \"double\" \\ back\ttab<end_of_turn>\n<start_of_turn>model\n",
+   "ids": [
+    2,
+    105,
+    2364,
+    107,
+    9322,
+    236959,
+    16756,
+    236764,
+    84679,
+    236743,
+    244906,
+    655,
+    9088,
+    236813,
+    833,
+    756,
+    18999,
+    236789,
+    623,
+    7902,
+    236775,
+    621,
+    1063,
+    255968,
+    4823,
+    106,
+    107,
+    105,
+    4368,
+    107
+   ]
+  },
+  {
+   "conversation": "unusual",
+   "add_generation_prompt": true,
+   "enable_thinking": false,
+   "text": "<bos><start_of_turn>user\nGrüße, 世界 🌍 <tag> & 'single' \"double\" \\ back\ttab<end_of_turn>\n<start_of_turn>model\n"
+  },
+  {
+   "conversation": "empty_system",
+   "add_generation_prompt": false,
+   "enable_thinking": null,
+   "text": "<bos><start_of_turn>user\n\n\nHi<end_of_turn>\n"
+  },
+  {
+   "conversation": "empty_system",
+   "add_generation_prompt": false,
+   "enable_thinking": false,
+   "text": "<bos><start_of_turn>user\n\n\nHi<end_of_turn>\n"
+  },
+  {
+   "conversation": "empty_system",
+   "add_generation_prompt": true,
+   "enable_thinking": null,
+   "text": "<bos><start_of_turn>user\n\n\nHi<end_of_turn>\n<start_of_turn>model\n",
+   "ids": [
+    2,
+    105,
+    2364,
+    109,
+    10979,
+    106,
+    107,
+    105,
+    4368,
+    107
+   ]
+  },
+  {
+   "conversation": "empty_system",
+   "add_generation_prompt": true,
+   "enable_thinking": false,
+   "text": "<bos><start_of_turn>user\n\n\nHi<end_of_turn>\n<start_of_turn>model\n"
+  },
+  {
+   "conversation": "turns_prefill",
+   "continue_final_message": true,
+   "text": "<bos><start_of_turn>user\nWhat is 2 + 2?<end_of_turn>\n<start_of_turn>model\n2 + 2 = 4.<end_of_turn>\n<start_of_turn>user\nAnd times three?<end_of_turn>\n<start_of_turn>model\nTwelve"
+  },
+  {
+   "conversation": "turns",
+   "continue_final_message": true,
+   "add_generation_prompt": true,
+   "error": "continue_final_message and add_generation_prompt are not compatible. Use continue_final_message when you want the model to continue the final message, and add_generation_prompt when you want to add a "
+  }
+ ]
+}

@@ -5,31 +5,64 @@ from __future__ import annotations
 
 import json
 import os
-from collections.abc import Callable, Iterable, Iterator, Sequence
-from dataclasses import dataclass, field
+import sys
+import warnings
+from collections.abc import Iterable, Iterator, Sequence
+from dataclasses import astuple, dataclass, field
 from typing import Any
 
 from . import _native
 
 
 @dataclass(frozen=True, slots=True)
-class Completion:
-    """Generated text and token counts. Prompt tokens include chat formatting.
+class ToolCall:
+    """A function the model wants called. `arguments` is JSON text; `valid` says that it is
+    a complete object, not that it fits the tool's schema."""
 
-    A string stop can hide generated tokens. Times are seconds after encoding.
+    id: str | None
+    name: str
+    arguments: str
+    valid: bool
+
+
+@dataclass(frozen=True, slots=True)
+class Completion:
+    """An answer and its token counts. Prompt tokens include chat formatting;
+    `cached_tokens` of them were read before by the session.
+
+    `message` continues the conversation: append it to the messages. A string stop can
+    hide generated tokens. Times are seconds after encoding.
     """
 
     text: str
+    reasoning: str
+    tool_calls: tuple[ToolCall, ...]
     prompt_tokens: int
+    cached_tokens: int
     generated_tokens: int
     finish_reason: str
     first_token_time: float | None
     first_text_time: float | None
+    message: dict[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class Chunk:
+    """A piece of an answer: text, reasoning or a whole tool call. The last one has the
+    `completion`."""
+
+    text: str = ""
+    reasoning: str = ""
+    tool_call: ToolCall | None = None
+    completion: Completion | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class Checkpoint:
-    """Local source selection, readiness and original weight layout in bytes."""
+    """Local source selection, readiness and original weight layout in bytes.
+
+    `on_demand` bytes stay in the files and are read as they are needed.
+    """
 
     directory: str
     revision: str | None
@@ -39,6 +72,7 @@ class Checkpoint:
     bytes: int
     mapped: int
     copied: int
+    on_demand: int
     issues: tuple[dict[str, str], ...]
     warnings: tuple[str, ...]
     files: tuple[dict[str, Any], ...]
@@ -47,12 +81,21 @@ class Checkpoint:
     version: int
 
 
-def inspect(source: str | os.PathLike[str]) -> Checkpoint:
-    """Inspect metadata without loading weights or downloading a model."""
-    report = json.loads(_native._inspect(os.fspath(source)))
+def inspect(source: str | os.PathLike[str], revision: str | None = None) -> Checkpoint:
+    """Inspect metadata without loading weights or downloading a model. `revision` is a
+    branch, tag or commit in the local cache."""
+    report = json.loads(_native._inspect(os.fspath(source), revision))
     for key in ("issues", "warnings", "files"):
         report[key] = tuple(report[key])
     return Checkpoint(**report)
+
+
+def _caller() -> int:
+    """The `stacklevel` at which a warning names the code that called this module."""
+    level, frame = 1, sys._getframe(1)
+    while frame.f_back and frame.f_code.co_filename == __file__:
+        level, frame = level + 1, frame.f_back
+    return level
 
 
 class LocalModel:
@@ -67,26 +110,71 @@ class LocalModel:
         model._model = native
         return model
 
-    def generate(
+    def session(self, path: str | os.PathLike[str] | None = None) -> Session:
+        """What this model has read of a conversation: nothing, or what `Session.save` wrote."""
+        return Session(self, path)
+
+    def stream(
         self,
-        prompt: str,
+        prompt: str | Sequence[dict[str, Any]],
         *,
-        chat: bool = False,
-        max_tokens: int = 256,
+        tools: Sequence[dict[str, Any]] = (),
+        tool_choice: str = "auto",
+        strict: bool = False,
+        schema: Any = None,
+        regex: str | None = None,
+        grammar: str | None = None,
+        max_tokens: int = 2048,
+        min_tokens: int = 0,
         temperature: float = 0.0,
+        top_p: float = 0.0,
+        top_k: int = 0,
+        min_p: float = 0.0,
+        xtc_probability: float = 0.0,
+        xtc_threshold: float = 0.0,
+        repetition_penalty: float = 0.0,
+        presence_penalty: float = 0.0,
+        frequency_penalty: float = 0.0,
+        logit_bias: dict[int, float] | None = None,
         seed: int | None = None,
         stop: str | Iterable[str] = (),
-        on_text: Callable[[str], object] | None = None,
-    ) -> Completion:
-        """Generate greedily by default. Set chat=True to render a user message.
+        session: Session | None = None,
+        **template: Any,
+    ) -> Iterator[Chunk]:
+        """Answer messages, or complete a text. Greedy by default.
 
-        on_text receives each nonempty fragment synchronously. An exception in
-        the callback cancels generation and propagates to the caller.
+        Messages go through the checkpoint's chat template; reasoning and calls of `tools`
+        arrive apart from the text. Further keyword arguments are the template's variables
+        (`enable_thinking=False`); one that it does not read gives a warning. Leaving the loop ends the generation.
+
+        `schema` makes the text JSON that fits a JSON schema (a dict, or a Pydantic model);
+        `regex` and `grammar` (Lark, in llguidance's dialect) constrain it likewise.
+        `tool_choice="required"` makes the model call a tool, a tool's name that one, with
+        arguments that fit its schema. `strict=True` holds calls to their schemas also when
+        the model decides. Reasoning stays free.
+
+        With a `session`, only the part of the prompt that it has not read yet runs.
         """
-        if max_tokens < 0:
-            raise ValueError("max_tokens must be nonnegative")
-        if on_text is not None and not callable(on_text):
-            raise TypeError("on_text must be callable")
+        if min(max_tokens, min_tokens, top_k) < 0:
+            raise ValueError("max_tokens, min_tokens and top_k must be nonnegative")
+        sampler = make_sampler(
+            temperature,
+            top_p,
+            min_p,
+            top_k=top_k,
+            xtc_probability=xtc_probability,
+            xtc_threshold=xtc_threshold,
+        )
+        penalties = make_logits_processors(
+            logit_bias,
+            repetition_penalty,
+            presence_penalty=presence_penalty,
+            frequency_penalty=frequency_penalty,
+        )
+        text = prompt if isinstance(prompt, str) else None
+        if text is not None and (tools or template):
+            names = ", ".join(["tools"] * bool(tools) + list(template))
+            raise TypeError(f"{names} needs messages as the prompt")
         stops: list[str] = []
         for s in (stop,) if isinstance(stop, str) else stop:
             if len(stops) == 64:
@@ -96,9 +184,158 @@ class LocalModel:
             if not 0 < len(s) <= 1024 or len(s.encode()) > 1024:
                 raise ValueError("each stop must have 1 to 1024 UTF-8 bytes")
             stops.append(s)
-        return Completion(
-            *self._model.generate(prompt, chat, max_tokens, temperature, seed, stops, on_text)
+        calls = tool_choice if strict or tool_choice != "auto" else None
+        constraint = _constraint(schema, regex, grammar, calls)
+        if calls and not tools:
+            raise TypeError(f"{'strict' if strict else 'tool_choice'} needs tools")
+        if unread := template and self._model.unread(list(template), bool(tools)):
+            warnings.warn(
+                f"the chat template does not read {', '.join(unread)}",
+                stacklevel=_caller(),
+            )
+        if tools:
+            template["tools"] = list(tools)
+        chunks = self._model.chunks(
+            text,
+            json.dumps(list(prompt)) if text is None else "",
+            json.dumps(template),
+            max_tokens,
+            min_tokens,
+            sampler._native(),
+            penalties._native(),
+            seed,
+            stops,
+            constraint,
+            None if session is None else session._session,
         )
+        return _collect(chunks)
+
+    def generate(
+        self,
+        prompt: str | Sequence[dict[str, Any]],
+        *,
+        tools: Sequence[dict[str, Any]] = (),
+        tool_choice: str = "auto",
+        strict: bool = False,
+        schema: Any = None,
+        regex: str | None = None,
+        grammar: str | None = None,
+        max_tokens: int = 2048,
+        min_tokens: int = 0,
+        temperature: float = 0.0,
+        top_p: float = 0.0,
+        top_k: int = 0,
+        min_p: float = 0.0,
+        xtc_probability: float = 0.0,
+        xtc_threshold: float = 0.0,
+        repetition_penalty: float = 0.0,
+        presence_penalty: float = 0.0,
+        frequency_penalty: float = 0.0,
+        logit_bias: dict[int, float] | None = None,
+        seed: int | None = None,
+        stop: str | Iterable[str] = (),
+        session: Session | None = None,
+        **template: Any,
+    ) -> Completion:
+        """The whole answer of `stream`, which describes the options."""
+        for chunk in self.stream(
+            prompt,
+            tools=tools,
+            tool_choice=tool_choice,
+            strict=strict,
+            schema=schema,
+            regex=regex,
+            grammar=grammar,
+            max_tokens=max_tokens,
+            min_tokens=min_tokens,
+            temperature=temperature,
+            top_p=top_p,
+            top_k=top_k,
+            min_p=min_p,
+            xtc_probability=xtc_probability,
+            xtc_threshold=xtc_threshold,
+            repetition_penalty=repetition_penalty,
+            presence_penalty=presence_penalty,
+            frequency_penalty=frequency_penalty,
+            logit_bias=logit_bias,
+            seed=seed,
+            stop=stop,
+            session=session,
+            **template,
+        ):
+            if chunk.completion is not None:
+                return chunk.completion
+        raise RuntimeError("incomplete generation")
+
+
+class Session:
+    """Keeps what a model has read, so that the next prompt runs only from where it differs.
+
+    Pass it to every request of a conversation, with the whole conversation as the prompt.
+    It answers one request at a time.
+    """
+
+    def __init__(self, model: LocalModel, path: str | os.PathLike[str] | None = None):
+        self._session = _native._Session(model._model, path)
+
+    @property
+    def tokens(self) -> int:
+        """How many tokens it holds."""
+        return int(self._session.tokens)
+
+    def save(self, path: str | os.PathLike[str]) -> None:
+        """Write it to a file for `LocalModel.session(path)`."""
+        self._session.save(path)
+
+
+def _constraint(
+    schema: Any, regex: str | None, grammar: str | None, calls: str | None
+) -> tuple[str, str] | None:
+    """The kind and the text of what the output must look like."""
+    if schema is not None:
+        if hasattr(schema, "model_json_schema"):
+            schema = schema.model_json_schema()
+        schema = json.dumps(schema)
+    given = [
+        (kind, text)
+        for kind, text in (
+            ("schema", schema),
+            ("regex", regex),
+            ("grammar", grammar),
+            ("tools", calls),
+        )
+        if text is not None
+    ]
+    if len(given) > 1:
+        raise TypeError(
+            "only one of schema, regex, grammar and strict or forced tool calls can apply"
+        )
+    return given[0] if given else None
+
+
+def _collect(chunks: Any) -> Iterator[Chunk]:
+    text, reasoning, calls = [], [], []
+    for piece, thought, call, end in chunks:
+        text.append(piece)
+        reasoning.append(thought)
+        if call is not None:
+            calls.append(ToolCall(*call))
+        completion = None
+        if end is not None:
+            prompt_tokens, cached, generated_tokens, reason, first_token, first_text, message = end
+            completion = Completion(
+                "".join(text),
+                "".join(reasoning),
+                tuple(calls),
+                prompt_tokens,
+                cached,
+                generated_tokens,
+                reason,
+                first_token,
+                first_text,
+                json.loads(message),
+            )
+        yield Chunk(piece, thought, calls[-1] if call else None, completion)
 
 
 class Tokenizer:
@@ -156,6 +393,9 @@ class Sampler:
     xtc_threshold: float = 0.0
     xtc_special_tokens: tuple[int, ...] = ()
 
+    def _native(self) -> tuple[Any, ...]:
+        return astuple(self)
+
 
 def make_sampler(
     temp: float = 0.0,
@@ -192,6 +432,9 @@ class LogitsProcessors:
     presence_context_size: int = 20
     frequency_penalty: float = 0.0
     frequency_context_size: int = 20
+
+    def _native(self) -> tuple[Any, ...]:
+        return (list(self.logit_bias.items()), *astuple(self)[1:])
 
 
 def make_logits_processors(
@@ -264,30 +507,11 @@ def stream_generate(
     if max_tokens < 1:
         raise ValueError("max_tokens must be at least 1")
     ids = tokenizer.encode(prompt) if isinstance(prompt, str) else [int(t) for t in prompt]
-    s = sampler or Sampler()
-    p = logits_processors or LogitsProcessors()
     stream = model._model.stream(
         ids,
         max_tokens,
-        (
-            s.temp,
-            s.top_p,
-            s.min_p,
-            s.min_tokens_to_keep,
-            s.top_k,
-            s.xtc_probability,
-            s.xtc_threshold,
-            list(s.xtc_special_tokens),
-        ),
-        (
-            list(p.logit_bias.items()),
-            p.repetition_penalty,
-            p.repetition_context_size,
-            p.presence_penalty,
-            p.presence_context_size,
-            p.frequency_penalty,
-            p.frequency_context_size,
-        ),
+        (sampler or Sampler())._native(),
+        (logits_processors or LogitsProcessors())._native(),
         seed,
     )
     for response in stream:

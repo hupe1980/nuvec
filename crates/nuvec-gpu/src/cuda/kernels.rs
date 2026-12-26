@@ -138,22 +138,6 @@ pub struct Attention<'a> {
     /// Whether many f32 queries round their factors to eleven bits. Otherwise they are split in
     /// two, which keeps at least 21.
     pub tf32: bool,
-    /// Where each sequence's keys and values are, if they are paged.
-    pub pages: Option<Pages<'a>>,
-}
-
-/// The block tables of paged keys and values `[blocks, KV heads, pitch, width]`, whose `pitch`
-/// is a power of two. The output is then `[batch, heads, queries, width]` and always causal.
-#[derive(Debug, Clone, Copy)]
-pub struct Pages<'a> {
-    /// `[batch, columns]` block numbers, as i32.
-    pub tables: (&'a Buffer, usize),
-    /// Blocks per sequence.
-    pub columns: usize,
-    /// The positions the last query of each sequence sees, `[batch]` as i32.
-    pub lengths: (&'a Buffer, usize),
-    /// The cache's blocks.
-    pub blocks: usize,
 }
 
 impl<'a> Attention<'a> {
@@ -170,7 +154,6 @@ impl<'a> Attention<'a> {
             sinks: None,
             scale: 1.,
             tf32: false,
-            pages: None,
         }
     }
 }
@@ -189,10 +172,9 @@ pub fn attention(
     if !matches!(width, 64 | 128 | 256)
         || kv_heads == 0
         || !heads.is_multiple_of(kv_heads)
-        || (causal && queries > keys && op.pages.is_none())
+        || (causal && queries > keys)
         || keys == 0
-        || (op.pages.is_none() && pitch < keys)
-        || (op.pages.is_some() && !pitch.is_power_of_two())
+        || pitch < keys
         || op.window.is_some_and(|w| w == 0 || !causal)
     {
         return Err(invalid());
@@ -204,10 +186,7 @@ pub fn attention(
     let elements = |heads: usize, length: usize| bounded(rows(heads, length)?, width);
     let size = dtype.size();
     let asked = elements(heads, queries)?;
-    let held = match op.pages {
-        Some(p) => bounded(bounded(p.blocks, kv_heads)?, bounded(pitch, width)?)?,
-        None => elements(kv_heads, pitch)?,
-    };
+    let held = elements(kv_heads, pitch)?;
     let mut dst = dense_ptr((out, 0), asked, size)?;
     let [mut a, mut b, mut c] = [
         dense_ptr(op.queries, asked, size)?,
@@ -223,22 +202,7 @@ pub fn attention(
     let mut total = count(rows(heads, queries)?)?;
     let mut pitch = count(pitch)?;
     let (mut nq, mut nk) = (count(queries)?, count(keys)?);
-    let (mut tables, mut lengths, mut columns, mut held) = (0, 0, 0, 0);
-    if let Some(p) = op.pages {
-        tables = dense_ptr(p.tables, bounded(batch, p.columns)?, 4)?;
-        lengths = dense_ptr(p.lengths, batch, 4)?;
-        (columns, held) = (count(p.columns)?, count(p.blocks)?);
-    }
-    let mut shift = pitch.trailing_zeros();
-    let (program, blocks, threads) = if op.pages.is_some() && width <= 128 {
-        (Program::PagedAttention(dtype, width), total, 256)
-    } else if op.pages.is_some() {
-        (
-            Program::PagedAttention(dtype, width),
-            total.div_ceil(4),
-            128,
-        )
-    } else if width <= 128 && queries < TENSOR_ROWS {
+    let (program, blocks, threads) = if width <= 128 && queries < TENSOR_ROWS {
         (Program::DecodeAttention(dtype, width), total, 256)
     } else if width <= 128 {
         total = nh * count(batch * queries.div_ceil(ptx::PREFILL_QUERIES))?;
@@ -267,65 +231,158 @@ pub fn attention(
         (&raw mut pitch).cast(),
         (&raw mut window).cast(),
         (&raw mut sinks).cast(),
-        (&raw mut tables).cast(),
-        (&raw mut lengths).cast(),
-        (&raw mut columns).cast(),
-        (&raw mut shift).cast(),
-        (&raw mut held).cast(),
     ];
-    let used = if op.pages.is_some() { 19 } else { 14 };
-    device.launch(&f, (blocks, 1, 1), threads, &mut args[..used])
+    device.launch(&f, (blocks, 1, 1), threads, &mut args)
 }
 
-/// Copies token rows `x` `[tokens, heads, bytes]` into the slots `slots` (i32) of the paged cache
-/// `out` `[blocks, heads, block, bytes]`. Slots outside it are skipped. `block` is a power of two
-/// and `bytes` a multiple of 16.
-pub fn paged_write(
+/// A sequence's keys and values `[1, KV heads, pitch, width]`, and the positions its next query
+/// sees.
+#[derive(Debug, Clone, Copy)]
+pub struct StepCache<'a> {
+    /// Keys and values, contiguous.
+    pub cache: [(&'a Buffer, usize); 2],
+    /// Token slots per head.
+    pub pitch: usize,
+    /// The first position seen, and the query's own.
+    pub span: [usize; 2],
+}
+
+type Entries<T> = [T; ptx::STEP_SEQUENCES];
+/// The addresses of the keys and of the values, and the spans.
+type StepTables = ([Entries<u64>; 2], Entries<[u32; 3]>);
+
+/// The addresses and spans of `caches`, as the kernels take them. `elements` is a cache's size
+/// for one token slot.
+fn step_tables(caches: &[StepCache<'_>], elements: usize, size: usize) -> Result<StepTables> {
+    let invalid = || CudaError::InvalidArgument("attention step: invalid span or cache".into());
+    let mut at = [[0; ptx::STEP_SEQUENCES]; 2];
+    let mut spans = [[0; 3]; ptx::STEP_SEQUENCES];
+    for (i, c) in caches.iter().enumerate() {
+        let [first, last] = c.span;
+        if first > last || last >= c.pitch {
+            return Err(invalid());
+        }
+        for (at, &side) in at.iter_mut().zip(&c.cache) {
+            at[i] = dense_ptr(side, bounded(c.pitch, elements)?, size)?;
+            if !at[i].is_multiple_of(16) {
+                return Err(invalid());
+            }
+        }
+        spans[i] = [count(c.pitch)?, count(first)?, count(last + 1)?];
+    }
+    Ok((at, spans))
+}
+
+/// Copies the new keys and values `[sequences, KV heads, width]` of `rows` to the last position
+/// of each sequence's span. The caller holds the caches exclusively.
+pub fn step_write(
     device: &'static Device,
-    out: &mut Buffer,
-    [blocks, heads, block]: [usize; 3],
-    x: (&Buffer, usize),
-    slots: (&Buffer, usize),
-    [tokens, bytes]: [usize; 2],
+    dtype: DType,
+    caches: &[StepCache<'_>],
+    rows: [(&Buffer, usize); 2],
+    [heads, width]: [usize; 2],
 ) -> Result<()> {
-    let invalid = || CudaError::InvalidArgument("paged_write: invalid extent".into());
-    if !block.is_power_of_two() || bytes == 0 || !bytes.is_multiple_of(ptx::PAGE_CHUNK) {
-        return Err(invalid());
+    let bytes = width * dtype.size();
+    if bytes == 0 || heads == 0 || !bytes.is_multiple_of(ptx::COPY_CHUNK) {
+        return Err(CudaError::InvalidArgument("step_write: invalid row".into()));
     }
-    let chunks = bytes / ptx::PAGE_CHUNK;
-    let capacity = bounded(blocks, block)?;
-    let whole = bounded(bounded(capacity, heads)?, chunks)?;
-    let copied = bounded(bounded(tokens, heads)?, chunks)?;
-    if copied == 0 || whole == 0 {
-        return Ok(());
+    let mut chunks = count(bytes / ptx::COPY_CHUNK)?;
+    let row = heads * width;
+    let f = device.function(Program::StepWrite)?;
+    for (i, caches) in caches.chunks(ptx::STEP_SEQUENCES).enumerate() {
+        let (sides, mut spans) = step_tables(caches, row, dtype.size())?;
+        // The keys' caches, then the values'.
+        let mut to = [0_u64; 2 * ptx::STEP_SEQUENCES];
+        to[..caches.len()].copy_from_slice(&sides[0][..caches.len()]);
+        to[caches.len()..2 * caches.len()].copy_from_slice(&sides[1][..caches.len()]);
+        let mut from = [0_u64; 2];
+        for (from, (buffer, offset)) in from.iter_mut().zip(rows) {
+            let offset = offset + i * ptx::STEP_SEQUENCES * row;
+            *from = dense_ptr((buffer, offset), caches.len() * row, dtype.size())?;
+            if !from.is_multiple_of(16) {
+                return Err(CudaError::InvalidArgument(
+                    "step_write: unaligned rows".into(),
+                ));
+            }
+        }
+        let (mut sequences, mut heads) = (count(caches.len())?, count(heads)?);
+        let mut n = count(2 * caches.len() * row * dtype.size() / ptx::COPY_CHUNK)?;
+        device.launch(
+            &f,
+            (n.div_ceil(BLOCK), 1, 1),
+            BLOCK,
+            &mut [
+                to.as_mut_ptr().cast(),
+                from.as_mut_ptr().cast(),
+                spans.as_mut_ptr().cast(),
+                (&raw mut n).cast(),
+                (&raw mut sequences).cast(),
+                (&raw mut heads).cast(),
+                (&raw mut chunks).cast(),
+            ],
+        )?;
     }
-    // Offsets in units of the operands' chunks.
-    let mut dst = dense_ptr((out, 0), whole, ptx::PAGE_CHUNK)?;
-    let mut src = dense_ptr(x, copied, ptx::PAGE_CHUNK)?;
-    let mut slots = dense_ptr(slots, tokens, 4)?;
-    let [mut n, mut heads, mut chunks, mut capacity] = [
-        count(copied)?,
-        count(heads)?,
-        count(chunks)?,
-        count(capacity)?,
-    ];
-    let mut shift = block.trailing_zeros();
-    let f = device.function(Program::PagedWrite)?;
-    device.launch(
-        &f,
-        (n.div_ceil(BLOCK), 1, 1),
-        BLOCK,
-        &mut [
-            (&raw mut dst).cast(),
-            (&raw mut src).cast(),
-            (&raw mut slots).cast(),
-            (&raw mut n).cast(),
-            (&raw mut heads).cast(),
-            (&raw mut chunks).cast(),
-            (&raw mut shift).cast(),
-            (&raw mut capacity).cast(),
-        ],
-    )
+    Ok(())
+}
+
+/// One query `[sequences, heads, width]` per sequence over the keys and values of its own cache,
+/// with the bits of [`attention`] for that sequence alone.
+#[allow(clippy::too_many_arguments)]
+pub fn step_attention(
+    device: &'static Device,
+    dtype: DType,
+    out: &mut Buffer,
+    queries: (&Buffer, usize),
+    caches: &[StepCache<'_>],
+    [heads, kv_heads, width]: [usize; 3],
+    mut scale: f32,
+    sinks: Option<(&Buffer, usize)>,
+) -> Result<()> {
+    if !matches!(width, 64 | 128 | 256) || kv_heads == 0 || !heads.is_multiple_of(kv_heads) {
+        return Err(CudaError::InvalidArgument(
+            "step_attention: invalid heads".into(),
+        ));
+    }
+    let row = bounded(heads, width)?;
+    let mut sinks = sinks.map_or(Ok(0), |s| dense_ptr(s, heads, dtype.size()))?;
+    let (mut nh, mut ratio) = (count(heads)?, count(heads / kv_heads)?);
+    let f = device.function(Program::StepAttention(dtype, width))?;
+    for (i, caches) in caches.chunks(ptx::STEP_SEQUENCES).enumerate() {
+        let ([mut keys, mut values], mut spans) =
+            step_tables(caches, kv_heads * width, dtype.size())?;
+        let first = i * ptx::STEP_SEQUENCES * row;
+        let n = bounded(caches.len(), row)?;
+        let mut dst = dense_ptr((&*out, first), n, dtype.size())?;
+        let mut q = dense_ptr((queries.0, queries.1 + first), n, dtype.size())?;
+        if !q.is_multiple_of(16) {
+            return Err(CudaError::InvalidArgument(
+                "step_attention: unaligned queries".into(),
+            ));
+        }
+        let mut rows = count(caches.len() * heads)?;
+        let (blocks, threads) = match width {
+            256 => (rows.div_ceil(4), 128),
+            _ => (rows, 256),
+        };
+        device.launch(
+            &f,
+            (blocks, 1, 1),
+            threads,
+            &mut [
+                (&raw mut dst).cast(),
+                (&raw mut q).cast(),
+                keys.as_mut_ptr().cast(),
+                values.as_mut_ptr().cast(),
+                spans.as_mut_ptr().cast(),
+                (&raw mut rows).cast(),
+                (&raw mut nh).cast(),
+                (&raw mut ratio).cast(),
+                (&raw mut scale).cast(),
+                (&raw mut sinks).cast(),
+            ],
+        )?;
+    }
+    Ok(())
 }
 
 fn dense_ptr((buffer, offset): (&Buffer, usize), len: usize, bytes: usize) -> Result<u64> {
@@ -485,7 +542,8 @@ fn bounded(rows: usize, width: usize) -> Result<usize> {
         .ok_or_else(|| CudaError::InvalidArgument("invalid CUDA row dimensions".into()))
 }
 
-/// Rotate head rows with one device-resident initial position. `strides` are the elements from
+/// Rotate head rows from initial positions on the device: `positions` of them, each for as many
+/// heads in a row. `strides` are the elements from
 /// a row of `x` to the next and from a head to the next; the output is contiguous. The `width /
 /// 2` wavelengths of `freqs` replace the powers of `base`.
 #[allow(clippy::too_many_arguments)]
@@ -495,7 +553,7 @@ pub fn rotate_pairs(
     out: &mut Buffer,
     x: (&Buffer, usize),
     strides: [usize; 2],
-    offset: (&Buffer, usize),
+    (offset, positions): ((&Buffer, usize), usize),
     [rows, length, width]: [usize; 3],
     [base, mut scale]: [f32; 2],
     freqs: Option<(&Buffer, usize)>,
@@ -503,11 +561,16 @@ pub fn rotate_pairs(
 ) -> Result<()> {
     let n = bounded(rows, width)?;
     let half = width / 2;
-    if !width.is_multiple_of(2) || length == 0 || !rows.is_multiple_of(length) {
+    let heads = rows / length.max(1);
+    if !width.is_multiple_of(2)
+        || rows != heads * length
+        || positions == 0
+        || !heads.is_multiple_of(positions)
+    {
         return Err(CudaError::InvalidArgument("invalid rotation shape".into()));
     }
     let mut dst = dense_ptr((out, 0), n, dtype.size())?;
-    let steps = [length - 1, (rows / length).saturating_sub(1)];
+    let steps = [length - 1, heads - 1];
     let span = steps
         .iter()
         .zip(&strides)
@@ -515,7 +578,8 @@ pub fn rotate_pairs(
         .ok_or_else(|| CudaError::InvalidArgument("rotation strides overflow".into()))?;
     let mut src = dense_ptr(x, span, dtype.size())?;
     let [mut row, mut head] = [count(strides[0])?, count(strides[1])?];
-    let mut pos = dense_ptr(offset, 1, 4)?;
+    let mut pos = dense_ptr(offset, positions, 4)?;
+    let mut sharing = count(heads / positions)?;
     let mut exponent = -base.log2() / half as f32;
     let (mut pairs, mut half, mut len) = (count(n / 2)?, count(half)?, count(length)?);
     let mut interleaved = u32::from(traditional);
@@ -538,6 +602,7 @@ pub fn rotate_pairs(
             (&raw mut row).cast(),
             (&raw mut head).cast(),
             (&raw mut freqs).cast(),
+            (&raw mut sharing).cast(),
         ],
     )
 }
@@ -550,7 +615,7 @@ pub fn rotate_pairs(
 pub fn norm_rope(
     device: &'static Device,
     dtype: DType,
-    (out, target): (&mut Buffer, RopeTarget<'_>),
+    (out, target): (&mut Buffer, RopeTarget),
     x: (&Buffer, usize),
     strides: [usize; 3],
     norm: Option<((&Buffer, usize), f32)>,
@@ -566,34 +631,13 @@ pub fn norm_rope(
     let blocks = bounded(batch, heads)?;
     let rows = bounded(blocks, length)?;
     bounded(rows, width)?;
-    let (mut slots, mut shift, mut tokens) = (0, 0, 0);
-    // The first element, the tokens per head and the elements held.
-    let (at, capacity, whole) = match target {
-        RopeTarget::Heads { at, capacity } => {
-            if at.checked_add(length).is_none_or(|end| end > capacity) {
-                return Err(invalid("the rows exceed the output"));
-            }
-            (
-                at * width,
-                capacity,
-                bounded(blocks, bounded(capacity, width)?)?,
-            )
-        }
-        RopeTarget::Pages {
-            blocks,
-            block,
-            slots: s,
-        } => {
-            if !block.is_power_of_two() {
-                return Err(invalid("blocks hold a power of two tokens"));
-            }
-            slots = dense_ptr(s, bounded(batch, length)?, 4)?;
-            (shift, tokens) = (block.trailing_zeros(), count(bounded(blocks, block)?)?);
-            let whole = bounded(bounded(blocks, heads)?, bounded(block, width)?)?;
-            (0, block, whole)
-        }
-    };
-    let mut dst = dense_ptr((out, 0), whole, dtype.size())? + (at * dtype.size()) as u64;
+    let RopeTarget { at, capacity } = target;
+    if at.checked_add(length).is_none_or(|end| end > capacity) {
+        return Err(invalid("the rows exceed the output"));
+    }
+    let whole = bounded(blocks, bounded(capacity, width)?)?;
+    let at = (at * width * dtype.size()) as u64;
+    let mut dst = dense_ptr((out, 0), whole, dtype.size())? + at;
     let span = [length, heads, batch]
         .iter()
         .zip(&strides)
@@ -636,32 +680,17 @@ pub fn norm_rope(
             (&raw mut epsilon).cast(),
             (&raw mut freqs).cast(),
             (&raw mut positions).cast(),
-            (&raw mut slots).cast(),
-            (&raw mut shift).cast(),
-            (&raw mut tokens).cast(),
         ],
     )
 }
 
-/// Where [`norm_rope`] writes its rows.
+/// Where [`norm_rope`] writes its rows, in `[batch, heads, capacity, width]`.
 #[derive(Debug, Clone, Copy)]
-pub enum RopeTarget<'a> {
-    /// `[batch, heads, capacity, width]`, from token `at` on.
-    Heads {
-        /// The first row's token.
-        at: usize,
-        /// Tokens per head.
-        capacity: usize,
-    },
-    /// The paged cache `[blocks, heads, block, width]`. Slots outside it are skipped.
-    Pages {
-        /// The cache's blocks.
-        blocks: usize,
-        /// Tokens per block, a power of two.
-        block: usize,
-        /// The token slot of each row, `[batch, length]` as i32.
-        slots: (&'a Buffer, usize),
-    },
+pub struct RopeTarget {
+    /// The first row's token.
+    pub at: usize,
+    /// Tokens per head.
+    pub capacity: usize,
 }
 
 /// Whether [`gemm`] takes the transpose of a dense `y` `[n, k]`.

@@ -9,8 +9,9 @@
 //! Submissions are numbered. A block remembers the last that wrote it, and each evaluation ends
 //! with a fence, so that a read waits for its producer and not for the work after it.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::ffi::c_void;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -40,24 +41,82 @@ struct Kernel {
     after: Set,
 }
 
-/// Who used the memory of the launches that wait in the queue.
+/// A block of device memory.
 #[derive(Default)]
+struct Block {
+    size: usize,
+    /// The last submission that wrote it.
+    written: u64,
+    /// The turn of the queue that the next two are about.
+    turn: u64,
+    /// The last launch that writes it, and those that read it since.
+    writer: Set,
+    readers: Set,
+}
+
+/// Blocks start at multiples of 8 at least. A large kernel looks up a hundred of them.
+#[derive(Default)]
+struct AddressHasher(u64);
+
+impl Hasher for AddressHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        bytes.iter().for_each(|&b| self.write_u64(b.into()));
+    }
+    fn write_u64(&mut self, n: u64) {
+        self.0 = (self.0 ^ n)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            .rotate_left(26);
+    }
+}
+
+/// Who used the memory of the launches that wait in the queue.
 struct Order {
-    /// The start and size of every block of device memory.
-    blocks: BTreeMap<sys::CUdeviceptr, usize>,
-    /// The last writer of a block, and its readers since.
-    used: HashMap<sys::CUdeviceptr, [Set; 2]>,
+    /// Every block of device memory, by its start.
+    blocks: HashMap<sys::CUdeviceptr, Block, BuildHasherDefault<AddressHasher>>,
+    /// The starts in order, for addresses within a block.
+    starts: BTreeSet<sys::CUdeviceptr>,
+    /// Goes up whenever the queue starts its launches.
+    turn: u64,
     /// Each launch with all that it waits for, directly or not.
     reach: Vec<Set>,
-    /// The last submission that wrote a block.
-    written: HashMap<sys::CUdeviceptr, u64>,
+}
+
+impl Default for Order {
+    fn default() -> Self {
+        Self {
+            blocks: HashMap::default(),
+            starts: BTreeSet::new(),
+            turn: 1,
+            reach: Vec::new(),
+        }
+    }
 }
 
 impl Order {
-    /// The block that holds `address`.
-    fn block(&self, address: u64) -> Option<sys::CUdeviceptr> {
-        let (&start, &size) = self.blocks.range(..=address).next_back()?;
-        (address - start < size as u64).then_some(start)
+    fn insert(&mut self, start: sys::CUdeviceptr, size: usize) {
+        let block = Block {
+            size,
+            ..Block::default()
+        };
+        self.blocks.insert(start, block);
+        self.starts.insert(start);
+    }
+
+    fn remove(&mut self, start: sys::CUdeviceptr) {
+        self.blocks.remove(&start);
+        self.starts.remove(&start);
+    }
+
+    /// The start of the block that holds `address`.
+    fn holder(&self, address: u64) -> Option<sys::CUdeviceptr> {
+        if self.blocks.contains_key(&address) {
+            return Some(address);
+        }
+        let start = *self.starts.range(..=address).next_back()?;
+        (address - start < self.blocks[&start].size as u64).then_some(start)
     }
 
     /// The launches that submission `number` waits for, given the addresses it reads and writes.
@@ -65,24 +124,32 @@ impl Order {
     fn next(&mut self, number: u64, addresses: impl Iterator<Item = (u64, Use)>) -> Set {
         let bit = 1 << self.reach.len();
         let mut waits = 0;
-        // All reads before the writes: a kernel may do both to one block.
-        let mut touched: Vec<_> = addresses
-            .filter_map(|(address, of)| Some((self.block(address)?, of == Use::Write)))
-            .collect();
-        touched.sort_unstable_by_key(|&(_, writes)| writes);
-        for &(block, writes) in &touched {
-            let [writer, readers] = self.used.entry(block).or_default();
-            waits |= *writer | if writes { *readers } else { 0 };
-        }
-        for (block, writes) in touched {
-            let [writer, readers] = self.used.entry(block).or_default();
-            if writes {
-                (*writer, *readers) = (bit, 0);
-                self.written.insert(block, number);
+        let mut writes = Vec::new();
+        // All reads before the writes: a kernel may do both to one block. Address 0 stands for
+        // an operand that is not there.
+        for (address, of) in addresses.filter(|&(address, _)| address != 0) {
+            let Some(start) = self.holder(address) else {
+                continue;
+            };
+            let block = self.blocks.get_mut(&start).expect("a holder is a block");
+            if block.turn != self.turn {
+                (block.turn, block.writer, block.readers) = (self.turn, 0, 0);
+            }
+            waits |= block.writer;
+            if of == Use::Write {
+                waits |= block.readers;
+                writes.push(start);
             } else {
-                *readers |= bit;
+                block.readers |= bit;
             }
         }
+        for start in writes {
+            if let Some(block) = self.blocks.get_mut(&start) {
+                (block.writer, block.readers, block.written) = (bit, 0, number);
+            }
+        }
+        // It does not wait for itself where it reads and writes a block.
+        waits &= !bit;
         let (mut direct, mut reach) = (0, 0);
         while waits & !reach != 0 {
             let last = (MOST - 1) - (waits & !reach).leading_zeros() as usize;
@@ -93,8 +160,14 @@ impl Order {
         direct
     }
 
+    /// Whether a launch of the queue uses the block at `start`.
+    fn uses(&self, start: sys::CUdeviceptr) -> bool {
+        let block = self.blocks.get(&start);
+        block.is_some_and(|b| b.turn == self.turn)
+    }
+
     fn clear(&mut self) {
-        self.used.clear();
+        self.turn += 1;
         self.reach.clear();
     }
 }
@@ -175,7 +248,8 @@ struct State {
     clock: u64,
     /// Whether the driver refused a graph. Kernels start one by one from then on.
     refused: bool,
-    /// Why a launch failed that no wait has reported yet.
+    /// Why the first launch failed. Whatever came after it may be missing, so every wait
+    /// reports it.
     failed: Option<CudaError>,
     /// Ends of evaluations, oldest first: the submissions so far, and the event after them.
     fences: VecDeque<(u64, sys::CUevent)>,
@@ -221,14 +295,12 @@ impl Queue {
 
     /// Takes note of a new block of device memory.
     pub(crate) fn owns(&self, block: sys::CUdeviceptr, size: usize) {
-        self.lock().order.blocks.insert(block, size);
+        self.lock().order.insert(block, size);
     }
 
     /// Forgets a block before the driver gets it back. Nothing in the queue may use it.
     pub(crate) fn disowns(&self, block: sys::CUdeviceptr) {
-        let mut s = self.lock();
-        s.order.blocks.remove(&block);
-        s.order.written.remove(&block);
+        self.lock().order.remove(block);
     }
 
     /// Submissions so far.
@@ -240,7 +312,7 @@ impl Queue {
     /// before the queue otherwise.
     pub(crate) fn flush_uses(&self, block: sys::CUdeviceptr) {
         let mut s = self.lock();
-        if s.order.used.contains_key(&block) {
+        if s.order.uses(block) {
             self.start(&mut s);
         }
     }
@@ -250,13 +322,19 @@ impl Queue {
     pub(crate) fn wrote(&self, block: sys::CUdeviceptr) -> u64 {
         let mut s = self.lock();
         let number = self.submitted.fetch_add(1, Ordering::AcqRel) + 1;
-        s.order.written.insert(block, number);
+        if let Some(block) = s.order.blocks.get_mut(&block) {
+            block.written = number;
+        }
         number
     }
 
     /// The last submission that wrote `block`; 0 for none.
     pub(crate) fn written(&self, block: sys::CUdeviceptr) -> u64 {
-        self.lock().order.written.get(&block).copied().unwrap_or(0)
+        self.lock()
+            .order
+            .blocks
+            .get(&block)
+            .map_or(0, |b| b.written)
     }
 
     /// The first remembered end of an evaluation after submission `number`: the submissions it
@@ -280,14 +358,16 @@ impl Queue {
         let work = &mut s.work;
         let mut addresses = Vec::new();
         for (argument, of) in arguments {
-            work.starts.push(work.values.len());
+            let start = work.values.len();
+            work.starts.push(start);
             work.values.extend(argument.chunks(8).map(|part| {
                 let mut word = [0; 8];
                 word[..part.len()].copy_from_slice(part);
                 u64::from_ne_bytes(word)
             }));
             if of != Use::Value {
-                addresses.extend(work.values.last().map(|&address| (address, of)));
+                // One address, or an array of them.
+                addresses.extend(work.values[start..].iter().map(|&address| (address, of)));
             }
         }
         work.ends.push([work.starts.len(), work.values.len()]);
@@ -355,9 +435,9 @@ impl Queue {
         Ok(())
     }
 
-    /// The failure of a launch, once.
+    /// The first failure of a launch.
     pub(crate) fn failure(&self) -> Result<()> {
-        self.lock().failed.take().map_or(Ok(()), Err)
+        self.lock().failed.clone().map_or(Ok(()), Err)
     }
 
     fn start(&self, s: &mut State) {
@@ -532,9 +612,9 @@ mod tests {
     fn launches_wait_for_the_memory_they_need() {
         use Use::{Read, Write};
         let mut order = Order::default();
-        order
-            .blocks
-            .extend([(100, 50), (200, 50), (300, 50), (400, 50)]);
+        for start in [100, 200, 300, 400] {
+            order.insert(start, 50);
+        }
         let mut next = |uses: &[(u64, Use)]| order.next(1, uses.iter().copied());
         assert_eq!(next(&[(100, Write), (400, Read)]), 0);
         // Another part of a block counts as the block; an address outside of all is none.
@@ -551,7 +631,8 @@ mod tests {
         order.clear();
         assert_eq!(order.next(2, [(200, Read)].into_iter()), 0);
         // A read leaves a block's last writer as it was.
-        assert_eq!(order.written[&200], 1);
+        assert_eq!(order.blocks[&200].written, 1);
+        assert!(order.uses(200) && !order.uses(100));
         // The last bit of a set.
         order.clear();
         for i in 0..MOST {

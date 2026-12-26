@@ -82,7 +82,7 @@
 //!   normalisation, RoPE, sort, scan), MLX-compatible affine [quantization](Array::quantize) and
 //!   custom kernels from source ([`fast::MetalKernel`]).
 //! - **Indexing** as MLX's `x[...]` ([`Array::i`]) and functional updates ([`Array::at`]).
-//! - **Evaluation** on Metal when available, submitted asynchronously ([`async_eval`],
+//! - **Evaluation** on the GPU (Metal or CUDA) when one is ready, submitted asynchronously ([`async_eval`],
 //!   [`schedule`]), or on the CPU; memory limits and wired memory in [`memory`], device
 //!   facts in [`metal`].
 //! - **I/O** ([`io`]): safetensors, GGUF and npy, memory-mapped without a copy.
@@ -92,8 +92,8 @@
 //! share work. A transform (`grad`, `vmap`, `compile`, …) traces on the calling thread:
 //! evaluating its tracers on another thread inside it (rayon, say) is unsupported.
 //!
-//! [`device_report`] tells which backends are ready. Operations without a CUDA kernel, such as
-//! `linalg`, return an error there: run them inside [`with_stream`] on the CPU.
+//! [`device_report`] tells which backends are ready. Operations without a kernel on the GPU,
+//! such as `linalg`, run on the CPU.
 //!
 //! The crate root holds the types, [`array!`], evaluation, transforms and streams; the
 //! operations are [`Array`] methods with their free-function mirrors in [`ops`];
@@ -122,7 +122,7 @@
 //!   low bits than its one-row product. The row-wise operations of a decode step are
 //!   row-independent always: `rms_norm`, `add_rms_norm`, `rope` and `norm_rope` with
 //!   per-row offsets, element-wise operations, vector attention over equal key lengths,
-//!   `gated_delta` and `gated_delta_slots`. The same
+//!   and `gated_delta`. The same
 //!   rules hold on the CPU, there for products of up to 16 rows.
 //! - **Batch items of quantized products:** under [`with_row_exact`], a quantized product
 //!   over `[B, L, K]` (tiled, `L` above the matrix-vector limit) gives each item the bits of
@@ -138,9 +138,9 @@
 //!   [`with_row_exact`], a verification step decodes exactly the tokens serial decoding
 //!   would.
 //! - **Sliding windows:** a vector-kernel attention row with a window gives the bits of
-//!   the unmasked one-query call over exactly its window's keys, so a compacted contiguous
-//!   cache and the paged cache give the same bits (a `Batcher` serves window models'
-//!   row-exact requests their solo tokens).
+//!   the unmasked one-query call over exactly its window's keys, however
+//!   the cache holds them (a `Batcher` serves window models' row-exact requests their solo
+//!   tokens).
 //! - **Routing is pure:** which kernel runs depends only on shapes, dtypes, options, the
 //!   row-exact mode and the GPU generation, never on memory state
 //!   ([`fast::plan_attention`] reports it).
@@ -367,6 +367,9 @@ mod site_doctests {
     #[cfg(feature = "lm")]
     #[doc = include_str!("../../../site/content/docs/llm.md")]
     pub struct Llm;
+    #[cfg(feature = "lm")]
+    #[doc = include_str!("../../../site/content/docs/serving.md")]
+    pub struct Serving;
     #[cfg(feature = "lm")]
     #[doc = include_str!("../../../site/content/docs/speculative-decoding.md")]
     pub struct SpeculativeDecoding;

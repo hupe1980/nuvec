@@ -1,7 +1,7 @@
 missing directory: <dir>/nuvec-nope: not a local directory or a Hub id (owner/name)
 uncached hub id: nuvec-test/not-downloaded: not a local directory and not in the Hugging Face cache at <dir>/nuvec-errors-cache; download it with `nuvec pull nuvec-test/not-downloaded` or `LocalModel::from_hub`
 no config.json: <dir>/nuvec-errors-no-config: no config.json; a model directory holds config.json, tokenizer.json and model*.safetensors, as mlx-community checkpoints do
-unsupported family: config.json: unsupported model type "nuvec_unknown"; supported: llama, mistral, qwen2, qwen3, qwen3_5, qwen3_moe, gpt_oss, gemma4, granitemoehybrid, lfm2, lfm2_moe
+unsupported family: config.json: unsupported model type "nuvec_unknown"; supported: llama, mistral, mistral3, ministral3, qwen2, qwen2_vl, qwen2_5_vl, qwen3, qwen3_vl, qwen3_moe, qwen3_vl_moe, qwen3_5, qwen3_5_moe, qwen4_moe, gpt_oss, gemma2, gemma3, gemma4, granitemoehybrid, lfm2, lfm2_vl, lfm2_moe
 no tokenizer: <dir>/nuvec-errors-no-tokenizer: no tokenizer.json; a model directory holds config.json, tokenizer.json and model*.safetensors, as mlx-community checkpoints do
 no weights: <dir>/nuvec-errors-no-weights: no model*.safetensors files
 corrupt weights: <dir>/nuvec-errors-corrupt/model.safetensors: safetensors: header larger than the file or 100 MB
@@ -9,7 +9,7 @@ malformed config: <dir>/nuvec-errors-bad-json/config.json: JSON: string expected
 invalid hub id: a/b/c: not a Hub id (expected owner/name)
 offline and uncached: nuvec-test/not-downloaded: offline (HF_HUB_OFFLINE) and not in the cache; run `nuvec pull nuvec-test/not-downloaded` with network access
 missing GPU: No backend for device gpu:7: this build or machine has no such Metal or CUDA device. Use the CPU, or run `nuvec doctor` to see the devices.
-no chat template: this checkpoint has no chat template; use Prompt::Raw, or add chat_template.jinja to the model directory
+no chat template: this checkpoint has no chat template; pass the prompt as text, or add chat_template.jinja to the model directory
 empty prompt: generate: empty prompt
 token outside vocabulary: generate: prompt token outside the model vocabulary
 negative temperature: sampler: temperature must be finite and at least 0, got -1

@@ -17,6 +17,9 @@ const NAMES: [&str; 7] = [
     "mask_token",
 ];
 
+/// Qwen 4's chat format.
+const QWEN4: &str = include_str!("chat/qwen4.jinja");
+
 /// A checkpoint's tokenizer configuration: the named special tokens and the chat templates.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct TokenizerConfig {
@@ -26,6 +29,9 @@ pub struct TokenizerConfig {
     pub special_tokens: Vec<(String, String)>,
     /// The chat templates as `(name, source)`. A single template is named `default`.
     pub templates: Vec<(String, String)>,
+    /// mlx-lm's name of the tool-call format (`tool_parser_type`), if the checkpoint names one
+    /// ([`crate::ToolFormat::from_name`]).
+    pub tool_parser: Option<String>,
 }
 
 impl TokenizerConfig {
@@ -37,7 +43,8 @@ impl TokenizerConfig {
     ///   of `{name, template}`), replaced by `chat_template.jinja` (`default`) and
     ///   `additional_chat_templates/*.jinja` (named by file stem) when those exist.
     ///
-    /// Missing files give the defaults.
+    /// Missing files give the defaults. A checkpoint of a format that ships only as Python code
+    /// (Qwen 4's) gets nuvec's template for it.
     pub fn from_dir(dir: impl AsRef<Path>) -> Result<Self> {
         let dir = dir.as_ref();
         let config = read_json(&dir.join("tokenizer_config.json"))?.unwrap_or(Json::Null);
@@ -51,6 +58,24 @@ impl TokenizerConfig {
             for (name, value) in &mut tokens {
                 if let Some(v) = map.get(name) {
                     *value = content(v);
+                }
+            }
+        }
+        // The defaults of transformers' `GemmaTokenizer`, for names no file sets.
+        if let Some("GemmaTokenizer" | "GemmaTokenizerFast") =
+            config.get("tokenizer_class").and_then(Json::as_str)
+        {
+            for (name, value) in &mut tokens {
+                let default = match name.as_str() {
+                    "bos_token" => "<bos>",
+                    "eos_token" => "<eos>",
+                    "unk_token" => "<unk>",
+                    "pad_token" => "<pad>",
+                    "mask_token" => "<mask>",
+                    _ => continue,
+                };
+                if config.get(name).is_none() {
+                    value.get_or_insert_with(|| default.to_owned());
                 }
             }
         }
@@ -119,12 +144,20 @@ impl TokenizerConfig {
         if !files.is_empty() {
             templates = files;
         }
+        let class = config.get("tokenizer_class").and_then(Json::as_str);
+        if templates.is_empty() && class == Some("Qwen4Tokenizer") {
+            templates.push(("default".to_owned(), QWEN4.to_owned()));
+        }
         Ok(Self {
             special_tokens: tokens
                 .into_iter()
                 .filter_map(|(n, v)| v.map(|v| (n, v)))
                 .collect(),
             templates,
+            tool_parser: config
+                .get("tool_parser_type")
+                .and_then(Json::as_str)
+                .map(str::to_owned),
         })
     }
 

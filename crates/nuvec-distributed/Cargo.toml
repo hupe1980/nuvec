@@ -16,12 +16,14 @@ categories = ["science", "network-programming"]
 
 [features]
 default = ["metal"]
-metal = ["nuvec-core/metal"]
+metal = ["nuvec-core/metal", "nuvec-io/metal"]
 # The experimental JACCL backend (RDMA over Thunderbolt 5); see the crate docs.
 jaccl = []
 
 [dependencies]
 nuvec-core.workspace = true
+# JSON host and device files.
+nuvec-io.workspace = true
 # Pre-shared-key authentication of every connection (HMAC-SHA256, and HKDF over it).
 sha2.workspace = true
 hmac.workspace = true

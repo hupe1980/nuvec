@@ -241,7 +241,10 @@ fn main() -> nuvec::Result<()> {
                     .filter(|(i, _)| *i != winner)
                     .map(|(_, value)| *value)
                     .fold(f32::NEG_INFINITY, f32::max);
-                differs = Some((t, *want, token, top2[t], values[winner] - runner_up));
+                // One bf16 step at the best logit's magnitude: 8 significant bits.
+                let best = last.max(..).astype(nuvec::DType::F32).item::<f32>()?.abs();
+                let step = f64::from((best.log2().floor() - 7.0).exp2());
+                differs = Some((t, *want, token, top2[t], values[winner] - runner_up, step));
                 break;
             }
         }
@@ -257,8 +260,8 @@ fn main() -> nuvec::Result<()> {
                     println!("case {i:2} ({:5} tokens): identical", prompt.len());
                 }
             }
-            Some((t, want, got, mlx_margin, margin)) => {
-                if mlx_margin <= 0.125 + 1e-6 {
+            Some((t, want, got, mlx_margin, margin, step)) => {
+                if mlx_margin <= step + 1e-6 {
                     ties += 1;
                 }
                 if json_lines {
@@ -268,7 +271,7 @@ fn main() -> nuvec::Result<()> {
                     );
                 } else {
                     println!(
-                        "case {i:2} ({:5} tokens): step {t}: mlx-lm {want}, nuvec {got}; margins mlx-lm {mlx_margin:.4}, nuvec {margin:.4}",
+                        "case {i:2} ({:5} tokens): step {t}: mlx-lm {want}, nuvec {got}; margins mlx-lm {mlx_margin:.4}, nuvec {margin:.4}, bf16 step {step:.4}",
                         prompt.len()
                     );
                 }

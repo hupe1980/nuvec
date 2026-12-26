@@ -55,7 +55,7 @@
 //! # }
 //! ```
 //!
-//! Each thread's default stream is the GPU's when Metal is available, else the CPU's
+//! Each thread's default stream is the GPU's when Metal or CUDA is ready, else the CPU's
 //! ([`default_device`]); [`with_stream`] changes it for a scope, [`set_default_stream`] for
 //! the calling thread.
 //!
@@ -92,6 +92,7 @@ mod eval;
 pub mod fast;
 pub mod fft;
 mod file;
+mod file_rows;
 mod fp8;
 mod hadamard;
 pub mod memory;
@@ -146,6 +147,7 @@ pub use dtype::{Category, Complex64, DType, Element, at_least_float, bf16, f16, 
 pub use error::{Error, OpErrorKind, Result};
 pub use eval::{Scheduled, async_eval, eval, schedule};
 pub use file::{MappedFile, MappedRanges};
+pub use file_rows::{FileRows, LazyFile};
 pub use index::{ArrayIndex, At, Ellipsis, NewAxis, Step, Stepped};
 pub use nuvec_macros as macros;
 #[doc(hidden)]

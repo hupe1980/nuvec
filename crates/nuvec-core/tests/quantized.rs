@@ -1273,7 +1273,7 @@ fn fp_few_row_mma_products_match_the_dequantized_product() {
     });
 }
 
-/// MLX's few-row `qmv_mma` (3–16 rows of 4- and 8-bit products over large matrices,
+/// MLX's few-row `qmv_mma` (3–16 rows of products of 2 to 8 bits over large matrices,
 /// routed as MLX's): every instance exists, and products match the dequantized product.
 #[test]
 fn few_row_mma_products_match_the_dequantized_product() {
@@ -1287,7 +1287,7 @@ fn few_row_mma_products_match_the_dequantized_product() {
         device.kernel_names().unwrap().into_iter().collect();
     for t in ["float32", "float16", "bfloat16"] {
         for gs in GROUPS {
-            for b in [4, 8] {
+            for b in [2, 3, 4, 5, 6, 8] {
                 for tile in ["bn16_tm1", "bn16_tm2", "bn32_tm1"] {
                     let name = format!("nuvec_affine_qmv_mma_{t}_gs{gs}_b{b}_wk4_{tile}");
                     assert!(names.contains(&name), "{name}");
@@ -1296,11 +1296,16 @@ fn few_row_mma_products_match_the_dequantized_product() {
         }
     }
     with_stream(Device::gpu(0), || {
-        // (K, N, group, bits): N · K = 2^21, the smallest MLX routes to it.
+        // (K, N, group, bits): N · K = 2^21, the smallest MLX routes to it below
+        // generation 15, and 2^20, the smallest from there on.
         for (k, n, gs, bits) in [
             (4096, 512, 64, 4),
             (2048, 1024, 32, 8),
             (1024, 2048, 128, 4),
+            (1024, 1024, 64, 2),
+            (1024, 2048, 32, 3),
+            (2048, 1024, 128, 5),
+            (1024, 1024, 64, 6),
         ] {
             for dtype in [DType::BF16, DType::F16, DType::F32] {
                 let w = random::normal([n, k], dtype, 0.0, 1.0, &random::key(1));
@@ -1321,6 +1326,59 @@ fn few_row_mma_products_match_the_dequantized_product() {
                         tol,
                     );
                 }
+            }
+        }
+    });
+}
+
+/// In the default mode the kernel follows from all rows, as in MLX: `[m, 1, K]` (sequences
+/// decoded together) has the bits of `[m, K]`, and weights at a 4- or 8-byte offset (mapped
+/// files) those of aligned ones. Row-exact, each row of `[m, 1, K]` has its bits alone.
+#[test]
+fn rows_of_a_batch_choose_the_kernel_together() {
+    if cfg!(miri) || nuvec_gpu::Device::shared().is_none() {
+        return;
+    }
+    // `a`'s values in a view `pad` elements into a larger buffer.
+    let at = |a: &Array, pad: i32| {
+        let front = ops::zeros([pad], a.dtype());
+        let all = ops::concatenate(&[front, a.reshape([-1])], 0);
+        eval(std::slice::from_ref(&all)).unwrap();
+        all.i(pad..).reshape(a.shape())
+    };
+    let bits_of = |a: &Array| a.astype(DType::F32).to_vec::<f32>().unwrap();
+    with_stream(Device::gpu(0), || {
+        for (k, n, quant) in [
+            (1024, 2048, Quant::affine(64, 4)),
+            (1024, 2048, Quant::affine(64, 6)),
+            (4096, 1024, Quant::new(QuantMode::Nvfp4)),
+        ] {
+            let w = random::normal([n, k], DType::BF16, 0.0, 1.0, &random::key(1));
+            let q = w.quantize(quant);
+            for m in [4, 8, 16, 24, 40] {
+                let name = format!("{quant:?} m{m}");
+                let x = random::normal([m, k], DType::BF16, 0.0, 1.0, &random::key(2));
+                let lanes = x.reshape([m, 1, k]);
+                let want = bits_of(&x.quantized_matmul(&q, true));
+                assert_eq!(bits_of(&lanes.quantized_matmul(&q, true)), want, "{name}");
+                for pad in [1, 2] {
+                    let moved = Quantized::new(
+                        at(&q.weight, pad),
+                        q.scales.clone(),
+                        q.biases.clone(),
+                        q.quant,
+                    );
+                    let got = bits_of(&x.quantized_matmul(&moved, true));
+                    assert_eq!(got, want, "{name}: weights at {} bytes", 4 * pad);
+                }
+                with_row_exact(|| {
+                    let together = lanes.quantized_matmul(&q, true);
+                    for i in 0..m {
+                        let alone = lanes.i(i..i + 1).quantized_matmul(&q, true);
+                        let row = together.i(i..i + 1);
+                        assert_eq!(bits_of(&row), bits_of(&alone), "{name}: row {i} exact");
+                    }
+                });
             }
         }
     });
@@ -2531,84 +2589,6 @@ fn qqmm_matrix_routes_match_the_dequantized_product() {
             assert!(err < 3e-2, "{mode} m{m}: {err}");
         }
     }
-}
-
-/// Explicit gathers of dense dequantized rows check the packed kernel's derivatives
-/// and its per-sequence limit. Nonpositive lengths and invalid block ids never
-/// address another pool or enter an unchecked index calculation.
-#[test]
-fn paged_quantized_attention_transforms_and_bounds() -> Result<()> {
-    let mut rng = Rng::new(118);
-    for device in [Device::cpu(), Device::gpu(0)] {
-        if device == Device::gpu(0) && common::require_gpu().is_none() {
-            continue;
-        }
-        set_default_stream(Stream::default_for(device));
-        let (kw, ks, kb) = parts(aq(&random(&mut rng, &[4, 1, 4, 64], DType::F32), 64, 8));
-        let (vw, vs, vb) = parts(aq(&random(&mut rng, &[4, 1, 4, 64], DType::F32), 64, 8));
-        let table = Array::from_slice(&[-2, 3, 2, 9], [2, 2]);
-        let lengths = Array::from_slice(&[6, 29], [2]);
-        let xs = vec![random(&mut rng, &[2, 2, 1, 64], DType::F32), ks, kb, vs, vb];
-        let fused = |xs: &[Array]| -> Result<Vec<Array>> {
-            Ok(vec![fast::paged_quantized_attention(
-                &xs[0],
-                [&kw, &xs[1], &xs[2]],
-                [&vw, &xs[3], &xs[4]],
-                &table,
-                &lengths,
-                0.125,
-            )])
-        };
-        let reference = |xs: &[Array]| -> Result<Vec<Array>> {
-            let k = qw(&kw, &xs[1], &xs[2], 64, 8).dequantize(DType::F32);
-            let v = qw(&vw, &xs[3], &xs[4], 64, 8).dequantize(DType::F32);
-            let output = [(0, [0, 3], 6), (1, [2, 3], 8)].map(|(r, blocks, n)| {
-                let gather = |a: &Array| {
-                    a.take(&Array::from(blocks.to_vec()), 0)
-                        .reshape([1, 1, 8, 64])
-                        .i((.., .., ..n))
-                };
-                fast::scaled_dot_product_attention(
-                    &xs[0].i(r..r + 1),
-                    &gather(&k),
-                    &gather(&v),
-                    0.125,
-                    &Default::default(),
-                )
-            });
-            Ok(vec![ops::concatenate(&output, 0)])
-        };
-        let g = random(&mut rng, xs[0].shape(), DType::F32);
-        let (out, grads) = vjp_flat(fused, &xs, std::slice::from_ref(&g))?;
-        let (want, wgrads) = vjp_flat(reference, &xs, std::slice::from_ref(&g))?;
-        assert_close("paged q8", &out[0], &want[0], 2e-5);
-        for (a, b) in grads.iter().zip(wgrads) {
-            assert_close("paged q8 vjp", a, &b, 1e-4);
-        }
-        let tangents: Vec<_> = xs
-            .iter()
-            .map(|a| random(&mut rng, a.shape(), DType::F32))
-            .collect();
-        let (_, j1) = jvp_flat(fused, &xs, &tangents)?;
-        let (_, j2) = jvp_flat(reference, &xs, &tangents)?;
-        assert_close("paged q8 jvp", &j1[0], &j2[0], 1e-4);
-        let batched: Vec<_> = xs
-            .iter()
-            .map(|a| ops::stack(&[a.clone(), a.clone()], 0))
-            .collect();
-        let vmap = vmap_flat(fused, &[Some(0); 5], &[0])(&batched)?;
-        assert_close("paged q8 vmap", &vmap[0].i(1), &want[0], 2e-5);
-        let zero = fast::paged_quantized_attention(
-            &xs[0],
-            [&kw, &xs[1], &xs[2]],
-            [&vw, &xs[3], &xs[4]],
-            &table,
-            &Array::from(vec![0, -1]),
-            0.125,
-        );
-        assert_eq!(zero.abs().max(..).item::<f32>()?, 0.0);
-    }
-    Ok(())
 }
 
 #[test]

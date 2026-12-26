@@ -1277,6 +1277,8 @@ template <
       lhs_indices[elem_to_loc(tid.z, batch_shape, lhs_strides, batch_ndim)];
   uint32_t indx_mat =
       rhs_indices[elem_to_loc(tid.z, batch_shape, rhs_strides, batch_ndim)];
+  indx_vec = batch_index(indx_vec, vec_shape, vec_ndim);
+  indx_mat = batch_index(indx_mat, mat_shape, mat_ndim);
   in_vec += elem_to_loc(indx_vec, vec_shape, vec_strides, vec_ndim);
   mat += elem_to_loc(indx_mat, mat_shape, mat_strides, mat_ndim);
   out_vec += tid.z * out_vec_size;

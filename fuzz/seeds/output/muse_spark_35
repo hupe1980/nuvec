@@ -1,0 +1,12 @@
+<atem:function_calls><atem:invoke name="ls">
+</atem:invoke>
+<atem:invoke name="f">
+<atem:parameter name="s">Tōkyō "2"
+East</atem:parameter>
+<atem:parameter name="i">3</atem:parameter>
+<atem:parameter name="scale">0.5</atem:parameter>
+<atem:parameter name="metric">true</atem:parameter>
+<atem:parameter name="o">{"lat": 1.5, "tags": ["a", null]}</atem:parameter>
+<atem:parameter name="tags">["x", "y z"]</atem:parameter>
+</atem:invoke>
+</atem:function_calls>

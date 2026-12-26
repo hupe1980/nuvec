@@ -35,7 +35,8 @@ TOKENIZER_FILES = [
 ]
 SUPPORTED = {
     "llama", "mistral", "qwen2", "qwen3", "qwen3_moe", "qwen3_5", "qwen3_5_moe", "gpt_oss",
-    "gemma4", "gemma4_text",
+    "gemma4", "gemma4_text", "gemma3", "gemma3_text", "gemma2", "qwen3_vl", "qwen2_5_vl",
+    "mistral3", "qwen4_moe",
 }
 CANDIDATES = [
     "mlx-community/Qwen3-0.6B-4bit",
@@ -63,6 +64,12 @@ CANDIDATES = [
     "mlx-community/gpt-oss-20b-MXFP4-Q8",
     "mlx-community/gpt-oss-120b-MXFP4-Q8",
     "lmstudio-community/gpt-oss-20b-MLX-8bit",
+    "mlx-community/gemma-3-4b-it-qat-4bit",
+    "mlx-community/gemma-2-2b-it-4bit",
+    "mlx-community/Qwen3-VL-2B-Instruct-4bit",
+    "mlx-community/Qwen2.5-VL-3B-Instruct-4bit",
+    "mlx-community/Ministral-3-3B-Instruct-2512-4bit",
+    "mlx-community/Qwen4-35B-A3B-4bit",
 ]
 # Newer families are found by search (their repo names change with each release).
 SEARCHES = ["Qwen3.5", "Qwen3.6"]

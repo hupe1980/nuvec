@@ -78,8 +78,6 @@ fn serve(model: &Model) -> Vec<Vec<Event>> {
     let mut b = Batcher::new(
         model,
         BatcherOptions {
-            blocks: Some(32),
-            block_size: 4,
             max_batch: 4,
             ..Default::default()
         },

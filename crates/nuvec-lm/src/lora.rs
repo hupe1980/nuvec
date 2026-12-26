@@ -332,7 +332,7 @@ pub fn save_adapters(dir: impl AsRef<Path>, model: &Model, config: &AdapterConfi
     let p = &config.params;
     let keys = match &config.keys {
         Some(keys) => {
-            let quoted: Vec<String> = keys.iter().map(|k| quote(k)).collect();
+            let quoted: Vec<String> = keys.iter().map(|k| nuvec_io::json::quote(k)).collect();
             format!(",\n    \"keys\": [{}]", quoted.join(", "))
         }
         None => String::new(),
@@ -360,9 +360,32 @@ pub fn save_weights(path: impl AsRef<Path>, model: &Model) -> Result<()> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir).map_err(|e| Error::Io(format!("{}: {e}", dir.display())))?;
     }
-    let trained = model.trainable_parameters();
+    let mut trained = model.trainable_parameters();
+    if let Some(g) = &model.config.gemma {
+        for (name, a) in &mut trained {
+            if g.zero_centred(name) {
+                *a = a.subtract(1.0);
+            }
+        }
+    }
     let tensors: Vec<(&str, &Array)> = trained.iter().map(|(p, a)| (p.as_str(), a)).collect();
     nuvec_io::save_safetensors(path, &tensors, &[])
+}
+
+/// The tensors of a weight file as `model` holds them ([`crate::Gemma::zero_centred_norms`]).
+fn trained_weights(
+    path: &Path,
+    model: &Model,
+) -> Result<std::collections::BTreeMap<String, Array>> {
+    let mut weights = nuvec_io::load_safetensors(path)?.tensors;
+    if let Some(g) = &model.config.gemma {
+        for (name, a) in &mut weights {
+            if g.zero_centred(name) {
+                *a = a.add(1.0);
+            }
+        }
+    }
+    Ok(weights)
 }
 
 /// Loads a safetensors file of trained weights onto `model` (mlx-lm's
@@ -370,7 +393,7 @@ pub fn save_weights(path: impl AsRef<Path>, model: &Model) -> Result<()> {
 /// parameter of the model with its shape.
 pub fn load_weights(path: impl AsRef<Path>, model: &mut Model) -> Result<()> {
     let path = path.as_ref();
-    let weights = nuvec_io::load_safetensors(path)?.tensors;
+    let weights = trained_weights(path, model)?;
     let shapes: std::collections::HashMap<String, Vec<i32>> = model
         .parameters()
         .into_iter()
@@ -460,22 +483,6 @@ fn check_tensors(
     }
 }
 
-/// A JSON string literal.
-fn quote(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
-
 /// Loads an adapter directory in mlx-lm's layout onto `model` (mlx-lm's `load_adapters`):
 /// reads `adapter_config.json`, applies the recorded fine-tuning mode and loads
 /// `adapters.safetensors`, whose tensors must name trainable parameters with matching
@@ -549,7 +556,7 @@ pub fn load_adapters(dir: impl AsRef<Path>, model: &mut Model) -> Result<Adapter
         params,
     };
     let file = dir.join("adapters.safetensors");
-    let weights = nuvec_io::load_safetensors(&file)?.tensors;
+    let weights = trained_weights(&file, model)?;
     let mut adapted = model.clone();
     let mut experts = Vec::new();
     if kind != FineTuneType::Full {

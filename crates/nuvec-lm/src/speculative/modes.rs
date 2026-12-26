@@ -30,6 +30,9 @@ pub(crate) struct Modes {
     /// Actions left in the window, and whether the window is a probe.
     left: usize,
     probe: bool,
+    /// Whether the next action is the first of its mode: it pays for the change (a drafter
+    /// catches up, the pipeline drains or fills) and does not count.
+    settling: bool,
     /// Tokens and seconds of the window.
     window: (f64, f64),
     /// Per mode: whether it applies, its last rate (tokens per second), and the windows
@@ -51,6 +54,7 @@ impl Modes {
             mode: Mode::Chain,
             left: PROBE,
             probe: true,
+            settling: true,
             window: (0.0, 0.0),
             usable: [true, tree, true],
             rates: [None; 3],
@@ -75,6 +79,9 @@ impl Modes {
 
     /// Records an action of the current mode that gave `tokens` in `seconds`.
     pub(crate) fn record(&mut self, tokens: usize, seconds: f64) {
+        if std::mem::take(&mut self.settling) {
+            return;
+        }
         self.window.0 += tokens as f64;
         self.window.1 += seconds;
         self.left = self.left.saturating_sub(1);
@@ -117,7 +124,7 @@ impl Modes {
                 self.wait[i] = 1;
             }
             self.due[i] = self.wait[i];
-            (self.mode, self.left, self.probe) = (best, KEEP, false);
+            self.start(best, KEEP, false);
             return;
         }
         for m in MODES {
@@ -132,7 +139,7 @@ impl Modes {
             .min_by_key(|m| self.wait[index(**m)]);
         match due {
             Some(&m) => self.start_probe(m),
-            None => (self.mode, self.left, self.probe) = (best, KEEP, false),
+            None => self.start(best, KEEP, false),
         }
     }
 
@@ -141,7 +148,12 @@ impl Modes {
             Mode::Plain => PROBE_PLAIN,
             _ => PROBE,
         };
-        (self.mode, self.left, self.probe) = (mode, left, true);
+        self.start(mode, left, true);
+    }
+
+    fn start(&mut self, mode: Mode, left: usize, probe: bool) {
+        self.settling |= mode != self.mode;
+        (self.mode, self.left, self.probe) = (mode, left, probe);
     }
 }
 
@@ -160,7 +172,11 @@ mod tests {
     fn the_fastest_mode_is_kept_and_losers_are_probed_less_often() {
         let mut m = Modes::new(true);
         // Chains 400, trees 500, plain 100 tokens per second: each probed once, trees kept.
-        run(&mut m, [400.0, 500.0, 100.0], 2 * PROBE + PROBE_PLAIN);
+        run(
+            &mut m,
+            [400.0, 500.0, 100.0],
+            2 * (PROBE + 1) + PROBE_PLAIN + 1,
+        );
         assert_eq!(m.mode(), Mode::Tree);
         // Over many windows the losers are probed with growing gaps: under 5% of actions.
         let mut actions = [0usize; 3];
@@ -181,14 +197,23 @@ mod tests {
         assert!(plain * 10 > 9 * 20 * KEEP, "{plain}");
     }
 
+    /// The first draft after a long prompt runs the drafter over all of it.
+    #[test]
+    fn what_a_change_costs_does_not_count() {
+        let mut m = Modes::new(false);
+        m.record(1, 10.0);
+        run(&mut m, [70.0, 0.0, 50.0], PROBE + PROBE_PLAIN + 1);
+        assert_eq!((m.mode(), m.probe), (Mode::Chain, false));
+    }
+
     #[test]
     fn without_trees_the_choice_is_chains_or_plain() {
         let mut m = Modes::new(true);
-        run(&mut m, [300.0, 0.0, 100.0], PROBE);
+        run(&mut m, [300.0, 0.0, 100.0], PROBE + 1);
         assert_eq!(m.mode(), Mode::Tree);
         m.without_trees();
         assert_eq!(m.mode(), Mode::Plain);
-        run(&mut m, [300.0, 0.0, 100.0], PROBE_PLAIN);
+        run(&mut m, [300.0, 0.0, 100.0], PROBE_PLAIN + 1);
         assert_eq!(m.mode(), Mode::Chain);
     }
 }

@@ -97,6 +97,9 @@ ROSTER = [
     ("lmstudio-community/gpt-oss-20b-MLX-8bit", "moe", []),
     ("mlx-community/gemma-4-e4b-it-4bit", "dense", []),
     ("mlx-community/gemma-4-26b-a4b-it-4bit", "moe", []),
+    ("mlx-community/gemma-3-4b-it-qat-4bit", "dense", []),
+    ("mlx-community/gemma-2-2b-it-4bit", "dense", []),
+    ("mlx-community/Ministral-3-3B-Instruct-2512-4bit", "dense", []),
 ]
 MAX_CONTEXT = 261952
 TEXT = ("The lighthouse keeper climbed the spiral stairs every evening, counting the steps "

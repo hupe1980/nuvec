@@ -647,6 +647,7 @@ mod spec_063 {
             const _: fn(&Model) -> bool = Model::has_mtp;
             const _: fn(&Model, &Array, &Array, &mut [nuvec::lm::KvCache]) -> Array =
                 Model::mtp_forward;
+            const _: fn(&Model, &Array) -> Array = Model::mtp_logits;
             const _: fn(&Model, &Array) -> Array = Model::logits;
             let _: fn(&mut Model, &str) -> Result<()> = |m, p| m.attach_mtp(p);
             let s = SpeculativeStats::default();
@@ -874,7 +875,7 @@ mod spec_063 {
         /// Generation controls and batcher options.
         fn controls(m: &Model, t: &nuvec::lm::Tokenizer) -> Result<()> {
             use nuvec::lm::{
-                BatcherOptions, FinishReason, GenerateOptions, Stop, Stopped, TextStream,
+                BatcherOptions, Context, FinishReason, GenerateOptions, Stop, Stopped, TextStream,
             };
             let stop: Stop = Stop::strings(t, ["\n\n"])?.with_tokens([7]);
             let _: (&[u32], bool) = (stop.stop_tokens(), stop.is_empty());
@@ -904,14 +905,16 @@ mod spec_063 {
                 Some(_) | None => 0,
             };
             let b = BatcherOptions {
-                blocks: Some(64),
-                block_size: 16,
+                memory: Some(1 << 30),
                 max_batch: 8,
                 micro_batches: None,
                 memory_fraction: 0.9,
             };
             b.validate()?;
-            let _: Batcher<'_> = Batcher::new(m, b)?;
+            let mut b: Batcher<'_> = Batcher::new(m, b)?;
+            let id = b.submit_from(Context::new(m), vec![1], GenerateOptions::default())?;
+            let _: Option<Context> = b.take(id);
+            let _: usize = b.nbytes().max(b.memory_limit());
             let _: usize = m.kv_bytes_per_position();
             let _ = (
                 nuvec::lm::stop::MAX_STOP_STRINGS,
@@ -1452,7 +1455,7 @@ mod spec_055 {
     }
 }
 
-/// Gpt-oss and Gemma 4: windows and sinks in the attention options (paged too),
+/// Gpt-oss and Gemma 4: windows and sinks in the attention options,
 /// the blocked head-512 plan, `norm_rope_kv`, `power`, RoPE scalings, the activations and
 /// the model settings.
 mod spec_056 {
@@ -1460,11 +1463,10 @@ mod spec_056 {
     use nuvec::nn::{Llama3, LongRope, Rope, RopeScaling, Yarn};
     use nuvec::{Array, ops};
 
-    fn attention(q: &Array, k: &Array, sinks: &Array, tables: &Array, lengths: &Array) {
+    fn attention(q: &Array, k: &Array, sinks: &Array) {
         let o = AttentionOptions::causal().window(128).sinks(Some(sinks));
         let _: Option<i32> = o.window;
         let _: Array = fast::scaled_dot_product_attention(q, k, k, 0.125, &o);
-        let _: Array = fast::paged_attention(q, k, k, tables, lengths, 0.125, &o);
     }
 
     fn kernel(k: AttentionKernel) -> i32 {
@@ -1508,8 +1510,8 @@ mod spec_056 {
     fn lm(c: &nuvec::lm::Config) {
         let _: &Vec<Option<usize>> = &c.layer_windows;
         let _: bool = c.attention_sinks;
-        if let Some(g) = &c.gemma4 {
-            let _: &nuvec::lm::Gemma4 = g;
+        if let Some(g) = &c.gemma {
+            let _: &nuvec::lm::Gemma = g;
             let _ = (
                 g.global_head_dim,
                 g.global_kv_heads,
@@ -1799,20 +1801,14 @@ mod engine_surface {
     }
 }
 
-/// Paged serving: `norm_rope_at` with and without a pool, and `paged_write` of
-/// several sequences' rows.
+/// Rotation at each sequence's own positions.
 mod spec_076 {
     use nuvec::Array;
     use nuvec::fast::{self, Rotation};
 
-    fn norm_rope_at(x: &Array, w: &Array, r: Rotation<'_>, at: &Array, pool: &Array) -> Array {
-        let q = fast::norm_rope_at(x, Some((w, 1e-6)), r, at, None);
-        let slots = at.reshape([-1, 1]);
-        let _: Array = fast::norm_rope_at(x, None, r, at, (pool, &slots));
-        q
+    fn norm_rope_at(x: &Array, w: &Array, r: Rotation<'_>, at: &Array) -> Array {
+        fast::norm_rope_at(x, Some((w, 1e-6)), r, at)
     }
-
-    const _: fn(&Array, &Array, &Array) -> Array = fast::paged_write;
 
     #[test]
     fn the_items_exist() {
@@ -1833,7 +1829,7 @@ mod spec_077 {
 mod spec_078 {
     use nuvec::{Array, fast};
 
-    const _: fn(&Array, &Array, &Array, &Array, bool) -> (Array, Array) = fast::causal_conv1d_slots;
+    const _: fn(&Array, &Array, &Array, bool) -> (Array, Array) = fast::causal_conv1d;
 
     #[test]
     fn the_items_exist() {}
@@ -1963,7 +1959,11 @@ mod spec_425 {
 
 #[cfg(feature = "lm")]
 mod owned_text {
-    use nuvec::lm::TextGeneration;
+    use nuvec::lm::{GenerateOptions, Model, SpeculativeStats, TextGeneration, TokenGeneration};
+    const _: for<'a> fn(&'a Model, &[u32], GenerateOptions) -> nuvec::Result<TokenGeneration<'a>> =
+        |m, ids, o| m.generate(ids, o);
+    const _: fn(TokenGeneration<'_>) -> TokenGeneration<'static> = |t| t.into_owned();
+    const _: fn(&TextGeneration<'_>) -> Option<SpeculativeStats> = |t| t.draft_stats();
     const _: fn(TextGeneration<'_>) -> TextGeneration<'static> = |t| t.into_owned();
     const _: for<'a> fn(&'a TextGeneration<'static>) -> &'a [u32] = |t| t.token_ids();
 }
@@ -2007,4 +2007,113 @@ mod speech_features {
     const _: fn(&'static str) -> nuvec::Result<Transcriber> = |p| Transcriber::open(p);
     const _: fn(&Transcriber, &Array) -> nuvec::Result<Transcript> = Transcriber::transcribe;
     const _: fn(Transcriber, &str) -> nuvec::Result<Transcriber> = Transcriber::language;
+}
+
+/// Sessions, contexts, constraints and what reads the output.
+#[cfg(feature = "lm")]
+mod spec_416 {
+    use std::ops::Range;
+
+    use nuvec::io::json::Json;
+    use nuvec::io::{FileRows, LazyFile, LazySafetensors, TensorInfo};
+    use nuvec::lm::chat::{ChatTemplate, RenderOptions};
+    use nuvec::lm::constrain::{GrammarCompiler, TokenMask};
+    use nuvec::lm::generate::{FinishReason, Generation};
+    use nuvec::lm::{
+        Constraint, Context, GenerateOptions, Grammar, LocalModel, Model, OutputEvent,
+        OutputFormat, OutputParser, Segment, Session, TokenGeneration, Tokenizer, ToolChoice,
+    };
+    use nuvec::{Array, DType, Result};
+
+    const _: fn(&Model) -> Context = Context::new;
+    const _: fn(&Context) -> &[u32] = Context::tokens;
+    const _: fn(&Context) -> usize = Context::nbytes;
+    const _: fn(&mut Context, &Model, &[u32], usize) -> Result<()> = Context::read;
+    const _: fn(&mut Context, &Model, &[u32], usize) -> Result<Array> = Context::logits;
+    const _: fn(&mut Context) = Context::checkpoint;
+    const _: fn(&Context, usize) -> usize = Context::reach;
+    const _: fn(&mut Context, usize) -> Result<usize> = Context::rewind;
+    const _: fn(&mut Context, usize) -> Result<Segment> = Context::detach;
+    const _: fn(&mut Context, &Segment) -> Result<()> = Context::attach;
+    const _: fn(&mut Context) -> Result<()> = Context::shrink;
+    const _: fn(&Context, &'static str, &Model) -> Result<()> = |c, p, m| c.save(p, m);
+    const _: fn(&'static str, &Model) -> Result<Context> = |p, m| Context::load(p, m);
+    const _: fn(&Segment) -> (usize, &[u32], usize) = |s| (s.start(), s.tokens(), s.nbytes());
+    const _: fn(&Model) -> bool = Model::rewinds_freely;
+
+    const _: fn() -> Session = Session::new;
+    const _: fn(Context) -> Session = Session::from_context;
+    const _: fn(&Session) -> Result<Option<Context>> = Session::context;
+    const _: fn(&Session, &'static str, &Model) -> Result<()> = |s, p, m| s.save(p, m);
+    const _: fn(&'static str, &Model) -> Result<Session> = |p, m| Session::load(p, m);
+    const _: for<'a> fn(&'a Model, Context, &[u32], GenerateOptions) -> Result<Generation<'a>> =
+        |m, c, ids, o| nuvec::lm::generate::generate_from(m, c, ids, o);
+    const _: fn(Generation<'_>) -> Context = |g| g.into_context();
+    const _: fn(&TokenGeneration<'_>) -> usize = |g| g.cached_tokens();
+
+    const _: fn(&str) -> Result<Grammar> = Grammar::json_schema;
+    const _: fn(&LocalModel, &[Json], ToolChoice<'_>) -> Result<Constraint> =
+        LocalModel::tool_calls;
+    const _: fn(&Tokenizer, &[u32]) -> Result<GrammarCompiler> = GrammarCompiler::new;
+    const _: fn(&GrammarCompiler, &Grammar) -> Result<Constraint> = GrammarCompiler::compile;
+    const _: fn(&mut Constraint) -> Result<TokenMask> = Constraint::mask;
+    const _: fn(&mut Constraint, u32) -> Result<()> = Constraint::accept;
+    const _: fn(&Constraint) -> bool = Constraint::is_done;
+    const _: fn(&TokenMask, u32) -> bool = TokenMask::allows;
+    const _: fn(&TokenMask) -> &[u32] = TokenMask::words;
+
+    const _: fn(Option<&str>, &Tokenizer) -> OutputFormat = OutputFormat::detect;
+    const _: fn(&mut OutputParser, u32, &str, usize) -> Vec<OutputEvent> = OutputParser::push;
+    const _: fn(&mut OutputParser, &FinishReason) -> Vec<OutputEvent> = OutputParser::finish;
+
+    const _: fn(&Tokenizer, &str, &[Range<usize>]) -> (Vec<u32>, Vec<Range<usize>>) =
+        Tokenizer::encode_spans;
+    const _: fn(RenderOptions, bool) -> RenderOptions = RenderOptions::control_tokens;
+    fn literal(t: &ChatTemplate, tokenizer: &Tokenizer, o: &RenderOptions) -> Result<String> {
+        Ok(t.render_literal(tokenizer, &[], o)?.0)
+    }
+
+    const _: fn(&FileRows, &Array) -> Array = FileRows::take;
+    const _: fn(&'static str) -> Result<LazyFile> = |p| LazyFile::open(p);
+    const _: fn(&LazyFile, u64, DType, &[usize]) -> Result<Array> = LazyFile::array;
+    const _: fn(&LazyFile, u64, DType, &[usize], (usize, usize)) -> Result<Array> =
+        LazyFile::array_with_room;
+    const _: fn(&'static str) -> Result<LazySafetensors> = |p| LazySafetensors::open(p);
+    const _: for<'a> fn(&'a LazySafetensors, &str) -> Option<&'a TensorInfo> =
+        LazySafetensors::info;
+    const _: fn(&LazySafetensors, &str) -> Result<Array> = LazySafetensors::tensor;
+    const _: fn(&LazySafetensors, &str, (usize, usize)) -> Result<Array> =
+        LazySafetensors::tensor_with_room;
+}
+
+/// What a scheduler does with contexts.
+#[cfg(feature = "lm")]
+mod spec_426 {
+    use nuvec::lm::{Checkpoint, Context, Hidden, Model, Reading, Step};
+    use nuvec::{Array, Result};
+
+    const _: fn(&mut Context, &Model, &[u32], Hidden<'_>) -> Result<Reading> = Context::begin;
+    const _: fn(&mut Reading, usize) -> Result<bool> = Reading::advance;
+    const _: fn(Reading) -> Result<(Context, Option<Array>)> = Reading::finish;
+    const _: fn(Reading) -> Context = Reading::cancel;
+    const _: fn(&Model, &mut [&mut Context], &Array, Hidden<'_>) -> Result<Step> = Context::decode;
+    const _: fn(&mut Context, &Model, &[u32], Hidden<'_>) -> Result<Step> = Context::verify;
+    const _: fn(Step) -> (Array, Option<Array>) = |s| (s.logits, s.hidden);
+    const _: [Hidden<'static>; 3] = [Hidden::None, Hidden::Last, Hidden::Layers(&[0])];
+    const _: fn(&Context) -> Checkpoint = Context::snapshot;
+    const _: fn(&mut Context, &Checkpoint) -> Result<()> = Context::restore;
+    const _: fn(&Checkpoint) -> (usize, usize) = |c| (c.position(), c.nbytes());
+}
+
+/// A decoding step's attention over caches of their own.
+mod attention_step {
+    use nuvec::{Array, fast};
+    use std::ops::RangeInclusive;
+
+    type Caches = Vec<[Array; 2]>;
+    type Spans<'a> = &'a [RangeInclusive<usize>];
+    type New<'a> = Option<[&'a Array; 2]>;
+    type Sinks<'a> = Option<&'a Array>;
+    const _: fn(&Array, New<'_>, Caches, Spans<'_>, f32, Sinks<'_>) -> (Array, Caches) =
+        fast::attention_step;
 }

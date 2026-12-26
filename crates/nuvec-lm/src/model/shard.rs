@@ -344,6 +344,9 @@ impl Attention {
             window: self.window,
             mscale: self.mscale,
             v_norm: self.v_norm,
+            softcap: self.softcap,
+            position_scale: self.position_scale,
+            indexer: None,
         })
     }
 }
@@ -376,6 +379,7 @@ impl GatedDeltaNet {
             norm: self.norm.clone(),
             out_proj: self.out_proj.cols(&at("out_proj"), n, r)?,
             sizes,
+            sigmoid_gate: self.sigmoid_gate,
         })
     }
 }
@@ -406,6 +410,7 @@ impl Block {
                 shared_expert_gate: m.shared_expert_gate.clone(),
                 experts_per_token: m.experts_per_token,
                 norm_topk_prob: m.norm_topk_prob,
+                float_router: m.float_router,
             })),
             BlockMlp::GptOss(m) => BlockMlp::GptOss(Box::new(GptOssMlp {
                 router: m.router.clone(),
@@ -428,6 +433,7 @@ impl Block {
             norms: self.norms.clone(),
             residual_multiplier: self.residual_multiplier,
             gemma: None,
+            ngrams: None,
             group: Some(group.clone()),
         })
     }
@@ -448,9 +454,14 @@ impl Model {
         if group.size() == 1 {
             return Ok(());
         }
-        if self.config.gemma4.is_some() {
+        if self.config.gemma.is_some() {
             return Err(invalid(
-                "Gemma 4 is not supported (as mlx-lm, which does not shard it)".into(),
+                "Gemma models are not supported (as mlx-lm, which does not shard them)".into(),
+            ));
+        }
+        if self.config.qwen4.is_some() {
+            return Err(invalid(
+                "Qwen 4 models are not supported (as mlx-lm, which does not shard them)".into(),
             ));
         }
         if self.stage.is_some() {

@@ -164,6 +164,36 @@
    "repo": "mlx-community/Qwen3.6-35B-A3B-OptiQ-4bit",
    "model_type": "qwen3_5_moe",
    "commit": "08567bc6e2bcb36630b3efb9aca40611c9832795"
+  },
+  {
+   "repo": "mlx-community/gemma-3-4b-it-qat-4bit",
+   "model_type": "gemma3",
+   "commit": "3d9ef289111449933c22761961f16a5df237ce2a"
+  },
+  {
+   "repo": "mlx-community/gemma-2-2b-it-4bit",
+   "model_type": "gemma2",
+   "commit": "2c715097ff9c081a6ac1e5cd239e2ac756b5bd99"
+  },
+  {
+   "repo": "mlx-community/Qwen3-VL-2B-Instruct-4bit",
+   "model_type": "qwen3_vl",
+   "commit": "9c4f5209e57b31f4b9dfba735de3fb983739c9cc"
+  },
+  {
+   "repo": "mlx-community/Qwen2.5-VL-3B-Instruct-4bit",
+   "model_type": "qwen2_5_vl",
+   "commit": "46d4cf06a06ffc1a766c214174f9cbed2f45bcab"
+  },
+  {
+   "repo": "mlx-community/Ministral-3-3B-Instruct-2512-4bit",
+   "model_type": "mistral3",
+   "commit": "a962dcb09eee4169c890e544c9eb938f1113fdee"
+  },
+  {
+   "repo": "mlx-community/Qwen4-35B-A3B-4bit",
+   "model_type": "qwen4_moe",
+   "commit": "8f55c0174eea7d6ee46ccaefdc1b59b219800209"
   }
  ]
 }

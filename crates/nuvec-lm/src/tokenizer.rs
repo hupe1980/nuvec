@@ -1,4 +1,5 @@
-//! Byte-level BPE tokenizers read from Hugging Face `tokenizer.json` files: those whose
+//! Byte-level BPE tokenizers read from Hugging Face `tokenizer.json` files, or from a
+//! `tiktoken.model` whose split pattern `tokenizer_config.json` names (Qwen 4): those whose
 //! pre-tokenizer splits by the GPT-2 pattern, a GPT-4-style one (GPT-2, Llama 3, Qwen
 //! 2/3/3.5) or o200k's (GPT-4o, gpt-oss); and SentencePiece-style BPE over characters
 //! with byte fallback (Gemma, Llama 2, Mistral v0.1–v0.3: spaces as `▁`, characters
@@ -12,14 +13,16 @@
 //! byte-level characters and merged by rank (lowest first, with a priority queue, and a
 //! cache of recent words), so encoding time grows about linearly with the text.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
+use std::ops::Range;
 use std::path::Path;
 use std::sync::{Mutex, PoisonError};
 
 use nuvec::{Error, Result};
 use nuvec_io::json::{self, Json};
 use unicode_general_category::{GeneralCategory, get_general_category};
-use unicode_normalization::UnicodeNormalization;
+use unicode_normalization::{UnicodeNormalization, is_nfc};
 
 fn invalid(msg: impl std::fmt::Display) -> Error {
     Error::InvalidArgument(format!("tokenizer.json: {msg}"))
@@ -461,8 +464,8 @@ pub struct Tokenizer {
     tokens: Vec<Option<String>>,
     /// `(left, right) -> (rank, merged)`.
     merges: HashMap<(u32, u32), (u32, u32)>,
-    /// Added tokens (special or not), longest first, with whether they are special.
-    added: Vec<(String, u32, bool)>,
+    /// Added tokens (special or not), longest first.
+    added: Vec<Added>,
     /// The added tokens (indices into `added`, longest first) by their first byte.
     added_by_byte: HashMap<u8, Vec<usize>>,
     /// The added tokens' ids.
@@ -544,8 +547,58 @@ impl std::fmt::Debug for WordCache {
     }
 }
 
+/// A stretch of a text to encode.
+enum Segment {
+    /// Text between added tokens.
+    Text(Range<usize>),
+    Token(u32, Range<usize>),
+}
+
+/// Whether normalization can compose a character with the one before it: marks, and the vowels
+/// and final consonants of Hangul syllables.
+fn joins(c: char) -> bool {
+    is_mark(c) || matches!(c, '\u{1160}'..='\u{11FF}')
+}
+
 /// Special tokens (text and id) before and after a sequence.
 type Template = (Vec<(String, u32)>, Vec<(String, u32)>);
+
+/// A token matched in the text before the model sees it.
+#[derive(Debug, Clone)]
+struct Added {
+    text: String,
+    id: u32,
+    /// Takes the whitespace before it, or after it.
+    lstrip: bool,
+    rstrip: bool,
+    /// Matches only between characters that are not part of a word.
+    single_word: bool,
+    /// A control token of the model, not a word of its output formats.
+    #[cfg(feature = "chat")]
+    special: bool,
+}
+
+impl Added {
+    /// The token of a `tokenizer.json` or `added_tokens_decoder` entry.
+    fn new(text: &str, id: u32, entry: &Json) -> Self {
+        let flag = |name| entry.get(name).and_then(Json::as_bool) == Some(true);
+        Self {
+            text: text.to_owned(),
+            id,
+            lstrip: flag("lstrip"),
+            rstrip: flag("rstrip"),
+            single_word: flag("single_word"),
+            #[cfg(feature = "chat")]
+            special: flag("special"),
+        }
+    }
+
+    /// Whether the token may stand between `before` and `after`.
+    fn fits(&self, before: &str, after: &str) -> bool {
+        let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+        !self.single_word || !word(before.chars().next_back()) && !word(after.chars().next())
+    }
+}
 
 /// The special tokens around sequence `A` in a `TemplateProcessing` post-processor (also
 /// inside a `Sequence`).
@@ -594,6 +647,36 @@ fn template(post: Option<&Json>) -> Template {
     (before, after)
 }
 
+/// tiktoken's vocabulary file.
+const TIKTOKEN: &str = "tiktoken.model";
+/// The longest token such a file may hold, in bytes (Qwen 4's longest has 128).
+const LONGEST_TOKEN: usize = 1024;
+
+/// The bytes of padded standard base64, or `None`.
+fn base64(text: &str) -> Option<Vec<u8>> {
+    let data = text.trim_end_matches('=');
+    if !text.len().is_multiple_of(4) || text.len() - data.len() > 2 {
+        return None;
+    }
+    let (mut out, mut bits, mut held) = (Vec::with_capacity(data.len()), 0u32, 0);
+    for c in data.bytes() {
+        let value = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        (bits, held) = (bits << 6 | u32::from(value), held + 6);
+        if held >= 8 {
+            held -= 8;
+            out.push((bits >> held) as u8);
+        }
+    }
+    Some(out)
+}
+
 /// The largest token id a `tokenizer.json` may use. Real vocabularies stay below 2^20;
 /// the cap keeps a hostile file from sizing the id table to gigabytes.
 const MAX_TOKEN_ID: i64 = (1 << 24) - 1;
@@ -608,6 +691,120 @@ fn token_id(id: i64) -> Result<u32> {
 }
 
 impl Tokenizer {
+    /// Reads the tokenizer of the checkpoint in `dir`: its `tokenizer.json`, or its
+    /// `tiktoken.model` with the split pattern (`pretokenize_regex`) and special tokens
+    /// (`added_tokens_decoder`) of its `tokenizer_config.json`.
+    pub fn from_dir(dir: impl AsRef<Path>) -> Result<Self> {
+        let dir = dir.as_ref();
+        let (file, ranks) = (dir.join("tokenizer.json"), dir.join(TIKTOKEN));
+        if file.is_file() || !ranks.is_file() {
+            return Self::from_file(file);
+        }
+        let read = |path: &Path| {
+            std::fs::read(path)
+                .map_err(|e| Error::InvalidArgument(format!("{}: {e}", path.display())))
+        };
+        let config = json::parse(&read(&dir.join("tokenizer_config.json"))?)?;
+        Self::from_tiktoken(&read(&ranks)?, &config)
+    }
+
+    /// Builds a tokenizer from the bytes of a `tiktoken.model` (a base64 token and its rank per
+    /// line) and a parsed `tokenizer_config.json` ([`Tokenizer::from_dir`]).
+    pub fn from_tiktoken(ranks: &[u8], config: &Json) -> Result<Self> {
+        let invalid = |m: String| Error::InvalidArgument(format!("{TIKTOKEN}: {m}"));
+        let regex = config.get("pretokenize_regex").and_then(Json::as_str);
+        let regex = regex.ok_or_else(|| {
+            invalid("tokenizer_config.json has no pretokenize_regex, the split pattern".into())
+        })?;
+        let to_char = byte_chars();
+        let mut order: Vec<(u32, String)> = Vec::new();
+        for (i, line) in ranks.split(|&b| b == b'\n').enumerate() {
+            let line = line.trim_ascii();
+            if line.is_empty() {
+                continue;
+            }
+            let entry = || {
+                let (token, rank) = std::str::from_utf8(line).ok()?.split_once(' ')?;
+                let token = base64(token).filter(|t| (1..=LONGEST_TOKEN).contains(&t.len()))?;
+                let token = token.iter().map(|&b| to_char[b as usize]).collect();
+                Some((token_id(rank.parse().ok()?).ok()?, token))
+            };
+            let bad = || invalid(format!("line {} is not a token and its rank", i + 1));
+            order.push(entry().ok_or_else(bad)?);
+        }
+        order.sort_unstable();
+        let vocab: HashMap<String, u32> = order.iter().map(|(id, t)| (t.clone(), *id)).collect();
+        if vocab.len() != order.len() || order.windows(2).any(|w| w[0].0 == w[1].0) {
+            return Err(invalid("a token or a rank is listed twice".into()));
+        }
+        let mut added = Vec::new();
+        for (id, token) in config
+            .get("added_tokens_decoder")
+            .and_then(Json::as_object)
+            .unwrap_or_default()
+        {
+            let id = id.parse().ok().and_then(|id| token_id(id).ok());
+            let id = id.ok_or_else(|| invalid("an added token's id is out of range".into()))?;
+            if let Some(content) = token.get("content").and_then(Json::as_str)
+                && !content.is_empty()
+            {
+                added.push(Added::new(content, id, token));
+            }
+        }
+        // tiktoken merges the neighbours whose bytes together are the lowest-ranked token, so any
+        // two tokens that make up a third are a merge. A token may rank before its parts.
+        let mut merges = HashMap::with_capacity(2 * order.len());
+        for (id, token) in &order {
+            for (at, _) in token.char_indices().skip(1) {
+                let (l, r) = token.split_at(at);
+                if let (Some(&l), Some(&r)) = (vocab.get(l), vocab.get(r)) {
+                    merges.insert((l, r), (*id, *id));
+                }
+            }
+        }
+        let mut out = Self::assemble(vocab, merges, added, Pattern::parse(regex)?);
+        // A word that is a token is encoded as it, whatever its merges.
+        out.ignore_merges = true;
+        Ok(out)
+    }
+
+    /// A byte-level tokenizer without a normalizer or post-processor.
+    fn assemble(
+        vocab: HashMap<String, u32>,
+        merges: HashMap<(u32, u32), (u32, u32)>,
+        mut added: Vec<Added>,
+        pattern: Pattern,
+    ) -> Self {
+        let ids = vocab.values().chain(added.iter().map(|a| &a.id));
+        let mut tokens = vec![None; ids.max().map_or(0, |&id| id as usize + 1)];
+        for (token, &id) in vocab.iter().chain(added.iter().map(|a| (&a.text, &a.id))) {
+            tokens[id as usize] = Some(token.clone());
+        }
+        added.sort_by_key(|a| std::cmp::Reverse(a.text.len()));
+        let mut added_by_byte: HashMap<u8, Vec<usize>> = HashMap::new();
+        for (i, Added { text: content, .. }) in added.iter().enumerate() {
+            let first = content.as_bytes()[0];
+            added_by_byte.entry(first).or_default().push(i);
+        }
+        let to_char = byte_chars();
+        Self {
+            vocab,
+            tokens,
+            merges,
+            added_by_byte,
+            added_ids: added.iter().map(|a| a.id).collect(),
+            added,
+            nfc: false,
+            pattern,
+            spm: None,
+            ignore_merges: false,
+            to_char,
+            to_byte: (0..=255).map(|b: u8| (to_char[b as usize], b)).collect(),
+            template: Template::default(),
+            words: WordCache::default(),
+        }
+    }
+
     /// Reads a `tokenizer.json` file.
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
@@ -632,17 +829,9 @@ impl Tokenizer {
             .and_then(Json::as_object)
             .ok_or_else(|| invalid("no vocab"))?;
         let mut vocab = HashMap::with_capacity(entries.len());
-        let mut tokens: Vec<Option<String>> = Vec::new();
-        let put = |tokens: &mut Vec<Option<String>>, s: &str, id: u32| {
-            if tokens.len() <= id as usize {
-                tokens.resize(id as usize + 1, None);
-            }
-            tokens[id as usize] = Some(s.to_owned());
-        };
         for (token, id) in entries {
             let id = token_id(id.as_i64().ok_or_else(|| invalid("bad id"))?)?;
             vocab.insert(token.clone(), id);
-            put(&mut tokens, token, id);
         }
         let rules = model
             .get("merges")
@@ -681,21 +870,9 @@ impl Tokenizer {
             if let (Some(content), Some(id)) = (content, id)
                 && !content.is_empty()
             {
-                let special = t.get("special").and_then(Json::as_bool).unwrap_or(false);
-                let id = token_id(id)?;
-                added.push((content.to_owned(), id, special));
-                put(&mut tokens, content, id);
+                added.push(Added::new(content, token_id(id)?, t));
             }
         }
-        added.sort_by_key(|(c, _, _)| std::cmp::Reverse(c.len()));
-        let mut added_by_byte: HashMap<u8, Vec<usize>> = HashMap::new();
-        for (i, (content, _, _)) in added.iter().enumerate() {
-            added_by_byte
-                .entry(content.as_bytes()[0])
-                .or_default()
-                .push(i);
-        }
-        let added_ids = added.iter().map(|&(_, id, _)| id).collect();
         let (nfc, pattern, spm) = if spm_mode {
             let spm = Self::spm(file, model, &vocab)?;
             (false, Pattern::Gpt2, Some(Box::new(spm)))
@@ -709,30 +886,13 @@ impl Tokenizer {
             };
             (nfc, Self::pattern(file.get("pre_tokenizer"))?, None)
         };
-        let to_char = byte_chars();
-        let to_byte = to_char
-            .iter()
-            .enumerate()
-            .map(|(b, &c)| (c, b as u8))
-            .collect();
+        let ignore_merges = model.get("ignore_merges").and_then(Json::as_bool);
         Ok(Self {
-            vocab,
-            tokens,
-            merges,
-            added,
-            added_by_byte,
-            added_ids,
             nfc,
-            pattern,
             spm,
-            ignore_merges: model
-                .get("ignore_merges")
-                .and_then(Json::as_bool)
-                .unwrap_or(false),
-            to_char,
-            to_byte,
+            ignore_merges: ignore_merges.unwrap_or(false),
             template: template(file.get("post_processor")),
-            words: WordCache::default(),
+            ..Self::assemble(vocab, merges, added, pattern)
         })
     }
 
@@ -951,9 +1111,14 @@ impl Tokenizer {
     pub fn token_id(&self, token: &str) -> Option<u32> {
         self.added
             .iter()
-            .find(|(c, _, _)| c == token)
-            .map(|(_, id, _)| *id)
+            .find(|a| a.text == token)
+            .map(|a| a.id)
             .or_else(|| self.vocab.get(token).copied())
+    }
+
+    /// The added tokens (`<|im_start|>`, `<tool_call>`, …) as `(id, text)`.
+    pub fn added_tokens(&self) -> impl Iterator<Item = (u32, &str)> {
+        self.added.iter().map(|a| (a.id, a.text.as_str()))
     }
 
     /// The number of ids (the largest id plus one).
@@ -978,31 +1143,190 @@ impl Tokenizer {
 
     /// The ids of `text` alone, without the post-processor's special tokens.
     pub fn encode_text(&self, text: &str) -> Vec<u32> {
+        self.encode_literal(text, &[])
+    }
+
+    /// [`encode_text`](Self::encode_text), with the text in `literal` (sorted, disjoint byte
+    /// ranges) as ordinary text: an added token spelled inside one of them is encoded as if
+    /// the vocabulary did not have it.
+    pub(crate) fn encode_literal(&self, text: &str, literal: &[Range<usize>]) -> Vec<u32> {
         let mut ids = Vec::new();
+        self.segments(text, literal, |segment| match segment {
+            Segment::Text(at) => self.encode_plain(&text[at.clone()], at.start == 0, &mut ids),
+            Segment::Token(id, _) => ids.push(id),
+        });
+        ids
+    }
+
+    /// The ids of `text` and the bytes of `text` each one stands for.
+    ///
+    /// Text in `literal` (sorted, disjoint byte ranges) cannot become a control token, as with
+    /// [`ChatTemplate::encode`](crate::ChatTemplate::encode); pass the ranges that hold what
+    /// others wrote. A range can start or end inside a character that several tokens share. A
+    /// space the tokenizer puts in front has no bytes, and characters that normalization
+    /// changes belong as a whole to each of their tokens.
+    pub fn encode_spans(
+        &self,
+        text: &str,
+        literal: &[Range<usize>],
+    ) -> (Vec<u32>, Vec<Range<usize>>) {
+        let (mut ids, mut spans) = (Vec::new(), Vec::new());
+        self.segments(text, literal, |segment| match segment {
+            Segment::Text(at) => {
+                let from = ids.len();
+                self.encode_plain(&text[at.clone()], at.start == 0, &mut ids);
+                self.plain_spans(&text[at.clone()], at.start, &ids[from..], &mut spans);
+            }
+            Segment::Token(id, at) => {
+                ids.push(id);
+                spans.push(at);
+            }
+        });
+        (ids, spans)
+    }
+
+    /// Where an added token stands in `text`: any of them, or with `special` only the model's
+    /// control tokens. Ranges are sorted and disjoint.
+    #[cfg(feature = "chat")]
+    pub(crate) fn spelled_tokens(&self, text: &str, special: bool) -> Vec<Range<usize>> {
+        let mut out: Vec<Range<usize>> = Vec::new();
+        for (i, byte) in text.bytes().enumerate() {
+            let Some(candidates) = self.added_by_byte.get(&byte) else {
+                continue;
+            };
+            let longest = candidates
+                .iter()
+                .map(|&k| &self.added[k])
+                .find(|a| (a.special || !special) && text[i..].starts_with(a.text.as_str()));
+            let Some(token) = longest else { continue };
+            let end = i + token.text.len();
+            match out.last_mut() {
+                Some(last) if last.end > i => last.end = last.end.max(end),
+                _ => out.push(i..end),
+            }
+        }
+        out
+    }
+
+    /// Cuts `text` into added tokens and what lies between them.
+    fn segments(&self, text: &str, literal: &[Range<usize>], mut each: impl FnMut(Segment)) {
         let bytes = text.as_bytes();
         // One pass: at each position, the longest added token starting there (the earliest
         // match wins). A match starts at a character boundary: its first byte begins a
         // character.
-        let (mut plain, mut i) = (0, 0);
+        let (mut plain, mut i, mut next) = (0, 0, 0);
         while i < bytes.len() {
-            let found = self.added_by_byte.get(&bytes[i]).and_then(|candidates| {
-                candidates
-                    .iter()
-                    .map(|&k| &self.added[k])
-                    .find(|(c, _, _)| bytes[i..].starts_with(c.as_bytes()))
-            });
-            match found {
-                Some((content, id, _)) => {
-                    self.encode_plain(&text[plain..i], plain == 0, &mut ids);
-                    ids.push(*id);
-                    i += content.len();
-                    plain = i;
-                }
-                None => i += 1,
+            let Some(candidates) = self.added_by_byte.get(&bytes[i]) else {
+                i += 1;
+                continue;
+            };
+            while literal.get(next).is_some_and(|range| range.end <= i) {
+                next += 1;
             }
+            let inside = |end| {
+                literal
+                    .get(next)
+                    .is_some_and(|range| range.start <= i && end <= range.end)
+            };
+            let found = candidates
+                .iter()
+                .map(|&k| &self.added[k])
+                .find(|a| bytes[i..].starts_with(a.text.as_bytes()) && !inside(i + a.text.len()));
+            let Some(token) = found else {
+                i += 1;
+                continue;
+            };
+            let (start, end) = (i, i + token.text.len());
+            i = end;
+            if !token.fits(&text[..start], &text[end..]) {
+                continue;
+            }
+            let kept = match token.lstrip {
+                true => plain + text[plain..start].trim_end().len(),
+                false => start,
+            };
+            if kept > plain {
+                each(Segment::Text(plain..kept));
+            }
+            each(Segment::Token(token.id, start..end));
+            if token.rstrip {
+                i = text.len() - text[end..].trim_start().len();
+            }
+            plain = i;
         }
-        self.encode_plain(&text[plain..], plain == 0, &mut ids);
-        ids
+        if plain < text.len() {
+            each(Segment::Text(plain..text.len()));
+        }
+    }
+
+    /// The bytes of `text` (at `offset` of the whole) that each of its `ids` stands for.
+    fn plain_spans(&self, text: &str, offset: usize, ids: &[u32], spans: &mut Vec<Range<usize>>) {
+        let spm = self.spm.as_deref();
+        let nfc = self.nfc || spm.is_some_and(|s| s.normalize.contains(&Normalize::Nfc));
+        // The normalized text, and where normalization changed it: there (from, to).
+        let mut changed: Vec<(Range<usize>, Range<usize>)> = Vec::new();
+        let normalized = match nfc && !is_nfc(text) {
+            false => Cow::Borrowed(text),
+            true => {
+                let mut out = String::with_capacity(text.len());
+                let mut start = 0;
+                while start < text.len() {
+                    // A character and those that can join it.
+                    let end = text[start..]
+                        .char_indices()
+                        .skip(1)
+                        .find(|&(_, c)| !joins(c))
+                        .map_or(text.len(), |(at, _)| start + at);
+                    let from = out.len();
+                    out.extend(text[start..end].nfc());
+                    if out[from..] != text[start..end] {
+                        changed.push((from..out.len(), start..end));
+                    }
+                    start = end;
+                }
+                out.into()
+            }
+        };
+        // The byte of `text` for one of the normalized text. One inside a changed stretch is
+        // that stretch's start or end.
+        let source = |at: usize, end: bool| {
+            let k = changed.partition_point(|(to, _)| to.end <= at);
+            match changed.get(k) {
+                Some((to, from)) if to.start < at && end => from.end,
+                Some((to, from)) if to.start < at => from.start,
+                _ => match k.checked_sub(1).map(|k| &changed[k]) {
+                    Some((to, from)) => from.end + (at - to.end),
+                    None => at,
+                },
+            }
+        };
+        // How far each token reaches in the normalized text.
+        let mut at = 0;
+        let mut ends: Vec<usize> = Vec::with_capacity(ids.len());
+        for &id in ids {
+            at += match spm {
+                Some(spm) if spm.unk == Some(id) => {
+                    let unknown = |c: &char| !self.vocab.contains_key(&c.to_string());
+                    let rest = normalized.get(at..).unwrap_or("").chars();
+                    let count = if spm.fuse_unk { usize::MAX } else { 1 };
+                    rest.take(count)
+                        .take_while(unknown)
+                        .map(char::len_utf8)
+                        .sum()
+                }
+                _ => self.token_bytes(&[id]).len(),
+            };
+            ends.push(at);
+        }
+        let prepended = at.saturating_sub(normalized.len());
+        let mut from = 0;
+        for end in ends {
+            let to = end.saturating_sub(prepended).min(normalized.len());
+            let start = source(from, false);
+            let stop = if to > from { source(to, true) } else { start };
+            spans.push(offset + start..offset + stop);
+            from = to;
+        }
     }
 
     /// A segment between added tokens (`first`: it starts the text).
@@ -1372,6 +1696,41 @@ pub(crate) mod tests {
         assert!(Pattern::parse(r"\w+").is_err());
     }
 
+    /// Ids from the `tokenizers` library.
+    #[test]
+    fn added_tokens_take_whitespace_and_respect_words() {
+        let vocab: Vec<String> = (byte_chars().iter().enumerate())
+            .map(|(i, c)| format!("{}:{i}", json_quote(&c.to_string())))
+            .collect();
+        let text = format!(
+            r#"{{"normalizer":{{"type":"NFC"}},
+              "pre_tokenizer":{{"type":"ByteLevel","add_prefix_space":false,"use_regex":true}},
+              "added_tokens":[
+                {{"id":256,"content":"<|l|>","lstrip":true}},
+                {{"id":257,"content":"<|r|>","rstrip":true}},
+                {{"id":258,"content":"cat","single_word":true}},
+                {{"id":259,"content":"<|b|>","lstrip":true,"rstrip":true}}],
+              "model":{{"type":"BPE","vocab":{{{}}},"merges":[]}}}}"#,
+            vocab.join(",")
+        );
+        let t = Tokenizer::from_json(&json::parse(text.as_bytes()).unwrap()).unwrap();
+        for (text, ids) in [
+            ("a  <|l|> b", &[97, 256, 32, 98][..]),
+            ("a <|r|> \n b", &[97, 32, 257, 98]),
+            (
+                "cat cats _cat a,cat",
+                &[
+                    258, 32, 99, 97, 116, 115, 32, 95, 99, 97, 116, 32, 97, 44, 258,
+                ],
+            ),
+            ("  <|b|>  <|l|> <|r|> x", &[259, 256, 32, 257, 120]),
+            ("<|r|>  <|l|>", &[257, 256]),
+            ("ücat cat", &[195, 188, 99, 97, 116, 32, 258]),
+        ] {
+            assert_eq!(t.encode_text(text), ids, "{text:?}");
+        }
+    }
+
     /// A tiny byte-level tokenizer: the 256 byte characters plus merges for "he", "ll",
     /// "hell" and "hello", and one added token.
     pub(crate) fn tiny() -> Tokenizer {
@@ -1452,6 +1811,44 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn reads_tiktoken_files() {
+        let regex = format!("{MARKS_PREFIX}{MARKS_SUFFIX}").replace('\\', "\\\\");
+        let config = |rest: &str| {
+            json::parse(format!(r#"{{"pretokenize_regex": "{regex}"{rest}}}"#).as_bytes()).unwrap()
+        };
+        let end = r#", "added_tokens_decoder": {"9": {"content": "<end>", "special": true}}"#;
+        // a, b, c, a space, then "ab", "bc", " ab" and "abc".
+        let ranks = "YQ== 0\nYg== 1\nYw== 2\nIA== 3\nYWI= 4\nYmM= 5\nIGFi 6\nYWJj 7\n";
+        let t = Tokenizer::from_tiktoken(ranks.as_bytes(), &config(end)).unwrap();
+        assert_eq!(t.encode("abc ab<end>abcb"), [7, 6, 9, 7, 1]);
+        assert_eq!(t.decode(&[7, 6, 9]), "abc ab<end>");
+        assert_eq!(t.token_id("<end>"), Some(9));
+        assert_eq!(t.vocab_size(), 10);
+
+        let long = format!("{} 0", "YWFh".repeat(LONGEST_TOKEN / 3 + 1));
+        for bad in [
+            "YQ==",
+            "YQ== x",
+            "YQ 0",
+            "Y!== 0",
+            "=== 0",
+            " 0",
+            "YQ== -1",
+            "YQ== 16777216",
+            "YQ== 0\nYQ== 1",
+            "YQ== 0\nYg== 0",
+            &long,
+        ] {
+            let e = Tokenizer::from_tiktoken(bad.as_bytes(), &config("")).unwrap_err();
+            assert!(e.to_string().contains("tiktoken.model"), "{bad}: {e}");
+        }
+        let e = Tokenizer::from_tiktoken(ranks.as_bytes(), &json::parse(b"{}").unwrap());
+        assert!(e.unwrap_err().to_string().contains("pretokenize_regex"));
+        let outside = r#", "added_tokens_decoder": {"99999999": {"content": "<x>"}}"#;
+        assert!(Tokenizer::from_tiktoken(ranks.as_bytes(), &config(outside)).is_err());
+    }
+
+    #[test]
     fn out_of_range_token_ids_are_errors() {
         for id in ["-1", "4294967296", "16777216"] {
             for text in [
@@ -1484,5 +1881,33 @@ pub(crate) mod tests {
         let mut s = StreamDecoder::default();
         assert_eq!(s.push(&t, e_bytes[0]), "");
         assert_eq!(s.push(&t, e_bytes[1]), "é");
+    }
+
+    #[test]
+    fn literal_text_and_spans() {
+        let vocab = "\"<\": 0, \"e\": 1, \"n\": 2, \"d\": 3, \">\": 4, \"|\": 5, \"\u{c3}\": 6, \"\u{a9}\": 7, \"nd\": 8";
+        let json = format!(
+            r#"{{"normalizer": {{"type": "NFC"}}, "pre_tokenizer": {{"type": "ByteLevel"}},
+                "added_tokens": [{{"id": 20, "content": "<|end|>", "special": true}},
+                                 {{"id": 21, "content": "<end>", "special": false}}],
+                "model": {{"type": "BPE", "vocab": {{{vocab}}}, "merges": ["n d"]}}}}"#
+        );
+        let t = Tokenizer::from_json(&json::parse(json.as_bytes()).unwrap()).unwrap();
+        let text = "<|end|><end><end>";
+        assert_eq!(t.encode_text(text), [20, 21, 21]);
+        let (ids, spans) = t.encode_spans(text, &[7..12, 17..17]);
+        assert_eq!(ids, [20, 0, 1, 8, 4, 21]);
+        assert_eq!(spans, [0..7, 7..8, 8..9, 9..11, 11..12, 12..17]);
+        // A token that only reaches into the range is one.
+        assert_eq!(t.encode_literal(text, &[8..14, 17..17]), [20, 21, 21]);
+        // `é` as two characters: both of its bytes' tokens stand for all three bytes.
+        let (ids, spans) = t.encode_spans("de\u{301}d<end>", &[]);
+        assert_eq!(ids, [3, 6, 7, 3, 21]);
+        assert_eq!(spans, [0..1, 1..4, 1..4, 4..5, 5..10]);
+        #[cfg(feature = "chat")]
+        {
+            assert_eq!(t.spelled_tokens("a<|end|>b<end>", false), [1..8, 9..14]);
+            assert_eq!(t.spelled_tokens("a<|end|>b<end>", true).len(), 1);
+        }
     }
 }

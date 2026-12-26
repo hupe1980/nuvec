@@ -10,7 +10,8 @@ use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{
     MTLBarrierScope, MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder,
-    MTLCommandQueue, MTLComputeCommandEncoder, MTLDevice, MTLDispatchType, MTLFence, MTLSize,
+    MTLCommandQueue, MTLComputeCommandEncoder, MTLDevice, MTLDispatchType, MTLFence,
+    MTLResourceUsage, MTLSize,
 };
 
 use super::buffer::Guard;
@@ -33,6 +34,11 @@ pub enum Arg<'a> {
     Bytes(&'a [u8]),
     /// An inactive slot in the selected kernel, cleared when reusing an encoder.
     Unused,
+    /// A buffer the kernel reads through its [`gpu_address`](Buffer::gpu_address), after
+    /// every bound argument (it takes no slot).
+    Reach(&'a Buffer),
+    /// A buffer the kernel writes (and may read) through its address, as [`Arg::Reach`].
+    ReachMut(&'a mut Buffer),
 }
 
 impl<'a> Arg<'a> {
@@ -55,8 +61,15 @@ impl<'a> Arg<'a> {
         match self {
             Self::Read(b, offset) => Some((b, *offset, false)),
             Self::Write(b, offset) => Some((b, *offset, true)),
+            Self::Reach(b) => Some((b, 0, false)),
+            Self::ReachMut(b) => Some((b, 0, true)),
             Self::Bytes(_) | Self::Unused => None,
         }
+    }
+
+    /// Whether the argument is bound to a slot (else reached by address).
+    fn bound(&self) -> bool {
+        !matches!(self, Self::Reach(_) | Self::ReachMut(_))
     }
 }
 
@@ -388,6 +401,16 @@ impl CommandBuffer {
                     // SAFETY: the index is validated. Passing nil clears the previous binding.
                     unsafe { encoder.setBuffer_offset_atIndex(None, 0, index) };
                 }
+                Arg::Reach(_) | Arg::ReachMut(_) => {
+                    let (buffer, _, write) = arg.buffer().expect("buffer argument");
+                    if let Some(raw) = buffer.raw() {
+                        let usage = match write {
+                            true => MTLResourceUsage::Read | MTLResourceUsage::Write,
+                            false => MTLResourceUsage::Read,
+                        };
+                        encoder.useResource_usage(ProtocolObject::from_ref(raw), usage);
+                    }
+                }
             }
         }
         for (buffer, _, write) in args.iter().filter_map(Arg::buffer) {
@@ -670,11 +693,16 @@ fn size([width, height, depth]: [usize; 3]) -> MTLSize {
 }
 
 fn validate(args: &[Arg<'_>]) -> Result<()> {
-    if args.len() > MAX_ARGS {
+    let bound = args.iter().take_while(|a| a.bound()).count();
+    if bound > MAX_ARGS {
         return Err(GpuError::InvalidArgument(format!(
-            "{} arguments; Metal allows {MAX_ARGS}",
-            args.len()
+            "{bound} arguments; Metal allows {MAX_ARGS}"
         )));
+    }
+    if args[bound..].iter().any(Arg::bound) {
+        return Err(GpuError::InvalidArgument(
+            "buffers reached by address follow the bound arguments".into(),
+        ));
     }
     for (index, arg) in args.iter().enumerate() {
         match arg {
@@ -684,7 +712,7 @@ fn validate(args: &[Arg<'_>]) -> Result<()> {
                     bytes.len()
                 )));
             }
-            Arg::Write(b, _) if b.is_mapped() => return Err(GpuError::ReadOnly),
+            Arg::Write(b, _) | Arg::ReachMut(b) if b.is_mapped() => return Err(GpuError::ReadOnly),
             Arg::Read(..) | Arg::Write(..)
                 if arg.buffer().is_some_and(|(b, offset, _)| offset > b.len()) =>
             {

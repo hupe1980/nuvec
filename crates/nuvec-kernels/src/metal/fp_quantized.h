@@ -1390,6 +1390,8 @@ METAL_FUNC void adjust_matrix_offsets(
     x_idx = lhs_indices[idx.x];
     w_idx = rhs_indices[idx.y];
   }
+  x_idx = batch_index(x_idx, x_shape, x_batch_ndims);
+  w_idx = batch_index(w_idx, w_shape, w_batch_ndims);
   if (x_batch_ndims == 1) {
     x += x_idx * x_strides[0];
   } else {
@@ -2804,7 +2806,8 @@ template <typename T, int group_size, int bits, bool has_global_scale = false>
 }
 
 // MLX `main`'s `fp_qmv_mma` (ml-explore/mlx#4712, MIT): 1–16 rows of nvfp4, mxfp4 or
-// mxfp8 products over 8 × 8 simdgroup matrices, each K slice on its own SIMD-group.
+// mxfp8 products over 8 × 8 simdgroup matrices, each K slice on its own SIMD-group. The
+// weights are loaded as packed vectors: mapped files place them at any 4-byte offset.
 template <
     typename T,
     int group_size,
@@ -2887,7 +2890,7 @@ template <
           wl + 8 * t * static_cast<int64_t>(row_bytes) + k / pack_factor;
       STEEL_PRAGMA_UNROLL
       for (short l = 0; l < loads; l++) {
-        ws[t][l] = *(const device uint4*)(wt + 16 * l);
+        ws[t][l] = *(const device packed_uint4*)(wt + 16 * l);
       }
       const device uint8_t* st =
           scales + 8 * t * static_cast<int64_t>(row_scales) + k / group_size;

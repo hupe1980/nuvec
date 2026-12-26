@@ -40,6 +40,8 @@ unicode-general-category = "1"
 # Chat templates (nuvec-lm feature `chat`): Jinja in transformers' environment, pure Rust.
 minijinja = { version = "3.0.1", default-features = false, features = ["builtins", "macros", "multi_template", "adjacent_loop_items", "loop_controls", "preserve_order", "fuel"] }
 minijinja-contrib = { version = "3.0.1", default-features = false, features = ["pycompat"] }
+# Constrained output (nuvec-lm feature `constrain`): the engine of llama.cpp and vLLM, pure Rust.
+llguidance = { version = "1.11", default-features = false, features = ["lark", "ahash"] }
 unicode-normalization = { version = "0.1", default-features = false, features = ["std"] }
 # Dense decompositions (QR, SVD, eigensolvers, LU, Cholesky) for `linalg`, pure Rust.
 realfft = "3.5"

@@ -312,6 +312,11 @@ impl<'t> TextStream<'t> {
         take_text(&mut self.pending, upto, false)
     }
 
+    /// The bytes held back so far.
+    pub fn held(&self) -> usize {
+        self.pending.len()
+    }
+
     /// The text still held back (cut at a stop string if one matched).
     pub fn finish(&mut self) -> String {
         let n = self.pending.len();

@@ -614,13 +614,12 @@ mod gpu {
         norm: Option<(&Array, f32)>,
         rotation: fast::Rotation<'_>,
         positions: &Array,
-        pool: Option<(&Array, &Array)>,
     ) -> Array {
         let x = match norm {
             Some((w, eps)) => fast::rms_norm(x, Some(w), eps),
             None => x.clone(),
         };
-        let r = fast::rope(
+        fast::rope(
             &x,
             rotation.dims,
             rotation.traditional,
@@ -628,53 +627,35 @@ mod gpu {
             rotation.scale,
             positions,
             rotation.freqs,
-        );
-        match pool {
-            Some((p, slots)) => fast::paged_write(p, &r.transpose([0, 2, 1, 3]), slots),
-            None => r,
-        }
+        )
     }
 
     #[test]
-    fn norm_rope_at_equals_rms_norm_rope_and_paged_write() {
+    fn norm_rope_at_equals_rms_norm_and_rope() {
         if crate::common::require_gpu().is_none() {
             return;
         }
         let mut rng = Rng::new(0x70);
         let freqs: Array = (0..32).map(|i| 1.5f32 + i as f32 * 0.75).collect();
-        // (batch, heads, length, head size, rotated dims, blocks, block size)
+        // (batch, heads, length, head size, rotated dims)
         let cases = [
-            (4, 2, 1, 128, 128, 8, 16),
-            (3, 4, 1, 64, 64, 6, 4),
-            (2, 3, 3, 80, 64, 4, 8),
-            (2, 1, 1, 256, 256, 3, 8),
-            (5, 2, 1, 512, 512, 4, 4),
+            (4, 2, 1, 128, 128),
+            (3, 4, 1, 64, 64),
+            (2, 3, 3, 80, 64),
+            (2, 1, 1, 256, 256),
+            (5, 2, 1, 512, 512),
         ];
-        for (b, h, l, d, dims, blocks, bs) in cases {
-            let end = (blocks * bs) as i32;
-            // Distinct slots across rows, with out-of-range ones (skipped).
-            let mut all: Vec<i32> = (0..end).collect();
-            for i in (1..all.len()).rev() {
-                all.swap(i, rng.below(i + 1));
-            }
-            let mut slot_values: Vec<i32> = all[..b * l].to_vec();
-            slot_values[0] = -1;
-            if b * l > 2 {
-                slot_values[2] = end + 3;
-            }
-            let slots = Array::from_slice(&slot_values, [b as i32, l as i32]);
+        for (b, h, l, d, dims) in cases {
             let positions = Array::from((0..b).map(|i| (i * 37 + 5) as i32).collect::<Vec<_>>());
             for dtype in [DType::F32, DType::F16, DType::BF16] {
                 let x = random(&mut rng, &[b, l, h, d], dtype).transpose([0, 2, 1, 3]);
                 let w = random(&mut rng, &[d], dtype);
-                let pool = random(&mut rng, &[blocks, h, bs, d], dtype);
-                for (normed, traditional, with_freqs, paged) in [
-                    (true, false, false, false),
-                    (true, false, false, true),
-                    (false, false, false, true),
-                    (true, true, false, true),
-                    (false, true, false, false),
-                    (true, false, true, true),
+                for (normed, traditional, with_freqs) in [
+                    (true, false, false),
+                    (false, false, false),
+                    (true, true, false),
+                    (false, true, false),
+                    (true, false, true),
                 ] {
                     if with_freqs && dims != 64 {
                         continue;
@@ -687,23 +668,21 @@ mod gpu {
                         freqs: with_freqs.then_some(&freqs),
                     };
                     let norm = normed.then_some((&w, 1e-6));
-                    let pool = paged.then_some((&pool, &slots));
                     let name = format!(
-                        "{dtype} {:?} norm {normed} trad {traditional} freqs {with_freqs} paged {paged}",
+                        "{dtype} {:?} norm {normed} trad {traditional} freqs {with_freqs}",
                         (b, h, l, d, dims)
                     );
                     for (device, tol) in [(Device::gpu(0), 0.0), (Device::cpu(), tolerance(dtype))]
                     {
                         on(device, || {
-                            let got = fast::norm_rope_at(&x, norm, rotation, &positions, pool);
-                            let want = norm_rope_at_composed(&x, norm, rotation, &positions, pool);
+                            let got = fast::norm_rope_at(&x, norm, rotation, &positions);
+                            let want = norm_rope_at_composed(&x, norm, rotation, &positions);
                             assert_close(&format!("{name} {device:?}"), &got, &want, tol);
                         });
                     }
                 }
-                // The kernel against the CPU fallback, with gradients for `x`, the weight and
-                // the pool.
-                let g = random(&mut rng, &[blocks, h, bs, d], dtype);
+                // The kernel against the CPU fallback, with gradients for `x` and the weight.
+                let g = random(&mut rng, &[b, h, l, d], dtype);
                 let rotation = fast::Rotation {
                     dims,
                     traditional: false,
@@ -711,34 +690,16 @@ mod gpu {
                     scale: 0.5,
                     freqs: None,
                 };
-                let tol = tolerance(dtype) * 4.0;
-                both(
-                    &format!("norm_rope_at grads {dtype} {:?}", (b, h, l, d)),
-                    tol,
-                    || {
-                        let f = |xs: &[Array]| {
-                            let n = Some((&xs[1], 1e-6));
-                            Ok(vec![fast::norm_rope_at(
-                                &xs[0],
-                                n,
-                                rotation,
-                                &positions,
-                                (&xs[2], &slots),
-                            )])
-                        };
-                        with_grads(f, &[x.clone(), w.clone(), pool.clone()], &g)
-                    },
-                );
+                let name = format!("norm_rope_at grads {dtype} {:?}", (b, h, l, d));
+                both(&name, tolerance(dtype) * 4.0, || {
+                    let f = |xs: &[Array]| {
+                        let norm = Some((&xs[1], 1e-6));
+                        Ok(vec![fast::norm_rope_at(&xs[0], norm, rotation, &positions)])
+                    };
+                    with_grads(f, &[x.clone(), w.clone()], &g)
+                });
             }
         }
-    }
-
-    #[test]
-    fn norm_rope_at_writes_an_owned_pool_in_place_and_checks_its_inputs() {
-        if crate::common::require_gpu().is_none() {
-            return;
-        }
-        let mut rng = Rng::new(0x71);
         let rotation = fast::Rotation {
             dims: 64,
             traditional: false,
@@ -746,80 +707,18 @@ mod gpu {
             scale: 1.0,
             freqs: None,
         };
-        let w = random(&mut rng, &[64], DType::BF16);
-        let (b, blocks, bs) = (3, 4, 4);
-        let start = random(&mut rng, &[blocks, 2, bs, 64], DType::BF16);
-        // Decoding: each step writes one position per sequence; each step's pool is the only
-        // handle to the previous one (donated), but every other step keeps it alive.
-        let decode = |fused: bool| -> Array {
-            let mut pool = start.clone();
-            pool.eval().unwrap();
-            let mut kept = Vec::new();
-            for step in 0..4i32 {
-                let x = random(&mut Rng::new(step as u64), &[b, 2, 1, 64], DType::BF16);
-                let positions = Array::from([step, step + 10, step + 3]);
-                let slots = Array::from_slice(&[step, 4 + step, 8 + step], [b as i32, 1]);
-                let at = (&pool, &slots);
-                let next = if fused {
-                    fast::norm_rope_at(&x, Some((&w, 1e-6)), rotation, &positions, at)
-                } else {
-                    norm_rope_at_composed(&x, Some((&w, 1e-6)), rotation, &positions, Some(at))
-                };
-                if step % 2 == 1 {
-                    kept.push((pool.clone(), values(&pool)));
-                }
-                pool = next;
-                async_eval(std::slice::from_ref(&pool)).unwrap();
-            }
-            for (old, before) in kept {
-                assert_eq!(values(&old), before, "a shared pool was written");
-            }
-            pool
-        };
-        on(Device::gpu(0), || {
-            assert_close("decode", &decode(true), &decode(false), 0.0);
-        });
-        // Invalid pools, slots and positions are rejected.
-        let x = random(&mut rng, &[2, 2, 1, 64], DType::F32);
-        let positions = Array::from([1i32, 2]);
-        let slots = Array::from_slice(&[0i32, 5], [2, 1]);
-        let pool = ops::zeros([4, 2, 4, 64], DType::F32);
-        for bad in [&[4, 3, 4, 64][..], &[4, 2, 4, 32], &[2, 4, 64]] {
-            let p = ops::zeros(bad, DType::F32);
-            let got = fast::norm_rope_at(&x, None, rotation, &positions, (&p, &slots));
-            assert!(got.check().is_err(), "pool {bad:?}");
-        }
-        let bad_slots = Array::from([0i32, 5]);
-        let got = fast::norm_rope_at(&x, None, rotation, &positions, (&pool, &bad_slots));
-        assert!(got.check().is_err(), "slots [B]");
-        let got = fast::norm_rope_at(&x, None, rotation, &Array::from([1i32, 2, 3]), None);
+        let x = random(&mut rng, &[2, 2, 3, 64], DType::F32);
+        let got = fast::norm_rope_at(&x, None, rotation, &Array::from([1i32, 2, 3]));
         assert!(got.check().is_err(), "positions [3] for 2 rows");
         // Forward mode and batching through the fallback.
-        let (x, t) = (
-            random(&mut rng, &[2, 2, 3, 64], DType::F32),
-            random(&mut rng, &[2, 2, 3, 64], DType::F32),
-        );
+        let t = random(&mut rng, &[2, 2, 3, 64], DType::F32);
         let w = random(&mut rng, &[64], DType::F32);
-        let slots = Array::from_slice(&[0i32, 1, 2, 9, 10, 11], [2, 3]);
-        let pool = random(&mut rng, &[4, 2, 4, 64], DType::F32);
-        let fused = |xs: &[Array]| {
-            let at = (&pool, &slots);
-            Ok(vec![fast::norm_rope_at(
-                &xs[0],
-                Some((&w, 1e-6)),
-                rotation,
-                &positions,
-                at,
-            )])
-        };
+        let norm = Some((&w, 1e-6));
+        let positions = Array::from([1i32, 2]);
+        let fused = |xs: &[Array]| Ok(vec![fast::norm_rope_at(&xs[0], norm, rotation, &positions)]);
         let composed = |xs: &[Array]| {
-            let at = Some((&pool, &slots));
             Ok(vec![norm_rope_at_composed(
-                &xs[0],
-                Some((&w, 1e-6)),
-                rotation,
-                &positions,
-                at,
+                &xs[0], norm, rotation, &positions,
             )])
         };
         let got = jvp_flat(fused, std::slice::from_ref(&x), std::slice::from_ref(&t)).unwrap();
@@ -1163,145 +1062,98 @@ mod gpu {
         assert!(s.check().is_err());
     }
 
-    /// `causal_conv1d_slots` composed of Gated DeltaNet's decode ops.
-    fn conv_slots_composed(
-        x: &Array,
-        w: &Array,
-        pool: &Array,
-        slots: &Array,
-        silu: bool,
-    ) -> (Array, Array) {
+    /// `causal_conv1d` composed of its parts.
+    fn causal_conv_composed(x: &Array, w: &Array, state: &Array, silu: bool) -> (Array, Array) {
         let (l, c) = (x.shape()[1], x.shape()[2]);
         let k = w.shape()[1];
-        let input = ops::concatenate(&[pool.take(slots, 0), x.clone()], 1);
+        let input = ops::concatenate(&[state.clone(), x.clone()], 1);
         let mut y = input.conv1d(w, 1, 0, 1, c);
         if silu {
             y = y.multiply(y.sigmoid());
         }
-        let kept = input.i((.., l..l + k - 1));
-        let at = slots.reshape([-1, 1, 1]).broadcast_to(kept.shape());
-        (y, pool.put_along_axis(&at, &kept, 0))
+        (y, input.i((.., l..l + k - 1)))
     }
 
     #[test]
-    fn causal_conv1d_slots_equals_take_conv_silu_and_put() {
+    fn causal_conv1d_equals_concatenate_conv_and_silu() {
         if crate::common::require_gpu().is_none() {
             return;
         }
         let mut rng = Rng::new(0x74);
-        for (b, l, c, k, s) in [
-            (3, 1, 64, 4, 5),
-            (2, 3, 7, 4, 4),
-            (1, 1, 4096, 4, 2),
-            (4, 1, 1, 2, 6),
-            (2, 2, 16, 1, 3),
-            (2, 1, 32, 3, 2),
+        // Up to the kernel's longest window and past it.
+        for (b, l, c, k) in [
+            (3, 1, 64, 4),
+            (2, 3, 7, 4),
+            (1, 1, 4096, 4),
+            (4, 1, 1, 2),
+            (2, 2, 16, 1),
+            (2, 1, 32, 3),
+            (2, 61, 24, 4),
+            (2, 62, 24, 4),
+            (1, 3, 8, 9),
         ] {
             for dtype in [DType::F32, DType::F16, DType::BF16] {
                 let x = random(&mut rng, &[b, l, c], dtype);
-                // Strided: the projection's channels as a view of a wider row.
-                let wide = random(&mut rng, &[b, l, 2 * c], dtype);
-                let xs = wide.i((.., .., c as i32..));
+                // Strided: channels of a wider row, and a state in other rows' array.
+                let xs = random(&mut rng, &[b, l, 2 * c], dtype).i((.., .., c as i32..));
                 let w = random(&mut rng, &[c, k, 1], dtype);
-                let pool = random(&mut rng, &[s, k - 1, c], dtype);
-                // Distinct slots in a shuffled order; the others stay as they were.
-                let mut all: Vec<i32> = (0..s as i32).collect();
-                for i in (1..all.len()).rev() {
-                    all.swap(i, rng.below(i + 1));
-                }
-                let slots = Array::from(all[..b].to_vec());
-                for (name, x) in [("contiguous", &x), ("strided", &xs)] {
+                let state = random(&mut rng, &[b, k - 1, c], dtype);
+                let ss = random(&mut rng, &[b + 2, k - 1, c], dtype).i(1..b as i32 + 1);
+                for (name, x, state) in [("contiguous", &x, &state), ("strided", &xs, &ss)] {
                     for silu in [true, false] {
-                        let case = format!("{name} {dtype} {:?} silu {silu}", (b, l, c, k, s));
+                        let case = format!("{name} {dtype} {:?} silu {silu}", (b, l, c, k));
                         for (device, tol) in
                             [(Device::gpu(0), 0.0), (Device::cpu(), tolerance(dtype))]
                         {
                             on(device, || {
-                                let (y, p) = fast::causal_conv1d_slots(x, &w, &pool, &slots, silu);
-                                let (wy, wp) = conv_slots_composed(x, &w, &pool, &slots, silu);
+                                let (y, s) = fast::causal_conv1d(x, &w, state, silu);
+                                let (wy, ws) = causal_conv_composed(x, &w, state, silu);
                                 assert_close(&format!("{case} y {device:?}"), &y, &wy, tol);
-                                assert_close(&format!("{case} pool {device:?}"), &p, &wp, tol);
+                                assert_close(&format!("{case} state {device:?}"), &s, &ws, 0.0);
                             });
                         }
                     }
                 }
             }
         }
-        // Decoding in place: each step's pool is the only handle to the previous one, but
-        // every other step keeps it alive (it must not change).
-        let (c, k, s) = (32, 4, 4);
-        let w = random(&mut rng, &[c, k, 1], DType::BF16);
-        let start = random(&mut rng, &[s, k - 1, c], DType::BF16);
-        let slots = Array::from([2i32, 0, 3]);
-        let decode = |fused: bool| -> Array {
-            let mut pool = start.clone();
-            pool.eval().unwrap();
-            let mut kept = Vec::new();
-            for step in 0..4u64 {
-                let x = random(&mut Rng::new(step), &[3, 1, c], DType::BF16);
-                let (_, next) = if fused {
-                    fast::causal_conv1d_slots(&x, &w, &pool, &slots, true)
-                } else {
-                    conv_slots_composed(&x, &w, &pool, &slots, true)
-                };
-                if step % 2 == 1 {
-                    kept.push((pool.clone(), values(&pool)));
-                }
-                pool = next;
-                async_eval(std::slice::from_ref(&pool)).unwrap();
-            }
-            for (old, before) in kept {
-                assert_eq!(values(&old), before, "a shared pool was written");
-            }
-            pool
-        };
-        on(Device::gpu(0), || {
-            assert_close("decode", &decode(true), &decode(false), 0.0);
-        });
-        // Gradients for the inputs, the weights and the pool; forward mode; batching.
+        // Gradients for the inputs, the weights and the state, of both outputs; forward
+        // mode; batching.
         let x = random(&mut rng, &[2, 1, 8], DType::F32);
         let w = random(&mut rng, &[8, 3, 1], DType::F32);
-        let pool = random(&mut rng, &[3, 2, 8], DType::F32);
-        let slots = Array::from([2i32, 0]);
-        let g = random(&mut rng, &[2, 1, 8], DType::F32);
-        both("causal_conv1d_slots grads", 1e-5, || {
+        let state = random(&mut rng, &[2, 2, 8], DType::F32);
+        let g = random(&mut rng, &[2, 3, 8], DType::F32);
+        both("causal_conv1d grads", 1e-5, || {
             let f = |xs: &[Array]| {
-                Ok(vec![
-                    fast::causal_conv1d_slots(&xs[0], &xs[1], &xs[2], &slots, true).0,
-                ])
+                let (y, s) = fast::causal_conv1d(&xs[0], &xs[1], &xs[2], true);
+                Ok(vec![ops::concatenate(&[y, s], 1)])
             };
-            with_grads(f, &[x.clone(), w.clone(), pool.clone()], &g)
+            with_grads(f, &[x.clone(), w.clone(), state.clone()], &g)
         });
         let t = random(&mut rng, &[2, 1, 8], DType::F32);
         let fused = |xs: &[Array]| {
-            Ok(vec![
-                fast::causal_conv1d_slots(&xs[0], &w, &pool, &slots, true).0,
-            ])
+            let (y, s) = fast::causal_conv1d(&xs[0], &w, &state, true);
+            Ok(vec![y, s])
         };
-        let composed =
-            |xs: &[Array]| Ok(vec![conv_slots_composed(&xs[0], &w, &pool, &slots, true).0]);
-        let got = jvp_flat(fused, std::slice::from_ref(&x), std::slice::from_ref(&t)).unwrap();
-        let want = jvp_flat(composed, std::slice::from_ref(&x), std::slice::from_ref(&t)).unwrap();
-        assert_close("causal_conv1d_slots jvp", &got.1[0], &want.1[0], 1e-6);
+        let composed = |xs: &[Array]| {
+            let (y, s) = causal_conv_composed(&xs[0], &w, &state, true);
+            Ok(vec![y, s])
+        };
         let xs = random(&mut rng, &[3, 2, 1, 8], DType::F32);
-        let got = vmap_flat(fused, &[Some(0)], &[0])(std::slice::from_ref(&xs)).unwrap();
-        let want = vmap_flat(composed, &[Some(0)], &[0])(std::slice::from_ref(&xs)).unwrap();
-        assert_close("causal_conv1d_slots vmap", &got[0], &want[0], 1e-6);
+        let one = std::slice::from_ref::<Array>;
+        let got = jvp_flat(fused, one(&x), one(&t)).unwrap().1;
+        let want = jvp_flat(composed, one(&x), one(&t)).unwrap().1;
+        let vgot = vmap_flat(fused, &[Some(0)], &[0, 0])(one(&xs)).unwrap();
+        let vwant = vmap_flat(composed, &[Some(0)], &[0, 0])(one(&xs)).unwrap();
+        for i in 0..2 {
+            assert_close("causal_conv1d jvp", &got[i], &want[i], 1e-6);
+            assert_close("causal_conv1d vmap", &vgot[i], &vwant[i], 1e-6);
+        }
         // Invalid shapes.
-        let bad_pool = ops::zeros([3, 3, 8], DType::F32);
-        assert!(
-            fast::causal_conv1d_slots(&x, &w, &bad_pool, &slots, true)
-                .0
-                .check()
-                .is_err()
-        );
-        let bad_slots = Array::from([0i32]);
-        assert!(
-            fast::causal_conv1d_slots(&x, &w, &pool, &bad_slots, true)
-                .0
-                .check()
-                .is_err()
-        );
+        for bad in [[2, 3, 8], [1, 2, 8], [2, 2, 4]] {
+            let bad = ops::zeros(bad, DType::F32);
+            let (y, s) = fast::causal_conv1d(&x, &w, &bad, true);
+            assert!(y.check().is_err() && s.check().is_err());
+        }
     }
 
     /// The segmented GEMM against the composition: unaligned shapes, empty, reversed and
@@ -1730,444 +1582,129 @@ mod gpu {
         });
     }
 
-    /// Paged caches holding `keys` and `values` (`[B, Hkv, N, D]`) in blocks of `bs`
-    /// positions placed in a shuffled order (with a few unused blocks), and the block table.
-    fn paged(keys: &Array, values: &Array, bs: usize, rng: &mut Rng) -> (Array, Array, Array) {
-        let [b, hkv, n, d] = keys.shape_n::<4>().unwrap().map(|d| d as usize);
-        let per = n.div_ceil(bs);
-        let blocks = b * per + 3;
-        let mut order: Vec<usize> = (0..blocks).collect();
-        for i in (1..order.len()).rev() {
-            order.swap(i, (rng.f64().abs() * 1e6) as usize % (i + 1));
-        }
-        let mut caches = [keys, values].map(|_| ops::zeros([blocks, hkv, bs, d], keys.dtype()));
-        for s in 0..b {
-            for j in 0..per {
-                let (block, len) = (order[s * per + j], bs.min(n - j * bs));
-                for (cache, src) in caches.iter_mut().zip([keys, values]) {
-                    let part = src.i((s..s + 1, .., j * bs..j * bs + len, ..));
-                    *cache = cache.slice_update(&part, (block..block + 1, .., 0..len, ..));
-                }
-            }
-        }
-        let table: Vec<i32> = order[..b * per].iter().map(|&x| x as i32).collect();
-        let [kc, vc] = caches;
-        (kc, vc, Array::from_slice(&table, [b, per]))
-    }
-
-    /// Paged attention with a window, sinks and head size 512 equals contiguous attention
-    /// with the same options (bit for bit on one pass), and never reads the blocks wholly
-    /// before a sequence's window (filled with NaN here).
+    /// One step of several sequences with caches of their own: the kernels against the
+    /// operations on the CPU, in one pass and two, with windows, sinks and grouped heads;
+    /// caches another array holds keep their contents.
     #[test]
-    fn paged_windows_and_sinks_equal_contiguous_attention() {
+    fn attention_step_matches_the_fallback() {
         if crate::common::require_gpu().is_none() {
             return;
         }
-        let mut rng = Rng::new(0x6c);
-        type Case = (
-            usize,
-            usize,
-            usize,
-            usize,
-            usize,
-            usize,
-            &'static [usize],
-            i32,
-        );
-        let cases: &[Case] = &[
-            (2, 8, 1, 1, 64, 16, &[40, 300], 128),
-            (2, 4, 2, 4, 64, 16, &[9, 77], 5),
-            (1, 4, 1, 1, 512, 16, &[600], 64),
-            (2, 8, 2, 1, 128, 32, &[1500, 3000], 128),
-            (1, 4, 4, 1, 256, 8, &[513], 512),
+        let mut rng = Rng::new(0xa77);
+        // `(position, first attended, capacity)` per sequence.
+        let short = [(0, 0, 1), (7, 0, 256), (200, 101, 256), (255, 0, 256)];
+        let long = [
+            (3, 0, 256),
+            (1023, 0, 1024),
+            (5000, 0, 5120),
+            (1500, 1400, 1536),
+            (2000, 0, 2048),
         ];
-        for &(b, hq, hkv, lq, d, bs, lengths, w) in cases {
-            for dtype in [DType::F32, DType::F16, DType::BF16] {
-                for sinks in [false, true] {
-                    let n = *lengths.iter().max().unwrap();
-                    let keys = random(&mut rng, &[b, hkv, n, d], dtype);
-                    let values = random(&mut rng, &[b, hkv, n, d], dtype);
-                    let q = random(&mut rng, &[b, hq, lq, d], dtype);
-                    let s = random(&mut rng, &[hq], dtype);
-                    let (mut kc, mut vc, table) = paged(&keys, &values, bs, &mut rng);
-                    // Blocks wholly before each sequence's window hold NaN.
-                    let ids: Vec<i32> = table.to_vec::<i32>().unwrap();
-                    let per = table.shape()[1] as usize;
-                    for (seq, &len) in lengths.iter().enumerate() {
-                        let first = (len as i32 - lq as i32 - w + 1).max(0) as usize;
-                        for j in 0..first / bs {
-                            let block = ids[seq * per + j];
-                            let nan = ops::full([1, hkv as i32, bs as i32, d as i32], f32::NAN)
-                                .astype(dtype);
-                            kc = kc.slice_update(&nan, (block..block + 1, .., .., ..));
-                            vc = vc.slice_update(&nan, (block..block + 1, .., .., ..));
-                        }
-                    }
-                    let lens: Array = lengths.iter().map(|&l| l as i32).collect();
-                    let scale = (d as f32).powf(-0.5);
-                    let name = format!(
-                        "{dtype} {:?} sinks {sinks}",
-                        (b, hq, hkv, lq, d, bs, lengths, w)
-                    );
-                    let opts = fast::AttentionOptions::causal()
-                        .window(w)
-                        .sinks(sinks.then_some(&s));
-                    on(Device::gpu(0), || {
-                        let got = fast::paged_attention(&q, &kc, &vc, &table, &lens, scale, &opts);
-                        for (i, &len) in lengths.iter().enumerate() {
-                            let pick = |a: &Array, end: usize| a.i((i..i + 1, .., 0..end, ..));
-                            let want = fast::scaled_dot_product_attention(
-                                &pick(&q, lq),
-                                &pick(&keys, len),
-                                &pick(&values, len),
-                                scale,
-                                &opts,
-                            );
-                            // Contiguous head-size-512 attention composes below MLX's vector rule (GQA 8,
-                            // 1,024 keys); one pass is the same kernel otherwise.
-                            let exact = lengths.iter().all(|&l| l < 1024) && d != 512;
-                            let tol = if exact { 0.0 } else { tolerance(dtype) };
-                            assert_close(&format!("{name} seq {i}"), &pick(&got, lq), &want, tol);
-                        }
-                    });
-                    // The CPU composition gives the same within tolerance.
-                    let cpu = on(Device::cpu(), || {
-                        let f = |a: &Array| a.astype(DType::F32);
-                        let s32 = f(&s);
-                        let o = fast::AttentionOptions::causal()
-                            .window(w)
-                            .sinks(sinks.then_some(&s32));
-                        fast::paged_attention(&f(&q), &f(&kc), &f(&vc), &table, &lens, scale, &o)
-                            .astype(dtype)
-                    });
-                    let gpu = on(Device::gpu(0), || {
-                        fast::paged_attention(&q, &kc, &vc, &table, &lens, scale, &opts)
-                    });
-                    assert_close(
-                        &format!("{name} vs cpu"),
-                        &gpu,
-                        &cpu,
-                        tolerance(dtype) * 4.0,
-                    );
-                }
-            }
-        }
-        let c = ops::zeros([4, 2, 8, 64], DType::F32);
-        let q = random(&mut rng, &[1, 4, 1, 64], DType::F32);
-        let m = ops::ones([1, 16], DType::Bool);
-        let bad = |o: &fast::AttentionOptions<'_>| {
-            fast::paged_attention(&q, &c, &c, &array![[0, 1]], &array![9], 1.0, o)
-        };
-        assert!(
-            bad(&fast::AttentionOptions::default().mask(&m))
-                .check()
-                .is_err()
-        );
-        assert!(
-            bad(&fast::AttentionOptions::causal().window(0))
-                .check()
-                .is_err()
-        );
-        let s3 = ops::zeros([3], DType::F32);
-        assert!(
-            bad(&fast::AttentionOptions::causal().sinks(Some(&s3)))
-                .check()
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn paged_attention_equals_contiguous_attention() {
-        if crate::common::require_gpu().is_none() {
-            return;
-        }
-        let mut rng = Rng::new(0x6b);
-        // (batch, query heads, kv heads, queries, head size, block size, lengths)
-        type Case = (usize, usize, usize, usize, usize, usize, &'static [usize]);
-        let cases: &[Case] = &[
-            (1, 4, 4, 1, 128, 16, &[37]),
-            (3, 8, 2, 1, 128, 32, &[1, 64, 300]),
-            (2, 4, 1, 4, 64, 16, &[4, 77]),
-            (2, 2, 2, 1, 256, 8, &[9, 513]),
-            // Qwen3-0.6B's decode at 4 sequences, blocks smaller and larger than 32 keys.
-            (4, 16, 8, 1, 128, 16, &[640, 639, 600, 17]),
-            (4, 16, 8, 1, 128, 256, &[640, 639, 600, 17]),
-            // Long caches: two passes.
-            (2, 8, 2, 1, 128, 32, &[1500, 3000]),
-            (1, 8, 2, 4, 128, 64, &[2100]),
-            (1, 4, 2, 1, 256, 16, &[1100]),
-        ];
-        for &(b, hq, hkv, lq, d, bs, lengths) in cases {
-            for dtype in [DType::F32, DType::F16, DType::BF16] {
-                let n = *lengths.iter().max().unwrap();
-                let keys = random(&mut rng, &[b, hkv, n, d], dtype);
-                let values = random(&mut rng, &[b, hkv, n, d], dtype);
-                let q = random(&mut rng, &[b, hq, lq, d], dtype);
-                let (kc, vc, vtable) = paged(&keys, &values, bs, &mut rng);
-                let lens: Array = lengths.iter().map(|&l| l as i32).collect();
-                let scale = (d as f32).powf(-0.5);
-                let name = format!("{dtype} {:?}", (b, hq, hkv, lq, d, bs, lengths));
-                on(Device::gpu(0), || {
-                    let got = fast::paged_attention(
-                        &q,
-                        &kc,
-                        &vc,
-                        &vtable,
-                        &lens,
-                        scale,
-                        &fast::AttentionOptions::causal(),
-                    );
-                    for (s, &len) in lengths.iter().enumerate() {
-                        let pick = |a: &Array, end: usize| a.i((s..s + 1, .., 0..end, ..));
-                        let mask = if lq > 1 {
-                            fast::AttentionMask::Causal
-                        } else {
-                            fast::AttentionMask::None
-                        };
-                        let want = fast::scaled_dot_product_attention(
-                            &pick(&q, lq),
-                            &pick(&keys, len),
-                            &pick(&values, len),
-                            scale,
-                            &fast::AttentionOptions::from(mask),
-                        );
-                        // Below 1,024 keys the contiguous path is the same single-pass kernel;
-                        // with two passes, the key partitions may differ (they follow the
-                        // table's capacity here, the keys there).
-                        let exact = lengths.iter().all(|&l| l < 1024);
-                        let tol = if exact { 0.0 } else { tolerance(dtype) };
-                        assert_close(&format!("{name} seq {s}"), &pick(&got, lq), &want, tol);
-                    }
-                });
-                // The kernel against the CPU fallback, with gradients for q and the caches.
-                let g = random(&mut rng, &[b, hq, lq, d], dtype);
-                both(
-                    &format!("paged grads {name}"),
-                    tolerance(dtype) * 4.0,
-                    || {
-                        let f = |xs: &[Array]| {
-                            Ok(vec![fast::paged_attention(
-                                &xs[0],
-                                &xs[1],
-                                &xs[2],
-                                &vtable,
-                                &lens,
-                                scale,
-                                &fast::AttentionOptions::causal(),
-                            )])
-                        };
-                        with_grads(f, &[q.clone(), kc.clone(), vc.clone()], &g)
-                    },
-                );
-            }
-        }
-        // Invalid arguments.
-        let q = random(&mut rng, &[1, 4, 1, 64], DType::F32);
-        let c = ops::zeros([4, 2, 8, 64], DType::F32);
-        let t = array![[0, 1]];
-        let l = array![9];
-        assert!(
-            fast::paged_attention(&q, &c, &c, &t, &l, 1.0, &fast::AttentionOptions::causal())
-                .check()
-                .is_ok()
-        );
-        let c3 = ops::zeros([4, 3, 8, 64], DType::F32);
-        assert!(
-            fast::paged_attention(&q, &c3, &c3, &t, &l, 1.0, &fast::AttentionOptions::causal())
-                .check()
-                .is_err(),
-            "4 heads over 3"
-        );
-        assert!(
-            fast::paged_attention(&q, &c, &c, &l, &l, 1.0, &fast::AttentionOptions::causal())
-                .check()
-                .is_err(),
-            "1-D table"
-        );
-        let lf = array![9.0];
-        assert!(
-            fast::paged_attention(&q, &c, &c, &t, &lf, 1.0, &fast::AttentionOptions::causal())
-                .check()
-                .is_err(),
-            "float lengths"
-        );
-    }
-
-    #[test]
-    fn paged_write_matches_the_fallback_and_writes_in_place() {
-        if crate::common::require_gpu().is_none() {
-            return;
-        }
-        let mut rng = Rng::new(0x6c);
-        let cache = random(&mut rng, &[6, 2, 4, 64], DType::BF16);
-        let new = random(&mut rng, &[5, 2, 64], DType::BF16);
-        let slots = array![23, 0, 5, 17, 6];
-        both("paged_write", 0.0, || {
-            Ok(vec![fast::paged_write(&cache, &new, &slots)])
-        });
-        // Slot 5 is block 1, position 1; written in place when owned, never into a cache
-        // another array holds.
-        on(Device::gpu(0), || {
-            let before = values(&cache);
-            let out = fast::paged_write(&cache, &new, &slots);
-            out.eval().unwrap();
-            assert_eq!(values(&cache), before, "a held cache changed");
-            let block1 = out.i((1..2, .., 1..2, ..));
-            let third = new.i((2..3, .., ..));
-            assert_eq!(values(&block1), values(&third));
-        });
-        assert!(
-            fast::paged_write(&cache, &random(&mut rng, &[5, 3, 64], DType::BF16), &slots)
-                .check()
-                .is_err()
-        );
-        assert!(
-            fast::paged_write(&cache, &new, &array![1, 2])
-                .check()
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn paged_write_skips_out_of_range_slots() {
-        if crate::common::require_gpu().is_none() {
-            return;
-        }
-        let mut rng = Rng::new(0x6d);
-        let (blocks, hkv, bs, d) = (6, 2, 4, 64);
-        let end = (blocks * bs) as i32;
-        let new = random(&mut rng, &[6, hkv, d], DType::F32);
-        let slots = Array::from([-1i32, 3, end, i32::MAX, 7, i32::MIN]);
-        // Only the rows with valid slots (3 and 7) are written.
-        let valid_rows = new.take(&array![1, 4], 0);
-        let valid_slots = array![3, 7];
-        let cache = random(&mut rng, &[blocks, hkv, bs, d], DType::F32);
-        for device in [Device::cpu(), Device::gpu(0)] {
-            on(device, || {
-                let got = fast::paged_write(&cache, &new, &slots);
-                let want = fast::paged_write(&cache, &valid_rows, &valid_slots);
-                assert_eq!(values(&got), values(&want), "{device:?}");
-            });
-        }
-        // In place, with a canary allocated right after the cache: a slot one past the
-        // end must not write into the next allocation.
-        on(Device::gpu(0), || {
-            for _ in 0..8 {
-                let cache = ops::zeros([blocks, hkv, bs, d], DType::F32);
-                cache.eval().unwrap();
-                let canary = &ops::zeros([blocks, hkv, bs, d], DType::F32) + 7.0;
-                canary.eval().unwrap();
-                let out = fast::paged_write(&cache, &new, &slots);
-                drop(cache);
-                out.eval().unwrap();
-                assert!(
-                    values(&canary).iter().all(|&v| v == 7.0),
-                    "canary overwritten"
-                );
-                let written = values(&out).iter().filter(|&&v| v != 0.0).count();
-                assert!(written <= 2 * hkv * d, "{written} elements written");
-            }
-        });
-    }
-
-    #[test]
-    fn paged_write_reads_strided_and_batched_sources() {
-        if crate::common::require_gpu().is_none() {
-            return;
-        }
-        let mut rng = Rng::new(0x6f);
-        let (blocks, hkv, bs, d) = (8, 2, 4, 64);
-        let end = (blocks * bs) as i32;
         for dtype in [DType::F32, DType::F16, DType::BF16] {
-            let cache = random(&mut rng, &[blocks, hkv, bs, d], dtype);
-            // A batch-3 prefill cache `[B, Hkv, C, D]`, its positions 1..4 as `[B, T, Hkv, D]`
-            // (a transposed, offset view).
-            let prefill = random(&mut rng, &[3, hkv, 6, d], dtype);
-            let rows = prefill.i((.., .., 1..4)).transpose([0, 2, 1, 3]);
-            let slots = Array::from_slice(&[0i32, 5, 9, 12, 13, end, 20, -1, 31], [3, 3]);
-            let packed = (&rows + 0.0).reshape([9, hkv as i32, d as i32]);
-            let flat = slots.reshape([9]);
-            for device in [Device::cpu(), Device::gpu(0)] {
-                on(device, || {
-                    let want = fast::paged_write(&cache, &packed, &flat);
-                    let got = fast::paged_write(&cache, &rows, &slots);
-                    assert_eq!(values(&got), values(&want), "rank 4 {dtype} {device:?}");
-                    // A strided rank-3 source: one sequence's rows.
-                    let one = rows.i(1);
-                    let got = fast::paged_write(&cache, &one, &slots.i(1));
-                    let want = fast::paged_write(&cache, &(&one + 0.0), &slots.i(1));
-                    assert_eq!(values(&got), values(&want), "rank 3 {dtype} {device:?}");
-                });
+            for (hq, hkv, d) in [(4, 4, 64), (8, 2, 128), (4, 1, 256), (2, 1, 512)] {
+                for lanes in [&short[..], &long[..], &long[1..2]] {
+                    let b = lanes.len();
+                    let q = random(&mut rng, &[b, hq, 1, d], dtype);
+                    // The projections' layout `[B, 1, H, D]`, transposed.
+                    let k = random(&mut rng, &[b, 1, hkv, d], dtype).transpose([0, 2, 1, 3]);
+                    let v = random(&mut rng, &[b, 1, hkv, d], dtype).transpose([0, 2, 1, 3]);
+                    let sinks = (d == 128).then(|| random(&mut rng, &[hq], dtype));
+                    let caches: Vec<[Array; 2]> = (lanes.iter())
+                        .map(|&(_, _, n)| {
+                            [(); 2].map(|()| random(&mut rng, &[1, hkv, n, d], dtype))
+                        })
+                        .collect();
+                    let spans: Vec<_> = lanes.iter().map(|&(at, first, _)| first..=at).collect();
+                    let before: Vec<Vec<f64>> = caches.iter().flatten().map(values).collect();
+                    let scale = (d as f32).sqrt().recip();
+                    let step = || {
+                        fast::attention_step(
+                            &q,
+                            Some([&k, &v]),
+                            caches.clone(),
+                            &spans,
+                            scale,
+                            sinks.as_ref(),
+                        )
+                    };
+                    let (want, want_caches) = with_stream(Device::cpu(), step);
+                    let (got, got_caches) = with_stream(Device::gpu(0), step);
+                    let name = format!("{dtype:?} {hq}/{hkv} heads of {d}, {b} sequences");
+                    assert_close(&name, &got, &want, tolerance(dtype));
+                    for (g, w) in got_caches
+                        .iter()
+                        .flatten()
+                        .zip(want_caches.iter().flatten())
+                    {
+                        assert_eq!(values(g), values(w), "{name}: caches");
+                    }
+                    let after: Vec<Vec<f64>> = caches.iter().flatten().map(values).collect();
+                    assert!(before == after, "{name}: held caches changed");
+                    // The caches hold the step now: without it they give the same.
+                    let (reads, same) = with_stream(Device::gpu(0), || {
+                        let caches = got_caches.clone();
+                        fast::attention_step(&q, None, caches, &spans, scale, sinks.as_ref())
+                    });
+                    assert_eq!(values(&reads), values(&got), "{name}: read only");
+                    assert_eq!(same.len(), b);
+                    if d == 512 {
+                        continue; // attention alone is composed
+                    }
+                    // Each sequence has the bits of its own attention.
+                    with_stream(Device::gpu(0), || {
+                        for (i, (pair, span)) in got_caches.iter().zip(&spans).enumerate() {
+                            let (from, to) = (*span.start() as i32, *span.end() as i32);
+                            let [k, v] = pair.each_ref().map(|a| a.i((.., .., from..=to)));
+                            let row = i as i32..=i as i32;
+                            let options = fast::AttentionOptions::default().sinks(sinks.as_ref());
+                            let q = q.i(row.clone());
+                            let alone =
+                                fast::scaled_dot_product_attention(&q, &k, &v, scale, &options);
+                            assert_eq!(values(&got.i(row)), values(&alone), "{name}: {i}");
+                        }
+                    });
+                }
             }
         }
-        let cache = ops::zeros([blocks, hkv, bs, d], DType::F32);
-        let rows = ops::zeros([2, 3, hkv, d], DType::F32);
-        assert!(
-            fast::paged_write(&cache, &rows, &array![1, 2, 3])
-                .check()
-                .is_err(),
-            "slots not [B, T]"
-        );
     }
 
+    /// More sequences than one dispatch takes, and invalid arguments.
     #[test]
-    fn paged_attention_clamps_hostile_tables_and_lengths() {
+    fn attention_step_takes_any_number_of_sequences_and_checks_them() {
         if crate::common::require_gpu().is_none() {
             return;
         }
-        let mut rng = Rng::new(0x6e);
-        // (batch, query heads, kv heads, queries, head size, block size, max_blocks): the
-        // last case is long enough for two passes.
-        for (b, hq, hkv, lq, d, bs, max_blocks) in [
-            (2, 4, 2, 1, 64, 8, 4),
-            (2, 4, 2, 3, 128, 16, 3),
-            (2, 8, 2, 1, 128, 32, 64),
-        ] {
-            let blocks = 5;
-            let kc = random(&mut rng, &[blocks, hkv, bs, d], DType::F32);
-            let vc = random(&mut rng, &[blocks, hkv, bs, d], DType::F32);
-            let q = random(&mut rng, &[b, hq, lq, d], DType::F32);
-            // Entries past the block count, negative ones, and lengths past the capacity.
-            let table: Vec<i32> = (0..b * max_blocks)
-                .map(|i| match i % 4 {
-                    0 => (i % blocks) as i32,
-                    1 => blocks as i32 + 1000,
-                    2 => -5,
-                    _ => i32::MAX,
-                })
+        let mut rng = Rng::new(0xa78);
+        for (b, n) in [(300, 40), (130, 1100)] {
+            let mut new = || random(&mut rng, &[b, 1, 1, 64], DType::F32);
+            let (q, k, v) = (new(), new(), new());
+            let caches: Vec<[Array; 2]> = (0..b)
+                .map(|_| [(); 2].map(|()| random(&mut rng, &[1, 1, n, 64], DType::F32)))
                 .collect();
-            let table = Array::from_slice(&table, [b, max_blocks]);
-            let capacity = (max_blocks * bs) as i32;
-            let lens = Array::from_slice(&[capacity + 1, i32::MAX][..b], [b]);
-            let name = format!("{:?}", (b, hq, hkv, lq, d, bs, max_blocks));
-            both(
-                &format!("hostile paged {name}"),
-                tolerance(DType::F32) * 4.0,
-                || {
-                    Ok(vec![fast::paged_attention(
-                        &q,
-                        &kc,
-                        &vc,
-                        &table,
-                        &lens,
-                        0.125,
-                        &fast::AttentionOptions::causal(),
-                    )])
-                },
-            );
-            let got = on(Device::gpu(0), || {
-                fast::paged_attention(
-                    &q,
-                    &kc,
-                    &vc,
-                    &table,
-                    &lens,
-                    0.125,
-                    &fast::AttentionOptions::causal(),
-                )
-            });
-            assert!(values(&got).iter().all(|v| v.is_finite()), "{name}");
+            let spans: Vec<_> = (0..b).map(|i| 0..=n - 1 - i % 30).collect();
+            let step =
+                || fast::attention_step(&q, Some([&k, &v]), caches.clone(), &spans, 0.125, None).0;
+            let want = with_stream(Device::cpu(), step);
+            let got = with_stream(Device::gpu(0), step);
+            assert_close(&format!("{b} sequences"), &got, &want, 2e-5);
         }
+        let x = ops::ones([2, 2, 1, 64], DType::F32);
+        let cache = |n: i32| [(); 2].map(|()| ops::zeros([1, 2, n, 64], DType::F32));
+        let bad = |caches: Vec<[Array; 2]>, spans: &[std::ops::RangeInclusive<usize>]| {
+            let (n, new) = (caches.len(), Some([&x, &x]));
+            let (out, caches) = fast::attention_step(&x, new, caches, spans, 1.0, None);
+            assert_eq!(caches.len(), n);
+            assert!(
+                out.check().is_err() && caches.iter().flatten().all(|c| c.clone().check().is_err())
+            );
+        };
+        bad(vec![cache(4), cache(4)], &[0..=1]); // a span missing
+        bad(vec![cache(4), cache(4)], &[0..=1, 0..=4]); // past the capacity
+        let empty = std::ops::RangeInclusive::new(3, 2);
+        bad(vec![cache(4), cache(4)], &[0..=1, empty]);
+        bad(vec![cache(4)], &[0..=1]); // a sequence missing
+        let keys_only = [cache(4)[0].clone(), ops::zeros([1, 2, 5, 64], DType::F32)];
+        bad(vec![cache(4), keys_only], &[0..=1, 0..=1]);
     }
 
     #[test]
@@ -3344,72 +2881,8 @@ mod gated_delta_gpu {
         x.divide(&norm).astype(dtype)
     }
 
-    #[test]
-    fn gated_delta_at_slots_equals_gated_delta_per_sequence() {
-        if cfg!(miri) || on(Device::gpu(0), || (Array::from(1.0f32) * 2.0).eval()).is_err() {
-            return;
-        }
-        let mut rng = Rng::new(0x6d);
-        // (T, Hk, Hv, Dk, Dv): packed and generic kernels.
-        for &(t, hk, hv, dk, dv) in &[(1, 2, 4, 128, 128), (3, 2, 4, 128, 64), (2, 1, 2, 64, 48)] {
-            let (b, slots_n) = (3, 5);
-            let q = random(&mut rng, &[b, t, hk, dk], DType::BF16);
-            let k = unit(&random(&mut rng, &[b, t, hk, dk], DType::F32), DType::BF16);
-            let v = random(&mut rng, &[b, t, hv, dv], DType::BF16);
-            let g = random(&mut rng, &[b, t, hv], DType::F32).add(0.75);
-            let beta = random(&mut rng, &[b, t, hv], DType::BF16).add(0.5);
-            let pool = random(&mut rng, &[slots_n, hv, dv, dk], DType::F32);
-            let slots = Array::from_slice(&[3i32, 0, 4], [b]);
-            let row = |a: &Array, i: usize| a.i(i..i + 1);
-            let name = format!("{:?}", (t, hk, hv, dk, dv));
-            on(Device::gpu(0), || {
-                let before = values(&pool);
-                let (y, new_pool) = fast::gated_delta_slots(&q, &k, &v, &g, &beta, &pool, &slots);
-                eval(&[y.clone(), new_pool.clone()]).unwrap();
-                assert_eq!(values(&pool), before, "{name}: a held pool changed");
-                for (i, &slot) in [3usize, 0, 4].iter().enumerate() {
-                    let (yi, si) = fast::gated_delta(
-                        &row(&q, i),
-                        &row(&k, i),
-                        &row(&v, i),
-                        &row(&g, i),
-                        &row(&beta, i),
-                        &row(&pool, slot),
-                    );
-                    assert_close(&format!("{name} y {i}"), &row(&y, i), &yi, 0.0);
-                    assert_close(
-                        &format!("{name} state {i}"),
-                        &row(&new_pool, slot),
-                        &si,
-                        0.0,
-                    );
-                }
-                for untouched in [1, 2] {
-                    assert_close(
-                        &format!("{name} slot {untouched}"),
-                        &row(&new_pool, untouched),
-                        &row(&pool, untouched),
-                        0.0,
-                    );
-                }
-            });
-            let run = || {
-                let (y, p) = fast::gated_delta_slots(&q, &k, &v, &g, &beta, &pool, &slots);
-                vec![y, p]
-            };
-            let (gpu, cpu) = (on(Device::gpu(0), run), on(Device::cpu(), run));
-            assert_close(
-                &format!("{name} y cpu"),
-                &gpu[0],
-                &cpu[0],
-                tolerance(DType::BF16),
-            );
-            assert_close(&format!("{name} pool cpu"), &gpu[1], &cpu[1], 2e-4);
-        }
-    }
-
     /// Vector gates (`[B, T, Hv, Dk]`) and masks on the GPU: the kernel (also for every
-    /// step's state and for slots) against the CPU's fallback, with gradients.
+    /// step's state) against the CPU's fallback, with gradients.
     #[test]
     fn gated_delta_vector_gates_and_masks_match_the_cpu() {
         if cfg!(miri) || on(Device::gpu(0), || (Array::from(1.0f32) * 2.0).eval()).is_err() {
@@ -3449,11 +2922,6 @@ mod gated_delta_gpu {
                     assert_close(&format!("{name} steps y"), &sy, &gy, 0.0);
                     let last = ss.i((.., t as i32 - 1..t as i32)).squeeze(1);
                     assert_close(&format!("{name} steps last"), &last, &gs, 0.0);
-                    let slots = Array::from_slice(&(0..b as i32).rev().collect::<Vec<_>>(), [b]);
-                    let pool = state.take(&slots, 0);
-                    let (py, pp) = fast::gated_delta_slots(&q, &k, &v, &g, &beta, &pool, &slots);
-                    assert_close(&format!("{name} slots y"), &py, &gy, 0.0);
-                    assert_close(&format!("{name} slots"), &pp.take(&slots, 0), &gs, 0.0);
                 });
                 // A mask: zero outputs and kept states on the masked steps.
                 let masked = || {
@@ -3926,7 +3394,7 @@ mod windowed_kernels {
 
     /// Windows run fused and equal the float32 CPU reference. The vector kernels give each
     /// row the bits of an unmasked one-query call over exactly its window's keys (so any
-    /// cache layout holding them, compacted or paged, gives the same bits); the tiled kernel
+    /// cache layout holding them, compacted or not, gives the same bits); the tiled kernel
     /// equals the boolean mask bit for bit wherever both plan it.
     #[test]
     fn windows_run_fused_and_equal_the_boolean_mask() {

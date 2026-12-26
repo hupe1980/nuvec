@@ -102,8 +102,8 @@ mod _native {
     #[pymodule_export]
     use crate::runtime::{
         _backend, _cli, _cuda_stats, _current_backend, _device_report, _inspect, _is_evaluated,
-        _lstsq, _metal_allocator, _set_backend, _transform, _validate, AttentionCache, Compiled,
-        CustomFunction, Model, Stream,
+        _lstsq, _metal_allocator, _set_backend, _transform, _validate, AttentionCache, Chunks,
+        Compiled, CustomFunction, Model, Session, Stream,
     };
 
     /// Pseudo-random number generation with explicit keys.

@@ -3,8 +3,9 @@
 
 use std::cell::RefCell;
 
+use nuvec::lm::{OutputFormat, OutputParser, output::Specials};
 use nuvec::{Array, Error, linalg};
-use pyo3::exceptions::{PyRuntimeError, PyValueError};
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
 use crate::array::{PyArr, out};
@@ -535,9 +536,14 @@ pub(crate) fn _cli(py: Python<'_>, args: Vec<String>) -> u8 {
 }
 
 #[pyfunction]
-pub(crate) fn _inspect(py: Python<'_>, path: &str) -> PyResult<String> {
-    py.detach(|| nuvec::lm::inspect(path).map(|report| report.to_json()))
-        .map_err(error)
+#[pyo3(signature = (path, revision=None))]
+pub(crate) fn _inspect(py: Python<'_>, path: &str, revision: Option<&str>) -> PyResult<String> {
+    py.detach(|| match revision {
+        Some(revision) => nuvec::lm::inspect_revision(path, revision),
+        None => nuvec::lm::inspect(path),
+    })
+    .map(|report| report.to_json())
+    .map_err(error)
 }
 
 /// A local language model checkpoint.
@@ -551,7 +557,31 @@ type SamplerArgs = (f32, f32, f32, usize, usize, f32, f32, Vec<u32>);
 /// penalties with their context sizes.
 type PenaltyArgs = (Vec<(u32, f32)>, f32, usize, f32, usize, f32, usize);
 
-type Reply = (String, usize, usize, &'static str, Option<f64>, Option<f64>);
+fn sampling(sampler: SamplerArgs, penalties: PenaltyArgs) -> nuvec::lm::GenerateOptions {
+    let mut options = nuvec::lm::GenerateOptions::default();
+    let s = &mut options.sampler;
+    (
+        s.temperature,
+        s.top_p,
+        s.min_p,
+        s.min_tokens_to_keep,
+        s.top_k,
+        s.xtc_probability,
+        s.xtc_threshold,
+        s.xtc_special_tokens,
+    ) = sampler;
+    let p = &mut options.penalties;
+    (
+        p.logit_bias,
+        p.repetition_penalty,
+        p.repetition_context_size,
+        p.presence_penalty,
+        p.presence_context_size,
+        p.frequency_penalty,
+        p.frequency_context_size,
+    ) = penalties;
+    options
+}
 
 #[pymethods]
 impl Model {
@@ -622,9 +652,25 @@ impl Model {
                     options = options.arg(name, value);
                 }
             }
-            template.render(&messages, &options)
+            template.render(
+                &messages,
+                &nuvec::lm::chat::mlx_lm_options(self.0.tokenizer(), options),
+            )
         })
         .map_err(error)
+    }
+
+    /// Those of `names` that the chat template does not read.
+    fn unread(&self, names: Vec<String>, tools: bool) -> PyResult<Vec<String>> {
+        let Some(template) = self.0.template().map_err(error)? else {
+            return Ok(Vec::new());
+        };
+        let mut options = nuvec::lm::RenderOptions::new();
+        if tools {
+            options = options.tools(nuvec::io::json::Json::Array(Vec::new()));
+        }
+        let read = template.variables(&options).map_err(error)?;
+        Ok(names.into_iter().filter(|n| !read.contains(n)).collect())
     }
 
     #[getter]
@@ -648,54 +694,15 @@ impl Model {
         penalties: PenaltyArgs,
         seed: Option<u64>,
     ) -> PyResult<Stream> {
-        let (
-            temperature,
-            top_p,
-            min_p,
-            min_tokens_to_keep,
-            top_k,
-            xtc_probability,
-            xtc_threshold,
-            xtc_special_tokens,
-        ) = sampler;
-        let (
-            logit_bias,
-            repetition_penalty,
-            repetition_context_size,
-            presence_penalty,
-            presence_context_size,
-            frequency_penalty,
-            frequency_context_size,
-        ) = penalties;
-        let mut options = nuvec::lm::GenerateOptions {
-            max_tokens,
-            seed,
-            ..Default::default()
-        };
-        let s = &mut options.sampler;
-        (
-            s.temperature,
-            s.top_p,
-            s.min_p,
-            s.min_tokens_to_keep,
-            s.top_k,
-        ) = (temperature, top_p, min_p, min_tokens_to_keep, top_k);
-        (s.xtc_probability, s.xtc_threshold, s.xtc_special_tokens) =
-            (xtc_probability, xtc_threshold, xtc_special_tokens);
-        options.penalties = nuvec::lm::Penalties {
-            logit_bias,
-            repetition_penalty,
-            repetition_context_size,
-            presence_penalty,
-            presence_context_size,
-            frequency_penalty,
-            frequency_context_size,
-        };
+        let mut options = sampling(sampler, penalties);
+        (options.max_tokens, options.seed) = (max_tokens, seed);
+        // mlx-lm's last response has the token that ended the generation.
+        options.ignore_eos = true;
         let prompt_tokens = ids.len();
         let lm = self.0.clone();
         let start = std::time::Instant::now();
         let generation = py
-            .detach(|| nuvec::lm::generate(lm.model(), &ids, options).map(|g| g.into_owned()))
+            .detach(|| lm.model().generate(&ids, options).map(|g| g.into_owned()))
             .map_err(error)?;
         Ok(Stream {
             state: std::sync::Mutex::new(StreamState {
@@ -713,62 +720,215 @@ impl Model {
         })
     }
 
+    /// Starts answering `messages` (JSON) with the template's variables `template` (a JSON
+    /// object), or completing `prompt` ([`Chunks`]). `constraint` is a kind of grammar and its
+    /// text: `schema`, `regex` or `grammar`, or `tools` and the tool choice.
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (prompt, chat, max_tokens, temperature, seed, stops, on_text))]
-    fn generate(
+    #[pyo3(signature = (prompt, messages, template, max_tokens, min_tokens, sampler, penalties, seed, stops, constraint, session))]
+    fn chunks(
         &self,
         py: Python<'_>,
-        prompt: &str,
-        chat: bool,
+        prompt: Option<&str>,
+        messages: &str,
+        template: &str,
         max_tokens: usize,
-        temperature: f32,
+        min_tokens: usize,
+        sampler: SamplerArgs,
+        penalties: PenaltyArgs,
         seed: Option<u64>,
         stops: Vec<String>,
-        on_text: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<Reply> {
-        use nuvec::lm::{FinishReason, GenerateOptions, Prompt, Stop};
-        let mut options = GenerateOptions {
-            max_tokens,
-            seed,
-            ..Default::default()
-        };
-        options.sampler.temperature = temperature;
+        constraint: Option<(String, String)>,
+        session: Option<&Session>,
+    ) -> PyResult<Chunks> {
+        use nuvec::io::json::{Json, parse};
+        use nuvec::lm::Grammar;
+        let mut options = sampling(sampler, penalties);
+        (options.max_tokens, options.min_tokens, options.seed) = (max_tokens, min_tokens, seed);
+        options.session = session.map(|s| s.checked(&self.0)).transpose()?;
         options.validate().map_err(error)?;
-        let prompt = if chat {
-            Prompt::Chat(prompt)
-        } else {
-            Prompt::Raw(prompt)
-        };
-        let mut stream = py
-            .detach(|| {
-                options.stop = Stop::strings(self.0.tokenizer(), stops)?;
-                self.0.stream_text(prompt, options)
-            })
-            .map_err(error)?;
-        let mut text = String::new();
-        while let Some(part) = py.detach(|| stream.next()) {
-            let part = part.map_err(error)?;
-            py.check_signals()?;
-            if let Some(callback) = on_text {
-                callback.call1((&part,))?;
+        py.detach(|| {
+            options.stop = nuvec::lm::Stop::strings(self.0.tokenizer(), stops)?;
+            let grammar = match &constraint {
+                Some((kind, text)) => match kind.as_str() {
+                    "schema" => Some(Grammar::json_schema(text)?),
+                    "regex" => Some(Grammar::Regex(text.clone())),
+                    "grammar" => Some(Grammar::Lark(text.clone())),
+                    _ => None,
+                },
+                None => None,
+            };
+            if let Some(grammar) = grammar {
+                options.constraint = Some(self.0.constraint(&grammar)?);
             }
-            text.push_str(&part);
+            if let Some(prompt) = prompt {
+                return self.0.stream_text(prompt, options).map(|text| {
+                    let parser =
+                        OutputParser::new(OutputFormat::default(), Specials::default(), &[]);
+                    text.parsed(parser).into_owned()
+                });
+            }
+            let Json::Array(messages) = parse(messages.as_bytes())? else {
+                return Err(Error::InvalidArgument("messages must be a list".into()));
+            };
+            let mut render = nuvec::lm::RenderOptions::new();
+            if let Json::Object(args) = parse(template.as_bytes())? {
+                for (name, value) in args {
+                    render = match name.as_str() {
+                        "tools" => {
+                            if let Some(("tools", choice)) =
+                                constraint.as_ref().map(|(k, t)| (k.as_str(), t.as_str()))
+                            {
+                                let tools = value.as_array().unwrap_or(&[]);
+                                options.constraint = Some(self.0.tool_calls(tools, choice.into())?);
+                            }
+                            render.tools(value)
+                        }
+                        _ => render.arg(name, value),
+                    };
+                }
+            }
+            self.0
+                .stream_chat(&messages, render, options)
+                .map(|chat| chat.into_owned())
+        })
+        .map(|stream| {
+            Chunks(std::sync::Mutex::new((
+                Some(stream),
+                nuvec::lm::Output::default(),
+            )))
+        })
+        .map_err(error)
+    }
+}
+
+/// What a model has read of a conversation.
+#[pyclass(frozen, name = "_Session", module = "nuvec")]
+pub(crate) struct Session {
+    session: nuvec::lm::Session,
+    model: std::sync::Arc<nuvec::lm::LocalModel>,
+}
+
+impl Session {
+    fn checked(
+        &self,
+        model: &std::sync::Arc<nuvec::lm::LocalModel>,
+    ) -> PyResult<nuvec::lm::Session> {
+        match std::sync::Arc::ptr_eq(model, &self.model) {
+            true => Ok(self.session.clone()),
+            false => Err(error(Error::InvalidArgument(
+                "the session belongs to another model".into(),
+            ))),
         }
-        let reason = match stream.finish_reason() {
-            Some(FinishReason::Length) => "length",
-            Some(FinishReason::EndOfSequence) => "eos",
-            Some(FinishReason::Stop(_)) => "stop",
-            Some(FinishReason::Error(e)) => return Err(error(e.clone())),
-            _ => return Err(PyRuntimeError::new_err("incomplete generation")),
+    }
+}
+
+#[pymethods]
+impl Session {
+    #[new]
+    #[pyo3(signature = (model, path=None))]
+    fn new(py: Python<'_>, model: &Model, path: Option<std::path::PathBuf>) -> PyResult<Self> {
+        let session = match path {
+            Some(path) => py.detach(|| nuvec::lm::Session::load(path, model.0.model())),
+            None => Ok(nuvec::lm::Session::new()),
         };
-        Ok((
-            text,
-            stream.prompt_tokens(),
-            stream.generated_tokens(),
-            reason,
-            stream.first_token_time().map(|d| d.as_secs_f64()),
-            stream.first_text_time().map(|d| d.as_secs_f64()),
-        ))
+        Ok(Self {
+            session: session.map_err(error)?,
+            model: model.0.clone(),
+        })
+    }
+
+    fn save(&self, py: Python<'_>, path: std::path::PathBuf) -> PyResult<()> {
+        py.detach(|| self.session.save(path, self.model.model()))
+            .map_err(error)
+    }
+
+    #[getter]
+    fn tokens(&self) -> PyResult<usize> {
+        let context = self.session.context().map_err(error)?;
+        Ok(context.map_or(0, |c| c.len()))
+    }
+}
+
+/// One tool call: id, name, arguments as JSON and whether they are complete.
+type Call = (Option<String>, String, String, bool);
+/// Token counts (prompt, read before, generated), finish reason, seconds to the first token and text, and the assistant's
+/// message as JSON.
+type End = (
+    usize,
+    usize,
+    usize,
+    &'static str,
+    Option<f64>,
+    Option<f64>,
+    String,
+);
+
+/// Text, reasoning or a tool call at a time; the last chunk has an [`End`].
+#[pyclass(frozen, name = "_Chunks", module = "nuvec")]
+pub(crate) struct Chunks(
+    std::sync::Mutex<(
+        Option<nuvec::lm::ChatGeneration<'static>>,
+        nuvec::lm::Output,
+    )>,
+);
+
+#[pymethods]
+impl Chunks {
+    fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn __next__(
+        &self,
+        py: Python<'_>,
+    ) -> PyResult<Option<(String, String, Option<Call>, Option<End>)>> {
+        use nuvec::lm::{FinishReason, OutputEvent};
+        py.check_signals()?;
+        py.detach(|| {
+            let mut state = self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let (running, output) = &mut *state;
+            let Some(mut stream) = running.take() else {
+                return Ok(None);
+            };
+            let (mut text, mut reasoning, mut call) = (String::new(), String::new(), None);
+            for event in stream.by_ref() {
+                let event = event?;
+                output.push(event.clone());
+                match event {
+                    OutputEvent::Text(s) => text = s,
+                    OutputEvent::Reasoning(s) => reasoning = s,
+                    OutputEvent::CallEnd { call: c, .. } => {
+                        call = Some((c.id, c.name, c.arguments, c.valid));
+                    }
+                    _ => continue,
+                }
+                *running = Some(stream);
+                return Ok(Some((text, reasoning, call, None)));
+            }
+            let generation = stream.generation();
+            let reason = match generation.finish_reason() {
+                Some(FinishReason::Length) => "length",
+                Some(FinishReason::EndOfSequence) => "eos",
+                Some(FinishReason::Stop(_)) => "stop",
+                Some(FinishReason::Error(e)) => return Err(e.clone()),
+                _ => return Err(Error::Backend("incomplete generation".into())),
+            };
+            let end = (
+                generation.prompt_tokens(),
+                generation.cached_tokens(),
+                generation.generated_tokens(),
+                reason,
+                generation.first_token_time().map(|d| d.as_secs_f64()),
+                generation.first_text_time().map(|d| d.as_secs_f64()),
+                output.message().to_string(),
+            );
+            Ok(Some((text, reasoning, call, Some(end))))
+        })
+        .map_err(error)
     }
 }
 
@@ -788,7 +948,7 @@ type Response = (
 struct StreamState {
     lm: std::sync::Arc<nuvec::lm::LocalModel>,
     /// `None` once finished.
-    generation: Option<nuvec::lm::Generation<'static>>,
+    generation: Option<nuvec::lm::TokenGeneration<'static>>,
     decoder: nuvec::lm::StreamDecoder,
     prompt_tokens: usize,
     max_tokens: usize,
@@ -836,6 +996,11 @@ impl StreamState {
                 self.latest = Some(now);
                 self.count += 1;
                 self.last = Some(id);
+                if self.lm.model().config.eos_token_ids.contains(&id) {
+                    self.generation = None;
+                    let text = self.decoder.finish();
+                    return Some(Ok(self.response(text, Some("stop"))));
+                }
                 let mut text = self.decoder.push(self.lm.tokenizer(), id);
                 if self.count < self.max_tokens {
                     return Some(Ok(self.response(text, None)));

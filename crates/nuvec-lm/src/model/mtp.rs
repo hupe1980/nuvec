@@ -1,7 +1,8 @@
 //! Qwen 3.5–3.8's multi-token-prediction (MTP) head, as mlx-vlm's `qwen3_5_mtp` drafter
 //! (MIT): the next token's embedding and the target's final hidden state, each normalised,
 //! projected to one hidden state and run through full-attention decoder layer(s) with their
-//! own KV cache; the shared output head gives the logits of the token after.
+//! own KV cache; the shared output head gives the logits of the token after. Qwen 4's head
+//! ([`MtpStreams`]) does so on its residual streams.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -10,16 +11,43 @@ use nuvec::fast::AttentionMask;
 use nuvec::{Array, Error, Result, ops};
 use nuvec_nn::{Module, RmsNorm};
 
+use super::qwen4::MtpStreams;
 use super::{
     Attention, Block, BlockMlp, Builder, KvCache, Mixer, Mlp, Model, MoeMlp, Norms, Projection,
     add_norm,
 };
 use crate::config::{Config, LayerQuant};
 
+/// The MTP head of a family.
+#[derive(Debug, Clone, Module)]
+pub(crate) enum MtpHead {
+    #[tree(rename = "")]
+    Fused(Box<FusedHead>),
+    /// Qwen 4's.
+    #[tree(rename = "")]
+    Streams(Box<MtpStreams>),
+}
+
+impl MtpHead {
+    fn new(b: &Builder<'_>, c: &Config) -> Result<Self> {
+        Ok(match &c.qwen4 {
+            Some(q) => Self::Streams(Box::new(MtpStreams::new(b, c, q)?)),
+            None => Self::Fused(Box::new(FusedHead::new(b, c)?)),
+        })
+    }
+
+    fn layers(&self) -> usize {
+        match self {
+            Self::Fused(h) => h.layers.len(),
+            Self::Streams(h) => h.layers.len(),
+        }
+    }
+}
+
 /// The MTP head: `mtp.fc`, `mtp.pre_fc_norm_embedding`, `mtp.pre_fc_norm_hidden`,
 /// `mtp.layers.{i}` and `mtp.norm`, as the original checkpoints name them.
 #[derive(Debug, Clone, Module)]
-pub(crate) struct MtpHead {
+pub(crate) struct FusedHead {
     fc: Projection,
     pre_fc_norm_embedding: RmsNorm,
     pre_fc_norm_hidden: RmsNorm,
@@ -27,8 +55,8 @@ pub(crate) struct MtpHead {
     norm: RmsNorm,
 }
 
-impl MtpHead {
-    pub(super) fn new(b: &Builder<'_>, c: &Config) -> Result<Self> {
+impl FusedHead {
+    fn new(b: &Builder<'_>, c: &Config) -> Result<Self> {
         let d = c.hidden_size;
         let layers = (0..c.mtp_layers)
             .map(|i| {
@@ -52,6 +80,7 @@ impl MtpHead {
                     residual_multiplier: None,
                     group: None,
                     gemma: None,
+                    ngrams: None,
                 })
             })
             .collect::<Result<_>>()?;
@@ -70,6 +99,9 @@ impl MtpHead {
 /// `mlp.gate`), any other projection the default; `None` in a full-precision model.
 pub(super) fn mtp_quant(config: &Config, path: &str) -> Option<LayerQuant> {
     let q = config.quantization.as_ref()?;
+    if config.qwen4.is_some() && path.ends_with(".mlp.gate") {
+        return None;
+    }
     let entry = path
         .strip_prefix("mtp.layers.")
         .and_then(|rest| rest.split_once('.'))
@@ -96,7 +128,7 @@ pub(super) fn mtp_quant(config: &Config, path: &str) -> Option<LayerQuant> {
 
 /// MTP tensors in the original checkpoints' layout (`mtp.*`, Hugging Face): zero-centred
 /// norms plus one, fused or per-expert MoE projections as the body's `switch_mlp`.
-fn sanitize_mtp(weights: BTreeMap<String, Array>) -> Result<BTreeMap<String, Array>> {
+fn sanitize_mtp(weights: BTreeMap<String, Array>, c: &Config) -> Result<BTreeMap<String, Array>> {
     const NORMS: [&str; 7] = [
         ".input_layernorm.weight",
         ".post_attention_layernorm.weight",
@@ -111,7 +143,7 @@ fn sanitize_mtp(weights: BTreeMap<String, Array>) -> Result<BTreeMap<String, Arr
         if !k.starts_with("mtp.") {
             continue;
         }
-        let v = match v.ndim() == 1 && NORMS.iter().any(|n| k.ends_with(n)) {
+        let v = match c.qwen4.is_none() && v.ndim() == 1 && NORMS.iter().any(|n| k.ends_with(n)) {
             true => v.add(1.0),
             false => v,
         };
@@ -146,7 +178,10 @@ fn sanitize_mtp(weights: BTreeMap<String, Array>) -> Result<BTreeMap<String, Arr
             );
         }
     }
-    Ok(out)
+    match &c.qwen4 {
+        Some(q) => super::qwen4::sanitize(out, q, (c.vocab_size, true)),
+        None => Ok(out),
+    }
 }
 
 impl Model {
@@ -181,7 +216,7 @@ impl Model {
     pub fn attach_mtp(&mut self, path: impl AsRef<Path>) -> Result<()> {
         let path = path.as_ref();
         let raw = nuvec_io::load_safetensors(path)?.tensors;
-        let weights = sanitize_mtp(raw.into_iter().collect())?;
+        let weights = sanitize_mtp(raw.into_iter().collect(), &self.config)?;
         if weights.is_empty() {
             return Err(Error::InvalidArgument(format!(
                 "{}: no mtp.* tensors",
@@ -224,14 +259,14 @@ impl Model {
 
     /// An empty cache per MTP layer.
     pub fn new_mtp_cache(&self) -> Vec<KvCache> {
-        let n = self.mtp.as_ref().map_or(0, |m| m.layers.len());
+        let n = self.mtp.as_ref().map_or(0, MtpHead::layers);
         (0..n).map(|_| KvCache::default()).collect()
     }
 
     /// The MTP head on `tokens` `[B, L]` (each the token after the position of the matching
-    /// row of `hidden`) and `hidden` `[B, L, hidden_size]` (the target's final hidden
-    /// states, [`Model::forward_hidden`], or the head's own for further drafts): the head's
-    /// final hidden states, whose [`Model::logits`] predict the token after each. `cache`
+    /// row of `hidden`) and `hidden` (the target's final hidden states,
+    /// [`Model::forward_hidden`], or the head's own for further drafts): the head's final
+    /// hidden states, whose [`Model::mtp_logits`] predict the token after each. `cache`
     /// holds one entry per MTP layer ([`Model::new_mtp_cache`]) and is extended by `L`
     /// positions.
     #[track_caller]
@@ -242,10 +277,18 @@ impl Model {
                 nuvec::OpErrorKind::InvalidArgument("the model has no MTP head".into()),
             );
         };
-        if cache.len() != m.layers.len() {
-            return super::mismatched_layers(cache.len(), m.layers.len());
+        if cache.len() != m.layers() {
+            return super::mismatched_layers(cache.len(), m.layers());
         }
         let e = self.model.embed_tokens.forward(tokens);
+        let mask = match tokens.shape().get(1) {
+            Some(&l) if l > 1 => AttentionMask::Causal,
+            _ => AttentionMask::None,
+        };
+        let m = match m {
+            MtpHead::Fused(m) => m,
+            MtpHead::Streams(m) => return m.forward(tokens, &e, hidden, mask, cache),
+        };
         let x = ops::concatenate(
             &[
                 m.pre_fc_norm_embedding.forward(&e),
@@ -254,15 +297,20 @@ impl Model {
             -1,
         );
         let mut h = m.fc.forward(&x);
-        let mask = match tokens.shape().get(1) {
-            Some(&l) if l > 1 => AttentionMask::Causal,
-            _ => AttentionMask::None,
-        };
         let mut pending = None;
         for (layer, c) in m.layers.iter().zip(cache) {
             let (next, mlp) = layer.forward(&h, pending.as_ref(), mask, c);
             (h, pending) = (next, Some(mlp));
         }
         add_norm(&h, pending.as_ref(), &m.norm).1
+    }
+
+    /// The logits of the MTP head's hidden states ([`Model::mtp_forward`]).
+    #[track_caller]
+    pub fn mtp_logits(&self, hidden: &Array) -> Array {
+        match &self.mtp {
+            Some(MtpHead::Streams(m)) => self.head(&m.mixed(hidden)),
+            _ => self.logits(hidden),
+        }
     }
 }

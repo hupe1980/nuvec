@@ -9,8 +9,11 @@ fn fixtures() {
         "qwen3_f32",
         "qwen3_5_q4",
         "gemma4_e_bf16",
+        "gemma3_text_bf16",
+        "gemma2_bf16",
         "gpt_oss_q4",
         "lfm2_q4",
+        "qwen4_moe_q4",
     ] {
         let path = dir.join(name);
         let path = path.to_str().unwrap();

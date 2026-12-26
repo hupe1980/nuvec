@@ -214,7 +214,20 @@ impl MixtureOfExperts {
 /// Gemma 4's text-model settings (mlx-lm's `gemma4_text`, its defaults where a setting is
 /// absent). Sliding layers use [`Config::head_dim`] and [`Config::num_key_value_heads`].
 #[derive(Debug, Clone, PartialEq)]
-pub struct Gemma4 {
+pub struct Gemma {
+    /// The embedding's factor, √hidden.
+    pub embed_scale: f32,
+    /// Checkpoints store the RMS norms' weights minus one (Gemma 2 and 3). A loaded model
+    /// holds them whole; saved weights are zero-centred again.
+    pub zero_centred_norms: bool,
+    /// The values are RMS-normalised without a weight (Gemma 4).
+    pub value_norm: bool,
+    /// Each layer's output is multiplied by a scalar (Gemma 4).
+    pub layer_scalar: bool,
+    /// The attention scale: `query_pre_attn_scalar^-½`; 1 for Gemma 4.
+    pub attention_scale: f32,
+    /// The attention scores' tanh soft cap (Gemma 2's `attn_logit_softcapping`).
+    pub attention_softcap: Option<f32>,
     /// Features per head of the full-attention layers (`global_head_dim`).
     pub global_head_dim: usize,
     /// Key heads of the full-attention layers (`num_global_key_value_heads` with K = V,
@@ -243,15 +256,131 @@ pub struct Gemma4 {
     pub moe: Option<MixtureOfExperts>,
 }
 
-impl Gemma4 {
+/// Ministral 3's factor on the rotated queries: `1 + beta · ln(1 + ⌊position / positions⌋)`.
+#[derive(Debug, Clone, Copy, PartialEq, nuvec::Static)]
+pub struct PositionScale {
+    /// `rope_parameters.llama_4_scaling_beta`.
+    pub beta: f32,
+    /// Positions per step of the factor, which is 1 in the first
+    /// (`rope_parameters.original_max_position_embeddings`).
+    pub positions: usize,
+}
+
+impl PositionScale {
+    /// The factor at `position`.
+    pub(crate) fn at(self, position: usize) -> f32 {
+        1.0 + self.beta * ((1 + position / self.positions) as f32).ln()
+    }
+}
+
+impl Gemma {
+    /// Whether checkpoints store parameter `name` minus one.
+    pub(crate) fn zero_centred(&self, name: &str) -> bool {
+        self.zero_centred_norms && name.ends_with("norm.weight")
+    }
+
     /// The first KV-shared layer of `layers`.
     pub fn first_shared(&self, layers: usize) -> usize {
         layers.saturating_sub(self.kv_shared_layers)
     }
 }
 
+/// Qwen 4's settings around the Qwen 3.5 decoder (mlx-lm's `qwen4_exp`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Qwen4 {
+    /// Residual streams, mixed before each branch (`hc_count`).
+    pub streams: usize,
+    /// Rank of the mix's weights (`hc_lowrank`).
+    pub rank: usize,
+    /// The key index of the attention layers.
+    pub index: SparseIndex,
+    /// The n-gram embeddings, for models that have them.
+    pub ngrams: Option<NgramEmbeddings>,
+    /// The Gated DeltaNet layers' output gate is a sigmoid (`output_gate_type`), not SiLU.
+    pub sigmoid_gate: bool,
+    /// The checkpoint quantizes a mix's factors unlike the mix, so that they are layers of
+    /// their own; set by the loader.
+    pub(crate) factors_apart: bool,
+}
+
+/// How Qwen 4's attention picks the keys a query reads: past `budget` cached positions, the
+/// best blocks of `ratio` positions by a small projection of their own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, nuvec::Static)]
+pub struct SparseIndex {
+    /// Query heads (`indexer_n_heads`).
+    pub heads: usize,
+    /// Features per head (`indexer_head_dim`).
+    pub head_dim: usize,
+    /// Positions a query reads besides its own block (`indexer_budget`).
+    pub budget: usize,
+    /// Positions per block (`indexer_compress_ratio`).
+    pub ratio: usize,
+}
+
+/// Qwen 4's embeddings of hashed n-grams (`ple_*` and `ngram_*` settings).
+#[derive(Debug, Clone, PartialEq)]
+pub struct NgramEmbeddings {
+    /// The longest n-gram; every length from 2 on has tables (`ngram_size`).
+    pub size: usize,
+    /// Tables per n-gram length (`heads_per_ngram`).
+    pub heads_per_size: usize,
+    /// Tables have a prime number of rows, the first ones from here
+    /// (`ngram_vocab_size_base`).
+    pub rows_from: usize,
+    /// Features of all tables together (`ple_embed_dim`).
+    pub dims: usize,
+    /// The layers that add them, counted from 0 (`ple_layer_ids` counts from 1).
+    pub layers: Vec<usize>,
+    /// Width of the convolution, dilated by `size` (`ple_conv_kernel_size`).
+    pub conv_kernel: usize,
+    /// Seeds the hash (`seed`).
+    pub seed: u64,
+    /// The token that ends what an n-gram can see.
+    pub eos: u32,
+}
+
+impl NgramEmbeddings {
+    /// Tables per layer.
+    pub fn heads(&self) -> usize {
+        (self.size - 1) * self.heads_per_size
+    }
+
+    /// The rows of each table of the `index`-th n-gram layer: consecutive primes, counted
+    /// through the layers.
+    pub fn table_rows(&self, index: usize) -> Vec<usize> {
+        let prime = |v: &usize| {
+            let odd = (3..).step_by(2).take_while(|d| d * d <= *v);
+            *v == 2 || (*v > 2 && v % 2 == 1 && odd.into_iter().all(|d| !v.is_multiple_of(d)))
+        };
+        let heads = self.heads();
+        (self.rows_from..)
+            .filter(prime)
+            .skip(index * heads)
+            .take(heads)
+            .collect()
+    }
+
+    /// The odd factors of the newest token, the one before it and so on, in the `index`-th
+    /// n-gram layer: small enough that a token id times one fits an int64.
+    pub(crate) fn multipliers(&self, index: usize, vocab: usize) -> Vec<i64> {
+        const GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
+        let splitmix64 = |v: u64| {
+            let v = v.wrapping_add(GAMMA);
+            let v = (v ^ (v >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            let v = (v ^ (v >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            v ^ (v >> 31)
+        };
+        let half = (i64::MAX as u64 / vocab.max(1) as u64 / 2).max(1);
+        let seed = self.seed.wrapping_add(10_007 * index as u64);
+        (1..=self.size as u64)
+            .map(|i| splitmix64(seed.wrapping_add(GAMMA.wrapping_mul(i))) % half)
+            .map(|v| 2 * v as i64 + 1)
+            .collect()
+    }
+}
+
 /// A decoder-only transformer of the Llama family (Llama, Mistral, Qwen 2, Qwen 3, Qwen 3 MoE,
-/// gpt-oss, Gemma 4) or a hybrid of attention and Gated DeltaNet layers (Qwen 3.5).
+/// gpt-oss, Gemma) or a hybrid of attention and Gated DeltaNet layers (Qwen 3.5, Qwen 4).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
     /// `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3_moe`, `qwen3_5`, `gpt_oss`, `gemma4`,
@@ -307,14 +436,18 @@ pub struct Config {
     /// Learned attention sinks (one logit per query head, `self_attn.sinks`: gpt-oss).
     pub attention_sinks: bool,
     /// Gemma 4's settings.
-    pub gemma4: Option<Gemma4>,
+    pub gemma: Option<Gemma>,
     /// Granite 4's settings.
     pub granite: Option<Granite>,
     /// LFM2's settings.
     pub lfm2: Option<Lfm2>,
+    /// Qwen 4's settings.
+    pub qwen4: Option<Qwen4>,
     /// Multi-token-prediction decoder layers (`mtp_num_hidden_layers`, Qwen 3.5–3.8; 0
     /// without). The head exists once its weights are loaded ([`crate::Model::has_mtp`]).
     pub mtp_layers: usize,
+    /// Ministral 3's factor on the queries by position.
+    pub position_scale: Option<PositionScale>,
     /// The quantization, for MLX-quantized checkpoints.
     pub quantization: Option<Quantization>,
     /// Ids that end generation.
@@ -351,8 +484,8 @@ pub(crate) fn eos_ids(ids: Option<&Json>) -> Result<Vec<u32>> {
 
 impl Config {
     /// Reads a `config.json` file and, when there is one next to it,
-    /// `generation_config.json`: its `eos_token_id` (an id or a list) is added to the
-    /// end-of-sequence ids, as mlx-lm does.
+    /// `generation_config.json`: its `eos_token_id` (an id or a list) replaces the
+    /// configuration's, as in mlx-lm.
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self> {
         Ok(Self::read(path.as_ref())?.0)
     }
@@ -365,10 +498,8 @@ impl Config {
         if generation.is_file() {
             let ids = eos_ids(read_json(&generation)?.get("eos_token_id"))
                 .map_err(|e| Error::InvalidArgument(format!("{}: {e}", generation.display())))?;
-            for id in ids {
-                if !config.eos_token_ids.contains(&id) {
-                    config.eos_token_ids.push(id);
-                }
+            if !ids.is_empty() {
+                config.eos_token_ids = ids;
             }
         }
         let c = top.get("text_config").unwrap_or(&top);
@@ -417,24 +548,46 @@ impl Config {
             .ok_or_else(|| invalid("`model_type` missing"))?;
         let model_type = match model_type {
             "qwen3_5_text" | "qwen3_5_moe" | "qwen3_5_moe_text" => "qwen3_5",
+            "qwen4_moe" | "qwen4_moe_text" | "qwen4_exp" | "qwen4_exp_text" => "qwen4",
             "gemma4_text" | "gemma4_unified" | "gemma4_unified_text" => "gemma4",
+            "gemma3_text" => "gemma3",
+            // The text model of a vision-language checkpoint. Text positions make its
+            // multimodal RoPE the plain one.
+            "qwen3_vl" | "qwen3_vl_text" => "qwen3",
+            "qwen3_vl_moe" | "qwen3_vl_moe_text" => "qwen3_moe",
+            "qwen2_vl" | "qwen2_vl_text" | "qwen2_5_vl" | "qwen2_5_vl_text" => "qwen2",
+            "lfm2-vl" | "lfm2_vl" => "lfm2",
+            "mistral3" => match c.get("model_type").and_then(Json::as_str) {
+                Some(text @ ("ministral3" | "mistral" | "llama")) => text,
+                None => "mistral",
+                Some(other) => {
+                    return Err(invalid(format!(
+                        "unsupported text model {other:?} of a mistral3 checkpoint; supported: \
+                         ministral3, mistral, llama"
+                    )));
+                }
+            },
             other => other,
         }
         .to_owned();
         let (qkv_bias, o_bias, qk_norm) = match model_type.as_str() {
+            "ministral3" => (false, false, false),
             "llama" | "mistral" => (flag("attention_bias"), flag("attention_bias"), false),
             "qwen2" => (true, false, false),
-            "qwen3" | "qwen3_5" => (flag("attention_bias"), flag("attention_bias"), true),
+            "qwen3" | "qwen3_5" | "qwen4" => (flag("attention_bias"), flag("attention_bias"), true),
             "qwen3_moe" => (false, false, true),
             // mlx-lm's gpt-oss: biases on all four projections, no q/k norms.
             "gpt_oss" => (true, true, false),
-            "gemma4" => (false, false, true),
+            "gemma2" => (false, false, false),
+            "gemma3" | "gemma4" => (false, false, true),
             "granitemoehybrid" => (flag("attention_bias"), flag("attention_bias"), false),
             "lfm2" | "lfm2_moe" => (false, false, true),
             other => {
                 return Err(invalid(format!(
-                    "unsupported model type {other:?}; supported: llama, mistral, qwen2, qwen3, \
-                     qwen3_5, qwen3_moe, gpt_oss, gemma4, granitemoehybrid, lfm2, lfm2_moe"
+                    "unsupported model type {other:?}; supported: llama, mistral, mistral3, \
+                     ministral3, qwen2, qwen2_vl, qwen2_5_vl, qwen3, qwen3_vl, qwen3_moe, \
+                     qwen3_vl_moe, qwen3_5, qwen3_5_moe, qwen4_moe, gpt_oss, gemma2, \
+                     gemma3, gemma4, granitemoehybrid, lfm2, lfm2_vl, lfm2_moe"
                 )));
             }
         };
@@ -442,8 +595,11 @@ impl Config {
         let lfm2_moe = model_type == "lfm2_moe";
         let lfm2 = model_type == "lfm2" || lfm2_moe;
         let gpt_oss = model_type == "gpt_oss";
-        let gemma = model_type == "gemma4";
-        let hybrid = model_type == "qwen3_5";
+        let gemma3 = model_type == "gemma3";
+        let gemma4 = model_type == "gemma4";
+        let gemma = gemma3 || gemma4 || model_type == "gemma2";
+        let qwen4 = model_type == "qwen4";
+        let hybrid = model_type == "qwen3_5" || qwen4;
         let qwen3_moe = model_type == "qwen3_moe";
         let moe = match opt_int("num_experts")?.unwrap_or(0) {
             experts if (hybrid || qwen3_moe) && experts > 0 => {
@@ -570,17 +726,27 @@ impl Config {
                 .or_else(|| float(k))
         };
         let hidden_size = positive("hidden_size", int("hidden_size")?)?;
-        // mlx-lm's Gemma 4 defaults: 8 query heads, 1 key head, head size 256.
+        // mlx-lm's Gemma defaults: 8 query heads, 1 key head (Gemma 3: 8 and 4 in a
+        // vision-language checkpoint, 4 and 1 alone), head size 256.
+        let wrapped = top.get("text_config").is_some();
         let heads = positive(
             "num_attention_heads",
             match gemma {
-                true => opt_int("num_attention_heads")?.unwrap_or(8),
+                true => opt_int("num_attention_heads")?.unwrap_or(if gemma3 && !wrapped {
+                    4
+                } else {
+                    8
+                }),
                 false => int("num_attention_heads")?,
             },
         )?;
         let kv_heads = positive(
             "num_key_value_heads",
-            opt_int("num_key_value_heads")?.unwrap_or(if gemma { 1 } else { heads }),
+            opt_int("num_key_value_heads")?.unwrap_or(match gemma {
+                true if gemma3 && wrapped => 4,
+                true => 1,
+                false => heads,
+            }),
         )?;
         let head_dim = positive(
             "head_dim",
@@ -633,7 +799,7 @@ impl Config {
                 Some(types) => types
                     .iter()
                     .map(|t| match t.as_str() {
-                        Some("full_attention") => Ok(LayerType::Attention),
+                        Some("full_attention" | "indexed_attention") => Ok(LayerType::Attention),
                         Some("linear_attention") => Ok(LayerType::Linear),
                         other => Err(invalid(format!("unsupported layer type {other:?}"))),
                     })
@@ -660,9 +826,16 @@ impl Config {
                 layer_types.len()
             )));
         }
-        // Sliding windows (gpt-oss: `layer_types`, or alternating sliding and full; Gemma 4:
-        // `layer_types`, or `sliding_window_pattern − 1` sliding layers per full one).
-        let layer_windows = if gpt_oss || gemma {
+        // Sliding windows (gpt-oss: `layer_types`, or alternating sliding and full; Gemma 3
+        // and 4: `layer_types`, or `sliding_window_pattern − 1` sliding layers per full one;
+        // Ministral 3, Llama and Mistral: `layer_types`). Gemma 2 attends to every position, as in mlx-lm.
+        let sliding_types = c
+            .get("layer_types")
+            .and_then(Json::as_array)
+            .is_some_and(|t| t.iter().any(|t| t.as_str() == Some("sliding_attention")));
+        let ministral3 = model_type == "ministral3";
+        let by_type = ministral3 || model_type == "llama" || model_type == "mistral";
+        let layer_windows = if gpt_oss || gemma3 || gemma4 || (by_type && sliding_types) {
             let window = positive(
                 "sliding_window",
                 match gemma {
@@ -672,7 +845,7 @@ impl Config {
             )?;
             let pattern = positive(
                 "sliding_window_pattern",
-                opt_int("sliding_window_pattern")?.unwrap_or(5),
+                opt_int("sliding_window_pattern")?.unwrap_or(if gemma3 { 6 } else { 5 }),
             )?;
             let kinds: Vec<bool> = match c.get("layer_types").and_then(Json::as_array) {
                 Some(types) => types
@@ -788,17 +961,55 @@ impl Config {
             Some(g) if !g.rope => 0,
             _ => (head_dim as f32 * partial) as usize,
         };
-        let gemma4 = match gemma {
-            true => Some(gemma4(c, &opt_int, head_dim, kv_heads, layers)?),
+        let gemma_settings = match model_type.as_str() {
+            "gemma4" => Some(gemma4_settings(c, &opt_int, head_dim, kv_heads, layers)?),
+            "gemma3" => Some(gemma3_settings(c, hidden_size, head_dim, kv_heads)?),
+            "gemma2" => Some(gemma2_settings(c, hidden_size, head_dim, kv_heads)?),
+            _ => None,
+        };
+        let position_scale = match (ministral3, rope) {
+            (true, Some(r)) => {
+                let field = |k: &str| {
+                    r.get(k)
+                        .and_then(Json::as_f64)
+                        .ok_or_else(|| invalid(format!("`rope_parameters.{k}` missing")))
+                };
+                let positions = field("original_max_position_embeddings")?;
+                if !(positions >= 1.0 && positions <= f64::from(i32::MAX)) {
+                    return Err(invalid(format!(
+                        "`rope_parameters.original_max_position_embeddings` {positions}"
+                    )));
+                }
+                let beta = field("llama_4_scaling_beta")? as f32;
+                if !beta.is_finite() {
+                    return Err(invalid("`rope_parameters.llama_4_scaling_beta` overflows"));
+                }
+                Some(PositionScale {
+                    beta,
+                    positions: positions as usize,
+                })
+            }
+            (true, None) => return Err(invalid("`rope_parameters` missing")),
+            (false, _) => None,
+        };
+        // A wrapper's own ids come first (as in mlx-lm): Gemma 3's end of turn is only there.
+        let eos_token_ids = eos_ids(
+            [top, c]
+                .iter()
+                .filter_map(|c| c.get("eos_token_id"))
+                .find(|ids| **ids != Json::Null),
+        )?;
+        let qwen4_settings = match qwen4 {
+            true => Some(qwen4_settings(c, &opt_int, &layer_types)?),
             false => None,
         };
-        // A Gemma 4 wrapper sets its text model's vocabulary (mlx-lm's `gemma4.ModelArgs`).
-        let vocab_size = match (gemma, top.get("text_config")) {
+        // A Gemma 3 or 4 wrapper sets its text model's vocabulary (mlx-lm's `ModelArgs`).
+        let vocab_size = match (gemma3 || gemma4, top.get("text_config")) {
             (true, Some(_)) => top
                 .get("vocab_size")
                 .map(|v| non_negative("vocab_size", v))
                 .transpose()?
-                .unwrap_or(262_144),
+                .unwrap_or(if gemma3 { 262_208 } else { 262_144 }),
             (true, None) => opt_int("vocab_size")?.unwrap_or(262_144),
             (false, _) => int("vocab_size")?,
         };
@@ -813,6 +1024,7 @@ impl Config {
             },
             granite: granite_settings,
             lfm2: lfm2_settings,
+            qwen4: qwen4_settings,
             moe,
             layer_types,
             layer_windows,
@@ -832,7 +1044,7 @@ impl Config {
             rope_theta: rope_float("rope_theta").unwrap_or(match model_type.as_str() {
                 "qwen2" => 1e6,
                 "gpt_oss" => 150_000.0,
-                "qwen3_5" | "qwen3_5_moe" => 100_000.0,
+                "qwen3_5" => 100_000.0,
                 "lfm2" | "lfm2_moe" => 1e6,
                 _ => 10_000.0,
             }),
@@ -841,7 +1053,11 @@ impl Config {
                 (true, _) => rope_scaling(rope)?,
                 // mlx-lm's Qwen 3 MoE ignores `rope_scaling`.
                 (_, true) => RopeScaling::None,
-                _ => rope_scaling(c.get("rope_scaling"))?,
+                _ => rope_scaling(
+                    c.get("rope_scaling")
+                        .filter(|r| **r != Json::Null)
+                        .or(rope.filter(|_| gemma_settings.is_none())),
+                )?,
             },
             rope_traditional: !matches!(model_type.as_str(), "qwen3" | "qwen3_moe")
                 && flag("rope_traditional"),
@@ -856,7 +1072,7 @@ impl Config {
             o_bias,
             mlp_bias: flag("mlp_bias"),
             qk_norm,
-            gemma4,
+            gemma: gemma_settings,
             mtp_layers: opt_int("mtp_num_hidden_layers")?.unwrap_or(0),
             quantization: quantization(
                 top.get("quantization"),
@@ -866,20 +1082,206 @@ impl Config {
                 }),
                 &model_type,
             )?,
-            eos_token_ids: eos_ids(c.get("eos_token_id").or_else(|| top.get("eos_token_id")))?,
+            eos_token_ids,
+            position_scale,
             model_type,
         })
     }
 }
 
+/// Qwen 4's settings, with the limits of mlx-vlm's configuration.
+fn qwen4_settings(
+    c: &Json,
+    opt_int: &dyn Fn(&str) -> Result<Option<usize>>,
+    layers: &[LayerType],
+) -> Result<Qwen4> {
+    // Every size becomes an array dimension or a loop count: bounded before it is used.
+    let size = |k: &str, max: usize| match opt_int(k)? {
+        Some(v) if (1..=max).contains(&v) => Ok(v),
+        Some(v) => Err(invalid(format!("`{k}` {v} is not in 1–{max}"))),
+        None => Err(invalid(format!("`{k}` missing"))),
+    };
+    let streams = size("hc_count", 64)?;
+    let index = SparseIndex {
+        heads: size("indexer_n_heads", 1024)?,
+        head_dim: size("indexer_head_dim", 65_536)?,
+        budget: size("indexer_budget", 1 << 24)?,
+        ratio: size("indexer_compress_ratio", 65_536)?,
+    };
+    if !index.budget.is_multiple_of(index.ratio) {
+        return Err(invalid(format!(
+            "`indexer_budget` {} is not a multiple of `indexer_compress_ratio` {}",
+            index.budget, index.ratio
+        )));
+    }
+    if size("indexer_kv_heads", 1024)? != 1 {
+        return Err(invalid("`indexer_kv_heads` must be 1"));
+    }
+    let ids = match c.get("ple_layer_ids") {
+        None | Some(Json::Null) => &[],
+        Some(ids) => ids
+            .as_array()
+            .ok_or_else(|| invalid("`ple_layer_ids` is not a list"))?,
+    };
+    let ngrams = match ids {
+        [] => None,
+        ids => {
+            let mut at = Vec::new();
+            for id in ids {
+                let id = non_negative("ple_layer_ids", id)?;
+                let layer = id
+                    .checked_sub(1)
+                    .filter(|&i| layers.get(i) == Some(&LayerType::Linear) && !at.contains(&i));
+                at.push(layer.ok_or_else(|| {
+                    invalid(format!(
+                        "`ple_layer_ids`: {id} is not one linear attention layer, counted from 1"
+                    ))
+                })?);
+            }
+            let eos = eos_ids(c.get("eos_token_id"))?;
+            let n = NgramEmbeddings {
+                size: match size("ngram_size", 16)? {
+                    1 => return Err(invalid("`ngram_size` must be at least 2")),
+                    n => n,
+                },
+                heads_per_size: size("heads_per_ngram", 256)?,
+                rows_from: size("ngram_vocab_size_base", 1 << 30)?,
+                dims: size("ple_embed_dim", 1 << 24)?,
+                layers: at,
+                conv_kernel: opt_int("ple_conv_kernel_size")?
+                    .map_or(Ok(4), |_| size("ple_conv_kernel_size", 1024))?,
+                seed: opt_int("seed")?.unwrap_or(1234) as u64,
+                eos: *eos.first().ok_or_else(|| {
+                    invalid("`eos_token_id` missing: the n-gram embeddings need it")
+                })?,
+            };
+            if !n.dims.is_multiple_of(n.heads()) {
+                return Err(invalid(format!(
+                    "`ple_embed_dim` {} is not a multiple of the {} n-gram tables",
+                    n.dims,
+                    n.heads()
+                )));
+            }
+            Some(n)
+        }
+    };
+    let gate = ["output_gate_type", "hidden_act"]
+        .iter()
+        .find_map(|k| c.get(k).and_then(Json::as_str));
+    Ok(Qwen4 {
+        factors_apart: false,
+        streams,
+        rank: size("hc_lowrank", 1 << 20)?,
+        index,
+        ngrams,
+        sigmoid_gate: match gate {
+            Some("sigmoid") => true,
+            None | Some("silu") => false,
+            Some(other) => return Err(invalid(format!("unsupported output gate {other:?}"))),
+        },
+    })
+}
+
+/// The settings of a Gemma without Gemma 4's parts: norms stored zero-centred, one head
+/// size, an attention scale from `query_pre_attn_scalar`.
+fn plain_gemma(
+    c: &Json,
+    hidden_size: usize,
+    (head_dim, kv_heads): (usize, usize),
+    query_scalar: f64,
+    full_rope: (f32, RopeScaling),
+) -> Result<Gemma> {
+    let scalar = c
+        .get("query_pre_attn_scalar")
+        .and_then(Json::as_f64)
+        .unwrap_or(query_scalar);
+    if !(scalar > 0.0 && scalar.is_finite()) {
+        return Err(invalid(format!("`query_pre_attn_scalar` {scalar}")));
+    }
+    Ok(Gemma {
+        embed_scale: (hidden_size as f32).sqrt(),
+        zero_centred_norms: true,
+        value_norm: false,
+        layer_scalar: false,
+        attention_scale: scalar.powf(-0.5) as f32,
+        attention_softcap: None,
+        global_head_dim: head_dim,
+        global_kv_heads: kv_heads,
+        k_eq_v: false,
+        kv_shared_layers: 0,
+        double_wide_mlp: false,
+        per_layer_input: 0,
+        per_layer_vocab: 0,
+        final_logit_softcap: None,
+        sliding_rope: full_rope.clone(),
+        full_rope,
+        moe: None,
+    })
+}
+
+/// Gemma 3's settings from its text config `c` (mlx-lm's defaults): sliding layers rotate at
+/// `rope_local_base_freq`, full ones at `rope_theta` with `rope_scaling`.
+fn gemma3_settings(
+    c: &Json,
+    hidden_size: usize,
+    head_dim: usize,
+    kv_heads: usize,
+) -> Result<Gemma> {
+    let params = c.get("rope_parameters").filter(|r| **r != Json::Null);
+    let rope = |kind: &str, key: &str, theta: f32, scaling: Option<&Json>| {
+        let own = params.and_then(|p| p.get(kind));
+        let base = own
+            .and_then(|p| p.get("rope_theta"))
+            .or_else(|| c.get(key))
+            .and_then(Json::as_f64)
+            .map_or(theta, |v| v as f32);
+        Ok::<_, Error>((base, rope_scaling(own.or(scaling))?))
+    };
+    let full = rope("full_attention", "rope_theta", 1e6, c.get("rope_scaling"))?;
+    let mut g = plain_gemma(c, hidden_size, (head_dim, kv_heads), 256.0, full)?;
+    g.sliding_rope = rope("sliding_attention", "rope_local_base_freq", 1e4, None)?;
+    // The embedding's factor is rounded to bfloat16 in every precision.
+    g.embed_scale = nuvec::bf16::from_f32(g.embed_scale).to_f32();
+    Ok(g)
+}
+
+/// Gemma 2's settings from its config `c` (mlx-lm's defaults): soft caps on the attention
+/// scores and the logits.
+fn gemma2_settings(
+    c: &Json,
+    hidden_size: usize,
+    head_dim: usize,
+    kv_heads: usize,
+) -> Result<Gemma> {
+    let theta = c.get("rope_theta").and_then(Json::as_f64);
+    let rope = (theta.map_or(1e4, |v| v as f32), RopeScaling::None);
+    let mut g = plain_gemma(c, hidden_size, (head_dim, kv_heads), 144.0, rope)?;
+    g.attention_softcap = soft_cap(c, "attn_logit_softcapping", 50.0)?;
+    g.final_logit_softcap = soft_cap(c, "final_logit_softcapping", 30.0)?;
+    Ok(g)
+}
+
+/// The tanh soft cap `key` of `c`: `default` when absent, none when null. A cap of 0 or below
+/// would turn every score into NaN.
+fn soft_cap(c: &Json, key: &str, default: f32) -> Result<Option<f32>> {
+    match c.get(key) {
+        None => Ok(Some(default)),
+        Some(Json::Null) => Ok(None),
+        Some(v) => match v.as_f64().map(|v| v as f32) {
+            Some(cap) if cap > 0.0 && cap.is_finite() => Ok(Some(cap)),
+            _ => Err(invalid(format!("`{key}` {v:?} is not above 0"))),
+        },
+    }
+}
+
 /// Gemma 4's settings from its text config `c` (mlx-lm's defaults).
-fn gemma4(
+fn gemma4_settings(
     c: &Json,
     opt_int: &dyn Fn(&str) -> Result<Option<usize>>,
     head_dim: usize,
     kv_heads: usize,
     layers: usize,
-) -> Result<Gemma4> {
+) -> Result<Gemma> {
     let flag = |k: &str, default: bool| c.get(k).and_then(Json::as_bool).unwrap_or(default);
     // 512 when absent; the sliding head size when null or 0 (mlx-lm's truthiness test).
     let global_head_dim = match c.get("global_head_dim") {
@@ -969,7 +1371,14 @@ fn gemma4(
         Some(Json::Null) => 0,
         _ => opt_int("hidden_size_per_layer_input")?.unwrap_or(256),
     };
-    Ok(Gemma4 {
+    let hidden_size = opt_int("hidden_size")?.unwrap_or_default();
+    Ok(Gemma {
+        embed_scale: (hidden_size as f32).sqrt(),
+        zero_centred_norms: false,
+        value_norm: true,
+        layer_scalar: true,
+        attention_scale: 1.0,
+        attention_softcap: None,
         global_head_dim,
         global_kv_heads,
         k_eq_v,
@@ -977,11 +1386,7 @@ fn gemma4(
         double_wide_mlp: flag("use_double_wide_mlp", true),
         per_layer_input,
         per_layer_vocab: opt_int("vocab_size_per_layer_input")?.unwrap_or(262_144),
-        final_logit_softcap: match c.get("final_logit_softcapping") {
-            Some(Json::Null) => None,
-            Some(v) => v.as_f64().map(|v| v as f32),
-            None => Some(30.0),
-        },
+        final_logit_softcap: soft_cap(c, "final_logit_softcapping", 30.0)?,
         sliding_rope: rope("sliding_attention", head_dim, 10_000.0, "default", 1.0)?,
         full_rope: rope("full_attention", global_head_dim, 1e6, "proportional", 0.25)?,
         moe,
@@ -1003,7 +1408,8 @@ pub(crate) fn rope_scaling(s: Option<&Json>) -> Result<RopeScaling> {
             .map_or(default, |v| v as f32)
     };
     match kind {
-        "default" => Ok(RopeScaling::None),
+        // Multimodal RoPE over text positions is the plain one.
+        "default" | "mrope" => Ok(RopeScaling::None),
         "linear" => Ok(RopeScaling::Linear {
             factor: float("factor", 1.0),
         }),

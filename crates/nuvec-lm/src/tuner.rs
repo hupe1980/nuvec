@@ -12,7 +12,7 @@
 //! # fn main() -> nuvec::Result<()> {
 //! let dir = std::path::Path::new("models/Qwen3-0.6B-4bit");
 //! let mut model = nuvec_lm::load_model(dir)?;
-//! let tokenizer = nuvec_lm::Tokenizer::from_file(dir.join("tokenizer.json"))?;
+//! let tokenizer = nuvec_lm::Tokenizer::from_dir(dir)?;
 //! let eos = model.config.eos_token_ids[0];
 //! let train_set = Dataset::load("data/train.jsonl", &tokenizer, eos)?;
 //! model.freeze(|_| true)?;
@@ -1164,6 +1164,46 @@ mod tests {
         assert!((loss - l3).abs() <= 1e-5 * loss.abs());
     }
 
+    /// The decoders with their own forward passes recompute their layers too: Gemma's
+    /// keys and values shared between layers and per-layer inputs, Qwen 4's streams, index
+    /// and n-grams.
+    #[test]
+    fn checkpointed_gemma_and_qwen4_layers_give_the_same_gradients() {
+        for name in ["gemma3_f32", "gemma4_e_f32", "qwen4_moe_f32"] {
+            let Some(mut model) = fixture_model(name) else {
+                return;
+            };
+            nuvec::random::seed(0);
+            let params = LoraParams {
+                rank: 2,
+                scale: 1.0,
+                dropout: 0.0,
+            };
+            lora::apply(&mut model, &AdapterConfig::new(4, params)).unwrap();
+            let model = model.map(|p, a| match p.ends_with("lora_b") {
+                true => ops::full(a.shape(), 0.05f32),
+                false => a.clone(),
+            });
+            let tokens = Array::from_slice(&[3i32, 7, 1, 9, 4, 2], [1, 6]);
+            let lengths = Array::from_slice(&[0i32, 6], [1, 2]);
+            let (loss, grads) = adapter_grads(&model, &tokens, &lengths);
+            assert!(
+                !grads.is_empty() && grads.iter().flatten().any(|g| *g != 0.0),
+                "{name}"
+            );
+            let mut ckpt = model.clone();
+            ckpt.set_grad_checkpoint(true);
+            let (l2, g2) = adapter_grads(&ckpt, &tokens, &lengths);
+            assert!(
+                (loss - l2).abs() <= 1e-5 * loss.abs(),
+                "{name}: {loss} vs {l2}"
+            );
+            for (a, b) in g2.iter().zip(&grads) {
+                close(a, b, 1e-4, name);
+            }
+        }
+    }
+
     /// Checkpointed blocks over a quantized base (QLoRA): the packed weights are constants of
     /// the recomputation, and the loss and gradients are the plain step's.
     #[test]
@@ -1318,6 +1358,52 @@ mod tests {
         let mut other = fixture_model("qwen3_f32").unwrap();
         assert!(lora::load_weights(&file, &mut other).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Fully fine-tuned Gemma weights are saved as the checkpoint stores them (norms
+    /// zero-centred) and load back with the same logits.
+    #[test]
+    fn trained_gemma_norms_keep_the_checkpoints_layout() {
+        for fixture in ["gemma2_f32", "gemma3_f32"] {
+            let (Some(mut model), Some(mut fresh)) =
+                (fixture_model(fixture), fixture_model(fixture))
+            else {
+                return;
+            };
+            let config = AdapterConfig::new(1, LoraParams::default())
+                .fine_tune_type(crate::lora::FineTuneType::Full);
+            lora::apply(&mut model, &config).unwrap();
+            let stored = model.trainable_parameters();
+            let dir =
+                std::env::temp_dir().join(format!("nuvec-tuner-{}-{fixture}", std::process::id()));
+            lora::save_adapters(&dir, &model, &config).unwrap();
+            let saved = nuvec_io::load_safetensors(dir.join("adapters.safetensors"))
+                .unwrap()
+                .tensors;
+            let norms: Vec<_> = stored
+                .iter()
+                .filter(|(name, _)| name.ends_with("norm.weight"))
+                .collect();
+            assert!(norms.len() >= 4, "{fixture}: {} norms", norms.len());
+            for (name, held) in norms {
+                close(
+                    &saved[name.as_str()].add(1.0).to_vec::<f32>().unwrap(),
+                    &held.to_vec::<f32>().unwrap(),
+                    1e-6,
+                    name,
+                );
+            }
+            lora::load_adapters(&dir, &mut fresh).unwrap();
+            let tokens = Array::from_slice(&[3i32, 7, 1, 9], [1, 4]);
+            let logits = |m: &Model| {
+                m.forward_uncached(&tokens)
+                    .reshape([-1])
+                    .to_vec::<f32>()
+                    .unwrap()
+            };
+            close(&logits(&fresh), &logits(&model), 1e-5, fixture);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     /// `train` runs with every optimizer of `mlx_lm.lora` and a schedule, compiled.

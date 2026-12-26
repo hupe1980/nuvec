@@ -23,17 +23,20 @@ unicode-general-category.workspace = true
 unicode-normalization.workspace = true
 minijinja = { workspace = true, optional = true }
 minijinja-contrib = { workspace = true, optional = true }
+llguidance = { workspace = true, optional = true }
 # SHA-256 verification of Hub downloads.
 sha1.workspace = true
 sha2.workspace = true
 
 [features]
-default = ["chat", "metal"]
+default = ["chat", "constrain", "metal"]
 metal = ["nuvec/metal", "nuvec-compile/metal", "nuvec-io/metal", "nuvec-nn/metal"]
 accelerate = ["nuvec/accelerate"]
 cuda = ["nuvec/cuda"]
 # Chat templates (`chat::ChatTemplate`), and chat and completion training data.
 chat = ["dep:minijinja", "dep:minijinja-contrib"]
+# Output that fits a JSON schema, a regular expression, a grammar or a tool (`constrain`).
+constrain = ["chat", "dep:llguidance"]
 # Routing diagnostics (`model::record_routes`); off by default
 # (it adds a check to every mixture-of-experts forward pass).
 diagnostics = []

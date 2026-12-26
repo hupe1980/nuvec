@@ -1,0 +1,15 @@
+<longcat_tool_call>f
+<longcat_arg_key>s</longcat_arg_key>
+<longcat_arg_value>Tōkyō "2"
+East</longcat_arg_value>
+<longcat_arg_key>i</longcat_arg_key>
+<longcat_arg_value>3</longcat_arg_value>
+<longcat_arg_key>scale</longcat_arg_key>
+<longcat_arg_value>0.5</longcat_arg_value>
+<longcat_arg_key>metric</longcat_arg_key>
+<longcat_arg_value>true</longcat_arg_value>
+<longcat_arg_key>o</longcat_arg_key>
+<longcat_arg_value>{"lat": 1.5, "tags": ["a", null]}</longcat_arg_value>
+<longcat_arg_key>tags</longcat_arg_key>
+<longcat_arg_value>["x", "y z"]</longcat_arg_value>
+</longcat_tool_call>

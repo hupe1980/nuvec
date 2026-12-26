@@ -15,6 +15,7 @@ Run these commands from the repository root. Use `just --list` to find available
 | Test [release preparation and recovery](../RELEASING.md#rehearse-a-version-change) | `just test-scripts release` |
 | Check [wheel staging](../RELEASING.md) | `just test-scripts test_python_release.py` |
 | Preview the site | `just site-serve` installs the demo assets and starts Zola. Use `just site` for a production build. |
+| Rank mlx-community's model types | `python3 scripts/checks/model_ranking.py`, then `just support-matrix --write` |
 | Check documentation claims | `bash scripts/checks/check_docs_claims.sh` |
 | Train on verified [MNIST inputs](../site/content/docs/neural-networks.md#how-do-i-stream-mnist-from-numpy) | `just mnist --epochs 3` on Apple Silicon |
 | Test [MNIST restarts](../site/content/docs/neural-networks.md#how-do-i-resume-mnist-training) | Build with `cargo build -p nuvec --example mnist`, then run `MNIST_BIN=target/debug/examples/mnist just test-scripts test_mnist.py`. Add `MNIST_FULL=1` for the CPU and Metal matrix. |
@@ -24,10 +25,10 @@ Run these commands from the repository root. Use `just --list` to find available
 | [Time a lazy array](../site/content/docs/benchmarks.md#how-do-i-time-a-lazy-array) | Build a new result per iteration and wait for completion before stopping the timer. |
 | Compare CUDA attention | [Run both attention benchmarks](../site/content/docs/gpu.md#how-do-i-benchmark-cuda-attention) with TF32 disabled. Use `--attention sdpa-first` on the second MLX run. No model downloads. |
 | Check MLX CUDA matrix products | Run `uv run scripts/bench_cuda.py --gemm float32` on an NVIDIA host with `NVIDIA_TF32_OVERRIDE` unset. Repeat with `MLX_ENABLE_TF32=1` in a fresh process. Use `--gemm all` for all three dtypes. |
-| [Measure four-bit prefix projections](../site/content/docs/benchmarks.md#how-do-i-isolate-four-bit-projections) | `just bench-quant q8b-` on Apple Silicon |
+| [Measure four-bit prefix projections](../site/content/docs/benchmarks.md#which-command-measures-what) | `just bench-quant q8b-` on Apple Silicon |
 | Compare one operation against MLX | [benchmarks/](benchmarks/) · `just bench-quant` on Apple Silicon |
-| [Profile the first token](../site/content/docs/benchmarks.md#where-does-first-token-time-go) | Use the same `--ids-file` for the Rust `ttft_parts` example and [MLX profiler](benchmarks/ttft_parts.py). |
-| Compare [decoder timings](../site/content/docs/benchmarks.md#how-do-i-separate-model-loading-from-generation) | Use the Rust `bench` example with `--emit-ids`. Compare identical token sequences. |
+| [Profile the first token](../site/content/docs/benchmarks.md#which-command-measures-what) | Use the same `--ids-file` for the Rust `ttft_parts` example and [MLX profiler](benchmarks/ttft_parts.py). |
+| Compare [decoder timings](../site/content/docs/benchmarks.md#which-command-measures-what) | Use the Rust `bench` example with `--emit-ids`. Compare identical token sequences. |
 | Measure packed CPU caller and worker latency | `just bench-packed > packed.tsv` records 320 paired Rust calls. |
 | Compare packed and dense products | `python scripts/benchmarks/packed.py cpu` with nuvec installed. Use `--rows 8 4 2 1` for specific batch sizes or `--short-batches` for the sweep. Add `--block` for residual addition and ReLU. Select `cpu`, `metal`, `cuda`, `mlx-cpu` or `mlx-metal` in the matching environment. |
 

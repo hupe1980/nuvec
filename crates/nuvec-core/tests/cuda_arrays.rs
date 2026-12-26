@@ -38,6 +38,30 @@ mod hardware {
         });
     }
 
+    /// Rows computed on the GPU are read from the file and used there again; a row outside the
+    /// table is an error.
+    #[test]
+    fn tables_in_files() {
+        use nuvec_core::{DType, FileRows, ops};
+        let path = std::env::temp_dir().join(format!("nuvec-cuda-rows-{}", std::process::id()));
+        let bytes: Vec<u8> = (0..4000).flat_map(|v| (v as f32).to_le_bytes()).collect();
+        std::fs::write(&path, bytes).unwrap();
+        let table = FileRows::open(&[(&path, 0, 1000)], &[4], DType::F32).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        run(|| {
+            for n in [1, 700] {
+                let rows = (ops::arange(0, n, 1) * 7 + 3).remainder(1000);
+                let got = (table.take(&rows) + 0.5).sum(-1).to_vec::<f32>().unwrap();
+                let want: Vec<f32> = (0..n)
+                    .map(|i| (16 * ((7 * i + 3) % 1000) + 8) as f32)
+                    .collect();
+                assert_eq!(got, want);
+            }
+            let e = (table.take(&(ops::arange(0, 2, 1) + 999)) + 1.0).eval();
+            assert!(e.unwrap_err().to_string().contains("row 1000"));
+        });
+    }
+
     /// Float32 keeps its bits by default, `set_tf32` rounds the factors, and row-exact
     /// evaluation ignores it.
     #[test]
@@ -620,78 +644,6 @@ mod hardware {
         x.astype(nuvec_core::DType::F32).to_vec::<f32>().unwrap()
     }
 
-    /// Each sequence of a paged batch has the bits of its contiguous cache.
-    #[test]
-    fn paged_attention_has_the_bits_of_contiguous_caches() {
-        use nuvec_core::{DType, fast, ops};
-        run(|| {
-            let runtime = Runtime::shared().unwrap();
-            // [heads, KV heads, queries, width, block], lengths, window.
-            type Case = ([i32; 5], &'static [i32], Option<i32>);
-            let cases: &[Case] = &[
-                ([4, 4, 1, 128, 16], &[37], None),
-                ([8, 2, 1, 128, 32], &[1, 64, 300], None),
-                ([4, 1, 4, 64, 16], &[4, 77], None),
-                ([2, 2, 1, 256, 8], &[9, 513], None),
-                ([4, 2, 3, 256, 8], &[40, 23], Some(11)),
-                ([16, 8, 1, 128, 256], &[640, 639, 600, 17, 1, 2, 3, 4], None),
-                ([8, 2, 1, 128, 32], &[1500, 3000], Some(128)),
-                ([4, 2, 4, 64, 16], &[9, 77], Some(5)),
-            ];
-            for &([hq, hkv, lq, d, bs], lengths, window) in cases {
-                for dtype in [DType::F32, DType::F16, DType::BF16] {
-                    let b = lengths.len() as i32;
-                    let per = (lengths.iter().max().unwrap() + bs - 1) / bs;
-                    let blocks = b * per + 2;
-                    let [k, v] = [0.37, 0.53].map(|f| wave(&[blocks, hkv, bs, d], f, dtype));
-                    let q = wave(&[b, hq, lq, d], 0.71, dtype);
-                    // A shuffled order: the step shares no factor with the block count.
-                    let step = (3..).step_by(2).find(|s| gcd(*s, blocks) == 1).unwrap();
-                    let table: Vec<i32> = (0..b * per).map(|i| (i * step + 1) % blocks).collect();
-                    let tables = Array::from_slice(&table, [b, per]);
-                    let lens = Array::from(lengths.to_vec());
-                    let scale = (d as f32).powf(-0.5);
-                    let sink = wave(&[hq], 0.9, dtype);
-                    for sinks in [None, Some(&sink)] {
-                        let options = match window {
-                            Some(w) => fast::AttentionOptions::causal().window(w),
-                            None => fast::AttentionOptions::causal(),
-                        }
-                        .sinks(sinks);
-                        for x in [&q, &k, &v, &tables, &lens, &sink] {
-                            x.eval().unwrap();
-                        }
-                        let launches = runtime.kernel_launches();
-                        let got =
-                            fast::paged_attention(&q, &k, &v, &tables, &lens, scale, &options);
-                        got.eval().unwrap();
-                        assert_eq!(runtime.kernel_launches() - launches, 1);
-                        for (s, &n) in lengths.iter().enumerate() {
-                            let s = s as i32;
-                            let ids = tables.i((s..s + 1, ..)).reshape([per]);
-                            let own = |cache: &Array| {
-                                let x = cache.take(&ids, 0).transpose([1, 0, 2, 3]);
-                                let x = x.reshape([1, hkv, per * bs, d]);
-                                &x.i((.., .., 0..n, ..)) + &ops::zeros([1], dtype)
-                            };
-                            let (q, k, v) = (q.i((s..s + 1, .., .., ..)), own(&k), own(&v));
-                            let want =
-                                fast::scaled_dot_product_attention(&q, &k, &v, scale, &options);
-                            let want = floats(&want);
-                            let got = floats(&got.i((s..s + 1, .., .., ..)));
-                            let name = (dtype, hq, hkv, lq, d, bs, n, window, sinks.is_some());
-                            assert!(got == want, "{name:?}");
-                        }
-                    }
-                }
-            }
-        });
-    }
-
-    fn gcd(a: i32, b: i32) -> i32 {
-        if b == 0 { a } else { gcd(b, a % b) }
-    }
-
     /// Up to eight queries have the bits each has alone.
     #[test]
     fn few_queries_do_not_depend_on_their_number() {
@@ -723,98 +675,145 @@ mod hardware {
         });
     }
 
-    /// Entries and lengths outside the cache are clamped, and no key gives zeros.
+    /// Sequences with caches of their own step together with the bits each has alone: two
+    /// launches for up to 32, in place unless something else holds a cache.
     #[test]
-    fn paged_attention_clamps_hostile_tables_and_lengths() {
-        use nuvec_core::{DType, fast};
+    fn attention_steps_have_the_bits_of_attention_alone() {
+        use nuvec_core::{DType, fast, ops, random};
+        let floats = |a: &Array| a.astype(DType::F32).to_vec::<f32>().unwrap();
         run(|| {
-            for d in [64, 128, 256] {
-                let [k, v] = [0.37, 0.53].map(|f| wave(&[4, 2, 8, d], f, DType::F32));
-                let q = wave(&[4, 4, 2, d], 0.71, DType::F32);
-                let attend = |table: [i32; 8], lengths: [i32; 4]| {
-                    let tables = Array::from_slice(&table, [4, 2]);
-                    let lengths = Array::from(lengths);
-                    let options = fast::AttentionOptions::causal();
-                    floats(&fast::paged_attention(
-                        &q, &k, &v, &tables, &lengths, 0.1, &options,
-                    ))
+            let device = Runtime::shared().unwrap();
+            // Keys of its own: the thread's would outlive the test.
+            let drawn = std::cell::Cell::new(0);
+            let key = || random::key(drawn.replace(drawn.get() + 1));
+            // The last position seen, the first, and the capacity.
+            let some = [(0, 0, 1), (7, 0, 256), (200, 101, 256), (1023, 0, 1024)];
+            let many: Vec<_> = (0..40).map(|i| (i + 3, i / 2, 64)).collect();
+            for (dtype, heads, kv, d, lanes) in [
+                (DType::F32, 4, 4, 64, &some[..]),
+                (DType::F32, 8, 2, 128, &some[..]),
+                (DType::BF16, 8, 2, 128, &many[..]),
+                (DType::F16, 4, 1, 256, &some[..]),
+                (DType::F32, 4, 2, 256, &many[..]),
+            ] {
+                let name = format!("{dtype:?} {heads}/{kv} of {d}, {} sequences", lanes.len());
+                let normal = |shape: [i32; 4]| {
+                    let x = random::normal(shape, DType::F32, 0.0, 1.0, &key()).astype(dtype);
+                    x.eval().unwrap();
+                    x
                 };
-                let hostile = attend(
-                    [i32::MIN, -1, i32::MAX, 4, 1, 2, 3, 0],
-                    [16, i32::MAX, i32::MIN, 0],
+                let b = lanes.len() as i32;
+                let q = normal([b, heads, 1, d]);
+                // The projections' layout, transposed.
+                let [k, v] = [(); 2].map(|()| normal([b, 1, kv, d]).transpose([0, 2, 1, 3]));
+                let sinks = (d == 128).then(|| normal([1, 1, 1, heads]).reshape([heads]));
+                let caches: Vec<[Array; 2]> = lanes
+                    .iter()
+                    .map(|&(_, _, n)| [(); 2].map(|()| normal([1, kv, n, d])))
+                    .collect();
+                let spans: Vec<_> = lanes
+                    .iter()
+                    .map(|&(at, first, _)| first as usize..=at as usize)
+                    .collect();
+                let scale = (d as f32).sqrt().recip();
+                let step = |new, caches| {
+                    let (out, caches) =
+                        fast::attention_step(&q, new, caches, &spans, scale, sinks.as_ref());
+                    nuvec_core::eval(&(out.clone(), caches.clone())).unwrap();
+                    (out, caches)
+                };
+                let before: Vec<_> = caches.iter().flatten().map(floats).collect();
+                let (got, written) = step(Some([&k, &v]), caches.clone());
+                let after: Vec<_> = caches.iter().flatten().map(floats).collect();
+                assert!(before == after, "{name}: a held cache changed");
+                // Again on caches nothing else holds.
+                let own: Vec<[Array; 2]> = caches
+                    .iter()
+                    .map(|pair| pair.each_ref().map(|c| ops::copy(c)))
+                    .collect();
+                nuvec_core::eval(&own).unwrap();
+                let at: Vec<_> = own.iter().flatten().map(Array::buffer_id).collect();
+                let (launches, parts) = (device.kernel_launches(), lanes.len().div_ceil(32));
+                let (again, own) = step(Some([&k, &v]), own);
+                // The transposed rows are dense, as each has one position.
+                assert_eq!(
+                    device.kernel_launches() - launches,
+                    2 * parts as u64,
+                    "{name}"
                 );
-                let clamped = attend([0, 0, 3, 3, 1, 2, 3, 0], [16, 16, 0, 0]);
-                assert!(hostile == clamped, "{d}");
-                assert!(hostile.iter().all(|x| x.is_finite()));
-                let half = hostile.len() / 2;
-                assert!(hostile[..half].iter().any(|&x| x != 0.));
-                assert!(hostile[half..].iter().all(|&x| x == 0.));
+                let now: Vec<_> = own.iter().flatten().map(Array::buffer_id).collect();
+                assert_eq!(at, now, "{name}: in place");
+                assert_eq!(floats(&again), floats(&got), "{name}: in place");
+                let (reads, _) = step(None, own);
+                assert_eq!(floats(&reads), floats(&got), "{name}: read only");
+                for (i, &(at, first, _)) in lanes.iter().enumerate() {
+                    let row = i as i32..i as i32 + 1;
+                    for ((old, new), rows) in caches[i].iter().zip(&written[i]).zip([&k, &v]) {
+                        let want = old.slice_update(&rows.i(row.clone()), (.., .., at..at + 1));
+                        assert_eq!(floats(new), floats(&want), "{name}: cache {i}");
+                    }
+                    let seen = written[i].each_ref().map(|a| a.i((.., .., first..at + 1)));
+                    let options = fast::AttentionOptions::default().sinks(sinks.as_ref());
+                    let q = q.i(row.clone());
+                    let [k, v] = &seen;
+                    let alone = fast::scaled_dot_product_attention(&q, k, v, scale, &options);
+                    assert_eq!(floats(&got.i(row)), floats(&alone), "{name}: sequence {i}");
+                }
             }
         });
     }
 
-    /// Rows reach their slots in a cache the graph owns with one launch. Others keep theirs.
+    /// Each sequence rotates from its own position, with the bits it has alone.
     #[test]
-    fn paged_write_skips_out_of_range_slots() {
-        use nuvec_core::{DType, fast};
+    fn rotations_take_a_position_per_sequence() {
+        use nuvec_core::{DType, fast, random};
+        let floats = |a: &Array| a.astype(DType::F32).to_vec::<f32>().unwrap();
         run(|| {
-            let runtime = Runtime::shared().unwrap();
-            let (blocks, heads, bs, d) = (6, 2, 4, 64);
-            let slots = [-1, 3, blocks * bs, i32::MAX, 7, i32::MIN];
-            let slots = Array::from_slice(&slots, [3, 2]);
-            for dtype in [DType::F32, DType::F16, DType::BF16, DType::U32] {
-                let pool = wave(&[blocks, heads, bs, d], 0.37, DType::F32);
-                let pool = pool.multiply(9.).abs().astype(dtype);
-                // A transposed view.
-                let rows = wave(&[3, heads, 2, d], 0.53, DType::F32);
-                let rows = rows
-                    .multiply(9.)
-                    .abs()
-                    .astype(dtype)
-                    .transpose([0, 2, 1, 3]);
-                for x in [&pool, &rows, &slots] {
-                    x.eval().unwrap();
-                }
-                let mut want = floats(&pool);
-                let new = floats(&rows);
-                let (heads, bs, d) = (heads as usize, bs as usize, d as usize);
-                for (row, slot) in [(1, 3), (4, 7)] {
-                    for h in 0..heads {
-                        let at = ((slot / bs * heads + h) * bs + slot % bs) * d;
-                        let from = (row * heads + h) * d;
-                        want[at..at + d].copy_from_slice(&new[from..from + d]);
+            for (dtype, d, l) in [
+                (DType::F32, 16, 1),
+                (DType::F32, 96, 3),
+                (DType::BF16, 64, 2),
+            ] {
+                for (traditional, custom) in [(false, false), (true, false), (false, true)] {
+                    let x = random::normal([3, 4, l, d], DType::F32, 0.0, 1.0, &random::key(8))
+                        .astype(dtype);
+                    let freqs = custom.then(|| (0..d / 2).map(|i| (3 * i + 1) as f32).collect());
+                    let freqs: Option<Array> = freqs;
+                    let base = (!custom).then_some(1e6);
+                    let rope = |x: &Array, at: &Array| {
+                        floats(&fast::rope(
+                            x,
+                            d,
+                            traditional,
+                            base,
+                            1.0,
+                            at,
+                            freqs.as_ref(),
+                        ))
+                    };
+                    let at = [3, 700, 40_000];
+                    let got = rope(&x, &Array::from(at));
+                    for (i, (at, got)) in at.iter().zip(got.chunks(got.len() / 3)).enumerate() {
+                        let i = i as i32;
+                        assert_eq!(
+                            got,
+                            rope(&x.i(i..i + 1), &Array::from(*at)),
+                            "{dtype:?} {d}"
+                        );
                     }
                 }
-                let before = floats(&pool);
-                let got = fast::paged_write(&pool, &rows, &slots);
-                assert!(floats(&got) == want, "{dtype:?}");
-                assert!(floats(&pool) == before, "{dtype:?}: a held cache changed");
-                let rows = &rows + &Array::from(0i32).astype(dtype);
-                let packed = rows.reshape([6, heads as i32, d as i32]);
-                packed.eval().unwrap();
-                let slots = slots.reshape([6]);
-                slots.eval().unwrap();
-                let owned = &got + &Array::from(0i32).astype(dtype);
-                owned.eval().unwrap();
-                let launches = runtime.kernel_launches();
-                let got = fast::paged_write(&owned, &packed, &slots);
-                drop(owned);
-                got.eval().unwrap();
-                assert_eq!(runtime.kernel_launches() - launches, 1, "{dtype:?}");
-                assert!(floats(&got) == want, "{dtype:?}");
             }
         });
     }
 
-    /// Per-sequence positions and paged slots give the bits of the separate operations.
+    /// Per-sequence positions give the bits of the separate operations.
     #[test]
-    fn heads_rotate_at_their_own_positions_into_pages() {
+    fn heads_rotate_at_their_own_positions() {
         use nuvec_core::{DType, fast, ops};
         run(|| {
             let runtime = Runtime::shared().unwrap();
-            let (b, h, l, blocks, bs) = (3, 2, 2, 5, 4);
+            let (b, h, l) = (3, 2, 2);
             let positions = Array::from([5i32, 42, 1000]);
-            let slots = Array::from_slice(&[-1, 6, 0, 19, 20, 13], [b, l]);
             for (dtype, d) in [DType::F32, DType::F16, DType::BF16]
                 .into_iter()
                 .flat_map(|t| [64, 128, 192, 256].map(|d| (t, d)))
@@ -822,7 +821,7 @@ mod hardware {
                 let x = wave(&[b, l, h, d], 0.37, dtype).transpose([0, 2, 1, 3]);
                 let w = wave(&[d], 0.11, dtype);
                 let own: Array = (0..d / 2).map(|i| 1.5 + i as f32 * 0.75).collect();
-                for x in [&x, &w, &own, &positions, &slots] {
+                for x in [&x, &w, &own, &positions] {
                     x.eval().unwrap();
                 }
                 for (norm, freqs) in [(true, false), (false, false), (true, true)] {
@@ -848,33 +847,10 @@ mod hardware {
                         .collect();
                     let want = ops::concatenate(&parts, 0);
                     let launches = runtime.kernel_launches();
-                    let got = fast::norm_rope_at(&x, norm, rotation(), &positions, None);
+                    let got = fast::norm_rope_at(&x, norm, rotation(), &positions);
                     got.eval().unwrap();
                     assert_eq!(runtime.kernel_launches() - launches, 1, "{case}");
                     assert!(floats(&got) == floats(&want), "{case}");
-                    let pool = wave(&[blocks, h, bs, d], 0.7, dtype);
-                    let rows = want.transpose([0, 2, 1, 3]);
-                    let want = floats(&fast::paged_write(&pool, &rows, &slots));
-                    pool.eval().unwrap();
-                    for shared in [true, false] {
-                        let owned = &pool + &Array::from(0f32).astype(dtype);
-                        owned.eval().unwrap();
-                        let kept = shared.then(|| owned.clone());
-                        let launches = runtime.kernel_launches();
-                        let at = (&owned, &slots);
-                        let got = fast::norm_rope_at(&x, norm, rotation(), &positions, at);
-                        drop(owned);
-                        got.eval().unwrap();
-                        let count = runtime.kernel_launches() - launches;
-                        assert_eq!(count, 1 + u64::from(shared), "{case} shared {shared}");
-                        assert!(floats(&got) == want, "{case} shared {shared}");
-                        if let Some(kept) = kept {
-                            assert!(
-                                floats(&kept) == floats(&pool),
-                                "{case}: a held cache changed"
-                            );
-                        }
-                    }
                 }
             }
         });

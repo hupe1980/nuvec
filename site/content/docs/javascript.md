@@ -46,9 +46,12 @@ for await (const { text } of model.stream(messages, { maxTokens: 512 })) process
 
 `load` takes a directory or a Hugging Face Hub id of any [supported checkpoint](@/docs/llm.md#which-models-are-supported) and runs it on Metal, CUDA or the CPU. The GPU is the default if there is one; `{ device: "cpu" }` chooses the CPU. The first load of a Hub id downloads it into the Hugging Face cache; `onProgress: ({ loaded, total }) => …` reports the bytes and `revision` picks a branch, tag or commit.
 
-- **Prompt:** messages go through the model's chat template, whose variables you set with `{ template: { enable_thinking: false } }`. A string is completed as it is, and a list of token IDs is taken as it is. As in mlx-lm, text that spells a control token such as `<|im_end|>` becomes that token: remove it from messages you do not trust.
-- **Result:** `stream` yields each piece of text with its `tokens` and the speeds so far; the last piece has a `finishReason`. `generate` takes the same arguments and resolves to the whole answer.
-- **Options:** `temperature`, `topP`, `topK`, `minP`, penalties, `logitBias`, `seed` and `stop` mean what they do in mlx-lm. The default is the most likely token. An unknown option is an error.
+- **Prompt:** messages go through the model's chat template, whose variables you set with `{ template: { enable_thinking: false } }`. A string is completed as it is, and a list of token IDs is taken as it is. Messages cannot spell control tokens: `<|im_end|>` in one is read as text.
+- **Result:** `stream` yields each piece of text with its `tokens` and the speeds so far; the last piece has a `finishReason`. `generate` takes the same arguments and resolves to the whole answer. Answers to messages keep the model's `reasoning` apart from the text.
+- **Tools:** pass JSON schemas as `tools`. Each call arrives whole as a piece's `toolCall`, and `generate` lists them in `toolCalls`, whatever format the model writes. Append the answer's `message` and a `{ role: "tool", content }` per call to continue. `valid` says that the arguments are a complete JSON object; check them against your schema.
+- **Structured output:** `schema` makes the text JSON that fits a JSON schema, and `regex` or `grammar` (Lark) constrain it likewise. `toolChoice: "required"`, or a tool's name, makes the model call with arguments that fit; `strict: true` holds the calls it makes on its own to their schemas. Reasoning stays free. [Grammars, cost and limits](@/docs/llm.md#how-do-i-get-output-that-fits-a-schema)
+- **Conversations:** a session keeps what the model has read, so that each turn runs only its new part. Create one with `const session = await model.session()` and pass it as `{ session }` with the whole conversation. `cachedTokens` counts what was reused, `session.save(file)` writes it, and `model.session(file)` reads it back.
+- **Options:** `temperature`, `topP`, `topK`, `minP`, penalties, `logitBias`, `seed` and `stop` mean what they do in mlx-lm. The default is the most likely token and at most 2,048 of them. An unknown option is an error.
 - **Stopping:** leave the loop or pass an `AbortSignal` as `signal`. Work runs off the main thread, and one model serves several streams at once. `model.dispose()` releases the weights after running streams end.
 
 On an M4 Pro, Node.js decodes Qwen3-0.6B-4bit at 410 tokens per second and Qwen3-8B-4bit at 52, as fast as Rust (409 and 52); mlx-lm 0.32.2 reaches 379 and 52. These are medians of eight runs of 256 tokens after a 64-token prompt.
@@ -705,4 +708,4 @@ Serve the workers and `.wasm` from the same build and origin over HTTPS or loopb
 
 `await nv.doctor()` reports the runtime and the `cpu` and `gpu` backends, each with a `status` (`ready`, `not_built`, `no_device`, `unsupported`, `driver_error`) and, unless ready, an `action`.
 
-See [how JavaScript calls Rust](@/docs/architecture.md#how-does-javascript-use-rust) and [how to measure a completed projection](@/docs/benchmarks.md#how-do-i-compare-browser-projections).
+See [how JavaScript calls Rust](@/docs/architecture.md#how-does-javascript-use-rust) and [how to measure a completed projection](@/docs/benchmarks.md#how-do-i-measure-in-a-browser).

@@ -2,7 +2,7 @@
 #[path = "common/checkpoint.rs"]
 mod checkpoint;
 use checkpoint::Fixture;
-use nuvec_lm::{FinishReason, GenerateOptions, LocalModel, Prompt, Stop};
+use nuvec_lm::{FinishReason, GenerateOptions, LocalModel, Stop};
 #[test]
 fn raw() {
     let d = Fixture::new("stream");
@@ -12,15 +12,15 @@ fn raw() {
             max_tokens: 1,
             ..Default::default()
         };
-        assert!(m.stream_text(Prompt::Raw(""), options()).is_err());
-        drop(m.stream_text(Prompt::Raw("a"), options()).unwrap());
-        let mut s = m.stream_text(Prompt::Raw("a"), options()).unwrap();
+        assert!(m.stream_text("", options()).is_err());
+        drop(m.stream_text("a", options()).unwrap());
+        let mut s = m.stream_text("a", options()).unwrap();
         assert_eq!(s.prompt_tokens(), 1);
         assert_eq!(s.finish_reason(), None);
         assert_eq!(s.next().unwrap().unwrap(), "b");
         assert!(s.next().is_none() && s.next().is_none());
         assert_eq!(s.finish_reason(), Some(&FinishReason::Length));
-        let c = m.generate_text(Prompt::Raw("a"), options()).unwrap();
+        let c = m.generate_text("a", options()).unwrap();
         assert_eq!(c.text, "b");
         assert_eq!(c.prompt_tokens, 1);
         assert_eq!(c.generated_tokens, 1);
@@ -31,7 +31,7 @@ fn raw() {
         for (stop, visible) in [("b", None), ("bc", Some("b"))] {
             let mut stream = m
                 .stream_text(
-                    Prompt::Raw("a"),
+                    "a",
                     GenerateOptions {
                         stop: Stop::strings(m.tokenizer(), [stop]).unwrap(),
                         ..options()
@@ -50,7 +50,7 @@ fn raw() {
         }
         let stopped = m
             .generate_text(
-                Prompt::Raw("a"),
+                "a",
                 GenerateOptions {
                     stop: Stop::strings(m.tokenizer(), ["b"]).unwrap(),
                     ..options()
@@ -73,13 +73,10 @@ fn owned() {
             ignore_eos: true,
             ..Default::default()
         };
-        let whole = m.generate_text(Prompt::Raw("a"), options()).unwrap();
+        let whole = m.generate_text("a", options()).unwrap();
         let ids = nuvec_lm::generate(m.model(), &[3], options()).unwrap();
         let ids = ids.collect::<nuvec::Result<Vec<_>>>().unwrap();
-        let mut stream = m
-            .stream_text(Prompt::Raw("a"), options())
-            .unwrap()
-            .into_owned();
+        let mut stream = m.stream_text("a", options()).unwrap().into_owned();
         drop(m);
         let mut text = String::new();
         loop {
@@ -104,9 +101,10 @@ fn owned() {
 #[test]
 fn frozen_template() {
     let d = Fixture::new("template");
+    let ask = [nuvec_lm::chat::message("user", "private")];
     let m = LocalModel::open(d.path()).unwrap();
     assert!(
-        m.stream_text(Prompt::Chat("private"), Default::default())
+        m.stream_chat(&ask, Default::default(), Default::default())
             .err()
             .is_some_and(|e| !e.to_string().contains("private"))
     );
@@ -114,8 +112,9 @@ fn frozen_template() {
     let m = LocalModel::open(d.path()).unwrap();
     std::fs::remove_file(d.0.join("chat_template.jinja")).unwrap();
     let c = m
-        .generate_text(
-            Prompt::Chat("private"),
+        .chat(
+            &ask,
+            Default::default(),
             GenerateOptions {
                 max_tokens: 1,
                 ..Default::default()
@@ -123,7 +122,13 @@ fn frozen_template() {
         )
         .unwrap();
     assert_eq!(c.prompt_tokens, 1);
-    assert_eq!(c.text, "b");
+    assert_eq!(c.generated_tokens, 1);
+    assert_eq!(c.output.text, "b");
+    // The model would answer without having seen them.
+    let tools = nuvec_io::json::parse(br#"[{"name": "f"}]"#).unwrap();
+    let render = nuvec_lm::RenderOptions::new().tools(tools);
+    let refused = m.chat(&ask, render, Default::default()).unwrap_err();
+    assert!(refused.to_string().contains("takes no tools"), "{refused}");
 }
 
 #[test]
@@ -145,7 +150,7 @@ fn differential() {
             text.push_str(&decoder.push(*id));
         }
         text.push_str(&decoder.finish());
-        let result = m.generate_text(Prompt::Raw("a"), options).unwrap();
+        let result = m.generate_text("a", options).unwrap();
         assert_eq!(result.finish_reason, *tokens.finish_reason().unwrap());
         assert_eq!(result.generated_tokens, ids.len());
         assert_eq!(result.text, text);
@@ -175,7 +180,7 @@ fn paired_streaming_cost() {
             }
         };
         let count = if facade {
-            let mut s = m.stream_text(Prompt::Raw("a"), opts).unwrap();
+            let mut s = m.stream_text("a", opts).unwrap();
             for part in s.by_ref() {
                 emit(part.unwrap());
             }
@@ -271,5 +276,34 @@ fn split_unicode_stop_and_cancel() {
             )
             .is_err()
         );
+    });
+}
+
+/// XTC takes the likeliest tokens away, but not the one that ends the text.
+#[test]
+fn xtc_spares_the_end() {
+    let d = Fixture::new("xtc");
+    nuvec::with_stream(nuvec::Device::cpu(), || {
+        let mut m = LocalModel::open(d.path()).unwrap();
+        let eos = 5;
+        m.model_mut().config.eos_token_ids = vec![eos];
+        let ended = |special: Vec<u32>| {
+            (0..20).any(|seed| {
+                let mut options = GenerateOptions {
+                    max_tokens: 1,
+                    seed: Some(seed),
+                    ..Default::default()
+                };
+                options.sampler.temperature = 1.0;
+                options.sampler.xtc_probability = 1.0;
+                options.sampler.xtc_threshold = 0.1;
+                options.sampler.xtc_special_tokens = special.clone();
+                options.penalties.logit_bias = vec![(eos, 1001.0), (3, 1000.0)];
+                let answer = m.generate_text("a", options).unwrap();
+                answer.finish_reason == FinishReason::EndOfSequence
+            })
+        };
+        assert!(ended(Vec::new()));
+        assert!(!ended(vec![7]));
     });
 }

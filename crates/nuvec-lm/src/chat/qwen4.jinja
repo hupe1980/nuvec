@@ -1,0 +1,103 @@
+{#- Qwen 4's chat format, for checkpoints that define it only in Python (`encoding_qwen4.py`). -#}
+{%- macro text(content) -%}
+    {%- if content is string -%}
+        {{- content -}}
+    {%- elif content is mapping -%}
+        {{- content | tojson -}}
+    {%- elif content is iterable -%}
+        {%- for part in content -%}
+            {%- if part is string -%}
+                {{- part -}}
+            {%- elif part.type == 'text' -%}
+                {{- part.text or '' -}}
+            {%- elif part.type in ('image', 'image_url') -%}
+                {{- '<|vision_start|><|image_pad|><|vision_end|>' -}}
+            {%- elif part.type in ('video', 'video_url') -%}
+                {{- '<|vision_start|><|video_pad|><|vision_end|>' -}}
+            {%- elif part.type in ('audio', 'audio_url') -%}
+                {{- '<|audio_start|><|audio_pad|><|audio_end|>' -}}
+            {%- else -%}
+                {{- raise_exception('Unsupported content part ' ~ part.type) -}}
+            {%- endif -%}
+        {%- endfor -%}
+    {%- elif content is defined and content is not none -%}
+        {{- content | tojson -}}
+    {%- endif -%}
+{%- endmacro -%}
+{%- set effort = reasoning_effort or ('off' if enable_thinking is false else 'high') -%}
+{%- if effort not in ('xhigh', 'high', 'low', 'off') -%}
+    {{- raise_exception('reasoning_effort is xhigh, high, low or off, not ' ~ effort) -}}
+{%- endif -%}
+{%- if enable_thinking is boolean and enable_thinking == (effort == 'off') -%}
+    {{- raise_exception('enable_thinking contradicts reasoning_effort ' ~ effort) -}}
+{%- endif -%}
+{{- '<|im_start|>system\nReasoning effort is set to ' ~ effort ~ '.' -}}
+{%- if tools -%}
+    {{- '\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n' -}}
+    {%- for tool in tools -%}
+        {{- (tool if tool.type == 'function' and 'function' in tool else {'type': 'function', 'function': tool.function or tool}) | tojson ~ '\n' -}}
+    {%- endfor -%}
+    {{- '</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>' -}}
+{%- endif -%}
+{{- '<|im_end|>\n' -}}
+{%- set state = namespace(calls=[], last_user=-1) -%}
+{%- if preserve_thinking is false -%}
+    {%- for message in messages -%}
+        {%- if message.role == 'user' -%}
+            {%- set state.last_user = loop.index0 -%}
+        {%- endif -%}
+    {%- endfor -%}
+{%- endif -%}
+{%- for message in messages -%}
+    {%- if message.role in ('system', 'developer', 'user') -%}
+        {{- '<|im_start|>' ~ ('user' if message.role == 'user' else 'system') ~ '\n' ~ text(message.content) ~ '<|im_end|>\n' -}}
+    {%- elif message.role == 'assistant' -%}
+        {%- set state.calls = message.tool_calls or [] -%}
+        {{- '<|im_start|>assistant\n<think>' -}}
+        {%- if loop.index0 >= state.last_user -%}
+            {{- text(message.reasoning_content or message.reasoning) | trim -}}
+        {%- endif -%}
+        {{- '</think>' ~ text(message.content) | trim -}}
+        {%- for item in state.calls -%}
+            {%- set call = item.function or item -%}
+            {%- set arguments = call.arguments | fromjson -%}
+            {{- '<tool_call>\n<function=' ~ call.name ~ '>\n' -}}
+            {%- if arguments is mapping -%}
+                {%- for name, value in arguments | items -%}
+                    {{- '<parameter=' ~ name ~ '>\n' ~ (value if value is string else value | tojson) ~ '\n</parameter>\n' -}}
+                {%- endfor -%}
+            {%- elif arguments -%}
+                {{- raise_exception('Tool call arguments must be an object') -}}
+            {%- endif -%}
+            {{- '</function>\n</tool_call>' -}}
+        {%- endfor -%}
+        {{- '<|im_end|>\n' -}}
+    {%- elif message.role == 'tool' -%}
+        {#- Consecutive results follow the order of the calls when every one names its call. -#}
+        {%- if loop.first or messages[loop.index0 - 1].role != 'tool' -%}
+            {%- set run = namespace(open=true, known=true, items=[]) -%}
+            {%- for result in messages[loop.index0:] -%}
+                {%- set run.open = run.open and result.role == 'tool' -%}
+                {%- if run.open -%}
+                    {%- set id = result.tool_call_id or result.id -%}
+                    {%- set found = namespace(at=none) -%}
+                    {%- for call in state.calls -%}
+                        {%- if found.at is none and id and call.id == id -%}
+                            {%- set found.at = loop.index0 -%}
+                        {%- endif -%}
+                    {%- endfor -%}
+                    {%- set run.known = run.known and found.at is not none -%}
+                    {%- set run.items = run.items + [{'at': found.at, 'content': result.content}] -%}
+                {%- endif -%}
+            {%- endfor -%}
+            {%- for item in (run.items | sort(attribute='at') if run.known else run.items) -%}
+                {{- '<|im_start|>tool\n' ~ text(item.content) ~ '\n<|im_end|>\n' -}}
+            {%- endfor -%}
+        {%- endif -%}
+    {%- else -%}
+        {{- raise_exception('Unsupported message role ' ~ message.role) -}}
+    {%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+    {{- '<|im_start|>assistant\n<think>' ~ ('</think>' if effort == 'off' else '') -}}
+{%- endif -%}

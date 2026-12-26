@@ -55,10 +55,14 @@ pub(crate) type Allocation = (Raw, usize, Option<Arc<Guard>>);
 /// A cached buffer. Cached buffers are never accessed, only retained and released.
 struct Cached(Raw);
 
-/// A cached buffer and, while submitted GPU work still uses it, that work's hazard state.
+/// The hazard states of the GPU work that may still use a freed buffer: its last owner's, and
+/// that of the owner before.
+pub(crate) type Uses = [Option<Arc<Guard>>; 2];
+
+/// A cached buffer.
 struct Entry {
     raw: Cached,
-    busy: Option<Arc<Guard>>,
+    busy: Uses,
 }
 
 impl Entry {
@@ -66,16 +70,20 @@ impl Entry {
     /// all committed (their fences order the new use after them), from the latest committed
     /// command buffer only with `latest`; the CPU only an idle one.
     fn takeable(&self, gpu: bool, latest: bool) -> bool {
-        match &self.busy {
-            None => true,
-            Some(g) if g.idle() => true,
-            Some(g) => gpu && g.committed_uses() && (latest || !g.in_latest_commit()),
-        }
+        self.busy
+            .iter()
+            .flatten()
+            .all(|g| g.idle() || (gpu && g.committed_uses() && (latest || !g.in_latest_commit())))
     }
 
-    /// The buffer and its pending hazard state (`None` once idle).
+    fn idle(&self) -> bool {
+        self.busy.iter().flatten().all(|g| g.idle())
+    }
+
+    /// The buffer and its pending hazard state (`None` once idle). Committed work of the last
+    /// owner runs after the work of the owner before, so the first one pending is enough.
     fn into_parts(self) -> (Raw, Option<Arc<Guard>>) {
-        let busy = self.busy.filter(|g| !g.idle());
+        let busy = self.busy.into_iter().flatten().find(|g| !g.idle());
         (self.raw.0, busy)
     }
 }
@@ -132,15 +140,11 @@ impl State {
     }
 
     /// A cached buffer of at least `size` bytes within MLX's slack (smaller than
-    /// `min(2·size, size + 2 pages)`) that an allocation for the GPU (or the CPU) may take,
-    /// its size and its pending hazard state.
-    /// A cached buffer of `size` bytes (up to the bucket limit). Idle buffers first: taking
-    /// one that committed work still uses orders the new work after that command buffer (a
-    /// fence wait), so consecutive command buffers could not overlap (MLX keeps buffers
-    /// until their command buffer completes). In-flight memory is reused only when no idle
-    /// buffer fits, which keeps memory bounded when the CPU runs ahead.
-    /// An idle buffer first, then (GPU work) one of an older command buffer, or one of the
-    /// latest above [`OVERLAP_MAX`] or with more than [`OVERLAP_CACHE`] cached.
+    /// `min(2·size, size + 2 pages)`): an idle one first, then (GPU work) one of an older
+    /// command buffer, or one of the latest above [`OVERLAP_MAX`] or with more than
+    /// [`OVERLAP_CACHE`] cached. New work waits for the committed work that still uses its
+    /// memory, so command buffers overlap only on idle memory; reusing the rest bounds memory
+    /// when the CPU runs ahead.
     fn take(&mut self, size: usize, gpu: bool) -> Option<Allocation> {
         if gpu && let Some(found) = self.take_from(size, false, false) {
             return Some(found);
@@ -176,7 +180,7 @@ impl State {
         found
     }
 
-    fn put(&mut self, raw: Raw, size: usize, busy: Option<Arc<Guard>>) {
+    fn put(&mut self, raw: Raw, size: usize, busy: Uses) {
         let stamp = self.next_stamp;
         self.next_stamp += 1;
         let entry = Entry {
@@ -199,20 +203,19 @@ impl State {
         }
         // Oldest first, and only buffers no GPU work uses: a busy buffer's memory is held
         // by its command buffer until it completes, and leaves the residency set when idle.
-        let idle = |e: &Entry| e.busy.as_ref().is_none_or(|g| g.idle());
         let mut ages: Vec<(u64, usize)> = self
             .small
             .iter()
             .enumerate()
             .flat_map(|(class, v)| {
                 v.iter()
-                    .filter(|(_, e)| idle(e))
+                    .filter(|(_, e)| e.idle())
                     .map(move |(stamp, _)| (*stamp, class * SMALL))
             })
             .chain(
                 self.large
                     .iter()
-                    .filter(|(_, e)| idle(e))
+                    .filter(|(_, e)| e.idle())
                     .map(|(&(size, stamp), _)| (stamp, size)),
             )
             .collect();
@@ -330,7 +333,7 @@ impl Pool {
                 s.note_peaks();
                 return Ok(Some((raw, bucket, busy)));
             }
-            s.put(raw, bucket, busy);
+            s.put(raw, bucket, [busy, None]);
         }
         // Mapped files count: they are resident too (MLX loads weights as active memory).
         let gc = s.gc_limit();
@@ -365,7 +368,7 @@ impl Pool {
 
     /// Returns a buffer of accounted `size` to the cache, with the hazard state of the
     /// submitted GPU work that still uses it (if any).
-    pub(crate) fn free(&self, raw: Raw, size: usize, busy: Option<Arc<Guard>>) {
+    pub(crate) fn free(&self, raw: Raw, size: usize, busy: Uses) {
         let mut s = self.lock();
         s.active -= size;
         s.put(raw, size, busy);

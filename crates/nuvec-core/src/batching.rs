@@ -112,7 +112,7 @@ impl Primitive {
             Self::Unary(_) | Self::AsType(_) | Self::StopGradient | Self::Copy => {
                 Ok((record(self.clone(), vec![x.clone()])?, axes[0].unwrap_or(0)))
             }
-            Self::ToFp8 | Self::FromFp8(_) => {
+            Self::ToFp8 | Self::FromFp8(_) | Self::FileRows(_) => {
                 Ok((record(self.clone(), vec![x.clone()])?, axes[0].unwrap_or(0)))
             }
             // Per row of the last axis: the batch goes first.

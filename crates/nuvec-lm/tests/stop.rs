@@ -19,11 +19,14 @@ fn exact(options: GenerateOptions) -> GenerateOptions {
     }
 }
 
-const FIXTURES: [&str; 5] = [
+const FIXTURES: [&str; 8] = [
     "qwen3_f32",
     "qwen3_5_f32",
     "qwen3_moe_f32",
     "gemma4_e_f32",
+    "gemma2_f32",
+    "gemma3_f32",
+    "ministral3_f32",
     "gpt_oss_f32",
 ];
 
@@ -128,13 +131,12 @@ fn speculative(model: &Model, prompt: &[u32], options: &GenerateOptions) -> Run 
 fn batched(
     model: &Model,
     requests: &[(Vec<u32>, GenerateOptions)],
-    blocks: usize,
+    memory: Option<usize>,
 ) -> (Vec<Run>, usize) {
     let mut b = Batcher::new(
         model,
         BatcherOptions {
-            blocks: Some(blocks),
-            block_size: 4,
+            memory,
             max_batch: requests.len(),
             ..Default::default()
         },
@@ -173,7 +175,7 @@ fn all_paths(name: &str, model: &Model, prompt: &[u32], options: &GenerateOption
     let alone = solo(model, prompt, options);
     let spec = speculative(model, prompt, options);
     assert_eq!(spec, alone, "{name}: speculative");
-    let (batch, _) = batched(model, &[(prompt.to_vec(), options.clone())], 256);
+    let (batch, _) = batched(model, &[(prompt.to_vec(), options.clone())], None);
     assert_eq!(batch[0], alone, "{name}: batcher");
     alone
 }
@@ -341,7 +343,7 @@ fn penalties_agree_across_paths() {
         let (runs, _) = batched(
             &model,
             &[(prompt.clone(), plain(16)), (prompt.clone(), options)],
-            256,
+            None,
         );
         assert_eq!(runs, [free, run], "{name}: mixed batch");
     }
@@ -399,33 +401,32 @@ fn mixed_requests_end_as_alone_and_across_preemption() {
         .cloned()
         .zip(options.iter().cloned())
         .collect();
-    let (runs, _) = batched(&model, &requests, 256);
+    let (runs, _) = batched(&model, &requests, None);
     for (i, (run, (p, o))) in runs.iter().zip(&requests).enumerate() {
         assert_eq!(*run, solo(&model, p, o), "request {i}");
     }
     // Preemption: a stop string spanning it is still found at the first occurrence in
-    // each request's own output.
-    let stopping: Vec<(Vec<u32>, GenerateOptions)> = (0..4)
-        .map(|i| (prompts[i].clone(), options[1].clone()))
-        .collect();
-    let (runs, preemptions) = batched(&model, &stopping, 12);
+    // each request's own output. Four requests of 240 tokens fit until they grow past 512, at
+    // the 272nd they produce, and the stop string is the text of 300 from the tenth on.
+    let long: Vec<u32> = prompt.iter().cycle().take(240).copied().collect();
+    let endless = GenerateOptions {
+        ignore_eos: true,
+        ..plain(400)
+    };
+    let free = solo(&model, &long, &endless);
+    let stop = String::from_utf8(t.decode_bytes(&free.tokens[10..310])).unwrap();
+    let options = GenerateOptions {
+        stop: Stop::strings(&t, [&stop]).unwrap(),
+        ..endless
+    };
+    let stopping = vec![(long, options); 4];
+    let memory = model.kv_bytes_per_position() * 4 * 512;
+    let (runs, preemptions) = batched(&model, &stopping, Some(memory));
     assert!(preemptions > 0, "no preemption");
     for (i, run) in runs.iter().enumerate() {
-        match reference(&t, &run.tokens, &stop) {
-            Some((k, cut)) => {
-                assert_eq!(k + 1, run.tokens.len(), "request {i}");
-                assert_eq!(
-                    run.reason,
-                    FinishReason::Stop(Stopped::String { index: 0, cut })
-                );
-            }
-            None => assert!(
-                matches!(
-                    run.reason,
-                    FinishReason::EndOfSequence | FinishReason::Length
-                ),
-                "request {i}: {run:?}"
-            ),
-        }
+        let (k, cut) = reference(&t, &run.tokens, &stop).expect("the stop string");
+        assert_eq!(k + 1, run.tokens.len(), "request {i}");
+        let stopped = Stopped::String { index: 0, cut };
+        assert_eq!(run.reason, FinishReason::Stop(stopped), "request {i}");
     }
 }

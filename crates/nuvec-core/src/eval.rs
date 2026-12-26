@@ -117,11 +117,38 @@ impl Scheduled {
     /// Starts evaluating the arrays without waiting for GPU work, as [`async_eval`].
     pub fn async_eval(self) -> Result<()> {
         let arrays = self.arrays.clone();
-        self.submit().commit();
+        if !self.waits() {
+            self.submit().commit();
+        }
         match arrays.iter().find_map(Array::slot_error) {
             Some(err) => Err(err),
             None => Ok(()),
         }
+    }
+
+    /// Whether there is nothing to start: only views of GPU results still on their way, which
+    /// could be published only once those are there. They stay lazy (whatever reads them next
+    /// takes them along), so that nothing waits here.
+    fn waits(&self) -> bool {
+        let mut in_flight = false;
+        let views = self.order.iter().all(|node| {
+            let State::Pending { primitive, inputs } = &*node.lock() else {
+                return false;
+            };
+            let running = |a: &Array| !a.out().slot.is_set() && a.out().inflight_data().is_some();
+            in_flight |= inputs.iter().any(running);
+            match primitive {
+                Primitive::Transpose(_)
+                | Primitive::Broadcast(_)
+                | Primitive::StopGradient
+                | Primitive::Slice { .. } => true,
+                Primitive::Reshape(_) | Primitive::Squeeze(_) | Primitive::ExpandDims(_) => {
+                    inputs.iter().all(|a| a.out().flags.row_contiguous)
+                }
+                _ => false,
+            }
+        });
+        views && in_flight
     }
 
     /// Evaluates the arrays and waits for them, as [`eval`].
@@ -288,9 +315,24 @@ fn evaluate(node: &Arc<Node>, gpu: &mut GpuEval) {
     };
     #[cfg(test)]
     counter::inc();
-    let result = match donation(node, &primitive, &mut inputs, &mut *gpu) {
-        Some(base) => in_place(node, &primitive, &inputs, base, gpu),
-        None => compute(node, &primitive, &inputs, gpu),
+    let result = match &primitive {
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        Primitive::Fast(op @ crate::fast::imp::FastOp::AttentionStep { writes, sinks, .. })
+            if node.stream.device.kind == DeviceKind::Cuda
+                && crate::cuda::supports(&primitive, &inputs, &node.outputs) =>
+        {
+            let first = crate::fast::imp::step_caches(*writes, *sinks);
+            cuda_attention_step(node, op, inputs.split_at_mut(first), *writes, gpu)
+        }
+        Primitive::Fast(op @ crate::fast::imp::FastOp::AttentionStep { writes, .. })
+            if gpu.available(node.stream.device) =>
+        {
+            attention_step(node, op, &mut inputs, *writes, gpu)
+        }
+        _ => match donation(node, &primitive, &mut inputs, &mut *gpu) {
+            Some(base) => in_place(node, &primitive, &inputs, base, gpu),
+            None => compute(node, &primitive, &inputs, gpu),
+        },
     };
     let failure = match result {
         Ok((outputs, true)) => {
@@ -383,7 +425,7 @@ fn wait_running(node: &Node, gpu: &mut GpuEval) -> Result<()> {
 }
 
 /// An input to be written in place (MLX's donation), and its buffer: an update's base
-/// (`slice_update`, `norm_rope` or `paged_write` into a cache), or the input of an
+/// (`slice_update` or `norm_rope` into a cache), or the input of an
 /// element-wise operation or softmax whose buffer can take the output (same dtype, shape
 /// and contiguous layout), as MLX's element-wise kernels reuse their inputs.
 fn donation(
@@ -400,13 +442,11 @@ fn donation(
     if device.kind == DeviceKind::Cuda {
         return match primitive {
             Primitive::SliceUpdate { .. }
-            | Primitive::Fast(
-                crate::fast::imp::FastOp::NormRope { cache: true, .. }
-                | crate::fast::imp::FastOp::PagedWrite,
-            ) if donatable_size(inputs[0].size())
-                && crate::cuda::supports(primitive, inputs, &node.outputs) =>
+            | Primitive::Fast(crate::fast::imp::FastOp::NormRope { cache: true, .. })
+                if donatable_size(inputs[0].size())
+                    && crate::cuda::supports(primitive, inputs, &node.outputs) =>
             {
-                owned_for_update(&mut inputs[0], |b| b.cuda().is_ok()).map(|data| (0, data))
+                owned_for_update(&inputs[0], |b| b.cuda().is_ok()).map(|data| (0, data))
             }
             _ => None,
         };
@@ -415,7 +455,7 @@ fn donation(
         // MLX's CPU donation for updates: the base's buffer, if nothing else holds it.
         return match primitive {
             Primitive::SliceUpdate { .. } if donatable_size(inputs[0].size()) => {
-                owned_for_update(&mut inputs[0], crate::buffer::Buffer::cpu_writable)
+                owned_for_update(&inputs[0], crate::buffer::Buffer::cpu_writable)
                     .map(|data| (0, data))
             }
             _ => None,
@@ -426,10 +466,7 @@ fn donation(
     }
     let base = match primitive {
         Primitive::SliceUpdate { .. }
-        | Primitive::Fast(crate::fast::imp::FastOp::NormRope { cache: true, .. })
-        | Primitive::Fast(crate::fast::imp::FastOp::PagedWrite) => Some(0),
-        Primitive::Fast(crate::fast::imp::FastOp::GatedDeltaSlots) => Some(5),
-        Primitive::Fast(crate::fast::imp::FastOp::ConvSlots { .. }) => Some(2),
+        | Primitive::Fast(crate::fast::imp::FastOp::NormRope { cache: true, .. }) => Some(0),
         // MLX's donation for an all-reduce or send: the worker writes the input's buffer.
         Primitive::Collective {
             op:
@@ -443,13 +480,13 @@ fn donation(
         if !donatable_size(inputs[at].size()) {
             return None;
         }
-        return owned(&mut inputs[at], gpu).map(|data| (at, data));
+        return owned(&inputs[at], gpu).map(|data| (at, data));
     }
     let [out] = node.outputs.as_slice() else {
         return None;
     };
     for i in in_place_inputs(primitive, inputs, out) {
-        if let Some(data) = owned(&mut inputs[i], gpu) {
+        if let Some(data) = owned(&inputs[i], gpu) {
             return Some((i, data));
         }
     }
@@ -508,8 +545,8 @@ fn in_place_inputs(
 }
 
 /// The buffer of `input`, taken over to be written in place: only when the evaluation owns
-/// it outright (its node has no other strong handle, so no other array, view or consumer
-/// refers to it) and its data is the whole of a writable buffer with no other handle.
+/// it outright (no other array, view or consumer refers to it, see [`Node::sole_handle`]) and
+/// its data is the whole of a writable buffer with no other handle.
 /// Ownership proves the write exclusive, so no reference counting of other users is
 /// needed.
 ///
@@ -519,18 +556,16 @@ fn in_place_inputs(
 /// computed earlier in this evaluation. The buffer's fences and the encoder's barriers
 /// order the write after the work that produces and reads it.
 ///
-/// Invariant (concurrency): the `Arc::strong_count` checks are race-free only because a
-/// node no other handle refers to is out of every graph: another thread can reach a node
+/// Invariant (concurrency): the counts are race-free only because an output no other handle
+/// refers to is out of every graph: another thread can reach a node
 /// only through an `Arc` (an array, a consumer's inputs, or its own evaluation order),
 /// and each of those counts. Weak references from committed GPU work upgrade only to
 /// publish, under the in-flight lock that donation takes too. Arrays put in order by
 /// [`schedule`] hold their nodes strongly until started, so scheduled-but-unstarted work
 /// disables donation of what it reads.
-fn owned(input: &mut Array, gpu: &mut GpuEval) -> Option<Data> {
-    // Output `at` of the node (another output, if any, has no holder either: the node's
-    // only strong handle is this input).
+fn owned(input: &Array, gpu: &mut GpuEval) -> Option<Data> {
     let at = input.output as usize;
-    let base = &mut input.node;
+    let base = &input.node;
     let usable = |data: &Data, out: &crate::array::Output, handles: usize| {
         out.flags.row_contiguous
             && crate::gpu::writable(data, out)
@@ -543,35 +578,25 @@ fn owned(input: &mut Array, gpu: &mut GpuEval) -> Option<Data> {
         return Some(data);
     }
     // The in-flight cell is locked first: publishing locks it before it upgrades the node
-    // and drops the upgraded handle before it unlocks, so the count below is the node's real
-    // handles.
-    let cell = base.outputs.get(at)?.inflight().clone();
-    let mut state = cell.lock();
-    if Arc::strong_count(base) != 1 {
+    // and drops the upgraded handle before it unlocks, so the counts below are real handles.
+    let out = base.outputs.get(at)?;
+    let mut state = out.inflight().lock();
+    if !base.sole_handle(at) {
         return None;
     }
-    // Finished: no pending work refers to it any more, so it is owned outright.
-    if let Some(base) = Arc::get_mut(base) {
-        let out = base.outputs.get_mut(at)?;
-        if let Some(Ok(data)) = out.slot.get() {
-            // The slot, this read's copy and (if it was published from in-flight work) the
-            // in-flight copy.
-            let published = matches!(*state, crate::array::InFlightState::Set(_));
-            if !usable(&data, out, 2 + usize::from(published)) {
-                return None;
-            }
-            drop(data);
-            if published {
-                *state = crate::array::InFlightState::Unset;
-            }
-            return out.slot.take();
+    // Finished: the slot holds the data and, if it was published from in-flight work, the
+    // in-flight cell a copy.
+    if out.slot.is_set() {
+        let published = matches!(*state, crate::array::InFlightState::Set(_));
+        let data = out
+            .slot
+            .take_if(|data| usable(data, out, 1 + usize::from(published)))?;
+        if published {
+            *state = crate::array::InFlightState::Unset;
         }
+        return Some(data);
     }
     // In flight: only weak references from pending work remain besides ours.
-    let out = base.outputs.get(at)?;
-    if out.slot.is_set() {
-        return None;
-    }
     let crate::array::InFlightState::Set(data) = &*state else {
         return None;
     };
@@ -588,22 +613,22 @@ fn owned(input: &mut Array, gpu: &mut GpuEval) -> Option<Data> {
 
 /// A completed, uniquely owned, whole row-major input writable on this backend.
 fn owned_for_update(
-    input: &mut Array,
+    input: &Array,
     writable: impl FnOnce(&crate::buffer::Buffer) -> bool,
 ) -> Option<Data> {
     let at = input.output as usize;
-    let base = Arc::get_mut(&mut input.node)?;
-    let out = base.outputs.get_mut(at)?;
-    if out.inflight_data().is_some() {
+    let out = input.node.outputs.get(at)?;
+    if !input.node.sole_handle(at) || out.inflight_data().is_some() {
         return None;
     }
-    let (size, dtype, contiguous) = (out.size, out.dtype, out.flags.row_contiguous);
-    let data = out.slot.data_mut()?;
-    let whole = data.offset == 0 && data.buffer.len() == size * dtype.size();
-    if !(contiguous && whole && Arc::strong_count(&data.buffer) == 1 && writable(&data.buffer)) {
-        return None;
-    }
-    out.slot.take()
+    let bytes = out.size * out.dtype.size();
+    out.slot.take_if(|data| {
+        out.flags.row_contiguous
+            && data.offset == 0
+            && data.buffer.len() == bytes
+            && Arc::strong_count(&data.buffer) == 1
+            && writable(&data.buffer)
+    })
 }
 
 /// An update written into its donated base (input 0), or an element-wise operation or
@@ -649,30 +674,12 @@ fn in_place(
             .ok_or_else(|| Error::Backend("CUDA update lost exclusive storage".into()))?;
         let buffer = buffer.cuda_mut()?;
         match primitive {
-            Primitive::Fast(crate::fast::imp::FastOp::PagedWrite) => {
-                crate::cuda::paged_write(out, buffer, &operands(1))?;
-            }
             Primitive::Fast(op) => crate::cuda::norm_rope(op, out, buffer, &operands(1))?,
             _ => crate::cuda::update(primitive, out, buffer, operands(1)[0])?,
         }
         return Ok((vec![base], false));
     }
-    if let Primitive::Fast(crate::fast::imp::FastOp::GatedDeltaSlots) = primitive {
-        let pool = inputs[at].out();
-        let all = operands(0);
-        let datas = gpu.gated_delta_slots_in_place(&all, pool, base, &node.outputs)?;
-        return Ok((datas, true));
-    }
-    if let Primitive::Fast(crate::fast::imp::FastOp::ConvSlots { silu }) = primitive {
-        let pool = inputs[at].out();
-        let all = operands(0);
-        let datas = gpu.conv_slots_in_place(&all, pool, base, &node.outputs, *silu)?;
-        return Ok((datas, true));
-    }
     let data = match primitive {
-        Primitive::Fast(crate::fast::imp::FastOp::PagedWrite) => {
-            gpu.paged_write_in_place(base, &operands(1), out)?
-        }
         Primitive::Fast(crate::fast::imp::FastOp::Softmax { precise }) => {
             gpu.softmax_in_place(base, out, None, *precise)?
         }
@@ -705,6 +712,98 @@ fn in_place(
         }
     };
     Ok((vec![data], true))
+}
+
+/// An attention step on the GPU: every cache is written in its own buffer if the evaluation
+/// owns it, else in a copy. A step that only reads takes the caches as they are.
+fn attention_step(
+    node: &Node,
+    op: &crate::fast::imp::FastOp,
+    inputs: &mut [Array],
+    writes: bool,
+    gpu: &mut GpuEval,
+) -> Result<(Vec<Data>, bool)> {
+    let tracer = node.is_tracer();
+    let crate::fast::imp::FastOp::AttentionStep { sinks, .. } = op else {
+        unreachable!("an attention step")
+    };
+    let first = crate::fast::imp::step_caches(writes, *sinks);
+    let (steps, caches) = inputs.split_at_mut(first);
+    let mut owned_caches = Vec::with_capacity(caches.len());
+    for cache in &mut *caches {
+        owned_caches.push(match tracer || !writes {
+            true => None,
+            false => owned(cache, gpu),
+        });
+    }
+    // Every wait of an input for work elsewhere is ordered on the GPU.
+    let (mut pending, mut foreign) = (false, Vec::new());
+    let mut bases = Vec::with_capacity(caches.len());
+    for (cache, base) in caches.iter().zip(owned_caches) {
+        bases.push(match base {
+            Some(base) => base,
+            None => {
+                let data = input_data(cache, gpu, &mut pending, &mut foreign)?;
+                match !writes && gpu.addressable((cache.out(), &data)) {
+                    true => data,
+                    false => gpu.copied((cache.out(), &data))?,
+                }
+            }
+        });
+    }
+    let mut data = Vec::with_capacity(steps.len());
+    for step in &*steps {
+        data.push(input_data(step, gpu, &mut pending, &mut foreign)?);
+    }
+    let operands: Vec<Operand<'_>> = (steps.iter().zip(&data))
+        .map(|(a, d)| (a.out(), d))
+        .collect();
+    let shapes: Vec<&[usize]> = caches.iter().map(|c| c.dims()).collect();
+    Ok((
+        gpu.attention_step(op, &operands, (bases, &shapes), &node.outputs)?,
+        true,
+    ))
+}
+
+/// [`attention_step`] on CUDA, of the step's operands and the caches.
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+fn cuda_attention_step(
+    node: &Node,
+    op: &crate::fast::imp::FastOp,
+    (steps, caches): (&mut [Array], &mut [Array]),
+    writes: bool,
+    gpu: &mut GpuEval,
+) -> Result<(Vec<Data>, bool)> {
+    let (mut pending, mut foreign) = (false, Vec::new());
+    let mut held = Vec::with_capacity(caches.len());
+    for cache in &mut *caches {
+        let own = (writes && !node.is_tracer())
+            .then(|| owned_for_update(cache, |b| b.cuda().is_ok()))
+            .flatten();
+        held.push(match own {
+            Some(data) => data,
+            None => {
+                let mut data = input_data(cache, gpu, &mut pending, &mut foreign)?;
+                place(cache, &mut data)?;
+                match !writes && cache.out().flags.row_contiguous && data.offset == 0 {
+                    true => data,
+                    false => crate::cuda::copied((cache.out(), &data))?,
+                }
+            }
+        });
+    }
+    let mut data = Vec::with_capacity(steps.len());
+    for step in &*steps {
+        let mut d = input_data(step, gpu, &mut pending, &mut foreign)?;
+        place(step, &mut d)?;
+        data.push(d);
+    }
+    let operands: Vec<Operand<'_>> = (steps.iter().zip(&data))
+        .map(|(a, d)| (a.out(), d))
+        .collect();
+    let shapes: Vec<&[usize]> = caches.iter().map(|c| c.dims()).collect();
+    let outputs = crate::cuda::attention_step(op, &operands, (held, &shapes), &node.outputs)?;
+    Ok((outputs, false))
 }
 
 /// An input's data: from this evaluation's GPU work, evaluated, or in flight in another
@@ -843,10 +942,8 @@ fn compute(
         gpu.flush()?;
     }
     #[cfg(all(feature = "cuda", target_os = "linux"))]
-    if operands.iter().any(|(_, data)| data.buffer.is_cuda()) {
-        crate::cuda::runtime()?
-            .settle()
-            .map_err(crate::cuda::error)?;
+    for (_, data) in operands.iter().filter(|(_, d)| d.buffer.is_cuda()) {
+        data.buffer.cuda()?.settle().map_err(crate::cuda::error)?;
     }
     Ok((cpu(primitive, &operands)?, false))
 }
@@ -891,7 +988,31 @@ fn view_outputs(primitive: &Primitive, operands: &[Operand<'_>]) -> Result<Optio
             let shared = from == to || (meta.flags.row_contiguous && bytes % to == 0);
             shared.then(|| share(bytes / to)).flatten()
         }
+        // Neighbours in one buffer, as the rows a batch was split into.
+        Primitive::Concatenate { axis } if neighbours(operands, *axis) => {
+            share(operands[0].1.offset)
+        }
         _ => None,
+    })
+}
+
+/// Whether `operands` lie in one buffer exactly as their join along `axis` does.
+fn neighbours(operands: &[Operand<'_>], axis: usize) -> bool {
+    let [(first, start), (_, second), ..] = operands else {
+        return false;
+    };
+    if !Arc::ptr_eq(&start.buffer, &second.buffer) {
+        return false;
+    }
+    let mut shape = first.shape.clone();
+    shape[axis] = operands.iter().map(|(m, _)| m.shape[axis]).sum();
+    let strides = crate::shape::row_contiguous_strides(&shape);
+    let mut offset = start.offset;
+    operands.iter().all(|(meta, data)| {
+        let here = Arc::ptr_eq(&start.buffer, &data.buffer) && data.offset == offset;
+        offset += meta.shape[axis] as isize * strides[axis];
+        let laid = |i: usize| meta.shape[i] == 1 || meta.strides[i] == strides[i];
+        here && (0..shape.len()).all(laid)
     })
 }
 
@@ -907,6 +1028,10 @@ fn cpu(primitive: &Primitive, operands: &[Operand<'_>]) -> Result<Vec<Data>> {
         Primitive::AsType(dtype) => new(kernels::cast(operands[0], *dtype)?),
         Primitive::ToFp8 => new(kernels::to_fp8(operands[0])?),
         Primitive::SortedOffsets { groups } => new(kernels::sorted_offsets(operands[0], *groups)?),
+        Primitive::FileRows(table) => {
+            let rows = kernels::contiguous(operands[0].0, operands[0].1)?;
+            new(table.read(&rows.typed::<i64>()[..operands[0].0.size])?)
+        }
         Primitive::FromFp8(dtype) => new(kernels::from_fp8(operands[0], *dtype)?),
         Primitive::Reduce { op, axes } => new(kernels::reduce(*op, operands[0], axes)?),
         Primitive::ArgReduce { op, axis } => new(kernels::arg_reduce(*op, operands[0], *axis)?),
@@ -1188,6 +1313,39 @@ mod tests {
     }
 
     #[test]
+    fn neighbours_are_joined_without_a_copy() {
+        let base = crate::ops::arange(0, 24, 1)
+            .astype(crate::DType::F32)
+            .reshape([4, 3, 2]);
+        base.eval().unwrap();
+        let rows: Vec<Array> = (0..4).map(|i| base.i(i..i + 1)).collect();
+        let start = |a: &Array| {
+            let data = a.readback_data().unwrap();
+            (Arc::as_ptr(&data.buffer), data.offset)
+        };
+        let joined = |parts: &[usize], axis: i32| {
+            let parts: Vec<Array> = parts.iter().map(|&i| rows[i].clone()).collect();
+            let a = crate::ops::concatenate(&parts, axis);
+            a.eval().unwrap();
+            a
+        };
+        let some = joined(&[1, 2, 3], 0);
+        assert_eq!(start(&some), start(&rows[1]), "in place");
+        let values = |from: usize| (from * 6..from * 6 + 6).map(|x| x as f32);
+        let want = |parts: &[usize]| parts.iter().flat_map(|&i| values(i)).collect::<Vec<_>>();
+        assert_eq!(some.to_vec::<f32>().unwrap(), want(&[1, 2, 3]));
+        // Out of order, with a gap, or twice the same: copied.
+        for parts in [[1, 0], [0, 2], [0, 0]] {
+            let got = joined(&parts, 0);
+            assert_ne!(start(&got), start(&rows[parts[0]]));
+            assert_eq!(got.to_vec::<f32>().unwrap(), want(&parts));
+        }
+        // Rows of one lie the same along the next axis, and interleaved along the last.
+        assert_eq!(start(&joined(&[0, 1], 1)), start(&rows[0]));
+        assert_ne!(start(&joined(&[0, 1], 2)), start(&rows[0]));
+    }
+
+    #[test]
     fn slice_update_writes_a_strided_region() {
         // Base: a transposed view; region: rows 0..3 step 2, columns reversed.
         let base = crate::ops::imp::arange(0.0, 12.0, 1.0, crate::DType::I32)
@@ -1332,6 +1490,38 @@ mod tests {
             joined.item::<i32>().unwrap(),
             2 + 100 * 2 + (0..100).sum::<i32>()
         );
+    }
+
+    /// Views of a result on its way do not wait for it: they stay lazy.
+    #[cfg(all(feature = "metal", target_os = "macos", not(miri)))]
+    #[test]
+    fn asynchronous_views_of_running_work_do_not_wait() {
+        if nuvec_gpu::Device::shared().is_none() {
+            return;
+        }
+        let _stream =
+            crate::device::StreamGuard::set(crate::Stream::default_for(crate::Device::gpu(0)));
+        let x = crate::ops::ones([2048, 2048], crate::DType::F32);
+        x.eval().unwrap();
+        // Tens of milliseconds of products.
+        let mut slow = x.clone();
+        for _ in 0..12 {
+            slow = slow.matmul(&x) * (1.0 / 2048.0);
+        }
+        async_eval(&slow).unwrap();
+        let view = slow.reshape([-1]).i(3..5);
+        async_eval(&view).unwrap();
+        if slow.out().inflight_data().is_some() && !slow.out().slot.is_set() {
+            assert!(
+                matches!(&*view.node.lock(), State::Pending { .. }),
+                "the view was left lazy"
+            );
+        }
+        assert_eq!(view.to_vec::<f32>().unwrap(), [1.0, 1.0]);
+        // Of a finished result they are evaluated at once.
+        let view = slow.reshape([-1]).i(1..2);
+        async_eval(&view).unwrap();
+        assert!(view.out().slot.is_set());
     }
 
     #[test]

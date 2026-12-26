@@ -2,7 +2,7 @@
 #[path = "common/checkpoint.rs"]
 mod checkpoint;
 use checkpoint::Fixture;
-use nuvec_lm::{Readiness, inspect};
+use nuvec_lm::{Readiness, Selection, inspect, inspect_revision};
 use std::fs;
 
 #[test]
@@ -35,6 +35,17 @@ fn malformed() {
         fs::write(&idx, format!(r#"{{"weight_map":{map}}}"#)).unwrap();
         assert_eq!(inspect(d.path()).unwrap().model, Readiness::Invalid);
     }
+    // The index of the shards that one file was converted from.
+    let stale = r#"{"weight_map":{"x":"model-00001-of-00002.safetensors"}}"#;
+    fs::write(&idx, stale).unwrap();
+    let report = inspect(d.path()).unwrap();
+    assert_eq!(report.model, Readiness::Ready);
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.contains("another checkpoint"))
+    );
     fs::remove_file(idx).unwrap();
     fs::write(d.0.join("model.safetensors"), u64::MAX.to_le_bytes()).unwrap();
     assert_eq!(inspect(d.path()).unwrap().model, Readiness::Invalid);
@@ -79,6 +90,9 @@ fn cache_selection_with_tied_times() {
         );
     };
     child("b");
+    fs::create_dir(repo.join("refs/pr")).unwrap();
+    fs::write(repo.join("refs/pr/1"), "a").unwrap();
+    child("revisions");
     fs::write(&main, "stale").unwrap();
     child("a");
     fs::write(&main, "../a").unwrap();
@@ -89,6 +103,22 @@ fn cache_child() {
     let Ok(expected) = std::env::var("NUVEC_EXPECT_SELECTION") else {
         return;
     };
+    if expected == "revisions" {
+        for revision in ["pr/1", "a"] {
+            let report = inspect_revision("author/test", revision).unwrap();
+            assert_eq!(report.revision.as_deref(), Some("a"));
+            assert_eq!(report.selection, Selection::Revision);
+        }
+        // No other revision stands in for a missing one.
+        for revision in ["v9", "../../../x", "/etc/hosts", ""] {
+            let report = inspect_revision("author/test", revision);
+            assert!(
+                !report.is_ok_and(|r| r.model != Readiness::Invalid),
+                "{revision}"
+            );
+        }
+        return;
+    }
     let report = inspect("author/test").unwrap();
     if expected == "invalid" {
         assert_eq!(report.model, Readiness::Invalid);
@@ -225,4 +255,27 @@ fn duplicate_header_fields() {
         let r = inspect(d.path()).unwrap();
         assert!(r.issues.iter().any(|i| i.cause.contains("duplicate")));
     }
+}
+
+/// Tables that stay in their files count as bytes of the checkpoint, not of the memory plan.
+#[test]
+fn tables_read_on_demand_are_not_loaded() {
+    let dir =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/qwen4_moe_bf16");
+    let r = nuvec_lm::inspect(dir.to_str().unwrap()).unwrap();
+    let (mut tables, mut all) = (0, 0);
+    for t in nuvec_io::safetensors_tensors(dir.join("model.safetensors")).unwrap() {
+        all += t.bytes as u64;
+        if t.name.contains(".ngram_embedding.") {
+            tables += t.bytes as u64;
+        }
+    }
+    assert!(tables > 0);
+    assert_eq!((r.bytes, r.on_demand), (all, tables));
+    assert_eq!(r.files[0].on_demand, tables);
+    let json = nuvec_io::json::parse(r.to_json().as_bytes()).unwrap();
+    assert_eq!(
+        json.get("on_demand").and_then(|v| v.as_f64()),
+        Some(tables as f64)
+    );
 }

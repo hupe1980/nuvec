@@ -502,7 +502,7 @@ fn case(rng: &mut SplitMix64) -> (Primitive, Vec<Array>) {
 /// A random fast operation and its usual input count.
 fn fast_op(rng: &mut SplitMix64, float: impl Fn(&mut SplitMix64) -> u32) -> (FastOp, usize) {
     let eps = float(rng);
-    match rng.below(23) {
+    match rng.below(24) {
         0 => (FastOp::RmsNorm { eps }, 2),
         1 => (FastOp::AddRmsNorm { eps }, 3),
         2 => (FastOp::RmsNormVjp { eps }, 3),
@@ -519,7 +519,6 @@ fn fast_op(rng: &mut SplitMix64, float: impl Fn(&mut SplitMix64) -> u32) -> (Fas
             (op, 2 + rng.below(2))
         }
         6 => {
-            // `paged` indexes a pool with its slots' values (see `PagedWrite` below).
             let (cache, positions) = (rng.coin(), rng.coin());
             let op = FastOp::NormRope {
                 eps: rng.coin().then_some(eps),
@@ -530,7 +529,6 @@ fn fast_op(rng: &mut SplitMix64, float: impl Fn(&mut SplitMix64) -> u32) -> (Fas
                 offset: rng.size(),
                 cache,
                 positions,
-                paged: false,
             };
             (
                 op,
@@ -551,9 +549,6 @@ fn fast_op(rng: &mut SplitMix64, float: impl Fn(&mut SplitMix64) -> u32) -> (Fas
             };
             (op, 2)
         }
-        // `PagedAttention`, `PagedWrite` and `ConvSlots` index caches with their inputs'
-        // values; their bounds rules (skip and clamp) are tested on hostile values in
-        // `tests/fast.rs`.
         8 => (
             FastOp::Softmax {
                 precise: rng.coin(),
@@ -580,7 +575,7 @@ fn fast_op(rng: &mut SplitMix64, float: impl Fn(&mut SplitMix64) -> u32) -> (Fas
             (op, 3 + usize::from(mask) + usize::from(sinks))
         }
         14 => (FastOp::GatedDelta { steps: rng.coin() }, 6),
-        15 => (FastOp::GatedDeltaSlots, 7),
+        15 => (FastOp::CausalConv { silu: rng.coin() }, 3),
         16 => (FastOp::GatherMm, 4 + rng.below(2)),
         17 => {
             let op = FastOp::MoeRoute {
@@ -590,6 +585,19 @@ fn fast_op(rng: &mut SplitMix64, float: impl Fn(&mut SplitMix64) -> u32) -> (Fas
             (op, 1)
         }
         18 => (FastOp::WeightedSum, 2),
+        23 => {
+            let (writes, sinks) = (rng.coin(), rng.coin());
+            let span = |rng: &mut SplitMix64| (rng.size() as u32, rng.size() as u32);
+            let spans: Box<[_]> = (0..1 + rng.below(2)).map(|_| span(rng)).collect();
+            let n = 1 + 2 * usize::from(writes) + usize::from(sinks) + 2 * spans.len();
+            let op = FastOp::AttentionStep {
+                scale: float(rng),
+                writes,
+                sinks,
+                spans,
+            };
+            (op, n)
+        }
         19 => {
             let (scaled, next) = (rng.coin(), rng.coin());
             let op = FastOp::ResidualRmsNorm {

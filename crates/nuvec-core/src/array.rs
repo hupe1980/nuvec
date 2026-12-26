@@ -241,20 +241,11 @@ impl Slot {
         Self::read(self.cell.wait())
     }
 
-    /// The data of a slot owned outright, borrowed (donation's checks count its handles).
-    pub(crate) fn data_mut(&mut self) -> Option<&Data> {
-        match self.cell.get_mut()? {
-            Ok(m) => m.get_mut().unwrap_or_else(PoisonError::into_inner).as_ref(),
-            Err(_) => None,
-        }
-    }
-
-    /// Takes the data out of a slot owned outright (donation).
-    pub(crate) fn take(&mut self) -> Option<Data> {
-        match self.cell.get_mut()? {
-            Ok(m) => m.get_mut().unwrap_or_else(PoisonError::into_inner).take(),
-            Err(_) => None,
-        }
+    /// Takes the data out if `usable` (donation, whose checks count the data's handles; the
+    /// caller owns the output).
+    pub(crate) fn take_if(&self, usable: impl FnOnce(&Data) -> bool) -> Option<Data> {
+        let mut data = Self::held(self.cell.get()?.as_ref().ok()?);
+        data.take_if(|d| usable(d))
     }
 
     /// Replaces the data, if it is still there, with the same elements in other memory.
@@ -415,6 +406,18 @@ impl Node {
                 }
             }
         }
+    }
+
+    /// Whether the one array that the caller holds is all that refers to output `at`: the
+    /// node's only handle or, on an evaluated node of several outputs, the output's. Its
+    /// siblings may have holders elsewhere; those reach only their own outputs. Not so for the
+    /// nodes of a transform, which makes arrays of all outputs.
+    pub(crate) fn sole_handle(self: &Arc<Self>, at: usize) -> bool {
+        Arc::strong_count(self) == 1
+            || (self.outputs.len() > 1
+                && self.trace.is_none()
+                && self.evaluated.load(SeqCst)
+                && self.outputs[at].handles.load(SeqCst) == 1)
     }
 
     /// Whether the transform this node depends on is running (see [`Array::is_tracer`]).
@@ -914,7 +917,7 @@ impl Array {
         crate::eval(std::slice::from_ref(self))
     }
 
-    fn readback_data(&self) -> Result<Data> {
+    pub(crate) fn readback_data(&self) -> Result<Data> {
         // Published results are complete, or (on CUDA) submitted: those are waited for here,
         // where a driver failure can still be returned.
         let slot = &self.out().slot;
@@ -1114,6 +1117,10 @@ impl fmt::Debug for Array {
             .field("device", &self.device());
         match self.out().slot.get() {
             None => d.field("status", &"unevaluated"),
+            // The browser module prints no arrays: without their values it is smaller.
+            Some(Ok(_)) if cfg!(all(target_arch = "wasm32", nuvec_dense_wasm)) => {
+                d.field("status", &"evaluated")
+            }
             Some(Ok(_)) => match crate::display::values(self) {
                 Ok(values) => d.field("values", &format_args!("{values}")),
                 Err(_) => d.field("status", &"evaluated"),

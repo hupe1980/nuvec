@@ -1,7 +1,7 @@
 //! The process-wide CUDA device: ordinal 0, its context, one stream, its facts and the
 //! kernel function cache.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_void};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -59,8 +59,10 @@ pub(crate) enum Program {
     /// Storage type and features per head.
     Attention(DType, usize),
     DecodeAttention(DType, usize),
-    PagedAttention(DType, usize),
-    PagedWrite,
+    StepAttention(DType, usize),
+    StepWrite,
+    /// The bytes it carries.
+    Constant(usize),
     PrefillAttention(DType, usize, bool),
     /// Half type or TF32, tile and right operand.
     Gemm(DType, gemm::Tile, gemm::Right),
@@ -113,8 +115,6 @@ pub struct Device {
     queue: Arc<Queue>,
     pub(crate) pool: Pool,
     functions: Mutex<HashMap<Program, Arc<Function>>>,
-    /// Host bytes that a copy may still read, with the copy's submission.
-    uploads: Mutex<VecDeque<(u64, Box<[u8]>)>>,
 }
 
 /// An entry point and the module it keeps loaded.
@@ -154,9 +154,13 @@ impl std::fmt::Debug for Device {
     }
 }
 
-/// The most bytes of uploads that are kept until their copies have run. A copy of more than a
-/// sixteenth of it is waited for.
-const KEPT_UPLOADS: usize = 16 << 20;
+/// Host arrays up to this many bytes reach the GPU as kernel parameters. The driver copies
+/// larger ones once the stream has run dry, as it does with all pageable memory.
+const CARRIED_UPLOAD: usize = 64 << 10;
+/// The bytes one kernel carries, of the 4,352 that parameters may take, and those of the kernel
+/// for less.
+const MOST_CARRIED: usize = 4096;
+const FEW_CARRIED: usize = 512;
 
 static SHARED: OnceLock<Result<Device>> = OnceLock::new();
 
@@ -275,7 +279,6 @@ impl Device {
             completed: AtomicU64::new(0),
             waits: AtomicU64::new(0),
             functions: Mutex::default(),
-            uploads: Mutex::default(),
         })
     }
 
@@ -379,7 +382,7 @@ impl Device {
     /// none, as one stream runs in order.
     pub fn settle(&self) -> Result<()> {
         if self.completed.load(Ordering::Acquire) >= self.queue.submitted() {
-            return Ok(());
+            return self.queue.failure();
         }
         self.synchronize()
     }
@@ -389,7 +392,7 @@ impl Device {
     pub(crate) fn settle_block(&self, block: sys::CUdeviceptr) -> Result<()> {
         let written = self.queue.written(block);
         if self.completed.load(Ordering::Acquire) >= written {
-            return Ok(());
+            return self.queue.failure();
         }
         let Some((end, event)) = self.queue.fence(written) else {
             return self.synchronize();
@@ -446,57 +449,44 @@ impl Device {
     /// # Safety
     /// The block is live, holds `src.len()` bytes and has no other user than submitted work.
     pub(crate) unsafe fn upload(&self, block: sys::CUdeviceptr, src: &[u8]) -> Result<()> {
-        self.bind()?;
-        self.queue.flush_uses(block);
-        let (driver, stream) = (self.driver, self.stream);
-        // A scalar fits in the command.
-        let scalar = match *src {
-            [] => return Ok(()),
-            // SAFETY: the caller vouches for the block.
-            [a] => Some(unsafe { (driver.cuMemsetD8Async)(block, a, 1, stream) }),
-            [a, b] => {
-                let word = u16::from_ne_bytes([a, b]);
-                // SAFETY: as above.
-                Some(unsafe { (driver.cuMemsetD16Async)(block, word, 1, stream) })
+        if src.len() <= CARRIED_UPLOAD {
+            for (i, part) in src.chunks(MOST_CARRIED).enumerate() {
+                self.carry(block + (i * MOST_CARRIED) as u64, part)?;
             }
-            [a, b, c, d] => {
-                let word = u32::from_ne_bytes([a, b, c, d]);
-                // SAFETY: as above.
-                Some(unsafe { (driver.cuMemsetD32Async)(block, word, 1, stream) })
-            }
-            _ => None,
-        };
-        if let Some(r) = scalar {
-            driver.check("cuMemsetAsync", r)?;
-            self.queue.wrote(block);
             return Ok(());
         }
-        let copy = |from: &[u8]| {
-            // SAFETY: the caller vouches for the block, and the source outlives the copy: it is
-            // kept, or borrowed until the wait below.
-            driver.check("cuMemcpyHtoDAsync", unsafe {
-                (driver.cuMemcpyHtoDAsync_v2)(block, from.as_ptr().cast(), from.len(), stream)
-            })
-        };
-        if src.len() > KEPT_UPLOADS / 16 {
-            copy(src)?;
-            self.queue.wrote(block);
-            return self.synchronize();
+        self.bind()?;
+        self.queue.flush_uses(block);
+        // SAFETY: the caller vouches for the block, and the source is borrowed until the wait.
+        self.driver.check("cuMemcpyHtoDAsync", unsafe {
+            (self.driver.cuMemcpyHtoDAsync_v2)(block, src.as_ptr().cast(), src.len(), self.stream)
+        })?;
+        self.queue.wrote(block);
+        self.synchronize()
+    }
+
+    /// Queues a kernel that writes `src`, at most [`MOST_CARRIED`] bytes, to `to`. The last word
+    /// is filled up with zeros, for which every block has room.
+    fn carry(&self, to: sys::CUdeviceptr, src: &[u8]) -> Result<()> {
+        let mut words = [0_u32; MOST_CARRIED / 4];
+        for (word, part) in words.iter_mut().zip(src.chunks(4)) {
+            let mut bytes = [0; 4];
+            bytes[..part.len()].copy_from_slice(part);
+            *word = u32::from_ne_bytes(bytes);
         }
-        let kept: Box<[u8]> = src.into();
-        copy(&kept)?;
-        let number = self.queue.wrote(block);
-        let bytes = {
-            let mut uploads = lock(&self.uploads);
-            uploads.push_back((number, kept));
-            let completed = self.completed.load(Ordering::Acquire);
-            uploads.retain(|(number, _)| *number > completed);
-            uploads.iter().map(|(_, b)| b.len()).sum::<usize>()
+        let room = if src.len() <= FEW_CARRIED {
+            FEW_CARRIED
+        } else {
+            MOST_CARRIED
         };
-        if bytes > KEPT_UPLOADS {
-            self.synchronize()?;
-        }
-        Ok(())
+        let f = self.function(Program::Constant(room))?;
+        let (mut to, mut n) = (to, src.len().div_ceil(4) as u32);
+        let mut arguments = [
+            (&raw mut to).cast(),
+            words.as_mut_ptr().cast(),
+            (&raw mut n).cast(),
+        ];
+        self.enqueue(&f, (n.div_ceil(256), 1, 1), 256, &mut arguments)
     }
 
     /// Look up the function before generating PTX. Compile outside the cache lock.
@@ -526,8 +516,9 @@ impl Device {
             Program::DecodeAttention(dtype, width) => {
                 generated(ptx::decode_attention(dtype, width))
             }
-            Program::PagedAttention(dtype, width) => generated(ptx::paged_attention(dtype, width)),
-            Program::PagedWrite => generated(ptx::paged_write()),
+            Program::StepAttention(dtype, width) => generated(ptx::step_attention(dtype, width)),
+            Program::StepWrite => generated(ptx::step_write()),
+            Program::Constant(bytes) => generated(ptx::constant(bytes)),
             Program::PrefillAttention(dtype, width, split) => {
                 generated(ptx::prefill_attention(dtype, width, split))
             }
@@ -557,6 +548,19 @@ impl Device {
         block: u32,
         args: &mut [*mut c_void],
     ) -> Result<()> {
+        self.enqueue(f, grid, block, args)?;
+        self.launches.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// [`Device::launch`] that is not counted.
+    fn enqueue(
+        &self,
+        f: &Function,
+        grid: (u32, u32, u32),
+        block: u32,
+        args: &mut [*mut c_void],
+    ) -> Result<()> {
         if args.len() != f.parameters.len() {
             return Err(CudaError::InvalidArgument(format!(
                 "a kernel of {} parameters got {}",
@@ -574,7 +578,6 @@ impl Device {
         });
         let grid = [grid.0.max(1), grid.1, grid.2];
         self.queue.push(f.entry, grid, block, values);
-        self.launches.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 

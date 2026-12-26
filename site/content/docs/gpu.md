@@ -29,28 +29,6 @@ cargo run -p nuvec --example digits --no-default-features --features metal -- me
 
 If another dependency enables Metal, `cargo tree -e features -i nuvec-core` shows which one.
 
-## Which operations ran on each device?
-
-Read each pair from left to right. The first value is the result for a valid input. The second shows what happened when one input changed.
-
-| Route | Dense | Four-bit | Causal attention | First gradient |
-|---|---|---|---|---|
-| Rust CPU | 64 / Shape | 64 / Scales | Ones / Ones | [2, 4, 6] / Scalar |
-| Rust Metal | 64 / Shape | 64 / Scales | Ones / Ones | [2, 4, 6] / Scalar |
-| npm Wasm CPU | 64 / Shape | 64 / Scales | Ones / Ones | [2, 4, 6] / Scalar |
-| npm WebGPU | 64 / Shape | 64 / Scales | Ones / Ones | Use CPU / Scalar |
-| Rust CUDA A40 · 595.112.13 | 64 / Shape | 64 / Scales | Ones / Ones | [2, 4, 6] / Scalar |
-| Rust CUDA L4 · 595.112.07 | 64 / Shape | 64 / Scales | Ones / Ones | [2, 4, 6] / Scalar |
-
-These checks use contiguous float32 inputs. A number or **Ones** describes every output element. For each refusal, correct the input or choose another device explicitly.
-
-- **Dense** · Multiply all-ones matrices [2, 64] and [64, 8] with zero bias. **Shape** rejects seven bias values. Supply eight.
-- **Four-bit** · Project [1, 64] through eight affine U4 rows of ones with group size 64. **Scales** rejects seven scales. Supply one per row.
-- **Causal attention** · Zero queries and keys with unit values, all [1, 1, 2, 64]. The second value uses width 63.
-- **First gradient** · Differentiate the sum of squares at [1, 2, 3]. **Scalar** means the loss was a vector without a seed. Sum it first. For **Use CPU**, evaluate the gradient with `await gradient.eval({ device: "cpu" })`.
-
-[Run the Rust checks](https://github.com/hupe1980/nuvec/blob/main/crates/nuvec/tests/device_report.rs) with `cargo test -p nuvec --test device_report`. On CUDA set `NUVEC_REQUIRE_CUDA=1`. The two NVIDIA rows identify the drivers used for these inputs only. The [browser checks](@/docs/javascript.md) used Chrome 159 on Apple Silicon. Other shapes, derivatives and drivers need their own checks.
-
 ## Which backend is selected?
 
 Call `nuvec::device_report()` to check backend availability. The entries are always CPU, Metal and CUDA in that order.
@@ -148,7 +126,7 @@ If a CUDA evaluation fails, discard its outputs. To retry on CPU, rebuild the gr
 
 ### Can I run a quantized decoder on CUDA?
 
-Yes: every [model family](@/docs/llm.md) runs, from Rust ([example](@/docs/llm.md#run-a-model-on-cuda)) and [Python](@/docs/python.md#inspect-and-run-a-local-model), and [`Batcher`](@/docs/llm.md#serving-many-requests) serves many requests at once. Weights stay packed, activations and the key/value cache keep the checkpoint's half precision, and sums accumulate in float32. The same prompt can produce different text on CPU, Metal and CUDA because their arithmetic differs.
+Yes: every [model family](@/docs/llm.md) runs, from Rust ([example](@/docs/llm.md#run-a-model-on-cuda)) and [Python](@/docs/python.md#inspect-and-run-a-local-model), and [`Batcher`](@/docs/serving.md) serves many requests at once. Weights stay packed, activations and the key/value cache keep the checkpoint's half precision, and sums accumulate in float32. The same prompt can produce different text on CPU, Metal and CUDA because their arithmetic differs.
 
 `nuvec::memory::cuda_device_info()?` reports the name, UUID, compute capability, and total and free device bytes for ordinal zero without changing selection. It can initialize the runtime. `driver_release` is the installed NVIDIA release, or `None` if unavailable. The integer `driver_version` is the CUDA API level, for example 13020 for CUDA 13.2. `nv.device_info()` has the same facts in Python.
 
@@ -214,7 +192,7 @@ with nv.stream(nv.gpu):
 | `system_allocations` | Driver allocations on cache misses |
 | `kernel_launches` | Nuvec kernel launches including packing kernels, excluding driver memory transfers |
 
-Counters are shared across threads and can change between reads. Use a fresh process for each peak comparison. CUDA managed pages can migrate, so these numbers cannot tell you how many bytes reside in physical GPU memory. [Compare patch batching](@/docs/benchmarks.md#chronos-2-input-embedding).
+Counters are shared across threads and can change between reads. Use a fresh process for each peak comparison. CUDA managed pages can migrate, so these numbers cannot tell you how many bytes reside in physical GPU memory. [Compare patch batching](@/docs/benchmarks.md#which-command-measures-what).
 
 ### How do I avoid repeated CUDA transfers?
 
@@ -270,8 +248,6 @@ Up to four rows have a kernel of their own on A40 and L4. Pass the rows you have
 CUDA reuses compiled functions on the same device. Changing batch size can reuse a pointwise kernel when the operation, dtype and indexing mode match. Warm up each workload before measuring steady-state latency.
 
 For `x.maximum(0.0)` in Rust or `nv.maximum(x, 0)` in Python, CUDA can skip uploading the float32 zero when the allocator returns a block that still contains it. The block follows the normal cache and memory limits. Negative zero keeps its sign when uploaded.
-
-The [Chronos-2 input embedding](@/docs/benchmarks.md#chronos-2-input-embedding) multiplies 208 rows. It needs no padding or temporary matrix. The [first encoder block](@/docs/benchmarks.md#how-do-i-check-group-isolation) also exercises 53-token time attention and two-token group attention. For all 12 blocks, run the [wheel comparison](@/docs/forecasting.md#how-do-i-check-a-python-wheel).
 
 ### Should I batch CUDA requests?
 

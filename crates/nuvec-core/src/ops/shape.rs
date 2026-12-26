@@ -79,7 +79,8 @@ pub fn flip(a: &Array, axes: Option<&[i32]>) -> Array {
 }
 
 /// The elements shifted by `shift` along `axes` (MLX's `roll`): elements that fall off the
-/// end come back at the start. With `axes = None` the flattened array is rolled.
+/// end come back at the start. With `axes = None` the flattened array is rolled. Several
+/// shifts of one axis (or of the flattened array) add up.
 ///
 /// ```
 /// use nuvec_core::{array, ops};
@@ -90,9 +91,6 @@ pub fn flip(a: &Array, axes: Option<&[i32]>) -> Array {
 pub fn roll(a: &Array, shift: &[i32], axes: Option<&[i32]>) -> Array {
     sticky("roll", &[a], || {
         let Some(axes) = axes else {
-            if shift.len() != 1 {
-                return Err(invalid("roll", "one shift for the flattened array"));
-            }
             let flat = imp::reshape(a, &[a.size() as isize])?;
             let rolled = roll(&flat, shift, Some(&[0])).into_result()?;
             return imp::reshape(
@@ -101,9 +99,10 @@ pub fn roll(a: &Array, shift: &[i32], axes: Option<&[i32]>) -> Array {
             );
         };
         let axes = axes_of("roll", Some(axes), a.ndim())?;
-        let shifts: Vec<i32> = match (shift.len(), axes.len()) {
-            (1, n) => vec![shift[0]; n],
-            (s, n) if s == n => shift.to_vec(),
+        let shifts: Vec<i64> = match (shift.len(), axes.len()) {
+            (_, 1) => vec![shift.iter().map(|&s| i64::from(s)).sum()],
+            (1, n) => vec![shift[0].into(); n],
+            (s, n) if s == n => shift.iter().map(|&s| s.into()).collect(),
             _ => return Err(invalid("roll", "the shifts and axes differ in number")),
         };
         let mut out = a.clone();
@@ -112,7 +111,7 @@ pub fn roll(a: &Array, shift: &[i32], axes: Option<&[i32]>) -> Array {
             if n == 0 {
                 continue;
             }
-            let s = (i64::from(s)).rem_euclid(n) as isize;
+            let s = s.rem_euclid(n) as isize;
             if s == 0 {
                 continue;
             }
@@ -404,7 +403,7 @@ pub fn tri(n: i32, m: Option<i32>, k: i32, dtype: DType) -> Array {
 
 /// `rows[:, None] + k >= cols[None, :]` for an `[n, m]` matrix.
 fn lower_mask(n: usize, m: usize, k: i32) -> Result<Array> {
-    let rows: Vec<i32> = (0..n as i32).map(|i| i + k).collect();
+    let rows: Vec<i32> = (0..n as i32).map(|i| i.saturating_add(k)).collect();
     let cols: Vec<i32> = (0..m as i32).collect();
     imp::greater_equal(&int_array(&rows, &[n, 1])?, &int_array(&cols, &[1, m])?)
 }
@@ -418,6 +417,8 @@ fn triangle(name: &'static str, a: &Array, k: i32, lower: bool) -> Array {
         // tril keeps j <= i + k; triu keeps j >= i + k, the complement of tril(k − 1).
         let mask = if lower {
             lower_mask(n, m, k)?
+        } else if k == i32::MIN {
+            return Ok(a.clone());
         } else {
             imp::equal(&lower_mask(n, m, k - 1)?, false)?
         };
@@ -445,7 +446,9 @@ pub fn eye(n: i32, m: Option<i32>, k: i32, dtype: DType) -> Array {
         if n < 0 || m < 0 {
             return Err(invalid("eye", "negative size"));
         }
-        let rows: Vec<i32> = (0..n).map(|i| i + k).collect();
+        // The column of each row's one, −1 for none.
+        let rows = (0..n).map(|i| i.checked_add(k).unwrap_or(-1));
+        let rows: Vec<i32> = rows.collect();
         let cols: Vec<i32> = (0..m).collect();
         let on = imp::equal(
             &int_array(&rows, &[n as usize, 1])?,
@@ -486,12 +489,15 @@ pub fn diagonal(a: &Array, offset: i32, axis1: i32, axis2: i32) -> Array {
             (-i64::from(offset), 0)
         };
         let len = (rows - r0).min(cols - c0).max(0);
-        let idx: Vec<i32> = (0..len)
-            .map(|i| ((r0 + i) * cols + c0 + i) as i32)
-            .collect();
-        let mut flat: Vec<isize> = t.dims()[..n - 2].iter().map(|&d| d as isize).collect();
-        flat.push((rows * cols) as isize);
-        take(&imp::reshape(&t, &flat)?, &idx, n - 2)
+        // Column i of row i, of the square that the diagonal crosses.
+        let rows = slice_axis(&t, n - 2, r0 as isize, (r0 + len) as isize, 1)?;
+        let square = slice_axis(&rows, n - 1, c0 as isize, (c0 + len) as isize, 1)?;
+        let mut dims = square.dims().to_vec();
+        dims[n - 1] = 1;
+        let columns: Vec<i32> = (0..len as i32).collect();
+        let columns = imp::broadcast_to(&int_array(&columns, &[len as usize, 1])?, &dims)?;
+        let picked = super::take_along_axis(&square, &columns, n as i32 - 1).into_result()?;
+        imp::squeeze(&picked, &[n as isize - 1])
     })
 }
 
@@ -1105,7 +1111,10 @@ fn einsum_parse(name: &'static str, subscripts: &str, operands: &[Array]) -> Res
     if inputs.len() != operands.len() {
         return Err(err("the subscripts and the operands differ in number"));
     }
-    // Ellipses become uppercase letters that cannot appear otherwise (subscripts are a–z).
+    if s.contains(|c: char| !c.is_ascii_alphabetic() && !".,->".contains(c)) {
+        return Err(err("subscripts are letters"));
+    }
+    // Ellipses become digits, which cannot appear otherwise.
     let mut ell_rank = 0usize;
     let mut terms: Vec<Vec<char>> = Vec::new();
     for (t, x) in inputs.iter().zip(operands) {
@@ -1114,7 +1123,7 @@ fn einsum_parse(name: &'static str, subscripts: &str, operands: &[Array]) -> Res
             ell_rank = ell_rank.max(x.ndim().saturating_sub(named));
         }
     }
-    let ell: Vec<char> = (0..ell_rank).map(|i| (b'A' + i as u8) as char).collect();
+    let ell: Vec<char> = (0..ell_rank).map(|i| (b'0' + i as u8) as char).collect();
     for (t, x) in inputs.iter().zip(operands) {
         let named = t.replace("...", "").chars().count();
         let mut v = Vec::new();
@@ -1126,7 +1135,7 @@ fn einsum_parse(name: &'static str, subscripts: &str, operands: &[Array]) -> Res
         } else {
             v.extend(t.chars());
         }
-        if v.len() != x.ndim() || v.iter().any(|c| !c.is_ascii_alphabetic()) {
+        if v.len() != x.ndim() || v.iter().any(|c| !c.is_ascii_alphanumeric()) {
             return Err(err("a term does not match its operand's dimensions"));
         }
         terms.push(v);
@@ -1148,7 +1157,7 @@ fn einsum_parse(name: &'static str, subscripts: &str, operands: &[Array]) -> Res
             let mut counts = std::collections::BTreeMap::new();
             for t in &terms {
                 for &c in t {
-                    if c.is_ascii_lowercase() {
+                    if c.is_ascii_alphabetic() {
                         *counts.entry(c).or_insert(0) += 1;
                     }
                 }
@@ -1255,6 +1264,9 @@ pub fn median(a: &Array, axes: Option<&[i32]>, keepdims: bool) -> Array {
         let t = imp::transpose(a, &order)?;
         let mut dims: Vec<isize> = kept.iter().map(|&d| a.dims()[d] as isize).collect();
         let m: usize = ax.iter().map(|&d| a.dims()[d]).product();
+        if m == 0 {
+            return Err(invalid("median", "the median of no elements"));
+        }
         dims.push(m as isize);
         let flat = imp::reshape(&t, &dims)?;
         let last = kept.len() as i32;
@@ -1298,7 +1310,7 @@ pub fn median(a: &Array, axes: Option<&[i32]>, keepdims: bool) -> Array {
 }
 
 /// The insertion indices of `values` into the sorted 1-D `a` (MLX's `searchsorted`): before
-/// equal elements (`right = false`) or after them, as uint32.
+/// equal elements (`right = false`) or after them, as uint32. NaN sorts last.
 #[track_caller]
 pub fn searchsorted(a: &Array, values: &Array, right: bool) -> Array {
     sticky("searchsorted", &[a, values], || {
@@ -1308,16 +1320,30 @@ pub fn searchsorted(a: &Array, values: &Array, right: bool) -> Array {
                 "the sorted array must have one dimension",
             ));
         }
-        let mut dims: Vec<isize> = values.dims().iter().map(|&d| d as isize).collect();
-        dims.push(1);
-        let v = imp::reshape(values, &dims)?;
-        let below = if right {
-            imp::less_equal(a, &v)?
-        } else {
-            imp::less(a, &v)?
-        };
-        let last = values.ndim() as isize;
-        imp::astype(&imp::sum(&below, &[last], false)?, DType::U32)
+        let n = a.size();
+        let mut below = imp::zeros(values.dims(), DType::I32)?;
+        // A binary search of every value at once, which goes on where `a[probe - 1]` is below.
+        let mut step = (n + 1).next_power_of_two() / 2;
+        while step > 0 {
+            let probe = imp::add(&below, step as i64)?;
+            let last = imp::minimum(&imp::subtract(&probe, 1)?, n as i64 - 1)?;
+            let x = super::take(a, &last, 0).into_result()?;
+            // NaN is above every number and equal to itself.
+            let (below_number, below_nan) = match right {
+                true => (
+                    imp::less_equal(&x, values)?,
+                    imp::ones(x.dims(), DType::Bool)?,
+                ),
+                false => (imp::less(&x, values)?, imp::equal(&x, &x)?),
+            };
+            let is_number = imp::equal(values, values)?;
+            let goes_on = imp::where_(&is_number, &below_number, &below_nan)?;
+            // Booleans multiply as AND.
+            let goes_on = imp::multiply(&imp::less_equal(&probe, n as i64)?, &goes_on)?;
+            below = imp::where_(&goes_on, &probe, &below)?;
+            step /= 2;
+        }
+        imp::astype(&below, DType::U32)
     })
 }
 
@@ -1376,8 +1402,8 @@ pub fn unique(a: &Array, size: i32, fill_value: Option<f64>) -> Unique {
             1,
         )?;
         // Positions past `size` go to a spare slot that is cut off.
-        let slot = imp::minimum(&group, size as f64)?;
-        let target = imp::where_(&first, &slot, size as f64)?;
+        let slot = imp::minimum(&group, size as i64)?;
+        let target = imp::where_(&first, &slot, size as i64)?;
         let target = imp::astype(&target, DType::I32)?;
         let fill = match fill_value {
             Some(v) => imp::astype(&crate::creation::from_data(&[v], &[1])?, a.dtype())?,

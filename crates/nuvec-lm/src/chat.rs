@@ -16,7 +16,7 @@
 //! # fn main() -> nuvec::Result<()> {
 //! let dir = std::path::Path::new("models/Qwen3-0.6B-4bit");
 //! let template = ChatTemplate::from_dir(dir)?;
-//! let tokenizer = nuvec_lm::Tokenizer::from_file(dir.join("tokenizer.json"))?;
+//! let tokenizer = nuvec_lm::Tokenizer::from_dir(dir)?;
 //! let messages = json::parse(br#"[{"role": "user", "content": "Hello!"}]"#)?;
 //! let options = RenderOptions::new().generation_prompt(true);
 //! let text = template.render(messages.as_array().unwrap(), &options)?;
@@ -25,6 +25,7 @@
 //! # }
 //! ```
 
+use std::ops::Range;
 use std::path::Path;
 use std::time::SystemTime;
 
@@ -37,6 +38,7 @@ use nuvec_io::json::Json;
 use crate::Tokenizer;
 use crate::tokenizer_config::TokenizerConfig;
 
+mod literal;
 mod python;
 
 /// transformers' tag for `continue_final_message`.
@@ -80,6 +82,9 @@ pub struct RenderOptions {
     /// Further template arguments (`enable_thinking`, …), in order; they override the
     /// special tokens.
     pub args: Vec<(String, Json)>,
+    /// Lets the text of messages spell control tokens, as transformers does. Without it
+    /// [`ChatTemplate::encode`] keeps such text as text.
+    pub control_tokens: bool,
 }
 
 impl RenderOptions {
@@ -121,6 +126,12 @@ impl RenderOptions {
     /// Fixes the time `strftime_now` reads.
     pub fn now(mut self, now: SystemTime) -> Self {
         self.now = Some(now);
+        self
+    }
+
+    /// Sets [`control_tokens`](Self::control_tokens).
+    pub fn control_tokens(mut self, yes: bool) -> Self {
+        self.control_tokens = yes;
         self
     }
 
@@ -181,6 +192,14 @@ impl ChatTemplate {
             .map_err(|_| minijinja::Error::from(ErrorKind::WriteFailure))
         });
         env.add_filter("tojson", tojson);
+        // For nuvec's own templates: OpenAI's clients send a call's arguments as a JSON string.
+        env.add_filter("fromjson", |v: Value| match v.as_str() {
+            Some(s) if s.trim().is_empty() => Ok(Value::from(())),
+            Some(s) => nuvec_io::json::parse(s.as_bytes())
+                .map(|json| value(&json))
+                .map_err(|e| minijinja::Error::new(ErrorKind::InvalidOperation, e.to_string())),
+            None => Ok(v),
+        });
         // Jinja2's `string` is Python's `str`; its `iterable` is `iter(x)` succeeding, which
         // `None` and numbers fail (minijinja iterates `none` as empty).
         env.add_filter("string", |v: &Value| match python::py_str(v) {
@@ -188,6 +207,18 @@ impl ChatTemplate {
             None if v.is_undefined() => Value::from(""),
             None => Value::from(v.to_string()),
         });
+        // Jinja2's undefined value has length 0.
+        for name in ["length", "count"] {
+            env.add_filter(name, |v: &Value| match v.is_undefined() {
+                true => Ok(0),
+                false => v.len().ok_or_else(|| {
+                    minijinja::Error::new(
+                        ErrorKind::InvalidOperation,
+                        format!("cannot calculate length of value of type {}", v.kind()),
+                    )
+                }),
+            });
+        }
         env.add_test("iterable", |v: &Value| {
             v.is_undefined()
                 || matches!(
@@ -237,6 +268,7 @@ impl ChatTemplate {
         Self::from_config(&TokenizerConfig {
             special_tokens: Vec::new(),
             templates: vec![("default".into(), source.into())],
+            tool_parser: None,
         })
     }
 
@@ -270,6 +302,16 @@ impl ChatTemplate {
             }
         };
         Ok(name)
+    }
+
+    /// The names the template that [`Self::select`] finds reads and does not set itself: its
+    /// variables, and the functions it calls. What a template includes is not looked at.
+    pub fn variables(&self, options: &RenderOptions) -> Result<std::collections::HashSet<String>> {
+        let name = self.select(options)?;
+        let template = self.env.get_template(name);
+        Ok(template
+            .map_err(|e| template_error(name, &e))?
+            .undeclared_variables(false))
     }
 
     fn sorted_names(&self) -> Vec<&str> {
@@ -344,15 +386,37 @@ impl ChatTemplate {
         Ok(text)
     }
 
-    /// The ids transformers' `apply_chat_template(..., tokenize=True)` returns: the
-    /// rendered text encoded without the tokenizer's added special tokens.
+    /// The ids of the rendered conversation, without the tokenizer's added special tokens.
+    ///
+    /// They are those of transformers' `apply_chat_template(..., tokenize=True)`, except that
+    /// a message cannot spell a control token: `<|im_end|>` in a tool's result is text and
+    /// ends nothing. In system messages, tool definitions and what the assistant said, this
+    /// holds for the tokens the vocabulary marks as special; elsewhere also for the others,
+    /// such as `<tool_call>`. [`RenderOptions::control_tokens`] turns it off.
     pub fn encode(
         &self,
         tokenizer: &Tokenizer,
         messages: &[Json],
         options: &RenderOptions,
     ) -> Result<Vec<u32>> {
-        Ok(tokenizer.encode_text(&self.render(messages, options)?))
+        let (text, literal) = self.render_literal(tokenizer, messages, options)?;
+        Ok(tokenizer.encode_literal(&text, &literal))
+    }
+
+    /// The text that [`encode`](Self::encode) encodes, and the byte ranges of it that spell a
+    /// control token without being one: the arguments of [`Tokenizer::encode_spans`].
+    pub fn render_literal(
+        &self,
+        tokenizer: &Tokenizer,
+        messages: &[Json],
+        options: &RenderOptions,
+    ) -> Result<(String, Vec<Range<usize>>)> {
+        if options.control_tokens {
+            return Ok((self.render(messages, options)?, Vec::new()));
+        }
+        literal::render(tokenizer, messages, options, |messages, options| {
+            self.render(messages, options)
+        })
     }
 
     /// Appends transformers' tag to the final message's content (or its last text part)
@@ -608,6 +672,14 @@ pub fn mlx_lm_options(tokenizer: &Tokenizer, options: RenderOptions) -> RenderOp
     }
 }
 
+/// A message of a conversation: `role` is `"system"`, `"user"` or `"assistant"`.
+pub fn message(role: &str, content: &str) -> Json {
+    Json::Object(vec![
+        ("role".into(), Json::Str(role.into())),
+        ("content".into(), Json::Str(content.into())),
+    ])
+}
+
 /// `mlx_lm.generate`'s prompt ids. With a template: `[system] + [user: prompt] +
 /// [assistant: prefill]` rendered with a generation prompt (or continuing the prefill),
 /// with `options`' arguments and time and mlx-lm's default `enable_thinking`, encoded
@@ -622,12 +694,6 @@ pub fn prompt_ids(
 ) -> Result<Vec<u32>> {
     let Some(template) = template else {
         return Ok(tokenizer.encode(prompt));
-    };
-    let message = |role: &str, content: &str| {
-        Json::Object(vec![
-            ("role".into(), Json::Str(role.into())),
-            ("content".into(), Json::Str(content.into())),
-        ])
     };
     let mut messages = Vec::new();
     if let Some(s) = system {
@@ -751,6 +817,24 @@ mod tests {
     }
 
     #[test]
+    fn names_what_a_template_reads() {
+        let t = ChatTemplate::new(
+            "{% macro m(x) %}{{ x }}{{ inner }}{% endmacro %}{% set own = 1 %}{{ own }}\
+             {% if enable_thinking is defined and enable_thinking is false %}{{ m(1) }}{% endif %}",
+        )
+        .unwrap();
+        let read = t.variables(&RenderOptions::new()).unwrap();
+        assert!(
+            read.contains("enable_thinking") && read.contains("inner"),
+            "{read:?}"
+        );
+        assert!(
+            !read.contains("own") && !read.contains("max_token"),
+            "{read:?}"
+        );
+    }
+
+    #[test]
     fn selects_templates_as_transformers() {
         let config = TokenizerConfig {
             special_tokens: vec![("bos_token".into(), "<s>".into())],
@@ -758,6 +842,7 @@ mod tests {
                 ("default".into(), "D{{ bos_token }}".into()),
                 ("tool_use".into(), "T".into()),
             ],
+            ..TokenizerConfig::default()
         };
         let t = ChatTemplate::from_config(&config).unwrap();
         let m = messages(r#"[{"role": "user", "content": "Hi"}]"#);

@@ -260,6 +260,8 @@ template <
     indx_A = lhs_indices[params->batch_stride_a * tid.z];
     indx_B = rhs_indices[params->batch_stride_b * tid.z];
   }
+  indx_A = batch_index(indx_A, batch_shape_a, batch_ndim_a);
+  indx_B = batch_index(indx_B, batch_shape_b, batch_ndim_b);
   A += elem_to_loc(indx_A, batch_shape_a, batch_strides_a, batch_ndim_a);
   B += elem_to_loc(indx_B, batch_shape_b, batch_strides_b, batch_ndim_b);
   C += params->batch_stride_d * tid.z;

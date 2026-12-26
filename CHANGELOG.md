@@ -6,6 +6,94 @@ All notable changes to nuvec are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Output that fits a JSON schema, a regular expression, a Lark grammar or the tools' schemas: `GenerateOptions::constraint` with `LocalModel::constraint` and `tool_calls` in Rust, `schema`, `regex`, `grammar`, `tool_choice` and `strict` in Python and Node.js, and `--schema`, `--regex` and `--grammar` in the `nuvec` command. Reasoning stays free. On an M4 Pro a schema adds 0.3% to the time per token of Qwen3-8B-4bit. The engine is llguidance.
+- Answers come in parts: text, reasoning and tool calls, whatever format the model writes them in (Qwen, Mistral, Gemma, gpt-oss, GLM, Kimi, MiniMax, LFM2 and others). `LocalModel::chat` and `stream_chat` take messages, tools and template variables, `Output::message` continues the conversation, and `OutputParser` parses the tokens of any loop. Python (`LocalModel.generate(messages, tools=…)`, `stream`), Node.js (`tools`, `toolCalls`, `reasoning`) and the `nuvec` command use it.
+- Sessions: a conversation reads only what is new. `Session` in Rust, `model.session()` in Python and Node.js, and in `nuvec run`. On an M4 Pro the second question about a 3,200-token document gets its first token after 0.06 s instead of 6.8 s with Qwen3-8B-4bit. Models with a prediction head keep drafting in a session. Sessions save to files that mlx-lm reads as prompt caches. `Context` is the layer below: checkpoints, going back, taking tokens out and in, and what it costs in bytes.
+- `Context` is what a model has read, for programs with a scheduler of their own: `begin` reads a prompt a few layers at a time and can be cancelled, `decode` steps several contexts in one pass (3 times the throughput of taking turns with four and 5.8 times with eight, Qwen3-8B-4bit on an M4 Pro), `verify` checks a draft, and `rewind`, `snapshot`, `detach` and `save` go back, keep and move state.
+- `Batcher` serves every model, Qwen 4, Granite 4 and LFM2 included, each request with a cache of its own. A request can choose its own `kv_quant`, `take` gives a finished request's `Context`, and `submit_from` goes on from one, so a follow-up question reads only what is new.
+- `fast::causal_conv1d`: one step of a causal depthwise convolution with its state, in one kernel on Metal.
+- `fast::attention_step`: one decoding step of attention for sequences with contiguous caches of their own, in one kernel for all of them on Metal and CUDA. The Metal kernel finds the caches by address, which `nuvec-gpu` offers as `Buffer::gpu_address`, `Arg::Reach` and `Arg::ReachMut`.
+- `io::LazyFile` and `io::LazySafetensors`: arrays that are read from a file when they are evaluated, with room behind them if wanted.
+- `Tokenizer::encode_spans` returns each token's bytes in the text and takes the ranges that must stay text. `ChatTemplate::render_literal` gives both for a conversation.
+- `hub`: revisions such as `refs/pr/3`, templates in `additional_chat_templates/`, and the token that `hf auth login` stored.
+- `nuvec lora --num-layers -1` trains every layer, as in mlx-lm.
+- Gemma 2, Gemma 3 and Ministral 3 run with mlx-lm's tokens, from Rust, Python, Node.js and the `nuvec` command. On an M4 Pro a 2,048-token prompt runs about 1.05× as fast as mlx-lm with Gemma 2 2B and Ministral 3 3B and 1.1× with Gemma 3 4B, with 0.5 GB less memory.
+- Qwen 4 (`qwen4_moe`) runs with mlx-lm's tokens. Its n-gram tables, a third of the checkpoint, stay in the files and are read by row, so the 31 GB `Qwen4-35B-A3B-4bit-text` runs in 22 GB on a 48 GB Mac. Attention over the best blocks of a long prompt has its own Metal kernel. Prompt files, pipeline and tensor parallelism refuse the model by name.
+- `Model::generate` yields a model's tokens the fastest way it has: a checkpoint with a multi-token-prediction head drafts with it as long as that is faster. On an M4 Pro, `Qwen4-35B-A3B-oQ4e-mtp` decodes about 1.3 times as fast on prose and 1.7 times on code. `LocalModel`, the `nuvec` command, Python and Node.js use it. Requests with a seed and a temperature, or with `row_exact`, never draft, so they repeat. `draft_stats` counts the drafts.
+- Checkpoints with a `tiktoken.model` instead of a `tokenizer.json` load, with tiktoken's tokens, and Qwen 4's chat format is built in. The most downloaded Qwen 4 checkpoints (`Qwen4-35B-A3B-oQ4e-mtp` and its siblings) otherwise need Python code from the checkpoint; nuvec runs none. `Tokenizer::from_dir` finds the file.
+- `io::FileRows`: a table that stays in its files and is read a few rows at a time.
+- `nuvec inspect` reports the bytes a model reads on demand (`on_demand`).
+- Vision-language checkpoints of Qwen2-VL, Qwen2.5-VL, Qwen3-VL (dense and mixture-of-experts), Mistral 3 and LFM2-VL load their text model.
+- Python's `LocalModel` takes `top_p`, `top_k`, `min_p`, `min_tokens`, XTC, the penalties and `logit_bias`, as Node.js does.
+- `inspect_revision` in Rust, `revision=` of Python's `inspect` and `nuvec inspect --revision` check a cached branch, tag or commit. `nuvec inspect` exits with 2 if it finds a checkpoint unusable.
+- `ChatTemplate::variables` names what a chat template reads.
+- The [support matrix](https://hupe1980.github.io/nuvec/docs/support/) ranks mlx-community's model types by downloads and says which ones load.
+
+### Changed
+
+- **Breaking:** `BatcherOptions::memory` limits a batcher's state in bytes, instead of `blocks` and `block_size`. `Batcher::new_quantized`, `PagedCache`, `decode_batch`, `fast::paged_attention`, `fast::paged_write`, `fast::gated_delta_slots` and `fast::causal_conv1d_slots` are gone: use `kv_quant` per request, `Context::decode` and `fast::attention_step`. `fast::norm_rope_at` takes no pool.
+- **Breaking:** a chat message cannot spell a control token any more: `<|im_end|>` in a tool's result is encoded as text. `RenderOptions::control_tokens` brings transformers' behaviour back.
+- **Breaking:** a generation has at most 2,048 tokens by default, from Rust, Python's `LocalModel`, Node.js and the command (256 or 512 before). `stream_generate` keeps mlx-lm's 256.
+- **Breaking:** the `nuvec` command refuses flags that have no effect on a subcommand, and takes what follows `--` as it is.
+- **Breaking:** in Node.js, `stream()` refuses `onText`, which it ignored; `generate()` calls it.
+- **Breaking:** tools for a model whose chat template leaves them out are an error; the model never saw them.
+- **Breaking:** `lm::sparse_mla` and `lm::deepseek_v41` are gone: single layers of models that nuvec does not run.
+- **Breaking:** `lm::Prompt` is gone. `stream_text` and `generate_text` complete a text; `stream_chat` and `chat` answer messages.
+- **Breaking:** in Python, `LocalModel.generate` takes messages or a text instead of `chat=`, and `LocalModel.stream` replaces `on_text=`.
+- **Breaking:** `median` of no elements is an error, integer `arange` steps by whole numbers, and the gradient of `power` with respect to the exponent is `-inf` or NaN where MLX's is.
+- **Breaking:** `lm::Gemma4` and `Config::gemma4` are `lm::Gemma` and `Config::gemma`: the settings of every Gemma, with the parts of each generation.
+- **Breaking:** a multi-token-prediction head's logits come from `Model::mtp_logits`, and `Model::forward_hidden` returns Qwen 4's four residual streams, `[batch, length, 4 × hidden]`.
+- On CUDA, small arrays from the host travel with the kernel's parameters instead of as copies. Decoding 8 sequences of Qwen3-0.6B-4bit together is up to 21% faster on an A40.
+- In Python, a keyword that the chat template does not read, such as `max_token=50`, gives a warning.
+- XTC through `LocalModel` spares the line break and the end-of-sequence tokens unless `xtc_special_tokens` names others.
+- `Batcher` keeps the weights in memory between requests, as mlx-lm's `BatchGenerator`.
+- `LocalModel::open`, `load`, `resolve` and `inspect` take paths as well as strings.
+- `round` with negative decimals rounds integers, `searchsorted` sorts NaN last and searches in steps instead of comparing every pair, `roll` adds up several shifts of one axis, `einsum` takes uppercase letters, and updates (`x.at(i).set(v)`) drop leading axes of size 1, as in MLX.
+- `load_prompt_cache` reads each layer when it is needed, to where it stays. A 4,000-token cache of Qwen3-8B-4bit reaches the next token in 63 ms on an M4 Pro (mlx-lm: 65).
+- Several requests decode faster together on Metal: 8, 16 and 32 at once with Qwen3-0.6B-4bit take 4.1, 6.7 and 14.0 ms a step on an M4 Pro (6.3, 11.3 and 23.2 before; mlx-lm: 4.8, 7.7 and 14.6). Quantized products take MLX 0.33's kernel for a few rows, also with weights that a checkpoint aligns to 4 bytes only.
+- `async_eval` of a view of running work returns at once instead of waiting for that work.
+- A prompt runs in one pass, last token included, instead of two. On an M4 Pro the first token of Qwen3 0.6B, 8B and 30B-A3B comes 1.4 to 1.7 times sooner after 8 tokens and 1.15 to 1.25 times sooner after 128. `row_exact` keeps two passes.
+- `diagonal` and `trace` read a view, so planes of more than 2³¹ elements work.
+- `cross_entropy` on the CPU and CUDA no longer builds a one-hot matrix.
+- `generation_config.json`'s end-of-sequence tokens replace the config's, and the tokenizer's own is added, as in mlx-lm.
+- `Batcher::submit` refuses tokens outside the vocabulary.
+- `speculative_generate` refuses prompt tokens outside the vocabulary, as `generate` does.
+- On CUDA, `rope` with a position per sequence is one kernel, with the bits of each sequence alone.
+- On CUDA, operations that run on the CPU (linear algebra, Fourier transforms) wait only for their inputs, not for all queued GPU work.
+
+### Fixed
+
+- A model with a prediction head often stopped drafting after a long prompt: the first draft pays for the whole prompt, and that counted as slow drafting. Qwen3.5-9B-4bit now decodes at 61 to 72 tokens per second after a 2,800-token prompt (plain decoding: 49, M4 Pro), and its first token no longer waits for the head.
+- `use nuvec::lm::*` no longer makes the name `nuvec` ambiguous.
+- `save_safetensors` no longer builds the whole file in memory, and `save_npy` replaces its file only once the new one is complete.
+- Prompt files of Gemma 4 E models save and load, as mlx-lm's.
+- Metal: `gather_mm`, `gather_qmm` and `cross_entropy` read outside their buffers with indices past the end. Such indices now take the last matrix or class, as on the CPU and CUDA.
+- Metal, `nuvec-gpu` only: memory could be handed out while the GPU still wrote it, if its later owner's command buffer was dropped without a commit.
+- CUDA: after a launch failed, every later read reports it. Only the first one did, and others returned memory that was never written.
+- `unique` and the gradients of `cummax` and `cummin` are right above 2²⁴ elements.
+- Metal: matrix products with few rows and columns and a long inner size gave one partition most of the work. A 32 × 32 product over 1,008 takes 5.3 µs instead of 12.4 (MLX 0.33.0: 13.1).
+- Tokenizers honour `lstrip`, `rstrip` and `single_word` of added tokens.
+- A quantized layer that the config does not name takes its bits and group size from its tensors, as in mlx-lm.
+- `load_prompt_cache` checks layers, shapes and offsets against the model instead of panicking or loading a cache that cannot be right.
+- With XTC every row draws its own coin, so speculative decoding samples as plain decoding does.
+- Browser: an answer that takes longer than two minutes no longer ends the model. Only a worker that stays silent does.
+- `count_nonzero` and `minmax` over an empty list of axes reduce nothing.
+- `contiguous` copies strided views, and `softmax` over an empty axis returns it.
+- `tril`, `triu`, `eye` and slices accept the most extreme offsets and steps.
+- Distributed: the TCP ring reduced segments of odd length wrongly.
+- A Hub download that fails its checksum starts over instead of resuming the bad file, and `config.json` arrives last, so an interrupted download is not taken for a whole model.
+- Llama and Mistral checkpoints whose `layer_types` name sliding windows use them.
+- `align_safetensors` of an aligned file changes nothing.
+- Metal: an operation between two broadcast scalars gave wrong values from 65,536 elements on. The gradient of `x.power(n)` contains one, so gradients of `gelu_approx`, and with them fine-tuning Gemma 4 on more than about 1,000 tokens at a time, were wrong or NaN.
+- `grad_checkpoint` recomputes Gemma's layers; it had no effect on them.
+- A Gemma soft cap of 0 or below is an error that names the setting instead of NaN logits.
+- A vision-language checkpoint's own end-of-sequence tokens are read before its text model's, so a chat ends where it should.
+- RoPE scaling given only in `rope_parameters` is applied.
+- A cached model with a single `model.safetensors` beside an index of other shards counts as complete, and `nuvec inspect` warns about the index.
+- Chat templates: `length` and `count` of an undefined value are 0, as in Jinja.
+
 ## [0.29.0] - 2026-12-25
 
 ### Added

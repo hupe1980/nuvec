@@ -1,0 +1,15 @@
+<tool_call>f
+<arg_key>s</arg_key>
+<arg_value>Tōkyō "2"
+East</arg_value>
+<arg_key>i</arg_key>
+<arg_value>3</arg_value>
+<arg_key>scale</arg_key>
+<arg_value>0.5</arg_value>
+<arg_key>metric</arg_key>
+<arg_value>true</arg_value>
+<arg_key>o</arg_key>
+<arg_value>{"lat": 1.5, "tags": ["a", null]}</arg_value>
+<arg_key>tags</arg_key>
+<arg_value>["x", "y z"]</arg_value>
+</tool_call>

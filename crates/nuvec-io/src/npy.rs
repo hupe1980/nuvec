@@ -8,7 +8,7 @@ use std::{fs::File, io::Read, path::Path};
 
 use nuvec_core::{Array, DType, Error, MappedFile, Result};
 
-use crate::safetensors::array_bytes;
+use crate::safetensors::{array_bytes, write_atomically};
 
 fn invalid(msg: impl Into<String>) -> Error {
     Error::InvalidArgument(format!("npy: {}", msg.into()))
@@ -269,7 +269,8 @@ impl NpyRows {
     }
 }
 
-/// Saves `a` (evaluating it) as a C-order `.npy` file (version 1).
+/// Saves `a` (evaluating it) as a C-order `.npy` file (version 1), written to `path.tmp` and
+/// renamed into place.
 /// Plain NPY descriptors cannot identify bfloat16, so it is rejected.
 pub fn save_npy(path: impl AsRef<Path>, a: &Array) -> Result<()> {
     if a.shape().len() > 64 {
@@ -294,6 +295,7 @@ pub fn save_npy(path: impl AsRef<Path>, a: &Array) -> Result<()> {
     out.extend((header.len() as u16).to_le_bytes());
     out.extend(header.into_bytes());
     out.extend(array_bytes(a)?);
-    std::fs::write(path.as_ref(), out)
-        .map_err(|e| Error::Io(format!("{}: {e}", path.as_ref().display())))
+    write_atomically(path.as_ref(), |file| {
+        std::io::Write::write_all(file, &out).map_err(|e| Error::Io(e.to_string()))
+    })
 }

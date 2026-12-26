@@ -26,14 +26,52 @@ const PARAMS: [&str; 14] = [
     ".param .u64 sinks",
 ];
 
-/// What [`paged_attention`] takes after [`PARAMS`].
-const PAGES: [&str; 5] = [
-    ".param .u64 tables",
-    ".param .u64 lengths",
-    ".param .u32 columns",
-    ".param .u32 shift",
-    ".param .u32 blocks",
-];
+/// Sequences of one launch of [`step_attention`] and [`step_write`], at most.
+pub const STEP_SEQUENCES: usize = 32;
+
+/// What [`step_attention`] takes. `keys` and `vals` are each sequence's cache `[1, KV, pitch, D]`,
+/// and `spans` its `[pitch, first position seen, positions]`, the last of which is the query's.
+fn step_params() -> Vec<String> {
+    let n = STEP_SEQUENCES;
+    let table = |name: &str, align: usize, bytes: usize| {
+        format!(".param .align {align} .b8 {name}[{}]", bytes * n)
+    };
+    let mut params: Vec<String> = PARAMS[..2].iter().map(|&p| p.into()).collect();
+    params.extend([
+        table("keys", 8, 8),
+        table("vals", 8, 8),
+        table("spans", 4, 12),
+    ]);
+    params.extend(["rows", "nh", "group_size"].map(|w| format!(".param .u32 {w}")));
+    params.extend([".param .f32 factor".into(), ".param .u64 sinks".into()]);
+    params
+}
+
+/// The address of entry `i` of a table of `bytes` each among the parameters.
+fn entry(b: &mut Builder, table: &str, i: &str, bytes: usize) -> String {
+    let base = b.rd();
+    b.i(format!("mov.b64 {base}, {table}"));
+    b.address(&base, i, bytes)
+}
+
+/// The words of entry `i` of the parameter `spans`.
+fn span(b: &mut Builder, i: &str) -> [String; 3] {
+    let at = entry(b, "spans", i, 12);
+    [0, 4, 8].map(|word| {
+        let r = b.r();
+        b.i(format!("ld.param.u32 {r}, [{at}+{word}]"));
+        r
+    })
+}
+
+/// Where a kernel of [`row_attention`] finds a row's keys and values.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Keys {
+    /// In one array for all sequences.
+    Dense,
+    /// In a cache of the sequence's own: [`step_params`].
+    Own,
+}
 
 fn param(b: &mut Builder, name: &str) -> String {
     let r = b.r();
@@ -82,87 +120,25 @@ fn first_peak(b: &mut Builder, dtype: DType, h: &str, lowest: &str) -> (String, 
 /// One warp per query for heads of `width` 64, 128 or 256. The maximum, denominator and score
 /// are the same in all lanes, so a row's bits do not depend on the other rows.
 pub fn attention(dtype: DType, width: usize) -> Kernel {
-    row_attention(dtype, width, false, false)
+    row_attention(dtype, width, false, Keys::Dense)
 }
 
 /// One 256-thread block per query. Each group of eight lanes takes every 32nd key. `width` is
 /// 64 or 128.
 pub fn decode_attention(dtype: DType, width: usize) -> Kernel {
-    row_attention(dtype, width, true, false)
+    row_attention(dtype, width, true, Keys::Dense)
 }
 
-/// [`decode_attention`] (heads of 256: [`attention`]) over keys and values in blocks
-/// `[blocks, KV, pitch, D]`, into `[B, H, L, D]`. Position `i` of a sequence is in block
-/// `tables[b, i >> shift]`, and `lengths` holds the positions its last query sees. `nk` is what a
-/// row of `columns` table entries can hold. Entries and lengths outside the cache are clamped.
-/// Without keys the result is zero.
-pub fn paged_attention(dtype: DType, width: usize) -> Kernel {
-    row_attention(dtype, width, width <= 128, true)
+/// One query for each sequence, whose keys and values are in a cache of its own: the bits of
+/// [`decode_attention`] (heads of 256: [`attention`]) for each sequence alone.
+pub fn step_attention(dtype: DType, width: usize) -> Kernel {
+    row_attention(dtype, width, width <= 128, Keys::Own)
 }
 
-/// The block tables' registers.
-struct Pages {
-    row: String,
-    last_column: String,
-    last_block: String,
-    shift: String,
-    within: String,
-    kv_heads: String,
-    kv_head: String,
-}
-
-impl Pages {
-    fn new(b: &mut Builder, [batch, h, nh, ratio, pitch]: [&str; 5]) -> Self {
-        let [columns, shift, blocks] = ["columns", "shift", "blocks"].map(|p| param(b, p));
-        let tables = pointer(b, "tables");
-        let (at, within, kv_heads, kv_head) = (b.rd(), b.r(), b.r(), b.r());
-        b.i(format!("mul.wide.u32 {at}, {batch}, {columns}"));
-        b.i(format!("shl.b64 {at}, {at}, 2"));
-        b.i(format!("add.s64 {at}, {tables}, {at}"));
-        b.i(format!("sub.u32 {columns}, {columns}, 1"));
-        b.i(format!("sub.u32 {blocks}, {blocks}, 1"));
-        b.i(format!("sub.u32 {within}, {pitch}, 1"));
-        b.i(format!("div.u32 {kv_heads}, {nh}, {ratio}"));
-        b.i(format!("div.u32 {kv_head}, {h}, {ratio}"));
-        Self {
-            row: at,
-            last_column: columns,
-            last_block: blocks,
-            shift,
-            within,
-            kv_heads,
-            kv_head,
-        }
-    }
-
-    /// Loads the table entry of position `j` into `entry`.
-    fn fetch(&self, b: &mut Builder, entry: &str, j: &str) {
-        let column = b.r();
-        b.i(format!("shr.u32 {column}, {j}, {}", self.shift));
-        b.i(format!("min.u32 {column}, {column}, {}", self.last_column));
-        let at = b.address(&self.row, &column, 4);
-        b.i(format!("ld.global.s32 {entry}, [{at}]"));
-    }
-
-    /// The token slot of position `j`, whose table entry is `entry`.
-    fn slot(&self, b: &mut Builder, entry: &str, j: &str) -> String {
-        let (slot, within) = (b.r(), b.r());
-        b.i(format!("max.s32 {slot}, {entry}, 0"));
-        b.i(format!("min.s32 {slot}, {slot}, {}", self.last_block));
-        b.i(format!(
-            "mad.lo.u32 {slot}, {slot}, {}, {}",
-            self.kv_heads, self.kv_head
-        ));
-        b.i(format!("shl.b32 {slot}, {slot}, {}", self.shift));
-        b.i(format!("and.b32 {within}, {j}, {}", self.within));
-        b.i(format!("add.u32 {slot}, {slot}, {within}"));
-        slot
-    }
-}
-
-fn row_attention(dtype: DType, width: usize, split: bool, paged: bool) -> Kernel {
-    let kind = match (paged, split) {
-        (true, _) => "paged_attention",
+fn row_attention(dtype: DType, width: usize, split: bool, from: Keys) -> Kernel {
+    let own = from == Keys::Own;
+    let kind = match (from, split) {
+        (Keys::Own, _) => "step_attention",
         (_, true) => "decode_attention",
         _ => "attention",
     };
@@ -193,9 +169,12 @@ fn row_attention(dtype: DType, width: usize, split: bool, paged: bool) -> Kernel
         b.i(format!("@{stop} bra {done}"));
     }
     b.i(format!("and.b32 {lane}, {tid}, {}", lanes - 1));
-    let [nq, nk, nh, ratio, causal, pitch, window] =
-        ["nq", "nk", "nh", "group_size", "causal", "pitch", "window"].map(|p| param(b, p));
-    let [dst, q, k, v] = ["dst", "queries", "keys", "vals"].map(|p| pointer(b, p));
+    let [nh, ratio] = ["nh", "group_size"].map(|p| param(b, p));
+    let [dst, q] = ["dst", "queries"].map(|p| pointer(b, p));
+    let nq = match own {
+        true => b.r3("mov.u32", &["1"]),
+        false => param(b, "nq"),
+    };
     let scale = b.f();
     b.i(format!("ld.param.f32 {scale}, [factor]"));
     // Scores in powers of two.
@@ -220,50 +199,53 @@ fn row_attention(dtype: DType, width: usize, split: bool, paged: bool) -> Kernel
     b.i(format!("rem.u32 {h}, {head}, {nh}"));
     b.i(format!("mad.lo.u32 {t}, {batch}, {nq}, {position}"));
     b.i(format!("mad.lo.u32 {t}, {t}, {nh}, {h}"));
-    if paged {
-        b.i(format!("mov.u32 {t}, {row}"));
-    }
     b.i(format!("mul.lo.u32 {t}, {t}, {width}"));
     if !split {
         b.i(format!("mad.lo.u32 {t}, {lane}, {run}, {t}"));
     }
     let out = b.address(&dst, &t, size);
-    let pages = paged.then(|| Pages::new(b, [&batch, &h, &nh, &ratio, &pitch]));
+    // The keys end before `nk`; `first` is the first one seen.
+    let ([pitch, first, nk], [k, v]) = match own {
+        true => {
+            let caches = ["keys", "vals"].map(|table| {
+                let (at, cache) = (entry(b, table, &batch, 8), b.rd());
+                b.i(format!("ld.param.u64 {cache}, [{at}]"));
+                cache
+            });
+            (span(b, &batch), caches)
+        }
+        false => {
+            let [pitch, nk] = ["pitch", "nk"].map(|p| param(b, p));
+            ([pitch, b.r(), nk], ["keys", "vals"].map(|p| pointer(b, p)))
+        }
+    };
     // Contiguous query heads share one KV head, also across batch boundaries.
-    b.i(format!("div.u32 {head}, {head}, {ratio}"));
+    let of = if own { &h } else { &head };
+    b.i(format!("div.u32 {head}, {of}, {ratio}"));
     b.i(format!("mad.lo.u32 {t}, {head}, {pitch}, {group}"));
     b.i(format!("mul.lo.u32 {t}, {t}, {width}"));
     b.i(format!("mad.lo.u32 {t}, {lane}, {run}, {t}"));
-    // A causal query sees the keys up to its own, aligned at the end.
-    let (start, first) = (t.clone(), b.r());
+    let start = t.clone();
     let t = b.r();
-    b.i(format!("sub.u32 {t}, {nk}, {nq}"));
-    b.i(format!("add.u32 {t}, {t}, {position}"));
-    b.i(format!("add.u32 {t}, {t}, 1"));
-    b.i(format!("setp.ne.u32 {stop}, {causal}, 0"));
-    b.i(format!("selp.u32 {nk}, {t}, {nk}, {stop}"));
-    if paged {
-        // The same, from the sequence's own length.
-        let lengths = pointer(b, "lengths");
-        let (at, own) = (b.address(&lengths, &batch, 4), b.r());
-        b.i(format!("ld.global.s32 {own}, [{at}]"));
-        b.i(format!("max.s32 {own}, {own}, 0"));
-        let capacity = param(b, "nk");
-        b.i(format!("min.s32 {own}, {own}, {capacity}"));
-        b.i(format!("sub.s32 {own}, {own}, {nq}"));
-        b.i(format!("add.s32 {own}, {own}, {position}"));
-        b.i(format!("add.s32 {own}, {own}, 1"));
-        b.i(format!("max.s32 {nk}, {own}, 0"));
+    if !own {
+        // A causal query sees the keys up to its own, aligned at the end.
+        let causal = param(b, "causal");
+        b.i(format!("sub.u32 {t}, {nk}, {nq}"));
+        b.i(format!("add.u32 {t}, {t}, {position}"));
+        b.i(format!("add.u32 {t}, {t}, 1"));
+        b.i(format!("setp.ne.u32 {stop}, {causal}, 0"));
+        b.i(format!("selp.u32 {nk}, {t}, {nk}, {stop}"));
     }
-    b.i(format!("min.u32 {first}, {nk}, {window}"));
-    b.i(format!("sub.u32 {first}, {nk}, {first}"));
+    if !own {
+        let window = param(b, "window");
+        b.i(format!("min.u32 {first}, {nk}, {window}"));
+        b.i(format!("sub.u32 {first}, {nk}, {first}"));
+    }
     b.i(format!("mad.lo.u32 {start}, {first}, {width}, {start}"));
     let (key, value) = (b.address(&k, &start, size), b.address(&v, &start, size));
     let sums: Vec<String> = query.iter().map(|_| float(b, "0f00000000")).collect();
     let denom = float(b, "0f00000000");
-    // The lowest finite score where no key may follow.
-    let lowest = if paged { "0fFF7FFFFF" } else { "0fFF800000" };
-    let (peak, sink) = first_peak(b, dtype, &h, lowest);
+    let (peak, sink) = first_peak(b, dtype, &h, "0fFF800000");
     if split {
         // The first group counts it.
         b.i(format!("setp.eq.and.u32 {sink}, {group}, 0, {sink}"));
@@ -280,29 +262,12 @@ fn row_attention(dtype: DType, width: usize, split: bool, paged: bool) -> Kernel
     };
     let (j, again, end) = (b.r(), b.label(), b.label());
     b.i(format!("add.u32 {j}, {group}, {first}"));
-    if split || paged {
+    if split {
         // A group may have no key.
         b.i(format!("setp.ge.u32 {stop}, {j}, {nk}"));
         b.i(format!("@{stop} bra {end}"));
     }
-    let entry = b.r();
-    if let Some(pages) = &pages {
-        pages.fetch(b, &entry, &j);
-    }
     b.at(&again);
-    let (key, value) = match &pages {
-        Some(pages) => {
-            let slot = pages.slot(b, &entry, &j);
-            b.i(format!("mul.lo.u32 {slot}, {slot}, {width}"));
-            b.i(format!("mad.lo.u32 {slot}, {lane}, {run}, {slot}"));
-            // The next entry arrives while this step computes.
-            let next = b.r();
-            b.i(format!("add.u32 {next}, {j}, {stride}"));
-            pages.fetch(b, &entry, &next);
-            (b.address(&k, &slot, size), b.address(&v, &slot, size))
-        }
-        None => (key, value),
-    };
     let keys = load(b, &key);
     let values = load(b, &value);
     let score = b.f();
@@ -324,10 +289,8 @@ fn row_attention(dtype: DType, width: usize, split: bool, paged: bool) -> Kernel
         b.i(format!("fma.rn.f32 {sum}, {v}, {score}, {sum}"));
     }
     b.i(format!("mov.f32 {peak}, {next}"));
-    if !paged {
-        for p in [&key, &value] {
-            b.i(format!("add.s64 {p}, {p}, {}", stride * width * size));
-        }
+    for p in [&key, &value] {
+        b.i(format!("add.s64 {p}, {p}, {}", stride * width * size));
     }
     b.i(format!("add.u32 {j}, {j}, {stride}"));
     b.i(format!("setp.lt.u32 {stop}, {j}, {nk}"));
@@ -348,12 +311,8 @@ fn row_attention(dtype: DType, width: usize, split: bool, paged: bool) -> Kernel
             [&peak, &denom],
             [&tid, &group, &lane],
             &out,
-            paged,
         );
     } else {
-        if paged {
-            one_if_zero(b, &denom);
-        }
         for f in &sums {
             b.i(format!("div.rn.f32 {f}, {f}, {denom}"));
         }
@@ -364,19 +323,14 @@ fn row_attention(dtype: DType, width: usize, split: bool, paged: bool) -> Kernel
     }
     b.at(&done);
     b.i("ret");
-    let extra: &[&str] = if paged { &PAGES } else { &[] };
-    let params: Vec<String> = PARAMS.iter().chain(extra).map(|&p| p.into()).collect();
+    let params = match own {
+        true => step_params(),
+        false => PARAMS.iter().map(|&p| p.into()).collect(),
+    };
     Kernel {
         ptx: std::mem::take(b).finish(&name, &params, shared.as_deref()),
         name,
     }
-}
-
-/// A sum over no keys stays zero.
-fn one_if_zero(b: &mut Builder, denom: &str) {
-    let none = b.p();
-    b.i(format!("setp.eq.f32 {none}, {denom}, 0f00000000"));
-    b.i(format!("@{none} mov.f32 {denom}, 0f3F800000"));
 }
 
 /// Joins the 32 partial sums of a split query. Each partition has a row of `width` numerators,
@@ -392,7 +346,6 @@ fn combine(
     [peak, denom]: [&str; 2],
     [tid, group, lane]: [&str; 3],
     out: &str,
-    may_be_empty: bool,
 ) {
     let slot = 4 * (width + 3);
     let (base, at, first, t) = (b.r(), b.r(), b.p(), b.r());
@@ -428,9 +381,6 @@ fn combine(
     b.i(format!("ex2.approx.f32 {weight}, {weight}"));
     b.i(format!("mul.rn.f32 {denom}, {denom}, {weight}"));
     reduce(b, "add.rn.f32", &denom, &distances, all);
-    if may_be_empty {
-        one_if_zero(b, &denom);
-    }
     let share = width / 8;
     b.i(format!("mad.lo.u32 {at}, {warp}, {}, {at}", 4 * share));
     b.i(format!("setp.eq.u32 {first}, {lane}, 0"));
@@ -449,76 +399,90 @@ fn combine(
     }
 }
 
-/// Bytes that a thread of [`paged_write`] copies.
-pub const PAGE_CHUNK: usize = 16;
+/// Bytes that a thread of [`step_write`] copies.
+pub const COPY_CHUNK: usize = 16;
 
-/// Copies rows `[tokens, KV, D]` of `chunks` × [`PAGE_CHUNK`] bytes into the token slots `slots`
-/// of `[blocks, KV, 1 << shift, D]`. Slots outside the cache are skipped. One thread per chunk.
-pub fn paged_write() -> Kernel {
-    let name = String::from("nuvec_paged_write");
+/// Copies the new keys and values of up to [`STEP_SEQUENCES`] sequences, rows `[sequences, KV, D]`
+/// of `chunks` × [`COPY_CHUNK`] bytes, to the last position of each sequence's span. `caches`
+/// has the caches of the keys, then those of the values, and `rows` the two sources. One thread
+/// per chunk.
+pub fn step_write() -> Kernel {
+    let name = String::from("nuvec_step_write");
     let mut b = Builder::default();
     let b = &mut b;
     let done = b.label();
     let i = b.thread_index();
-    let [n, heads, chunks, shift, capacity] =
-        ["count", "heads", "chunks", "shift", "capacity"].map(|p| param(b, p));
+    let [n, sequences, heads, chunks] =
+        ["count", "sequences", "heads", "chunks"].map(|p| param(b, p));
     let stop = b.p();
+    // Of both sides together.
     b.i(format!("setp.ge.u32 {stop}, {i}, {n}"));
     b.i(format!("@{stop} bra {done}"));
-    let (chunk, row, head, token, slot) = (b.r(), b.r(), b.r(), b.r(), b.r());
-    b.i(format!("div.u32 {row}, {i}, {chunks}"));
-    b.i(format!("rem.u32 {chunk}, {i}, {chunks}"));
-    b.i(format!("div.u32 {token}, {row}, {heads}"));
-    b.i(format!("rem.u32 {head}, {row}, {heads}"));
-    let slots = pointer(b, "slots");
-    let at = b.address(&slots, &token, 4);
-    b.i(format!("ld.global.u32 {slot}, [{at}]"));
-    // Negative slots are large as unsigned numbers.
-    b.i(format!("setp.ge.u32 {stop}, {slot}, {capacity}"));
-    b.i(format!("@{stop} bra {done}"));
-    let target = page_row(b, &slot, &head, &heads, &shift);
-    b.i(format!("mad.lo.u32 {target}, {target}, {chunks}, {chunk}"));
-    let [dst, src] = ["dst", "src"].map(|p| pointer(b, p));
-    let from = b.address(&src, &i, PAGE_CHUNK);
-    let to = b.address(&dst, &target, PAGE_CHUNK);
+    let per = b.r3("mul.lo.u32", &[&heads, &chunks]);
+    let cache = b.r3("div.u32", &[&i, &per]);
+    let within = b.r3("rem.u32", &[&i, &per]);
+    let [head, chunk] = ["div.u32", "rem.u32"].map(|op| b.r3(op, &[&within, &chunks]));
+    let side = b.r3("div.u32", &[&cache, &sequences]);
+    let sequence = b.r3("rem.u32", &[&cache, &sequences]);
+    let [to, from] = [("caches", &cache), ("rows", &side)].map(|(table, i)| {
+        let (at, pointer) = (entry(b, table, i, 8), b.rd());
+        b.i(format!("ld.param.u64 {pointer}, [{at}]"));
+        pointer
+    });
+    let [pitch, _, positions] = span(b, &sequence);
+    // The rows of a side follow one another.
+    let at = b.r3("mad.lo.u32", &[&sequence, &per, &within]);
+    let from = b.address(&from, &at, COPY_CHUNK);
+    let at = b.r3("mad.lo.u32", &[&head, &pitch, &positions]);
+    let at = b.r3("sub.u32", &[&at, "1"]);
+    let at = b.r3("mad.lo.u32", &[&at, &chunks, &chunk]);
+    let to = b.address(&to, &at, COPY_CHUNK);
     let words: [String; 4] = std::array::from_fn(|_| b.r());
     let words = words.join(", ");
     b.i(format!("ld.global.v4.u32 {{{words}}}, [{from}]"));
     b.i(format!("st.global.v4.u32 [{to}], {{{words}}}"));
     b.at(&done);
     b.i("ret");
-    let params = [
-        ".param .u64 dst",
-        ".param .u64 src",
-        ".param .u64 slots",
-        ".param .u32 count",
-        ".param .u32 heads",
-        ".param .u32 chunks",
-        ".param .u32 shift",
-        ".param .u32 capacity",
-    ]
-    .map(String::from);
+    let mut params = vec![
+        format!(".param .align 8 .b8 caches[{}]", 16 * STEP_SEQUENCES),
+        ".param .align 8 .b8 rows[16]".into(),
+        format!(".param .align 4 .b8 spans[{}]", 12 * STEP_SEQUENCES),
+    ];
+    let words = ["count", "sequences", "heads", "chunks"];
+    params.extend(words.map(|w| format!(".param .u32 {w}")));
     Kernel {
         ptx: std::mem::take(b).finish(&name, &params, None),
         name,
     }
 }
 
-/// The row of token slot `slot` of `head` in `[blocks, heads, 1 << shift]` rows.
-pub(super) fn page_row(
-    b: &mut Builder,
-    slot: &str,
-    head: &str,
-    heads: &str,
-    shift: &str,
-) -> String {
-    let (block, row) = (b.r(), b.r());
-    b.i(format!("shr.u32 {block}, {slot}, {shift}"));
-    b.i(format!("mad.lo.u32 {row}, {block}, {heads}, {head}"));
-    b.i(format!("sub.u32 {row}, {row}, {block}"));
-    b.i(format!("shl.b32 {row}, {row}, {shift}"));
-    b.i(format!("add.u32 {row}, {row}, {slot}"));
-    row
+/// Writes `count` words among its parameters, which have room for `bytes`, to `dst`, one thread
+/// per word. So a small array from the host is a launch like any other: a copy from pageable
+/// memory waits for all work before it.
+pub fn constant(bytes: usize) -> Kernel {
+    let name = format!("nuvec_constant_{bytes}");
+    let mut b = Builder::default();
+    let b = &mut b;
+    let done = b.label();
+    let i = b.thread_index();
+    let (n, stop) = (param(b, "count"), b.p());
+    b.i(format!("setp.ge.u32 {stop}, {i}, {n}"));
+    b.i(format!("@{stop} bra {done}"));
+    let (from, dst, word) = (entry(b, "words", &i, 4), pointer(b, "dst"), b.r());
+    b.i(format!("ld.param.u32 {word}, [{from}]"));
+    let to = b.address(&dst, &i, 4);
+    b.i(format!("st.global.u32 [{to}], {word}"));
+    b.at(&done);
+    b.i("ret");
+    let params = [
+        ".param .u64 dst".to_string(),
+        format!(".param .align 4 .b8 words[{bytes}]"),
+        ".param .u32 count".into(),
+    ];
+    Kernel {
+        ptx: std::mem::take(b).finish(&name, &params, None),
+        name,
+    }
 }
 
 /// Queries per warp of [`prefill_attention`].
@@ -981,11 +945,25 @@ fn rows_and_split_queries_cover_every_feature() {
             assert_eq!(code.matches("st.shared.f32").count(), width / 8 + 2);
             assert_eq!(code.matches("st.global").count(), width / 8);
         }
-        for width in [64, 128, 256] {
-            let code = paged_attention(dtype, width).ptx;
-            // The length, and a table entry before and in the loop.
-            assert_eq!(code.matches("ld.global.s32").count(), 3);
-            assert_eq!(code.contains("bar.sync"), width <= 128);
+    }
+}
+
+/// `NUVEC_PTX_DIR` takes the modules for an assembler.
+#[test]
+fn a_step_reads_the_tables_of_its_sequences() {
+    let dir = std::env::var_os("NUVEC_PTX_DIR");
+    let mut kernels = vec![step_write(), constant(512), constant(4096)];
+    for dtype in [DType::F32, DType::BF16, DType::F16] {
+        kernels.extend([64, 128, 256].map(|width| step_attention(dtype, width)));
+        kernels.push(super::ptx::decode(dtype, "rotate_pairs"));
+    }
+    for k in kernels {
+        let words = k.ptx.matches("ld.param.u32").count();
+        let steps = k.name.contains("step_");
+        assert!(!steps || k.ptx.contains("spans") && words >= 5);
+        if let Some(dir) = &dir {
+            let name = format!("{}_{}.ptx", k.name, k.ptx.len());
+            std::fs::write(std::path::Path::new(dir).join(name), k.ptx).unwrap();
         }
     }
 }

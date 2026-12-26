@@ -10,19 +10,22 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use nuvec::{Array, DeviceKind, Result, async_eval, default_stream, eval};
 
+use crate::context::Context;
 use crate::model::{KvCache, KvQuant, Model};
 use crate::sample::{Penalties, Sampler};
+use crate::session::Session;
+use crate::speculative::{self, DraftPolicy, MtpDrafter, SpeculativeGeneration, SpeculativeStats};
 use crate::stop::{Stop, StopState, Stopped};
 
 /// How tokens are chosen and where generation ends.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct GenerateOptions {
     /// Tokens to generate at most.
     pub max_tokens: usize,
     /// How each token is chosen (greedy by default).
     pub sampler: Sampler,
     /// Logit bias and repetition, presence and frequency penalties (mlx-lm's logits
-    /// processors); none by default. Speculative and batched generation reject them.
+    /// processors); none by default.
     pub penalties: Penalties,
     /// Prompt tokens per prefill step (mlx-lm's 2048).
     pub prefill_step: usize,
@@ -41,13 +44,23 @@ pub struct GenerateOptions {
     /// Quantized attention caches (mlx-lm's `kv_bits`, `kv_group_size`,
     /// `quantized_kv_start`); none by default.
     pub kv_quant: Option<KvQuant>,
-    /// Whether the tokens are [`generate()`]'s, bit for bit, however the request is run:
-    /// speculative verification and batched steps then compute every row as a one-row
-    /// decode step computes it ([`nuvec::with_row_exact`]), at some cost in speed. Off by
-    /// default: products route as MLX's, so speculative or batched tokens can differ in
-    /// their low bits (and so, at a near tie, in a token) from [`generate()`]'s, as
-    /// mlx-lm's. No effect on [`generate()`] itself.
+    /// Whether a request gets the same tokens, bit for bit, however it runs: alone, in a
+    /// batch or with drafts. Every row is then computed as a step of its own computes it
+    /// ([`nuvec::with_row_exact`]), the prompt's last token included, at some cost in speed.
+    /// Off by default: products route as MLX's, so the low bits (and so, at a near tie, a
+    /// token) can depend on how the request runs, as with mlx-lm. [`Model::generate`] never
+    /// drafts with it.
     pub row_exact: bool,
+    /// What the output must look like ([`crate::LocalModel::constraint`]); anything by
+    /// default. Generation ends once it is complete. [`generate()`] and [`Model::generate`]
+    /// apply it, the latter without drafts; a [`crate::Batcher`], speculative decoding, a
+    /// pipeline stage and [`GenerateOptions::min_tokens`] refuse it.
+    #[cfg(feature = "constrain")]
+    pub constraint: Option<crate::Constraint>,
+    /// What the model has read of this conversation before, so that it reads only what is new;
+    /// nothing by default. [`generate()`] and [`Model::generate`] use it, the latter without
+    /// drafts; what refuses a constraint refuses a session.
+    pub session: Option<Session>,
 }
 
 /// The sampling keys of one generation: split from its seed, one per token, or none (the
@@ -74,7 +87,7 @@ impl Keys {
 impl Default for GenerateOptions {
     fn default() -> Self {
         Self {
-            max_tokens: 256,
+            max_tokens: 2048,
             sampler: Sampler::default(),
             penalties: Penalties::default(),
             prefill_step: 2048,
@@ -84,6 +97,9 @@ impl Default for GenerateOptions {
             min_tokens: 0,
             kv_quant: None,
             row_exact: false,
+            #[cfg(feature = "constrain")]
+            constraint: None,
+            session: None,
         }
     }
 }
@@ -103,7 +119,31 @@ impl GenerateOptions {
                 self.min_tokens, self.max_tokens
             )));
         }
+        if self.min_tokens > 0 && self.constrained() {
+            return Err(nuvec::Error::InvalidArgument(
+                "generate: min_tokens and a constraint contradict each other".into(),
+            ));
+        }
         Ok(())
+    }
+
+    pub(crate) fn constrained(&self) -> bool {
+        #[cfg(feature = "constrain")]
+        return self.constraint.is_some();
+        #[cfg(not(feature = "constrain"))]
+        false
+    }
+
+    /// An error if there is a constraint or a session, which `what` cannot apply.
+    pub(crate) fn plain_only(&self, what: &str) -> Result<()> {
+        let extra = match (self.constrained(), &self.session) {
+            (true, _) => "a constraint",
+            (_, Some(_)) => "a session",
+            _ => return Ok(()),
+        };
+        Err(nuvec::Error::InvalidArgument(format!(
+            "{what} cannot apply {extra}"
+        )))
     }
 
     /// `logits` (`[rows, vocab]`) for the `n`-th generated token (from 1): within the
@@ -174,10 +214,15 @@ pub(crate) fn judge(
 #[derive(Debug)]
 pub struct Generation<'a> {
     model: Cow<'a, Model>,
-    cache: Vec<KvCache>,
+    context: Context,
+    /// How many tokens of the prompt did not run.
+    cached: usize,
     options: GenerateOptions,
     /// The next token, submitted but maybe not computed yet.
     next: Option<Array>,
+    /// With a constraint, the logits after that token, submitted too: which tokens they may
+    /// give is known only once the token is.
+    ahead: Option<Array>,
     produced: usize,
     wired: WiredLimit,
     keys: Keys,
@@ -276,10 +321,14 @@ impl Drop for WiredLimit {
 
 impl Drop for Generation<'_> {
     /// Waits for the submitted step before its memory is unwired (errors were or would
-    /// have been reported by `next`).
+    /// have been reported by `next`), and hands a session its context back.
     fn drop(&mut self) {
-        if let (true, Some(y)) = (self.wired.active, self.next.take()) {
-            let _ = eval(std::slice::from_ref(&y));
+        let session = self.options.session.take();
+        if self.wired.active || session.is_some() {
+            let context = self.take_context();
+            if let Some(session) = session {
+                session.put(context);
+            }
         }
     }
 }
@@ -295,48 +344,215 @@ pub fn generate<'a>(
     prompt: &[u32],
     options: GenerateOptions,
 ) -> Result<Generation<'a>> {
-    if prompt.is_empty() {
+    let Some(session) = &options.session else {
+        return generate_from(model, Context::new(model), prompt, options);
+    };
+    let (mut context, mark) = session.take(model)?;
+    match start(model, &mut context, prompt, mark, &options) {
+        // The generation puts the context back when it is dropped.
+        Ok(next) => Generation::new(Cow::Borrowed(model), context, next, options),
+        Err(e) => {
+            session.put(context);
+            Err(e)
+        }
+    }
+}
+
+/// [`generate()`] with what `context` has read already: the tokens it shares with the start of
+/// `prompt` do not run again. It goes back to the last position it can reach there, reads the
+/// rest, and [`Generation::into_context`] returns it with the answer read as well.
+pub fn generate_from<'a>(
+    model: &'a Model,
+    mut context: Context,
+    prompt: &[u32],
+    options: GenerateOptions,
+) -> Result<Generation<'a>> {
+    if options.session.is_some() {
         return Err(nuvec::Error::InvalidArgument(
-            "generate: empty prompt".into(),
+            "generate_from: a session has a context of its own".into(),
         ));
+    }
+    let next = start(model, &mut context, prompt, None, &options)?;
+    Generation::new(Cow::Borrowed(model), context, next, options)
+}
+
+/// What a generation starts with: its last logits, and the state of its options.
+struct Start {
+    /// None if no token was asked for.
+    last: Option<Array>,
+    history: Option<Array>,
+    wired: WiredLimit,
+    /// How many tokens of the prompt did not run.
+    cached: usize,
+}
+
+/// Checks a request and takes `context` back to what it shares with `prompt`: how many tokens
+/// that is. The last one runs in any case, for its logits.
+pub(crate) fn open(
+    model: &Model,
+    context: &mut Context,
+    prompt: &[u32],
+    options: &GenerateOptions,
+) -> Result<usize> {
+    let invalid = |m: &str| Err(nuvec::Error::InvalidArgument(m.into()));
+    if prompt.is_empty() {
+        return invalid("generate: empty prompt");
     }
     if prompt
         .iter()
         .any(|&id| id as usize >= model.config.vocab_size)
     {
-        return Err(nuvec::Error::InvalidArgument(
-            "generate: prompt token outside the model vocabulary".into(),
-        ));
+        return invalid("generate: prompt token outside the model vocabulary");
     }
     options.validate()?;
+    if model.stage().is_some() {
+        options.plain_only("generate: a pipeline stage")?;
+    }
+    if !context.is_empty() {
+        context.check(model, &[])?;
+    }
+    if let Some(q) = options.kv_quant {
+        for c in &mut context.cache {
+            c.quantize_at(q)?;
+        }
+    }
+    let shared = std::iter::zip(context.tokens(), prompt)
+        .take(prompt.len() - 1)
+        .take_while(|(a, b)| a == b)
+        .count();
+    let cached = context.rewind(shared)?;
+    context.settle();
+    Ok(cached)
+}
+
+/// Reads `prompt` into `context` and gives the logits after it. `mark`: the position in the
+/// prompt to leave a checkpoint at.
+fn start(
+    model: &Model,
+    context: &mut Context,
+    prompt: &[u32],
+    mark: Option<usize>,
+    options: &GenerateOptions,
+) -> Result<Start> {
     let wired = WiredLimit::new();
-    let mut cache = model.new_cache_for(&options)?;
-    let (rest, last) = prompt.split_at(prompt.len() - 1);
-    prefill(model, &mut cache, rest, options.prefill_step)?;
+    let cached = open(model, context, prompt, options)?;
+    let mut run = || {
+        let step = options.prefill_step;
+        if let Some(mark) = mark.filter(|&m| m > cached && m < prompt.len()) {
+            context.read(model, &prompt[cached..mark], step)?;
+            context.checkpoint();
+        }
+        let rest = &prompt[context.len()..];
+        if options.max_tokens == 0 {
+            let rest = &rest[..rest.len() - 1];
+            prefill(model, &mut context.cache, rest, step)?;
+            context.tokens.extend(rest);
+            return Ok(None);
+        }
+        let last = prompt_logits(model, &mut context.cache, rest, options)?;
+        context.tokens.extend(rest);
+        Ok(Some(last))
+    };
+    let last = run().inspect_err(|_| context.clear())?;
     let history = (!options.penalties.is_empty()).then(|| {
-        let tail = &rest[rest.len().saturating_sub(options.penalties.window())..];
+        let tail = &prompt[prompt.len().saturating_sub(options.penalties.window())..];
         Array::from_slice(tail, [tail.len() as i32])
     });
-    let mut g = Generation {
+    Ok(Start {
+        last,
         history,
-        model: Cow::Borrowed(model),
-        cache,
-        next: None,
-        produced: 0,
         wired,
-        keys: Keys::new(options.seed),
-        stops: StopState::default(),
-        finished: None,
-        options,
-    };
-    if g.options.max_tokens > 0 {
-        let first = g.step(&Array::from_slice(last, [1]))?;
-        async_eval(std::slice::from_ref(&first))?;
-        g.next = Some(first);
-    } else {
-        g.finished = Some(FinishReason::Length);
+        cached,
+    })
+}
+
+/// The tokens [`Model::generate`] yields, one per `next` (an iterator).
+#[derive(Debug)]
+pub struct TokenGeneration<'a>(Tokens<'a>);
+
+#[derive(Debug)]
+enum Tokens<'a> {
+    Plain(Box<Generation<'a>>),
+    /// Holds its own handle to the model.
+    Drafted(Box<SpeculativeGeneration<'static, MtpDrafter>>),
+}
+
+impl Model {
+    /// Generates after `prompt` the fastest way this model has: a checkpoint with a
+    /// multi-token-prediction head ([`Model::has_mtp`]) drafts with it as long as that is
+    /// faster ([`DraftPolicy::Auto`]), every other one runs [`generate()`].
+    ///
+    /// Drafted tokens are distributed as plain ones, but which of them share a step depends on
+    /// measured times. Requests that must repeat therefore never draft: a seed with a
+    /// temperature, and [`GenerateOptions::row_exact`].
+    pub fn generate(
+        &self,
+        prompt: &[u32],
+        options: GenerateOptions,
+    ) -> Result<TokenGeneration<'_>> {
+        if !self.drafts(&options) {
+            return generate(self, prompt, options)
+                .map(|g| TokenGeneration(Tokens::Plain(Box::new(g))));
+        }
+        let drafter = MtpDrafter::new(self)?;
+        let model = Cow::Owned(self.clone());
+        speculative::start(model, prompt, options, drafter, DraftPolicy::Auto)
+            .map(|g| TokenGeneration(Tokens::Drafted(Box::new(g))))
     }
-    Ok(g)
+
+    /// Whether [`Model::generate`] drafts.
+    fn drafts(&self, options: &GenerateOptions) -> bool {
+        self.has_mtp()
+            && self.stage().is_none()
+            && !options.row_exact
+            && !options.constrained()
+            && (options.sampler.temperature == 0.0 || options.seed.is_none())
+    }
+}
+
+impl TokenGeneration<'_> {
+    /// Why the generation ended, once it has (the iterator returned its last item).
+    pub fn finish_reason(&self) -> Option<&FinishReason> {
+        match &self.0 {
+            Tokens::Plain(g) => g.finish_reason(),
+            Tokens::Drafted(g) => g.finish_reason(),
+        }
+    }
+
+    /// How many tokens of the prompt had been read before ([`GenerateOptions::session`]).
+    pub fn cached_tokens(&self) -> usize {
+        match &self.0 {
+            Tokens::Plain(g) => g.cached_tokens(),
+            Tokens::Drafted(g) => g.cached_tokens(),
+        }
+    }
+
+    /// The draft counts, if this generation drafts.
+    pub fn draft_stats(&self) -> Option<SpeculativeStats> {
+        match &self.0 {
+            Tokens::Plain(_) => None,
+            Tokens::Drafted(g) => Some(g.stats()),
+        }
+    }
+
+    /// This generation holding its own handle to the model ([`Generation::into_owned`]).
+    pub fn into_owned(self) -> TokenGeneration<'static> {
+        TokenGeneration(match self.0 {
+            Tokens::Plain(g) => Tokens::Plain(Box::new(g.into_owned())),
+            Tokens::Drafted(g) => Tokens::Drafted(g),
+        })
+    }
+}
+
+impl Iterator for TokenGeneration<'_> {
+    type Item = Result<u32>;
+
+    fn next(&mut self) -> Option<Result<u32>> {
+        match &mut self.0 {
+            Tokens::Plain(g) => g.next(),
+            Tokens::Drafted(g) => g.next(),
+        }
+    }
 }
 
 /// Empties the allocator's cache where mlx-lm does. On CUDA only once it holds more than an
@@ -347,6 +563,26 @@ pub(crate) fn release_cache() {
     if !nuvec::memory::cuda_stats().is_some_and(|s| s.cached_bytes <= limit / 8) {
         nuvec::memory::clear_cache();
     }
+}
+
+/// The logits after `prompt`, not evaluated, with `cache` extended by all of it. Its last
+/// token runs with the tokens before it, or alone where every token must have the bits of a
+/// step of its own ([`GenerateOptions::row_exact`]).
+fn prompt_logits(
+    model: &Model,
+    cache: &mut [KvCache],
+    prompt: &[u32],
+    options: &GenerateOptions,
+) -> Result<Array> {
+    let step = options.prefill_step.max(1);
+    let end = match options.row_exact || model.stage().is_some() {
+        true => 1,
+        false => (prompt.len() - 1) % step + 1,
+    };
+    let (rest, end) = prompt.split_at(prompt.len() - end);
+    prefill(model, cache, rest, step)?;
+    let end = Array::from_slice(end, [1, end.len() as i32]);
+    model.last_logits(&end, cache).check()
 }
 
 /// Runs `tokens` through the model in chunks of `step`, extending `cache` (the logits are
@@ -395,6 +631,47 @@ pub(crate) fn prefill_rows(
     Ok(())
 }
 
+impl<'a> Generation<'a> {
+    /// Chooses the first token and submits it.
+    fn new(
+        model: Cow<'a, Model>,
+        context: Context,
+        start: Start,
+        options: GenerateOptions,
+    ) -> Result<Self> {
+        let mut g = Self {
+            history: start.history,
+            model,
+            context,
+            cached: start.cached,
+            next: None,
+            ahead: None,
+            produced: 0,
+            wired: start.wired,
+            keys: Keys::new(options.seed),
+            stops: StopState::default(),
+            finished: None,
+            options,
+        };
+        let Some(last) = start.last else {
+            g.finished = Some(FinishReason::Length);
+            return Ok(g);
+        };
+        let first = g.choose(&last)?;
+        let state = g.context.cache.iter().flat_map(KvCache::state);
+        async_eval(
+            &std::iter::once(first.clone())
+                .chain(state)
+                .collect::<Vec<_>>(),
+        )?;
+        if g.options.constrained() && g.options.max_tokens > 1 {
+            g.look_ahead(&first)?;
+        }
+        g.next = Some(first);
+        Ok(g)
+    }
+}
+
 impl Generation<'_> {
     /// This generation holding its own handle to the model (a cheap clone: the weights
     /// are shared), so it can outlive the borrow, for example inside a binding's object.
@@ -403,9 +680,11 @@ impl Generation<'_> {
         // `self` is dropped with an inactive limit and no step, so its drop does nothing.
         Generation {
             model: Cow::Owned(Model::clone(&self.model)),
-            cache: take(&mut self.cache),
+            context: std::mem::replace(&mut self.context, Context::from_cache(Vec::new())),
+            cached: self.cached,
             options: take(&mut self.options),
             next: self.next.take(),
+            ahead: self.ahead.take(),
             produced: self.produced,
             wired: std::mem::replace(&mut self.wired, WiredLimit { active: false }),
             keys: std::mem::replace(&mut self.keys, Keys(None)),
@@ -415,21 +694,104 @@ impl Generation<'_> {
         }
     }
 
+    /// Ends the generation and returns what the model has read: the prompt and the tokens
+    /// yielded, but for the last one if the generation ran to its limit.
+    pub fn into_context(mut self) -> Context {
+        self.take_context()
+    }
+
+    fn take_context(&mut self) -> Context {
+        let empty = Context::from_cache(Vec::new());
+        let mut context = std::mem::replace(&mut self.context, empty);
+        let (next, ahead) = (self.next.take(), self.ahead.take());
+        let submitted: Vec<Array> = next.iter().chain(&ahead).cloned().collect();
+        let mut sound = eval(&submitted).is_ok();
+        // With a constraint, the token to yield next has run already.
+        if let (Some(next), Some(_)) = (next, ahead) {
+            match next.item::<u32>() {
+                Ok(token) => context.tokens.push(token),
+                Err(_) => sound = false,
+            }
+        }
+        if !sound || matches!(self.finished, Some(FinishReason::Error(_))) {
+            context.clear();
+        }
+        context
+    }
+
     /// The token following `input` (`[L]` ids), not evaluated.
     fn step(&mut self, input: &Array) -> Result<Array> {
-        let logits = self.model.forward(&input.reshape([1, -1]), &mut self.cache);
-        let last = logits.i((.., -1..)).reshape([1, -1]);
-        let last = match &self.history {
-            Some(history) => {
-                // The input joins the history before the processors run, as in mlx-lm.
-                let joined = nuvec::ops::concatenate(&[history.clone(), input.reshape([-1])], 0);
-                let len = joined.shape()[0];
-                let keep = (self.options.penalties.window() as i32).min(len);
-                let history = joined.i(len - keep..);
-                let last = self.options.penalties.apply(&history, &last)?;
-                self.history = Some(history);
-                last
+        let last = self.logits(input);
+        self.sample(&last)
+    }
+
+    /// The logits after `input`, not evaluated.
+    fn logits(&mut self, input: &Array) -> Array {
+        let input = input.reshape([1, -1]);
+        let last = self.model.last_logits(&input, &mut self.context.cache);
+        if let Some(history) = &self.history {
+            // The input joins the history before the processors run, as in mlx-lm.
+            let joined = nuvec::ops::concatenate(&[history.clone(), input.reshape([-1])], 0);
+            let len = joined.shape()[0];
+            let keep = (self.options.penalties.window() as i32).min(len);
+            self.history = Some(joined.i(len - keep..));
+        }
+        last
+    }
+
+    /// Submits the forward pass over `token`, the last one chosen.
+    fn look_ahead(&mut self, token: &Array) -> Result<()> {
+        let logits = self.logits(token);
+        async_eval(std::slice::from_ref(&logits))?;
+        self.ahead = Some(logits);
+        Ok(())
+    }
+
+    /// [`Self::sample`] among the tokens the constraint allows next, if there is one.
+    fn choose(&mut self, logits: &Array) -> Result<Array> {
+        #[cfg(feature = "constrain")]
+        if let Some(constraint) = &mut self.options.constraint
+            && !constraint.is_free()
+        {
+            let mask = constraint.mask()?;
+            let vocab = logits.shape().last().map_or(0, |&v| v as u32);
+            let allowed: Vec<bool> = (0..vocab).map(|id| mask.allows(id)).collect();
+            if !allowed.contains(&true) {
+                return Err(nuvec::Error::InvalidArgument(
+                    "constraint: the model has no token to go on with".into(),
+                ));
             }
+            let allowed = Array::from_slice(&allowed, [1, 1, vocab as i32]);
+            let logits = logits.reshape([1, 1, -1]);
+            let none = Array::from(f32::NEG_INFINITY).astype(logits.dtype());
+            return self.sample(&nuvec::ops::where_(&allowed, &logits, &none));
+        }
+        self.sample(logits)
+    }
+
+    /// The step after `token`, whose logits are already on the way.
+    #[cfg(feature = "constrain")]
+    fn constrained_step(&mut self, ahead: Array, token: u32) -> Result<Option<Array>> {
+        if let Some(constraint) = &mut self.options.constraint {
+            constraint.accept(token)?;
+            if constraint.is_done() {
+                self.end(FinishReason::EndOfSequence, Some(ahead));
+                return Ok(None);
+            }
+        }
+        let next = self.choose(&ahead)?;
+        async_eval(std::slice::from_ref(&next))?;
+        if self.produced + 1 < self.options.max_tokens {
+            self.look_ahead(&next)?;
+        }
+        Ok(Some(next))
+    }
+
+    /// The token drawn from the logits `[1, 1, vocab]`, not evaluated.
+    fn sample(&mut self, logits: &Array) -> Result<Array> {
+        let last = logits.reshape([1, -1]);
+        let last = match &self.history {
+            Some(history) => self.options.penalties.apply(history, &last)?,
             None => last,
         };
         let eos = &self.model.config.eos_token_ids;
@@ -451,9 +813,13 @@ impl Generation<'_> {
     /// The cache (one per layer), for inspection (its length, its memory): the positions
     /// the model has been fed, that is the prompt and the tokens yielded so far, the last
     /// one only if the step after it was submitted (it is unless the generation ended).
-    /// Nothing in this crate continues a generation from it.
     pub fn cache(&self) -> &[KvCache] {
-        &self.cache
+        &self.context.cache
+    }
+
+    /// How many tokens of the prompt had been read before ([`GenerateOptions::session`]).
+    pub fn cached_tokens(&self) -> usize {
+        self.cached
     }
 
     /// Why the generation ended, once it has (the iterator returned its last item).
@@ -487,8 +853,9 @@ impl Iterator for Generation<'_> {
             release_cache();
         }
         self.produced += 1;
-        let mut next = None;
-        if self.produced < self.options.max_tokens {
+        let mut next = self.ahead.take();
+        let ahead = next.is_some();
+        if self.produced < self.options.max_tokens && !ahead {
             // Submit the following step, then wait for this token (mlx-lm's order): the GPU
             // never waits for the host between steps. The cache the step writes is still in
             // flight; nothing else refers to it, so it is updated in place.
@@ -512,11 +879,24 @@ impl Iterator for Generation<'_> {
                 return Some(Err(e));
             }
         };
+        if next.is_some() {
+            self.context.tokens.push(token);
+        }
         let eos = &self.model.config.eos_token_ids;
         let (emit, reason) = judge(&self.options, eos, &mut self.stops, token, self.produced);
         if let Some(reason) = reason {
             self.end(reason, next);
             return emit.then_some(Ok(token));
+        }
+        #[cfg(feature = "constrain")]
+        if let Some(logits) = next.take_if(|_| ahead) {
+            next = match self.constrained_step(logits, token) {
+                Ok(next) => next,
+                Err(e) => {
+                    self.end(FinishReason::Error(e.clone()), None);
+                    return Some(Err(e));
+                }
+            };
         }
         self.next = next;
         Some(Ok(token))
@@ -573,7 +953,7 @@ mod tests {
                         let mut alone = model.new_cache();
                         prefill_rows(&model, &mut alone, &[row.as_slice()], 2048).unwrap();
                         for (layer, (b, a)) in both.iter().zip(&alone).enumerate() {
-                            let b = b.row(i as i32);
+                            let b = b.row(i);
                             let (bs, as_) = (b.state(), a.state());
                             assert_eq!(bs.len(), as_.len(), "{name} layer {layer}");
                             for (x, y) in bs.iter().zip(&as_) {

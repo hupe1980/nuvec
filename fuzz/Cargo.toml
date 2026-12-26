@@ -65,3 +65,10 @@ path = "fuzz_targets/gguf.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "output"
+path = "fuzz_targets/output.rs"
+test = false
+doc = false
+bench = false

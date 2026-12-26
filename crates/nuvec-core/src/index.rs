@@ -802,14 +802,23 @@ fn update_along_axis(
     let mut along: Shape = pre.into();
     along.push(m);
     along.extend_from_slice(post);
-    let update = imp::broadcast_to(&imp::astype(value, base.dtype())?, &region)?;
-    let update = imp::reshape_to(&imp::contiguous(&update)?, along.clone())?;
+    let update = imp::reshape_to(&fitted(value, base, &region)?, along.clone())?;
     let mut index_shape: Shape = Shape::from_elem(1, pre.len());
     index_shape.push(m);
     index_shape.extend(std::iter::repeat_n(1, post.len()));
     let indices = imp::broadcast_to(&imp::reshape_to(&linear, index_shape)?, &along)?;
     let out = crate::indexing::scatter(&flat_base, &indices, &update, k as isize, reduce)?;
     Ok(Some(imp::reshape_to(&out, dims.into())?))
+}
+
+/// `value` in `base`'s dtype broadcast to `shape`, without its leading axes of size 1 beyond
+/// `shape`'s.
+fn fitted(value: &Array, base: &Array, shape: &[usize]) -> Result<Array> {
+    let extra = value.ndim().saturating_sub(shape.len());
+    let ones = value.dims().iter().take(extra).take_while(|&&d| d == 1);
+    let dims = value.dims()[ones.count()..].into();
+    let value = imp::reshape_to(&imp::astype(value, base.dtype())?, dims)?;
+    imp::broadcast_to(&value, shape)
 }
 
 /// `base` with the region at `items` replaced by (or combined by `reduce` with) `value`.
@@ -825,7 +834,7 @@ fn update_at(
         // A basic region: `slice_update` (in place when `base` is not shared).
         let region = imp::slice(base, &r.args)?;
         let indexed = basic_shape(&r, region.dims());
-        let update = imp::broadcast_to(&imp::astype(&value, base.dtype())?, &indexed)?;
+        let update = fitted(&value, base, &indexed)?;
         let update = imp::reshape_to(&update, region.dims().into())?;
         let update = match reduce {
             ScatterReduce::None => update,
@@ -852,11 +861,11 @@ fn update_at(
         base.dims().into(),
     )?;
     let selected = index_with(&positions, items)?;
-    let update = imp::broadcast_to(&imp::astype(&value, base.dtype())?, selected.dims())?;
+    let update = fitted(&value, base, selected.dims())?;
     let flat = imp::reshape_to(base, Shape::from_elem(base.size(), 1))?;
     let n = selected.size();
     let positions = imp::reshape_to(&selected, Shape::from_elem(n, 1))?;
-    let update = imp::reshape_to(&imp::contiguous(&update)?, Shape::from_elem(n, 1))?;
+    let update = imp::reshape_to(&update, Shape::from_elem(n, 1))?;
     let out = crate::indexing::scatter(&flat, &positions, &update, 0, reduce)?;
     imp::reshape_to(&out, base.dims().into())
 }

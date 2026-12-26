@@ -196,7 +196,7 @@ export async function prefill(model, handle, input, shouldStop) {
   return input;
 }
 
-async function generate({ prompt, maxTokens, stream, cancellable }) {
+async function generate({ prompt, maxTokens, cancellable }) {
   if (!(prompt instanceof Uint8Array) || !prompt.length || !Number.isInteger(maxTokens) || maxTokens < 1) throw fail("context");
   put(prompt);
   let input = new Uint32Array(get(rust.tokenize(maxTokens)));
@@ -208,7 +208,7 @@ async function generate({ prompt, maxTokens, stream, cancellable }) {
   function emit(id) {
     const chunk = utf8.decode(get(rust.decode_token(id)));
     text += chunk;
-    if (stream && chunk) postMessage({ id: active, chunk });
+    if (chunk) postMessage({ id: active, chunk });
   }
   const handle = model.start(positions);
   let next;

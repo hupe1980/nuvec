@@ -1,11 +1,30 @@
+/** A function the model wants called. */
+export interface ToolCall {
+  /** The model's own ID, if it writes one. */
+  id?: string;
+  name: string;
+  /** JSON text. */
+  arguments: string;
+  /** The arguments are a complete JSON object. Not checked against the tool's schema. */
+  valid: boolean;
+}
+
 /** A piece of a generation. Counts and speeds are those reached so far. */
 export interface Chunk {
   /** May span several tokens, and is empty in a last chunk without text. */
   text: string;
+  /** Of answers to messages: a piece of the model's reasoning, which is not part of the text. */
+  reasoning?: string;
+  /** Of answers to messages: a whole tool call. */
+  toolCall?: ToolCall;
+  /** Only in the last chunk: the answer, to append to the messages. */
+  message?: Message;
   /** IDs generated since the chunk before. */
   tokens: number[];
   promptTokens: number;
-  /** Prompt tokens per second, up to the first token. */
+  /** Prompt tokens that the session had read before. */
+  cachedTokens: number;
+  /** Prompt tokens read per second, up to the first token. */
   promptTps: number;
   /** Tokens per second after the first. */
   generationTps: number;
@@ -19,9 +38,9 @@ export interface Message {
   [field: string]: unknown;
 }
 
-/** Defaults and meaning are those of mlx-lm. */
+/** As mlx-lm's, where a default is not given here. */
 export interface GenerateOptions {
-  /** Default 256. */
+  /** Default 2048. */
   maxTokens?: number;
   minTokens?: number;
   /** Default 0: the most likely token. */
@@ -32,6 +51,7 @@ export interface GenerateOptions {
   topK?: number;
   xtcProbability?: number;
   xtcThreshold?: number;
+  /** Default: the line break and the end-of-sequence tokens. */
   xtcSpecialTokens?: number[];
   /** Added to the scores of these token IDs. */
   logitBias?: Record<number, number>;
@@ -45,8 +65,25 @@ export interface GenerateOptions {
   seed?: number;
   /** Text that ends the generation and is not part of it. */
   stop?: string | string[];
-  /** Variables of the chat template, such as `{ enable_thinking: false }` or `{ tools }`. */
+  /** Functions the model may call, as JSON schemas: `{ type: "function", function: { name, parameters } }`. */
+  tools?: object[];
+  /**
+   * "auto", the default, lets the model decide; "required" makes it call; the name of a tool
+   * makes it call that one. Forced calls fit the tools' schemas.
+   */
+  toolChoice?: "auto" | "required" | (string & {});
+  /** Holds calls to the tools' schemas also when the model decides whether to call. Default: false. */
+  strict?: boolean;
+  /** A JSON schema that the text fits, once generation ends by itself. Reasoning stays free. */
+  schema?: object | boolean;
+  /** A regular expression, in Rust's syntax, that matches the whole text. */
+  regex?: string | RegExp;
+  /** A Lark grammar in llguidance's dialect. */
+  grammar?: string;
+  /** Variables of the chat template, such as `{ enable_thinking: false }`. */
   template?: Record<string, unknown>;
+  /** Only what this session of the same model has not read of the prompt runs. */
+  session?: Session;
   /** Ends the generation at the next token. */
   signal?: AbortSignal;
 }
@@ -54,13 +91,34 @@ export interface GenerateOptions {
 /** Text is completed as it is, messages go through the chat template, IDs are taken as they are. */
 export type Prompt = string | Message[] | number[];
 
+/** A whole answer. */
+export interface Answer extends Omit<Chunk, "toolCall"> {
+  reasoning: string;
+  toolCalls: ToolCall[];
+  message: Message;
+  finishReason: "length" | "eos" | "stop";
+}
+
+/**
+ * Keeps what a model has read, so that the next prompt runs only from where it differs. Pass
+ * it to every request of a conversation, with the whole conversation as the prompt. It
+ * answers one request at a time.
+ */
+export interface Session {
+  /** How many tokens it holds. */
+  readonly tokens: number;
+  /** Write it to a file for {@link LanguageModel.session}. */
+  save(file: string | URL): Promise<void>;
+}
+
 /** A model in Node.js, on the GPU or the CPU. */
 export interface LanguageModel {
-  /** Yields text as it is generated. Leaving the loop ends the generation. */
+  /** Yields the answer as it is generated. Leaving the loop ends the generation. */
   stream(prompt: Prompt, options?: GenerateOptions): AsyncGenerator<Chunk, void, void>;
-  /** The whole answer: `text` and `tokens` of all chunks. `onText` receives each piece of text. */
-  generate(prompt: Prompt, options?: GenerateOptions & { onText?: (text: string) => void }):
-    Promise<Chunk & { finishReason: "length" | "eos" | "stop" }>;
+  /** `onText` receives each piece of text. */
+  generate(prompt: Prompt, options?: GenerateOptions & { onText?: (text: string) => void }): Promise<Answer>;
+  /** An empty session, or the one that {@link Session.save} wrote. */
+  session(file?: string | URL): Promise<Session>;
   encode(text: string): number[];
   decode(tokens: number[]): string;
   /** Release the weights. Running generations finish first. */

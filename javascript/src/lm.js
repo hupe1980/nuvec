@@ -138,9 +138,11 @@ export async function loadDecoder({ weights, tokenizer, checkpoint, signal, onPr
       if (!call.stopping) call.finish(false, failure("context"));
     } else if (data.stopped === true && call.stopping) {
       call.finish(false, failure("cancelled"));
-    } else if (typeof data.chunk === "string" && call.onText) {
+    } else if (typeof data.chunk === "string" && !call.loading) {
+      // Only a silent worker times out, not a long answer.
+      call.alive();
       if (call.stopping) return;
-      try { call.onText(data.chunk); }
+      try { call.onText?.(data.chunk); }
       catch (error) {
         call.finish(false, error);
         dispose();
@@ -162,7 +164,7 @@ export async function loadDecoder({ weights, tokenizer, checkpoint, signal, onPr
       const id = ++sequence;
       const loading = !!data.weights;
       const timeout = () => dispose("timeout");
-      const timer = setTimeout(timeout, 120000);
+      let timer = setTimeout(timeout, 120000);
       let stopTimer;
       const abort = () => {
         if (loading) return dispose("cancelled");
@@ -170,6 +172,10 @@ export async function loadDecoder({ weights, tokenizer, checkpoint, signal, onPr
         stopTimer = setTimeout(timeout, 5000);
         try { worker.postMessage({ id, stop: true }); } catch { dispose("runtime"); }
       };
+      function alive() {
+        clearTimeout(timer);
+        timer = setTimeout(timeout, 120000);
+      }
       function finish(ok, value) {
         pending = undefined;
         clearTimeout(timer);
@@ -178,7 +184,7 @@ export async function loadDecoder({ weights, tokenizer, checkpoint, signal, onPr
         if (ok) resolve(value);
         else reject(value);
       }
-      pending = { id, loading, promptBytes: data.prompt?.byteLength, maxTokens: data.maxTokens, onText, finish, stopping: false };
+      pending = { id, loading, promptBytes: data.prompt?.byteLength, maxTokens: data.maxTokens, onText, alive, finish, stopping: false };
       cancellation?.addEventListener("abort", abort, { once: true });
       try { worker.postMessage({ ...data, id }); } catch { dispose("runtime"); }
     });
@@ -199,7 +205,7 @@ export async function loadDecoder({ weights, tokenizer, checkpoint, signal, onPr
       if (onText !== undefined && typeof onText !== "function") throw TypeError("Expected an onText callback.");
       const bytes = new TextEncoder().encode(prompt);
       if (bytes.length > PROMPT_BYTES) throw failure("context");
-      return call({ prompt: bytes, maxTokens, stream: !!onText, cancellable: !!signal }, signal, onText);
+      return call({ prompt: bytes, maxTokens, cancellable: !!signal }, signal, onText);
     },
     dispose: () => dispose(),
   };

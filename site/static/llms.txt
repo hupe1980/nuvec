@@ -30,7 +30,8 @@
 ## Libraries
 
 - [Neural networks](https://hupe1980.github.io/nuvec/docs/neural-networks/)
-- [LLM inference and fine-tuning](https://hupe1980.github.io/nuvec/docs/llm/): supported models, generation, batching, LoRA, command line
+- [LLM inference and fine-tuning](https://hupe1980.github.io/nuvec/docs/llm/): supported models, chat, tool calls, JSON output, sessions, LoRA, command line
+- [Serve many LLM requests](https://hupe1980.github.io/nuvec/docs/serving/): continuous batching, memory limit, follow-up questions, own scheduler
 - [Speech recognition](https://hupe1980.github.io/nuvec/docs/speech/): Parakeet-TDT and Whisper with word times, log-mel features
 - [Speculative decoding](https://hupe1980.github.io/nuvec/docs/speculative-decoding/)
 - [Training data and checkpoints](https://hupe1980.github.io/nuvec/docs/io/): Safetensors, GGUF, NumPy files

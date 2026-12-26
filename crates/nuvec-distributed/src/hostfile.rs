@@ -2,22 +2,21 @@
 //! addresses (one connection per address), e.g. `[["10.0.0.1:5000"], ["10.0.0.2:5000"]]`.
 
 use nuvec_core::{Error, Result};
-
-use crate::json::{self, Value};
+use nuvec_io::json::{self, Json};
 
 /// The addresses per rank in `text`.
 pub(crate) fn parse(text: &str) -> Result<Vec<Vec<String>>> {
     let invalid = || Error::InvalidArgument("hostfile: expected a list of address lists".into());
-    let Value::Array(ranks) = json::parse(text, "hostfile")? else {
+    let Json::Array(ranks) = json::parse(text.as_bytes())? else {
         return Err(invalid());
     };
     let ranks = ranks
         .into_iter()
         .map(|r| match r {
-            Value::Array(addrs) => addrs
+            Json::Array(addrs) => addrs
                 .into_iter()
                 .map(|a| match a {
-                    Value::String(a) => Ok(a),
+                    Json::Str(a) => Ok(a),
                     _ => Err(invalid()),
                 })
                 .collect::<Result<Vec<_>>>(),

@@ -239,9 +239,10 @@ fn parts(len: usize, elem: usize, k: usize) -> Vec<std::ops::Range<usize>> {
 const SMALL: usize = 32 << 10;
 
 /// The packets of a step's receive of `len` bytes (elements of `elem` bytes), each reduced
-/// while the next arrives: half the step, from 32K elements up to 8 MB (MLX's packets).
+/// while the next arrives: half the step, from 32K elements up to 8 MB (MLX's packets),
+/// in whole elements.
 fn packet(len: usize, elem: usize) -> usize {
-    (len / 2).min(8 << 20).max(32_768 * elem)
+    (len / 2 / elem * elem).min(8 << 20).max(32_768 * elem)
 }
 
 /// Whether a failed transfer is transient: nothing to do for the moment (`EAGAIN`), the

@@ -910,6 +910,10 @@ fn gather_indices(
     let indices = |x: &Array, given: Option<&Array>| -> Result<Array> {
         let batch = &x.dims()[..x.ndim() - 2];
         match given {
+            Some(i) if i.size() > 0 && batch.contains(&0) => Err(Error::InvalidArgument(format!(
+                "{op}: indices into {:?}, which has no matrices",
+                x.dims()
+            ))),
             Some(i)
                 if i.dtype().category() == Category::Float || i.dtype() == crate::DType::Bool =>
             {

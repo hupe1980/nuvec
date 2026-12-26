@@ -3,7 +3,7 @@
 //! Hugging Face checkpoints.
 //!
 //! The forward passes return arrays (a failed array carries the first error, see
-//! [`Array::check`]); construction and the paged cache's bookkeeping return `Result`.
+//! [`Array::check`]); construction returns `Result`.
 
 use std::sync::LazyLock;
 
@@ -14,14 +14,16 @@ use nuvec_nn::{
 };
 
 use crate::config::{
-    Activation, Config, LayerQuant, LayerType, LinearAttention, MixtureOfExperts, RopeScaling,
+    Activation, Config, LayerQuant, LayerType, LinearAttention, MixtureOfExperts, PositionScale,
+    RopeScaling,
 };
 
 mod gemma;
-pub(crate) mod paged_quant;
+mod indexed_attention;
 mod prompt_cache;
 pub use prompt_cache::{load_prompt_cache, save_prompt_cache};
 mod mtp;
+pub(crate) mod qwen4;
 #[cfg(test)]
 mod routed_lora_tests;
 mod shard;
@@ -303,7 +305,7 @@ impl Rope {
         }
         let norm = norm.map(|n| (n.weight.value(), n.eps));
         let rows = x.transpose([2, 1, 0, 3]);
-        fast::norm_rope_at(&rows, norm, self.rotation(), positions, None).transpose([2, 1, 0, 3])
+        fast::norm_rope_at(&rows, norm, self.rotation(), positions).transpose([2, 1, 0, 3])
     }
 
     /// `x` (`[B, H, L, D]`) normalised by `norm` (if any) and rotated at positions
@@ -334,25 +336,11 @@ impl Rope {
     }
 
     /// `x` (`[B, H, L, D]`) normalised by `norm` (if any) and rotated at each sequence's
-    /// position (`positions`, `[B]`), written at `slots` of a paged pool if given
-    /// ([`fast::norm_rope_at`]: one kernel from the projection to the pool).
+    /// position (`positions`, `[B]`).
     #[track_caller]
-    fn norm_rope_at(
-        &self,
-        x: &Array,
-        norm: Option<&RmsNorm>,
-        positions: &Array,
-        pool: Option<(&Array, &Array)>,
-    ) -> Array {
-        if self.identity {
-            // Paged caches refuse the families without rotation (`PagedCache::new`).
-            return Array::failure(
-                "norm_rope_at",
-                OpErrorKind::InvalidArgument("no paged attention without rotation".into()),
-            );
-        }
+    fn norm_rope_at(&self, x: &Array, norm: Option<&RmsNorm>, positions: &Array) -> Array {
         let norm = norm.map(|n| (n.weight.value(), n.eps));
-        fast::norm_rope_at(x, norm, self.rotation(), positions, pool)
+        fast::norm_rope_at(x, norm, self.rotation(), positions)
     }
 }
 
@@ -404,6 +392,10 @@ pub struct KvCache {
     /// The draft tree of the next forward (one verification): positions by depth and
     /// attention to ancestors only.
     tree: Option<TreeMask>,
+    /// Qwen 4's index of the cached keys.
+    index: Option<qwen4::BlockKeys>,
+    /// Qwen 4's n-gram layer's last tokens and convolution inputs.
+    ngram: Option<qwen4::NgramState>,
 }
 
 /// A draft tree as attention sees it: each of the `L` new positions at the cache's offset
@@ -569,6 +561,38 @@ pub(crate) enum Kv {
     Quantized([Array; 3], [Array; 3], KvQuant),
 }
 
+impl From<(Array, Array)> for Kv {
+    fn from((k, v): (Array, Array)) -> Self {
+        Self::Dense(k, v)
+    }
+}
+
+impl Kv {
+    /// The keys and values, unless they are quantized.
+    fn floats(&self) -> Option<(Array, Array)> {
+        match self {
+            Self::Dense(k, v) => Some((k.clone(), v.clone())),
+            Self::Quantized(..) => None,
+        }
+    }
+
+    /// The queries `q` in the keys' basis (quantized caches can hold rotated ones) and the
+    /// keys and values in `q`'s dtype.
+    fn dense(&self, q: &Array) -> (Array, Array, Array) {
+        match self {
+            Self::Dense(k, v) => (q.clone(), k.clone(), v.clone()),
+            Self::Quantized(k, v, quant) => {
+                let dense = |t: &[Array; 3]| {
+                    let [w, s, b] = t.clone();
+                    nuvec::Quantized::affine(w, s, b, quant.group_size, quant.bits)
+                        .dequantize(q.dtype())
+                };
+                (quant.rotated(q), dense(k), dense(v))
+            }
+        }
+    }
+}
+
 /// Positions added to a cache's capacity at a time.
 const CACHE_STEP: i32 = 256;
 
@@ -587,11 +611,6 @@ impl KvCache {
     /// Positions cached.
     pub fn offset(&self) -> usize {
         usize::try_from(self.offset).unwrap_or_default()
-    }
-
-    /// The first position the cache still holds (0 but for sliding-window layers).
-    pub(crate) fn start(&self) -> usize {
-        usize::try_from(self.start).unwrap_or_default()
     }
 
     /// Writes `keys` and `values` (`[B, kv_heads, L, head_dim]`) after the cached positions,
@@ -658,6 +677,73 @@ impl KvCache {
         self.values = Some(v.clone());
         let view = self.view(prev, end);
         Kv::Dense(view(&k), view(&v))
+    }
+
+    /// Whether keys and values are kept as they are, so that
+    /// [`fast::attention_step`] can write them.
+    fn is_plain(&self) -> bool {
+        self.quant.is_none() && self.auto.is_none() && self.tree.is_none() && !self.uncached
+    }
+
+    /// The keys and values, with room for one more position, and the positions that one's
+    /// query attends, in the buffers. `like` has the shape of a position (`[_, kv_heads, 1,
+    /// D]`). [`put_step`](Self::put_step) gives them back.
+    fn take_for_step(&mut self, like: &Array) -> ([Array; 2], std::ops::RangeInclusive<usize>) {
+        let (prev, start) = (self.offset, self.start);
+        let old = [self.keys.take(), self.values.take()];
+        let fits = matches!(&old, [Some(k), Some(_)] if prev - start < k.shape()[2]);
+        let excess = self
+            .keep()
+            .is_some_and(|keep| prev - start > keep + 2 * CACHE_STEP);
+        let kv = if fits && !excess {
+            old.map(|a| a.expect("allocated together"))
+        } else {
+            let (from, pad) = self.growth(1);
+            let mut shape = like.shape().to_vec();
+            shape[0] = 1;
+            let next = ops::broadcast_to(&ops::zeros((), like.dtype()), shape);
+            self.start = from;
+            old.map(|a| grow(a, (from - start, prev - start), &next, pad))
+        };
+        (kv, self.span(prev))
+    }
+
+    /// Where the buffers hold the positions that the query at `at` attends.
+    fn span(&self, at: i32) -> std::ops::RangeInclusive<usize> {
+        let first = self
+            .window
+            .map_or(self.start, |w| (at - (w - 1)).max(self.start));
+        let place = |p: i32| usize::try_from(p - self.start).unwrap_or_default();
+        place(first)..=place(at)
+    }
+
+    /// The keys and values of [`take_for_step`](Self::take_for_step), the step written.
+    fn put_step(&mut self, [k, v]: [Array; 2]) {
+        (self.keys, self.values) = (Some(k), Some(v));
+        self.offset += 1;
+    }
+
+    /// The keys and values as they are, and the positions the last step attended.
+    fn last_step(&self) -> ([Array; 2], std::ops::RangeInclusive<usize>) {
+        let held = |a: &Option<Array>| a.clone().expect("a step was cached");
+        let kv = [held(&self.keys), held(&self.values)];
+        (kv, self.span(self.offset - 1))
+    }
+
+    /// What the last step attended to.
+    fn last(&self) -> Kv {
+        let view = self.view(self.offset - 1, self.offset);
+        let quantized = self
+            .quant
+            .zip(self.qkeys.as_ref())
+            .zip(self.qvalues.as_ref());
+        match (quantized, &self.keys, &self.values) {
+            (Some(((quant, k), v)), ..) => {
+                Kv::Quantized(k.each_ref().map(&view), v.each_ref().map(&view), quant)
+            }
+            (None, Some(k), Some(v)) => Kv::Dense(view(k), view(v)),
+            _ => unreachable!("a step was cached"),
+        }
     }
 
     /// [`update`](Self::update) of a quantized cache: the rotated keys and the values
@@ -792,6 +878,9 @@ impl KvCache {
         self.keep_steps = on;
         if !on {
             self.steps = None;
+            if let Some(n) = &mut self.ngram {
+                n.forget_steps();
+            }
         }
     }
 
@@ -881,6 +970,9 @@ impl KvCache {
             // The last `kernel − 1` inputs before the rejected positions (a copy: the view
             // would keep the whole input alive).
             self.conv = Some(input.i((.., kept..kept + window)).multiply(1.0));
+            if let Some(n) = &mut self.ngram {
+                n.keep(kept);
+            }
             self.offset -= t - kept;
             return Ok(());
         }
@@ -903,6 +995,9 @@ impl KvCache {
             )));
         }
         self.offset -= n;
+        if let Some(index) = &mut self.index {
+            index.trim(self.offset);
+        }
         Ok(())
     }
 
@@ -928,17 +1023,11 @@ impl KvCache {
         ))
     }
 
-    /// A Gated DeltaNet layer's convolution and recurrent states (`[B, kernel − 1,
-    /// channels]` and `[B, Hv, Dv, Dk]`), if any.
-    pub(crate) fn linear_state(&self) -> Option<(Array, Array)> {
-        Some((self.conv.clone()?, self.recurrent.clone()?))
-    }
-
-    /// Sequence `i` of a batched cache (views of its row, the same positions). Kept steps
-    /// are not carried.
-    #[cfg(test)]
-    pub(crate) fn row(&self, i: i32) -> KvCache {
-        let row = |a: &Option<Array>| a.as_ref().map(|a| a.i(i..i + 1));
+    /// Sequence `i` of a batched cache, in arrays of its own. Kept steps, Qwen 4's index and
+    /// n-grams are not carried.
+    pub(crate) fn row(&self, i: usize) -> KvCache {
+        let own = |a: &Array| row(a, i).copy();
+        let row = |a: &Option<Array>| a.as_ref().map(own);
         KvCache {
             keys: row(&self.keys),
             values: row(&self.values),
@@ -950,18 +1039,173 @@ impl KvCache {
             keep_steps: false,
             steps: None,
             uncached: self.uncached,
-            qkeys: self
-                .qkeys
-                .as_ref()
-                .map(|t| t.each_ref().map(|a| a.i(i..i + 1))),
-            qvalues: self
-                .qvalues
-                .as_ref()
-                .map(|t| t.each_ref().map(|a| a.i(i..i + 1))),
+            qkeys: self.qkeys.as_ref().map(|t| t.each_ref().map(own)),
+            qvalues: self.qvalues.as_ref().map(|t| t.each_ref().map(own)),
             quant: self.quant,
             auto: self.auto,
             tree: None,
+            index: None,
+            ngram: None,
         }
+    }
+
+    /// Whether [`trim`](Self::trim) can go back to the state after `at` positions.
+    pub(crate) fn reaches(&self, at: usize) -> bool {
+        let at = i32::try_from(at).unwrap_or(i32::MAX);
+        if at >= self.offset || self.state().is_empty() {
+            return true;
+        }
+        if self.conv.is_some() || self.recurrent.is_some() {
+            // The states a verification kept.
+            let window = self.conv.as_ref().map_or(0, |c| c.shape()[1]);
+            return self
+                .steps
+                .as_ref()
+                .is_some_and(|(_, input)| self.offset - at < input.shape()[1] - window);
+        }
+        if self.ngram.is_some() {
+            return false;
+        }
+        match self.window {
+            Some(w) => self.start == 0 || at - (w - 1) >= self.start,
+            None => true,
+        }
+    }
+
+    /// What it takes to come back to this position from a later one, if trimming does not
+    /// always do: handles to the arrays, no copies.
+    pub(crate) fn saved(&self) -> Option<KvCache> {
+        let replaced = self.conv.is_some() || self.recurrent.is_some();
+        if replaced || self.window.is_some() && !self.state().is_empty() {
+            return Some(KvCache {
+                steps: None,
+                tree: None,
+                ..self.clone()
+            });
+        }
+        self.ngram.as_ref().map(|ngram| KvCache {
+            ngram: Some(ngram.clone()),
+            offset: self.offset,
+            ..KvCache::default()
+        })
+    }
+
+    /// [`saved`](Self::saved) of a layer whose next step replaces its state (a window's next
+    /// step can be cut off).
+    pub(crate) fn replaced(&self) -> Option<KvCache> {
+        match self.window {
+            Some(_) => None,
+            None => self.saved(),
+        }
+    }
+
+    /// Goes back to where `saved` was taken.
+    pub(crate) fn restore(&mut self, saved: &KvCache) -> Result<()> {
+        if saved.ngram.is_some() && saved.conv.is_none() && saved.recurrent.is_none() {
+            self.ngram = None;
+            self.trim(self.offset().saturating_sub(saved.offset()))?;
+            self.ngram.clone_from(&saved.ngram);
+            return Ok(());
+        }
+        *self = saved.clone();
+        Ok(())
+    }
+
+    /// The rows from position `at` on, as arrays of their own: keys and values, or quantized
+    /// the three parts of each.
+    pub(crate) fn rows_from(&self, at: usize) -> Vec<Array> {
+        let from = at as i32 - self.start;
+        let to = self.offset - self.start;
+        self.buffers()
+            .iter()
+            .map(|a| between(a, from, to).multiply(1))
+            .collect()
+    }
+
+    /// Writes `rows` ([`rows_from`](Self::rows_from)) after the cached positions.
+    pub(crate) fn append_rows(&mut self, rows: &[Array], quant: Option<KvQuant>) -> Result<()> {
+        let old = self.buffers();
+        let layout = |a: &Array| {
+            let s = a.shape();
+            (s.len() == 4).then(|| (s[0], s[1], s[3], a.dtype()))
+        };
+        let coding = |q: Option<KvQuant>| q.map(|q| (q.bits, q.group_size, q.rotate));
+        let l = rows.first().filter(|r| r.ndim() == 4).map(|r| r.shape()[2]);
+        let fits = l.is_some_and(|l| rows.iter().all(|r| r.shape().get(2) == Some(&l)))
+            && rows.len() == if quant.is_some() { 6 } else { 2 }
+            && match old.is_empty() {
+                true => self.offset == 0 && rows.iter().all(|r| layout(r).is_some()),
+                false => {
+                    coding(self.quant) == coding(quant)
+                        && old.iter().map(layout).eq(rows.iter().map(layout))
+                }
+            };
+        let (true, Some(l)) = (fits, l) else {
+            return Err(nuvec::Error::InvalidArgument(
+                "the rows do not fit this cache".into(),
+            ));
+        };
+        let (from, pad) = self.growth(l);
+        let kept = (from - self.start, self.offset - self.start);
+        let mut old = old.into_iter();
+        let mut next = rows.iter().map(|new| grow(old.next(), kept, new, pad));
+        let mut next = || next.next().expect("as many as rows");
+        if quant.is_some() {
+            self.qkeys = Some(std::array::from_fn(|_| next()));
+            self.qvalues = Some(std::array::from_fn(|_| next()));
+            self.quant = quant;
+        } else {
+            (self.keys, self.values) = (Some(next()), Some(next()));
+        }
+        self.start = from;
+        self.offset += l;
+        Ok(())
+    }
+
+    /// The buffers of keys and values, or of the three parts of each.
+    fn buffers(&self) -> Vec<Array> {
+        let dense = [&self.keys, &self.values].into_iter().flatten();
+        let quantized = [&self.qkeys, &self.qvalues].into_iter().flatten().flatten();
+        dense.chain(quantized).cloned().collect()
+    }
+
+    /// Drops the room past the cached positions and what the arrays share with others.
+    pub(crate) fn shrink(&mut self) {
+        let n = self.offset - self.start;
+        let cut = |a: Array| match a.shape()[2] > n {
+            true => positions(&a, n).multiply(1),
+            false => a,
+        };
+        for a in [&mut self.keys, &mut self.values] {
+            *a = a.take().map(cut);
+        }
+        for t in [&mut self.qkeys, &mut self.qvalues] {
+            *t = t.take().map(|t| t.map(cut));
+        }
+        // A step with others leaves these as rows of one array for all.
+        for a in [&mut self.conv, &mut self.recurrent] {
+            *a = a.take().map(|a| a.copy());
+        }
+    }
+
+    /// An empty cache for the same layer.
+    pub(crate) fn emptied(&self) -> Self {
+        Self {
+            window: self.window,
+            auto: self.auto,
+            quant: self.quant.filter(|_| self.auto.is_none()),
+            ..Self::default()
+        }
+    }
+
+    /// Whether it holds more than rows (Qwen 4's index of the keys).
+    pub(crate) fn indexed(&self) -> bool {
+        self.index.is_some()
+    }
+
+    /// The quantization of the cached keys and values.
+    pub(crate) fn quantization(&self) -> Option<KvQuant> {
+        self.quant
     }
 
     /// The cached arrays (to evaluate them).
@@ -971,6 +1215,8 @@ impl KvCache {
             .flatten()
             .chain(self.qkeys.iter().flatten())
             .chain(self.qvalues.iter().flatten())
+            .chain(self.index.iter().flat_map(qwen4::BlockKeys::state))
+            .chain(self.ngram.iter().flat_map(qwen4::NgramState::state))
             .cloned()
             .collect()
     }
@@ -1072,6 +1318,14 @@ struct Attention {
     /// The values' RMS normalisation without a weight (Gemma 4's `v_norm`), its epsilon.
     #[tree(skip)]
     v_norm: Option<f32>,
+    /// The scores' tanh soft cap (Gemma 2).
+    #[tree(skip)]
+    softcap: Option<f32>,
+    /// The rotated queries' factor by position (Ministral 3).
+    #[tree(skip)]
+    position_scale: Option<PositionScale>,
+    /// Picks the keys each query reads (Qwen 4).
+    indexer: Option<Box<qwen4::Indexer>>,
 }
 
 /// The attention's output projection, under the family's name.
@@ -1088,6 +1342,22 @@ impl OutProj {
         match self {
             Self::O(p) | Self::Out(p) => p,
         }
+    }
+}
+
+/// The position of each sequence of a joint step as an array, shared by the layers: they are
+/// all at the same ones, and the array reaches the GPU once.
+#[derive(Default)]
+struct Positions(Vec<i32>, Option<Array>);
+
+impl Positions {
+    #[track_caller]
+    fn at(&mut self, positions: Vec<i32>) -> &Array {
+        if self.0 != positions {
+            (self.0, self.1) = (positions, None);
+        }
+        self.1
+            .get_or_insert_with(|| Array::from_slice(&self.0, [self.0.len() as i32]))
     }
 }
 
@@ -1144,6 +1414,13 @@ impl Attention {
                 .then(|| param(&[c.num_attention_heads], DType::F32)),
             window: window.map(|w| int(path, w)).transpose()?,
             v_norm: None,
+            softcap: None,
+            position_scale: c.position_scale,
+            indexer: c
+                .qwen4
+                .as_ref()
+                .map(|q| qwen4::Indexer::new(b, &p("indexer"), c, q.index).map(Box::new))
+                .transpose()?,
         })
     }
 
@@ -1207,6 +1484,31 @@ impl Attention {
         }
     }
 
+    /// The rotated queries `q` (`[B, H, L, D]`) from position `at` (or a draft `tree`'s
+    /// positions) times their position factor. Nothing is computed where it is 1, and one
+    /// multiplication by a scalar where it is the same for every query.
+    #[track_caller]
+    fn scale_positions(&self, q: Array, at: i32, tree: Option<&TreeMask>) -> Array {
+        let Some(s) = self.position_scale else {
+            return q;
+        };
+        let l = q.shape().get(2).copied().unwrap_or_default();
+        let (first, last) = (at.max(0) as usize, (at + l).max(1) as usize - 1);
+        if last < s.positions {
+            return q;
+        }
+        if first / s.positions == last / s.positions {
+            return q.multiply(s.at(first));
+        }
+        // A tree's positions are depths below its length.
+        let positions = tree.map_or_else(|| ops::arange(at, at + l, 1), |t| t.positions(at));
+        let step = positions
+            .floor_divide(s.positions as i32)
+            .astype(DType::F32);
+        let factor = (step + 1.0).log() * s.beta + 1.0;
+        &q * factor.astype(q.dtype()).reshape([l, 1])
+    }
+
     #[track_caller]
     fn forward(&self, x: &Array, mask: AttentionMask<'_>, cache: &mut KvCache) -> Array {
         self.forward_kv(x, mask, cache, None).0
@@ -1225,9 +1527,112 @@ impl Attention {
     ) -> (Array, Kv) {
         let [b, l, _] = x.shape_n::<3>().unwrap_or_default();
         let (q, gate) = self.query(x, [b, l]);
+        let q = q.transpose(HEADS_FIRST);
+        let own = || self.keys_values(x, [b, l]);
+        let (o, kv) = self.attend((x, q, &own), mask, cache, shared);
+        (self.output(&o, gate, [b, l]), kv)
+    }
+
+    /// The keys and values of `x`, `[B, kv_heads, L, D]`, not rotated.
+    #[track_caller]
+    fn keys_values(&self, x: &Array, [b, l]: [i32; 2]) -> (Array, Array) {
+        let heads = [b, l, self.kv_heads, -1];
+        let k = self
+            .k_proj()
+            .forward(x)
+            .reshape(heads)
+            .transpose(HEADS_FIRST);
+        let v = match &self.v_proj {
+            Some(v) => v.forward(x).reshape(heads).transpose(HEADS_FIRST),
+            None => k.clone(),
+        };
+        let v = match self.v_norm {
+            Some(eps) => fast::rms_norm(&v, None, eps),
+            None => v,
+        };
+        (self.input_scale(k), v)
+    }
+
+    /// [`Attention::forward`] for one token of each of several sequences, `[B, 1, D]`: the
+    /// projections run for all of them, and so does the attention where
+    /// [`fast::attention_step`] covers it. A KV-shared layer (`shared`) gets the caches of the
+    /// layer it shares, which hold the step already.
+    #[track_caller]
+    fn forward_together(
+        &self,
+        x: &Array,
+        caches: &mut [&mut KvCache],
+        positions: &mut Positions,
+        shared: bool,
+    ) -> Array {
+        let size = [caches.len() as i32, 1];
+        let (q, gate) = self.query(x, size);
+        let q = q.transpose(HEADS_FIRST);
+        let own = (!shared).then(|| self.keys_values(x, size));
+        let plain = self.softcap.is_none()
+            && self.indexer.is_none()
+            && self.position_scale.is_none()
+            && !self.rope.identity
+            // The shared kernel has the bits of attention alone up to heads of 256.
+            && (q.shape()[3] <= 256 || !nuvec::row_exact());
+        if plain && caches.iter().all(|c| c.is_plain()) {
+            let ahead = i32::from(shared);
+            let positions = positions.at(caches.iter().map(|c| c.offset - ahead).collect());
+            let (qn, kn) = self.qk_norms();
+            let rotated = |x: &Array, norm| self.rope.norm_rope_at(x, norm, positions);
+            let q = rotated(&self.input_scale(q), qn);
+            let new = own.map(|(k, v)| (rotated(&k, kn), v));
+            let (held, spans): (Vec<_>, Vec<_>) = caches
+                .iter_mut()
+                .map(|c| match &new {
+                    Some((k, _)) => c.take_for_step(k),
+                    None => c.last_step(),
+                })
+                .unzip();
+            let sinks = self.sinks.as_ref().map(Param::value);
+            let scale = self.scale(q.dtype());
+            let kv = new.as_ref().map(|(k, v)| [k, v]);
+            let (rows, written) = fast::attention_step(&q, kv, held, &spans, scale, sinks);
+            if new.is_some() {
+                for (cache, kv) in caches.iter_mut().zip(written) {
+                    cache.put_step(kv);
+                }
+            }
+            return self.output(&rows, gate, size);
+        }
+        let rows = each(caches, |i, cache| {
+            let q = row(&q, i);
+            match &own {
+                Some((k, v)) => {
+                    let own = || (row(k, i), row(v, i));
+                    self.attend((&row(x, i), q, &own), AttentionMask::None, cache, None)
+                }
+                None => {
+                    let (kv, at) = (cache.last(), cache.offset - 1);
+                    let own = || unreachable!("shared");
+                    let (none, cache) = (AttentionMask::None, &mut KvCache::default());
+                    self.attend((&row(x, i), q, &own), none, cache, Some((&kv, at)))
+                }
+            }
+            .0
+        });
+        self.output(&rows, gate, size)
+    }
+
+    /// The attention of the queries `q` (`[B, H, L, D]`, not rotated) of `x` before the output
+    /// projection. `own` projects the layer's keys and values, unless they are `shared`.
+    #[track_caller]
+    fn attend(
+        &self,
+        (x, q, own): (&Array, Array, &dyn Fn() -> (Array, Array)),
+        mask: AttentionMask<'_>,
+        cache: &mut KvCache,
+        shared: Option<(&Kv, i32)>,
+    ) -> (Array, Kv) {
+        let l = q.shape().get(2).copied().unwrap_or_default();
         let at = shared.map_or(cache.offset, |(_, at)| at);
         // The query and key (written into the cache) normalised and rotated in one kernel.
-        let q = self.input_scale(q.transpose(HEADS_FIRST));
+        let q = self.input_scale(q);
         let tree = cache.tree.clone();
         let q = match &tree {
             Some(t) => self
@@ -1235,31 +1640,22 @@ impl Attention {
                 .norm_rope_tree(&q, self.qk_norms().0, &t.positions(at)),
             None => self.rope.norm_rope(&q, self.qk_norms().0, at, None),
         };
+        let q = self.scale_positions(q, at, tree.as_ref());
         let kv = match shared {
             Some((kv, _)) => {
                 cache.offset += l;
                 kv.clone()
             }
             None => {
-                let heads = [b, l, self.kv_heads, -1];
-                let k = self
-                    .k_proj()
-                    .forward(x)
-                    .reshape(heads)
-                    .transpose(HEADS_FIRST);
-                let v = match &self.v_proj {
-                    Some(v) => v.forward(x).reshape(heads).transpose(HEADS_FIRST),
-                    None => k.clone(),
-                };
-                let v = match self.v_norm {
-                    Some(eps) => fast::rms_norm(&v, None, eps),
-                    None => v,
-                };
-                let k = self.input_scale(k);
+                let (k, v) = own();
                 cache.update(&self.rope, self.qk_norms().1, &k, &v)
             }
         };
         let scale = self.scale(q.dtype());
+        if let Some(indexer) = &self.indexer {
+            let o = indexer.attend(x, (&q, &kv, scale), mask, (at, cache));
+            return (o, kv);
+        }
         // A tree's mask holds the window.
         let keys = match &kv {
             Kv::Dense(k, _) => k.shape()[2],
@@ -1270,6 +1666,11 @@ impl Attention {
             Some(m) => (AttentionMask::Array(m), None),
             None => (mask, self.window),
         };
+        if let Some(cap) = self.softcap {
+            let (q, k, v) = kv.dense(&q);
+            let o = softcapped_attention(&q, (&k, &v), (scale, cap), mask, window);
+            return (o, kv);
+        }
         let o = match &kv {
             Kv::Dense(k, v) => {
                 let options = match &tree {
@@ -1287,7 +1688,7 @@ impl Attention {
                 quantized_attention(&q, (k, v, *quant), scale, mask, layer)
             }
         };
-        (self.output(&o, gate, [b, l]), kv)
+        (o, kv)
     }
 }
 
@@ -1353,14 +1754,49 @@ fn quantized_attention_composed(
     (kv_heads, window, sinks): (i32, Option<i32>, Option<&Array>),
 ) -> Array {
     let [b, hq, l, d] = q.shape_n::<4>().unwrap_or_default();
-    let (hkv, s) = (kv_heads, k[0].shape()[2]);
+    let hkv = kv_heads;
     let rep = hq / hkv;
     let q = (q * scale).reshape([b, hkv, rep, l, d]);
     let weights = |t: &[Array; 3]| {
         let [w, sc, bi] = t.each_ref().map(|a| a.expand_dims(-3));
         nuvec::Quantized::affine(w, sc, bi, quant.group_size, quant.bits)
     };
-    let mut scores = q.quantized_matmul(&weights(k), true);
+    let scores = q.quantized_matmul(&weights(k), true);
+    attention_probs(scores, mask, window, sinks)
+        .quantized_matmul(&weights(v), false)
+        .reshape([b, hq, l, -1])
+}
+
+/// Attention whose scaled scores pass a tanh soft cap before the softmax (Gemma 2), composed
+/// as in mlx-lm: `q` is `[B, H, L, D]`, `k` and `v` `[B, kv_heads, S, D]`.
+#[track_caller]
+fn softcapped_attention(
+    q: &Array,
+    (k, v): (&Array, &Array),
+    (scale, cap): (f32, f32),
+    mask: AttentionMask<'_>,
+    window: Option<i32>,
+) -> Array {
+    let [b, hq, l, d] = q.shape_n::<4>().unwrap_or_default();
+    let hkv = k.shape().get(1).copied().unwrap_or(1);
+    let q = (q * scale).reshape([b, hkv, hq / hkv.max(1), l, d]);
+    let scores = q.matmul(&k.expand_dims(2).swapaxes(-1, -2));
+    let scores = nuvec_nn::logit_softcap(&scores, cap);
+    attention_probs(scores, mask, window, None)
+        .matmul(&v.expand_dims(2))
+        .reshape([b, hq, l, -1])
+}
+
+/// The precise softmax of `scores` (`[B, kv_heads, repeats, L, S]`) under `mask`, a layer's
+/// `window` and learned `sinks`.
+#[track_caller]
+fn attention_probs(
+    mut scores: Array,
+    mask: AttentionMask<'_>,
+    window: Option<i32>,
+    sinks: Option<&Array>,
+) -> Array {
+    let [b, hkv, rep, l, s] = scores.shape_n::<5>().unwrap_or_default();
     let lowest = |dtype: DType| match dtype {
         DType::F16 => -65504.0,
         DType::BF16 => -3.389_531_389_251_535e38,
@@ -1388,7 +1824,7 @@ fn quantized_attention_composed(
             _ => &scores + &m,
         };
     }
-    let probs = match sinks {
+    match sinks {
         Some(sinks) => {
             let column = sinks.astype(scores.dtype()).reshape([1, hkv, rep, 1, 1]);
             let column = ops::broadcast_to(&column, [b, hkv, rep, l, 1]);
@@ -1396,278 +1832,35 @@ fn quantized_attention_composed(
             p.i((.., .., .., .., ..s))
         }
         None => ops::softmax_precise(&scores, -1),
-    };
-    probs
-        .quantized_matmul(&weights(v), false)
-        .reshape([b, hq, l, -1])
-}
-
-/// One attention layer's paged keys and values, `[blocks, kv_heads, block_size,
-/// head_dim]` each ([`crate::PagedCache`]).
-#[derive(Debug, Clone, Default)]
-pub(crate) struct PagedLayer {
-    pub(crate) packed: Option<Box<paged_quant::Pages>>,
-    pub(crate) keys: Option<Array>,
-    pub(crate) values: Option<Array>,
-    /// A Gated DeltaNet layer's states, one slot per sequence: the convolution's last
-    /// inputs `[slots, kernel − 1, channels]` and the recurrent states `[slots, Hv, Dv, Dk]`.
-    pub(crate) conv: Option<Array>,
-    pub(crate) recurrent: Option<Array>,
-    /// The pools' blocks and positions per block (attention layers), and state slots
-    /// (Gated DeltaNet layers): pools not allocated yet are created as zeros.
-    pub(crate) pool_size: (i32, i32),
-    pub(crate) state_slots: i32,
-    /// The block group of an attention layer (its step's slots and tables).
-    pub(crate) group: usize,
-}
-
-/// What one batched decoding step writes and reads, per sequence (`[B]`, int32): its
-/// position (for RoPE), its length after the step and its Gated DeltaNet state slot; per
-/// block group, the slot of its new position and its block table.
-#[derive(Debug, Clone)]
-pub(crate) struct PagedStep {
-    pub(crate) positions: Array,
-    pub(crate) lengths: Array,
-    pub(crate) state_slots: Array,
-    pub(crate) groups: Vec<GroupStep>,
-    /// Each sequence's length after the step, and the positions per block, on the host.
-    pub(crate) host_lengths: Vec<usize>,
-    pub(crate) block_size: usize,
-}
-
-/// What a layer keeps in a paged cache.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PagedKind {
-    /// Keys and values: every position (`None`) or a window of `W` keys.
-    Keys(Option<usize>),
-    /// A Gated DeltaNet layer's states, at the sequence's slot.
-    States,
-    /// A KV-shared layer: its source layer's keys and values.
-    Shared,
-}
-
-/// A block group's part of a [`PagedStep`]: each sequence's new slot (`[B]`) and block
-/// table (`[B, max_blocks]`).
-#[derive(Debug, Clone)]
-pub(crate) struct GroupStep {
-    pub(crate) slots: Array,
-    pub(crate) tables: Array,
-    /// Each sequence's block table, on the host.
-    pub(crate) host_tables: Vec<Vec<u32>>,
-}
-
-impl PagedLayer {
-    pub(crate) fn arrays(&self) -> impl Iterator<Item = &Array> {
-        [&self.keys, &self.values, &self.conv, &self.recurrent]
-            .into_iter()
-            .flatten()
-            .chain(self.packed.iter().flat_map(|pages| pages.arrays()))
-    }
-
-    /// The keys (`[B, kv_heads, 1, head_dim]`) normalised by `k_norm`, rotated at
-    /// `positions` and written at `slots` of their pool in one kernel, the values (`[B,
-    /// kv_heads, head_dim]`) written at `slots` of theirs; and the pools.
-    #[track_caller]
-    fn write_kv(
-        &mut self,
-        (rope, k_norm): (&Rope, Option<&RmsNorm>),
-        (k, v): (&Array, &Array),
-        positions: &Array,
-        slots: &Array,
-    ) -> (Array, Array) {
-        let size = self.pool_size;
-        let pool = take_pool(&mut self.keys, size, k);
-        let slots_2d = slots.reshape([-1, 1]);
-        let keys = rope.norm_rope_at(k, k_norm, positions, Some((&pool, &slots_2d)));
-        self.keys = Some(keys.clone());
-        let pool = take_pool(&mut self.values, size, k);
-        let values = fast::paged_write(&pool, v, slots);
-        self.values = Some(values.clone());
-        (keys, values)
     }
 }
 
-/// The pool in `pool` (of `size`, blocks and positions per block), taken out so that the
-/// write is done in place: zeros shaped for `like`'s heads and head size (`[B, heads, 1,
-/// head_dim]`) until a prefilled sequence brought it.
-fn take_pool(pool: &mut Option<Array>, size: (i32, i32), like: &Array) -> Array {
-    pool.take().unwrap_or_else(|| {
-        let [_, heads, _, dims] = like.shape_n::<4>().unwrap_or_default();
-        ops::zeros([size.0, heads, size.1, dims], like.dtype())
-    })
-}
-
-impl Attention {
-    /// One new position per sequence (`x` is `[B, 1, D]`) over a paged cache: the query
-    /// and key normalised and rotated at each sequence's position, the key and value
-    /// written into their slots, then attention through the block tables.
-    #[track_caller]
-    fn forward_paged(&self, x: &Array, layer: &mut PagedLayer, step: &PagedStep) -> Array {
-        let Some(pages) = &mut layer.packed else {
-            return self.forward_paged_kv(x, layer, step, None).0;
-        };
-        let [b, l, _] = x.shape_n::<3>().unwrap_or_default();
-        let (q, gate) = self.paged_query(x, b, l, step);
-        let (k, v) = self.paged_projections(x, b, l);
-        let k = self
-            .rope
-            .norm_rope_at(&k, self.qk_norms().1, &step.positions, None);
-        let format = paged_quant::FORMAT;
-        let group = &step.groups[layer.group];
-        pages.write(
-            layer.pool_size,
-            format.encode(&k),
-            format.encode_values(&v.transpose(HEADS_FIRST)),
-            &group.slots.reshape([b, 1]),
-        );
-        let output = pages.attention(
-            &q,
-            group,
-            (&step.host_lengths, &step.lengths),
-            self.kv_heads,
-            self.scale(q.dtype()),
-        );
-        self.output(&output, gate, [b, l])
-    }
-
-    fn paged_query(&self, x: &Array, b: i32, l: i32, step: &PagedStep) -> (Array, Option<Array>) {
-        let (q, gate) = self.query(x, [b, l]);
-        let q = self.input_scale(q).transpose(HEADS_FIRST);
-        let q = self
-            .rope
-            .norm_rope_at(&q, self.qk_norms().0, &step.positions, None);
-        (q, gate)
-    }
-
-    fn paged_projections(&self, x: &Array, b: i32, l: i32) -> (Array, Array) {
-        let k = self.k_proj().forward(x).reshape([b, l, self.kv_heads, -1]);
-        // K = V: the values are the keys' projection, before its norm and rotation.
-        let v = match &self.v_proj {
-            Some(v) => v.forward(x).reshape([b, l, self.kv_heads, -1]),
-            None => k.clone(),
-        };
-        let v = match self.v_norm {
-            Some(eps) => fast::rms_norm(&v, None, eps),
-            None => v,
-        };
-        let k = self.input_scale(k).transpose(HEADS_FIRST);
-        (k, v)
-    }
-
-    /// [`Attention::forward_paged`], also giving the pools attended to (and the group of
-    /// their tables); a KV-shared layer attends to `shared` (its source layer's).
-    #[track_caller]
-    fn forward_paged_kv(
-        &self,
-        x: &Array,
-        layer: &mut PagedLayer,
-        step: &PagedStep,
-        shared: Option<&(Array, Array, usize)>,
-    ) -> (Array, (Array, Array, usize)) {
-        let [b, l, _] = x.shape_n::<3>().unwrap_or_default();
-        let (q, gate) = self.paged_query(x, b, l, step);
-        let (keys, values, group) = match shared {
-            Some(kv) => kv.clone(),
-            None => {
-                let g = &step.groups[layer.group];
-                let (k, v) = self.paged_projections(x, b, l);
-                let (keys, values) = layer.write_kv(
-                    (&self.rope, self.qk_norms().1),
-                    (&k, &v.reshape([b, self.kv_heads, -1])),
-                    &step.positions,
-                    &g.slots,
-                );
-                (keys, values, layer.group)
-            }
-        };
-        let scale = self.scale(q.dtype());
-        let o = fast::paged_attention(
-            &q,
-            &keys,
-            &values,
-            &step.groups[group].tables,
-            &step.lengths,
-            scale,
-            &self.options(AttentionMask::Causal),
-        );
-        let o = self.as_contiguous_decode(o, &q, (&keys, &values), step, group, scale);
-        (self.output(&o, gate, [b, l]), (keys, values, group))
-    }
-
-    /// At head size 512, one-token decode over the contiguous cache runs MLX's composition
-    /// below 1,024 keys (or without 8 query heads per key head), not the vector kernel the
-    /// paged kernel equals: row-exact ([`nuvec::with_row_exact`], a row-exact request in a
-    /// `Batcher`), those rows are computed as that decode computes them, over their keys
-    /// gathered from the pools, so a sequence keeps its solo bits.
-    #[track_caller]
-    fn as_contiguous_decode(
-        &self,
-        paged: Array,
-        q: &Array,
-        (keys, values): (&Array, &Array),
-        step: &PagedStep,
-        group: usize,
-        scale: f32,
-    ) -> Array {
-        let d = q.shape().get(3).copied().unwrap_or(0);
-        let vector = |n: usize| self.heads == 8 * self.kv_heads && n >= 1024;
-        if !nuvec::row_exact()
-            || d != 512
-            || q.shape().get(2) != Some(&1)
-            || step.host_lengths.iter().all(|&n| vector(n))
-        {
-            return paged;
-        }
-        let tables = &step.groups[group].host_tables;
-        let rows: Vec<Array> = step
-            .host_lengths
-            .iter()
-            .enumerate()
-            .map(|(r, &n)| {
-                let r = r as i32;
-                if vector(n) {
-                    return paged.i(r..r + 1);
-                }
-                let blocks = &tables[r as usize][..n.div_ceil(step.block_size)];
-                let blocks = Array::from_slice(blocks, [blocks.len() as i32]);
-                let gather = |pool: &Array| {
-                    pool.take(&blocks, 0)
-                        .transpose([1, 0, 2, 3])
-                        .reshape([1, self.kv_heads, -1, d])
-                        .i((.., .., 0..n as i32, ..))
-                };
-                fast::scaled_dot_product_attention(
-                    &q.i(r..r + 1),
-                    &gather(keys),
-                    &gather(values),
-                    scale,
-                    &self.options(AttentionMask::None),
-                )
-            })
-            .collect();
-        ops::concatenate(&rows, 0)
-    }
-}
-
-/// `silu(z) · n` in float32, rounded to `n`'s dtype, uncompiled.
+/// `silu(z) · n` (or `sigmoid(z) · n`) in float32, rounded to `n`'s dtype, uncompiled.
 #[track_caller]
-fn gated_norm_graph(n: &Array, z: &Array) -> Array {
+fn gated_norm_graph(n: &Array, z: &Array, sigmoid: bool) -> Array {
     let (nf, zf) = (n.astype(DType::F32), z.astype(DType::F32));
-    silu(&zf).multiply(&nf).astype(n.dtype())
+    let gate = match sigmoid {
+        true => zf.sigmoid(),
+        false => silu(&zf),
+    };
+    gate.multiply(&nf).astype(n.dtype())
 }
 
 /// The gated RMS normalisation of Gated DeltaNet's output (mlx-lm's
 /// `Qwen3NextRMSNormGated` with its compiled `precise_swiglu`): `silu(z) · rms_norm(x)`, in
 /// float32.
 #[track_caller]
-fn gated_norm(x: &Array, z: &Array, norm: &RmsNorm) -> Array {
-    static GATE: LazyLock<Compiled2> = LazyLock::new(|| {
-        Box::new(nuvec_compile::compile(|(n, z): &(Array, Array)| {
-            gated_norm_graph(n, z)
+fn gated_norm(x: &Array, z: &Array, norm: &RmsNorm, sigmoid: bool) -> Array {
+    fn compiled(sigmoid: bool) -> Compiled2 {
+        Box::new(nuvec_compile::compile(move |(n, z): &(Array, Array)| {
+            gated_norm_graph(n, z, sigmoid)
         }))
-    });
+    }
+    static SILU: LazyLock<Compiled2> = LazyLock::new(|| compiled(false));
+    static SIGMOID: LazyLock<Compiled2> = LazyLock::new(|| compiled(true));
     let n = norm.forward(x);
-    GATE(&(n.clone(), z.clone())).unwrap_or_else(|_| gated_norm_graph(&n, z))
+    let gate = if sigmoid { &SIGMOID } else { &SILU };
+    gate(&(n.clone(), z.clone())).unwrap_or_else(|_| gated_norm_graph(&n, z, sigmoid))
 }
 
 /// `exp(−exp(A_log) · softplus(a + dt_bias))` in float32, uncompiled.
@@ -1690,15 +1883,6 @@ fn decay(a: &Array, dt_bias: &Array, a_log: &Array) -> Array {
     });
     DECAY(&(a.clone(), dt_bias.clone(), a_log.clone()))
         .unwrap_or_else(|_| decay_graph(a, dt_bias, a_log))
-}
-
-/// The causal depthwise convolution of `input` (`[B, L + K − 1, C]`) with `weight`
-/// (`[C, K, 1]`), then `silu`, as mlx-lm: the convolution is one depthwise kernel (summed in
-/// float32 and rounded once, as MLX's).
-#[track_caller]
-fn causal_conv_silu(input: &Array, weight: &Array) -> Array {
-    let channels = weight.shape().first().copied().unwrap_or_default();
-    silu(&input.conv1d(weight, 1, 0, 1, channels))
 }
 
 /// Gated DeltaNet's head counts and sizes and its convolution's kernel, as dimensions.
@@ -1731,6 +1915,9 @@ struct GatedDeltaNet {
     out_proj: Projection,
     #[tree(skip)]
     sizes: DeltaSizes,
+    /// The output gate is a sigmoid (Qwen 4), not SiLU.
+    #[tree(skip)]
+    sigmoid_gate: bool,
 }
 
 impl GatedDeltaNet {
@@ -1758,6 +1945,7 @@ impl GatedDeltaNet {
                 dv: int(path, sizes.value_head_dim)?,
                 kernel: int(path, sizes.conv_kernel)?,
             },
+            sigmoid_gate: c.qwen4.as_ref().is_some_and(|q| q.sigmoid_gate),
         })
     }
 
@@ -1781,91 +1969,64 @@ impl GatedDeltaNet {
     #[track_caller]
     fn output(&self, out: &Array, z: &Array, [b, l]: [i32; 2]) -> Array {
         let DeltaSizes { hv, dv, .. } = self.sizes;
-        let out = gated_norm(out, &z.reshape([b, l, hv, dv]), &self.norm);
+        let out = gated_norm(
+            out,
+            &z.reshape([b, l, hv, dv]),
+            &self.norm,
+            self.sigmoid_gate,
+        );
         self.out_proj.forward(&out.reshape([b, l, -1]))
     }
 
     #[track_caller]
     fn forward(&self, x: &Array, cache: &mut KvCache) -> Array {
+        let [b, l, _] = x.shape_n::<3>().unwrap_or_default();
+        let z = self.in_proj_z.forward(x);
+        let out = self.recur(self.inputs(x), cache);
+        self.output(&out, &z, [b, l])
+    }
+
+    /// The convolution's input (queries, keys and values joined), and each head's decay and
+    /// write strength (mlx-lm's `compute_g`, in float32).
+    #[track_caller]
+    fn inputs(&self, x: &Array) -> [Array; 3] {
+        let qkv = self.in_proj_qkv.forward(x);
+        let (beta, a) = (self.in_proj_b.forward(x), self.in_proj_a.forward(x));
+        [qkv, decay(&a, &self.dt_bias, &self.a_log), beta.sigmoid()]
+    }
+
+    /// The convolution and the delta rule over [`inputs`](Self::inputs), from and to `cache`.
+    #[track_caller]
+    fn recur(&self, [qkv, g, beta]: [Array; 3], cache: &mut KvCache) -> Array {
         let DeltaSizes {
             hv, dv, dk, kernel, ..
         } = self.sizes;
-        let [b, l, _] = x.shape_n::<3>().unwrap_or_default();
-        let qkv = self.in_proj_qkv.forward(x);
-        let z = self.in_proj_z.forward(x);
-        let (beta, a) = (self.in_proj_b.forward(x), self.in_proj_a.forward(x));
+        let [b, l, channels] = qkv.shape_n::<3>().unwrap_or_default();
         // The causal convolution sees the previous step's last `kernel - 1` inputs.
         let state = match cache.conv.take() {
             Some(c) => c,
-            None => {
-                let channels = qkv.shape().get(2).copied().unwrap_or_default();
-                ops::zeros([b, kernel - 1, channels], qkv.dtype())
-            }
+            None => ops::zeros([b, kernel - 1, channels], qkv.dtype()),
         };
-        let input = ops::concatenate(&[state, qkv], 1);
-        let kept = input.i((.., l..l + kernel - 1));
-        // After a prompt, a copy: the view would keep the whole input alive.
-        cache.conv = Some(if l > 1 { kept.multiply(1.0) } else { kept });
-        let conv = causal_conv_silu(&input, &self.conv1d);
+        let input = cache
+            .keep_steps
+            .then(|| ops::concatenate(&[state.clone(), qkv.clone()], 1));
+        let (conv, kept) = fast::causal_conv1d(&qkv, &self.conv1d, &state, true);
+        cache.conv = Some(kept);
         let [q, k, v] = self.qkv(&conv, [b, l]);
-        // Per-head decay and write strength (mlx-lm's `compute_g`, in float32).
-        let g = decay(&a, &self.dt_bias, &self.a_log);
-        let beta = beta.sigmoid();
         let state = match cache.recurrent.take() {
             Some(s) => s,
             None => ops::zeros([b, hv, dv, dk], DType::F32),
         };
-        let out = if cache.keep_steps {
+        cache.offset += l;
+        if let Some(input) = input {
             let (out, states) = fast::gated_delta_steps(&q, &k, &v, &g, &beta, &state);
             cache.recurrent = Some(states.i((.., l - 1)));
             cache.steps = Some((Some(states), input));
-            out
-        } else {
-            let (out, state) = fast::gated_delta(&q, &k, &v, &g, &beta, &state);
-            cache.recurrent = Some(state);
-            out
-        };
-        cache.offset += l;
-        self.output(&out, &z, [b, l])
-    }
-}
-
-impl GatedDeltaNet {
-    /// One new position per sequence (`x` is `[B, 1, D]`) with each sequence's states at
-    /// its slot of the layer's pools, both updated in place
-    /// ([`fast::causal_conv1d_slots`], [`fast::gated_delta_slots`]).
-    #[track_caller]
-    fn forward_paged(&self, x: &Array, layer: &mut PagedLayer, step: &PagedStep) -> Array {
-        let DeltaSizes {
-            hv, dv, dk, kernel, ..
-        } = self.sizes;
-        let [b, l, _] = x.shape_n::<3>().unwrap_or_default();
-        let qkv = self.in_proj_qkv.forward(x);
-        let z = self.in_proj_z.forward(x);
-        let (beta, a) = (self.in_proj_b.forward(x), self.in_proj_a.forward(x));
-        // The convolution over each sequence's last inputs and the new ones, which are
-        // written back in place (zeros until a prefilled sequence brought the pools).
-        let slots = layer.state_slots;
-        let conv_pool = match layer.conv.take() {
-            Some(p) => p,
-            None => {
-                let channels = qkv.shape().get(2).copied().unwrap_or_default();
-                ops::zeros([slots, kernel - 1, channels], qkv.dtype())
-            }
-        };
-        let (conv, conv_pool) =
-            fast::causal_conv1d_slots(&qkv, &self.conv1d, &conv_pool, &step.state_slots, true);
-        layer.conv = Some(conv_pool);
-        let [q, k, v] = self.qkv(&conv, [b, l]);
-        let g = decay(&a, &self.dt_bias, &self.a_log);
-        let beta = beta.sigmoid();
-        let pool = match layer.recurrent.take() {
-            Some(p) => p,
-            None => ops::zeros([slots, hv, dv, dk], DType::F32),
-        };
-        let (out, pool) = fast::gated_delta_slots(&q, &k, &v, &g, &beta, &pool, &step.state_slots);
-        layer.recurrent = Some(pool);
-        self.output(&out, &z, [b, l])
+            return out;
+        }
+        let (out, state) = fast::gated_delta(&q, &k, &v, &g, &beta, &state);
+        cache.recurrent = Some(state);
+        out
     }
 }
 
@@ -2352,6 +2513,10 @@ struct MoeMlp {
     experts_per_token: i32,
     #[tree(skip)]
     norm_topk_prob: bool,
+    /// The router works in float32 and its weights are the softmax of the best logits
+    /// (Qwen 4), not of all.
+    #[tree(skip)]
+    float_router: bool,
 }
 
 impl MoeMlp {
@@ -2371,12 +2536,21 @@ impl MoeMlp {
                 .transpose()?,
             experts_per_token: int(path, moe.experts_per_token)?,
             norm_topk_prob: moe.norm_topk_prob,
+            float_router: false,
         })
     }
 
     #[track_caller]
     fn forward(&self, x: &Array) -> Array {
         let k = self.experts_per_token;
+        if self.float_router {
+            let logits = self.gate.forward(&x.astype(DType::F32));
+            let (top, best) = fast::moe_route(&logits, k, false);
+            let weights = best.softmax(-1).expand_dims(-1);
+            let experts = self.switch_mlp.forward(x, &top);
+            let y = experts.multiply(weights).sum(-2).astype(x.dtype());
+            return self.with_shared(x, y);
+        }
         // As mlx-lm's MoE blocks (`Qwen3MoeSparseMoeBlock`, `Qwen3NextSparseMoeBlock`): the
         // router's probabilities (a precise softmax, in the activations' type), the best `k`
         // by probability, renormalised over them if configured, and the experts' outputs
@@ -2391,7 +2565,12 @@ impl MoeMlp {
             }
         });
         let experts = self.switch_mlp.forward(x, &top);
-        let y = fast::weighted_sum(&experts, &scores);
+        self.with_shared(x, fast::weighted_sum(&experts, &scores))
+    }
+
+    /// `y` plus the gated shared expert's output, if there is one.
+    #[track_caller]
+    fn with_shared(&self, x: &Array, y: Array) -> Array {
         let (Some(expert), Some(gate)) = (&self.shared_expert, &self.shared_expert_gate) else {
             return y;
         };
@@ -2648,6 +2827,9 @@ struct Block {
     /// mlx-lm's decoder layer).
     #[tree(rename = "")]
     gemma: Option<Box<gemma::Parts>>,
+    /// Qwen 4's n-gram embeddings, added before this layer.
+    #[tree(rename = "ple")]
+    ngrams: Option<Box<qwen4::NgramLayer>>,
 }
 
 /// A block's two norms: before the mixer and before the MLP.
@@ -2661,6 +2843,11 @@ pub(crate) enum Norms {
     Lfm2 {
         operator_norm: RmsNorm,
         ffn_norm: RmsNorm,
+    },
+    /// Qwen 4's mixes of its residual streams, which normalise them.
+    Hyper {
+        attn_hyper_connection: Box<qwen4::HyperConnection>,
+        mlp_hyper_connection: Box<qwen4::HyperConnection>,
     },
 }
 
@@ -2680,6 +2867,7 @@ impl Norms {
             | Self::Lfm2 {
                 operator_norm: n, ..
             } => n,
+            Self::Hyper { .. } => unreachable!("Qwen 4 has its own forward"),
         }
     }
 
@@ -2690,8 +2878,72 @@ impl Norms {
                 ..
             }
             | Self::Lfm2 { ffn_norm: n, .. } => n,
+            Self::Hyper { .. } => unreachable!("Qwen 4 has its own forward"),
         }
     }
+}
+
+/// Causal (aligned to the last positions) for several tokens; one token sees all.
+fn causal(tokens: &Array) -> AttentionMask<'static> {
+    match tokens.shape().get(1) {
+        Some(&l) if l > 1 => AttentionMask::Causal,
+        _ => AttentionMask::None,
+    }
+}
+
+/// Sequence `i` of a batch, a view.
+#[track_caller]
+fn row(a: &Array, i: usize) -> Array {
+    let i = i as i32;
+    a.i(i..=i)
+}
+
+/// `f` of each sequence's cache, joined to a batch.
+#[track_caller]
+fn each(caches: &mut [&mut KvCache], mut f: impl FnMut(usize, &mut KvCache) -> Array) -> Array {
+    let rows = caches.iter_mut().enumerate().map(|(i, c)| f(i, c));
+    ops::concatenate(&rows.collect::<Vec<_>>(), 0)
+}
+
+/// `f` of `x`, one token of each of several sequences, with their recurrent and convolution
+/// states joined to one batch. After a step the states are rows of one array, which join again
+/// without a copy.
+#[track_caller]
+fn as_batch(
+    x: &Array,
+    caches: &mut [&mut KvCache],
+    f: impl Fn(&Array, &mut KvCache) -> Array,
+) -> Array {
+    let has = |c: &KvCache| (c.conv.is_some(), c.recurrent.is_some());
+    if caches
+        .iter()
+        .any(|c| c.keep_steps || has(c) != has(caches[0]))
+    {
+        return each(caches, |i, cache| f(&row(x, i), cache));
+    }
+    let mut join = |of: fn(&mut KvCache) -> &mut Option<Array>| {
+        let rows: Option<Vec<Array>> = caches.iter_mut().map(|c| of(c).take()).collect();
+        rows.map(|rows| ops::concatenate(&rows, 0))
+    };
+    let mut batch = KvCache {
+        conv: join(|c| &mut c.conv),
+        recurrent: join(|c| &mut c.recurrent),
+        ..KvCache::default()
+    };
+    let y = f(x, &mut batch);
+    let conv = batch.conv.map(|a| a.contiguous());
+    for (i, cache) in caches.iter_mut().enumerate() {
+        cache.conv = conv.as_ref().map(|a| row(a, i));
+        cache.recurrent = batch.recurrent.as_ref().map(|a| row(a, i));
+        cache.offset += batch.offset;
+    }
+    y
+}
+
+/// The last position of `[B, L, D]`, as `[B, 1, D]`.
+#[track_caller]
+fn last_position(x: &Array) -> Array {
+    x.i((.., -1..))
 }
 
 /// `x + r` and its normalisation, in one kernel ([`fast::add_rms_norm`]); `x` alone
@@ -2702,6 +2954,26 @@ fn add_norm(x: &Array, r: Option<&Array>, norm: &RmsNorm) -> (Array, Array) {
         Some(r) => fast::add_rms_norm(x, r, norm.weight.value(), norm.eps),
         None => (x.clone(), norm.forward(x)),
     }
+}
+
+/// `f` of `input` through a gradient checkpoint: its activations are recomputed in the
+/// backward pass. A failure is `failed` of it.
+#[track_caller]
+fn recomputed<I, O>(
+    input: &I,
+    failed: impl FnOnce(Array) -> O,
+    f: impl Fn(&I) -> O + Send + Sync + 'static,
+) -> O
+where
+    I: nuvec::Tree + Send + Sync,
+    O: nuvec::Tree + Send + Sync,
+{
+    nuvec::checkpoint(f)(input).unwrap_or_else(|e| {
+        failed(Array::failure(
+            "grad_checkpoint",
+            OpErrorKind::InvalidArgument(e.to_string()),
+        ))
+    })
 }
 
 impl Block {
@@ -2717,6 +2989,19 @@ impl Block {
         mask: AttentionMask<'_>,
         cache: &mut KvCache,
     ) -> (Array, Array) {
+        let (x, mixed) = self.mix(x, pending, mask, cache);
+        self.finish(&x, &mixed)
+    }
+
+    /// The first half of [`Block::forward`]: the residual stream and the mixer's output.
+    #[track_caller]
+    fn mix(
+        &self,
+        x: &Array,
+        pending: Option<&Array>,
+        mask: AttentionMask<'_>,
+        cache: &mut KvCache,
+    ) -> (Array, Array) {
         let (x, n) = add_norm(x, pending, self.norms.input());
         let mixed = match &self.mixer {
             Mixer::Attention(a) => a.forward(&n, mask, cache),
@@ -2724,47 +3009,14 @@ impl Block {
             Mixer::Mamba(m) => m.forward(&n, cache),
             Mixer::ShortConv(m) => m.forward(&n, cache),
         };
-        let mixed = self.scaled(self.reduce(mixed));
-        let (h, n) = add_norm(&x, Some(&mixed), self.norms.post());
-        (h, self.scaled(self.reduce(self.mlp.forward(&n))))
+        (x, self.scaled(self.reduce(mixed)))
     }
 
-    /// [`Block::forward`] through a gradient checkpoint: the block's activations are
-    /// recomputed in the backward pass. `cache` is an uncached one (training), so the
-    /// block keeps nothing in it.
+    /// The second half, which treats every position alone: the MLP.
     #[track_caller]
-    fn forward_checkpointed(
-        &self,
-        x: &Array,
-        pending: Option<&Array>,
-        mask: AttentionMask<'_>,
-        cache: &KvCache,
-    ) -> (Array, Array) {
-        let causal = match mask {
-            AttentionMask::Causal => true,
-            AttentionMask::None => false,
-            _ => return self.forward(x, pending, mask, &mut cache.clone()),
-        };
-        let fresh = cache.clone();
-        let block = nuvec::checkpoint(
-            move |(block, x, pending): &(Block, Array, Option<Array>)| -> (Array, Array) {
-                let mask = match causal {
-                    true => AttentionMask::Causal,
-                    false => AttentionMask::None,
-                };
-                block.forward(x, pending.as_ref(), mask, &mut fresh.clone())
-            },
-        );
-        match block(&(self.clone(), x.clone(), pending.cloned())) {
-            Ok(out) => out,
-            Err(e) => {
-                let failed = Array::failure(
-                    "grad_checkpoint",
-                    OpErrorKind::InvalidArgument(e.to_string()),
-                );
-                (failed.clone(), failed)
-            }
-        }
+    fn finish(&self, x: &Array, mixed: &Array) -> (Array, Array) {
+        let (h, n) = add_norm(x, Some(mixed), self.norms.post());
+        (h, self.scaled(self.reduce(self.mlp.forward(&n))))
     }
 
     /// `y` times Granite 4's residual multiplier (mlx-lm's `h · residual_multiplier`).
@@ -2785,25 +3037,24 @@ impl Block {
         }
     }
 
-    /// [`Block::forward`] for one new position per sequence over a paged cache.
+    /// [`Block::forward`] for one token of each of several sequences, `[B, 1, D]`, each with
+    /// its own cache.
     #[track_caller]
-    fn forward_paged(
+    fn forward_together(
         &self,
         x: &Array,
         pending: Option<&Array>,
-        layer: &mut PagedLayer,
-        step: &PagedStep,
+        caches: &mut [&mut KvCache],
+        positions: &mut Positions,
     ) -> (Array, Array) {
         let (x, n) = add_norm(x, pending, self.norms.input());
         let mixed = match &self.mixer {
-            Mixer::Attention(a) => a.forward_paged(&n, layer, step),
-            Mixer::Linear(l) => l.forward_paged(&n, layer, step),
-            // `PagedCache::new` refuses models with these mixers.
-            Mixer::Mamba(_) | Mixer::ShortConv(_) => unreachable!("refused by PagedCache::new"),
+            Mixer::Attention(a) => a.forward_together(&n, caches, positions, false),
+            Mixer::Linear(l) => as_batch(&n, caches, |x, cache| l.forward(x, cache)),
+            Mixer::Mamba(m) => as_batch(&n, caches, |x, cache| m.forward(x, cache)),
+            Mixer::ShortConv(m) => as_batch(&n, caches, |x, cache| m.forward(x, cache)),
         };
-        let mixed = self.scaled(self.reduce(mixed));
-        let (h, n) = add_norm(&x, Some(&mixed), self.norms.post());
-        (h, self.scaled(self.reduce(self.mlp.forward(&n))))
+        self.finish(&x, &self.scaled(self.reduce(mixed)))
     }
 }
 
@@ -2826,12 +3077,16 @@ pub(crate) enum FinalNorm {
     Norm(RmsNorm),
     #[tree(rename = "embedding_norm")]
     Embedding(RmsNorm),
+    /// Qwen 4's last mix of its residual streams.
+    #[tree(rename = "hyper_connection_mixer")]
+    Mixer(Box<qwen4::HyperConnection>),
 }
 
 impl FinalNorm {
     pub(crate) fn get(&self) -> &RmsNorm {
         match self {
             Self::Norm(n) | Self::Embedding(n) => n,
+            Self::Mixer(_) => unreachable!("Qwen 4 has its own forward"),
         }
     }
 }
@@ -2874,7 +3129,7 @@ impl Model {
     pub fn new(config: &Config, quantized: &dyn Fn(&str) -> Option<LayerQuant>) -> Result<Self> {
         let b = Builder { quantized };
         let c = config;
-        if let Some(g) = &c.gemma4 {
+        if let Some(g) = &c.gemma {
             return gemma::model(&b, c, g);
         }
         let layers = (0..c.num_hidden_layers)
@@ -2922,12 +3177,11 @@ impl Model {
                         Some(moe) if c.model_type == "gpt_oss" => BlockMlp::GptOss(Box::new(
                             GptOssMlp::new(&b, &path("mlp"), c.hidden_size, moe)?,
                         )),
-                        Some(moe) => BlockMlp::Moe(Box::new(MoeMlp::new(
-                            &b,
-                            &path("mlp"),
-                            c.hidden_size,
-                            moe,
-                        )?)),
+                        Some(moe) => {
+                            let mut mlp = MoeMlp::new(&b, &path("mlp"), c.hidden_size, moe)?;
+                            mlp.float_router = c.qwen4.is_some();
+                            BlockMlp::Moe(Box::new(mlp))
+                        }
                         None => BlockMlp::Dense(Box::new(Mlp::new(
                             &b,
                             &path("mlp"),
@@ -2936,12 +3190,21 @@ impl Model {
                             c.mlp_bias,
                         )?)),
                     },
-                    norms: match c.lfm2 {
-                        Some(_) => Norms::Lfm2 {
+                    norms: match (&c.qwen4, c.lfm2) {
+                        (Some(q), _) => {
+                            let mix = |s: &str| {
+                                qwen4::HyperConnection::new(&b, &path(s), c, q, false).map(Box::new)
+                            };
+                            Norms::Hyper {
+                                attn_hyper_connection: mix("attn_hyper_connection")?,
+                                mlp_hyper_connection: mix("mlp_hyper_connection")?,
+                            }
+                        }
+                        (_, Some(_)) => Norms::Lfm2 {
                             operator_norm: Builder::norm(c.hidden_size, c.rms_norm_eps),
                             ffn_norm: Builder::norm(c.hidden_size, c.rms_norm_eps),
                         },
-                        None => Norms::standard(
+                        _ => Norms::standard(
                             Builder::norm(c.hidden_size, c.rms_norm_eps),
                             Builder::norm(c.hidden_size, c.rms_norm_eps),
                         ),
@@ -2949,6 +3212,12 @@ impl Model {
                     residual_multiplier: c.granite.map(|g| g.residual_multiplier),
                     group: None,
                     gemma: None,
+                    ngrams: c
+                        .qwen4
+                        .as_ref()
+                        .map(|q| qwen4::NgramLayer::for_layer(&b, &path("ple"), c, q, i))
+                        .transpose()?
+                        .flatten(),
                 })
             })
             .collect::<Result<_>>()?;
@@ -2958,9 +3227,18 @@ impl Model {
             model: Body {
                 embed_tokens: b.embedding("model.embed_tokens", c.vocab_size, c.hidden_size)?,
                 layers,
-                norm: match c.lfm2 {
-                    Some(_) => FinalNorm::Embedding(Builder::norm(c.hidden_size, c.rms_norm_eps)),
-                    None => FinalNorm::Norm(Builder::norm(c.hidden_size, c.rms_norm_eps)),
+                norm: match (&c.qwen4, c.lfm2) {
+                    (Some(q), _) => FinalNorm::Mixer(Box::new(qwen4::HyperConnection::new(
+                        &b,
+                        "model.hyper_connection_mixer",
+                        c,
+                        q,
+                        true,
+                    )?)),
+                    (_, Some(_)) => {
+                        FinalNorm::Embedding(Builder::norm(c.hidden_size, c.rms_norm_eps))
+                    }
+                    _ => FinalNorm::Norm(Builder::norm(c.hidden_size, c.rms_norm_eps)),
                 },
                 per_layer: None,
             },
@@ -2986,52 +3264,33 @@ impl Model {
         self.forward(&token, &mut self.new_cache()).eval()
     }
 
-    /// Per layer, what a paged cache keeps.
-    pub(crate) fn paged_layers(&self) -> Vec<PagedKind> {
-        let range = self.stage.as_ref().map(|s| s.layers());
-        self.model
-            .layers
-            .iter()
-            .enumerate()
-            .map(|(i, b)| match &b.mixer {
-                // Another stage's layer: nothing of its own here (as a KV-shared layer).
-                _ if range.as_ref().is_some_and(|r| !r.contains(&i)) => PagedKind::Shared,
-                Mixer::Attention(a) if a.k_proj.is_some() => {
-                    PagedKind::Keys(a.window.map(|w| usize::try_from(w).unwrap_or(0)))
-                }
-                Mixer::Attention(_) => PagedKind::Shared,
-                Mixer::Linear(_) | Mixer::Mamba(_) | Mixer::ShortConv(_) => PagedKind::States,
-            })
-            .collect()
-    }
-
-    /// The bytes one position of a sequence takes in a [`crate::PagedCache`]: the keys
-    /// and values of this stage's full-attention layers with their own keys, in the
-    /// activations' dtype. Sliding-window layers hold a fixed window per sequence instead.
+    /// The bytes one position of a sequence takes: the keys and values of this stage's
+    /// attention layers without a window, in the activations' dtype. Layers with a window hold
+    /// no more than that, recurrent layers a fixed state.
     pub fn kv_bytes_per_position(&self) -> usize {
-        self.paged_layers()
-            .iter()
-            .zip(self.kv_layer_bytes())
-            .filter_map(|(kind, bytes)| (*kind == PagedKind::Keys(None)).then_some(bytes))
+        let (_, bytes) = self.kv_layer_bytes();
+        let range = self.stage.as_ref().map_or(0..bytes.len(), |s| s.layers());
+        let full = |b: &Block| matches!(&b.mixer, Mixer::Attention(a) if a.window.is_none());
+        std::iter::zip(&self.model.layers[range.clone()], &bytes[range])
+            .filter_map(|(layer, bytes)| full(layer).then_some(bytes))
             .sum()
     }
 
-    pub(crate) fn kv_layer_bytes(&self) -> Vec<usize> {
+    /// The activations' dtype, and what each layer keeps per position, in bytes: keys and
+    /// values of its own.
+    pub(crate) fn kv_layer_bytes(&self) -> (DType, Vec<usize>) {
         let dtype = match self.stage() {
             Some(stage) => stage.activations(),
             None => self.embed(&Array::from_slice(&[0u32], [1, 1])).dtype(),
         };
-        self.model
-            .layers
-            .iter()
-            .map(|b| match &b.mixer {
-                Mixer::Attention(a) => a
-                    .k_proj
-                    .as_ref()
-                    .map_or(0, |k| 2 * k.outputs() * dtype.size()),
-                _ => 0,
-            })
-            .collect()
+        let bytes = |b: &Block| match &b.mixer {
+            Mixer::Attention(a) => a
+                .k_proj
+                .as_ref()
+                .map_or(0, |k| 2 * k.outputs() * dtype.size()),
+            _ => 0,
+        };
+        (dtype, self.model.layers.iter().map(bytes).collect())
     }
 
     /// An empty cache per layer.
@@ -3046,6 +3305,16 @@ impl Model {
             .collect()
     }
 
+    /// How many layers, from the first, have a cache of their own.
+    pub(crate) fn own_caches(&self) -> usize {
+        let shares = |m: &Mixer| matches!(m, Mixer::Attention(a) if a.k_proj.is_none());
+        let layers = &self.model.layers;
+        layers
+            .iter()
+            .position(|b| shares(&b.mixer))
+            .unwrap_or(layers.len())
+    }
+
     /// Whether layer `i` is a short convolution (LFM2).
     pub(crate) fn short_conv(&self, i: usize) -> bool {
         matches!(
@@ -3054,17 +3323,6 @@ impl Model {
         )
     }
 
-    /// The model's layers keep states that cannot be rolled back or paged (Mamba-2, short
-    /// convolutions): the family's name, for the refusal.
-    pub(crate) fn unpageable(&self) -> Option<&str> {
-        self.model
-            .layers
-            .iter()
-            .any(|b| matches!(b.mixer, Mixer::Mamba(_) | Mixer::ShortConv(_)))
-            .then_some(self.config.model_type.as_str())
-    }
-
-    /// [`new_cache`](Self::new_cache) with `options`' KV quantization.
     /// Whether every layer is an attention layer (no recurrent or convolution state).
     pub(crate) fn attention_only(&self) -> bool {
         self.model
@@ -3073,14 +3331,15 @@ impl Model {
             .all(|b| matches!(b.mixer, Mixer::Attention(_)))
     }
 
-    pub(crate) fn new_cache_for(&self, options: &crate::GenerateOptions) -> Result<Vec<KvCache>> {
-        let mut cache = self.new_cache();
-        if let Some(q) = options.kv_quant {
-            for c in &mut cache {
-                c.quantize_at(q)?;
-            }
-        }
-        Ok(cache)
+    /// Whether a [`Context`](crate::Context) of this model goes back to any position by itself.
+    /// Models with sliding-window, recurrent or convolution layers need
+    /// [checkpoints](crate::Context::checkpoint).
+    pub fn rewinds_freely(&self) -> bool {
+        self.config.qwen4.is_none()
+            && self.model.layers.iter().all(|b| match &b.mixer {
+                Mixer::Attention(a) => a.window.is_none(),
+                _ => false,
+            })
     }
 
     /// The factor between mlx-lm's cached keys and this model's for layer `layer` at
@@ -3114,43 +3373,79 @@ impl Model {
         if cache.len() != self.model.layers.len() {
             return mismatched_layers(cache.len(), self.model.layers.len());
         }
-        if self.config.gemma4.is_some() {
+        if self.config.gemma.is_some() {
             return gemma::forward(self, tokens, cache);
         }
         self.forward_hidden(tokens, cache).0
     }
 
     /// [`Model::forward`], also giving the final hidden states `[B, L, hidden_size]` (after
-    /// the final norm: what the output head reads, and what the MTP head takes).
+    /// the final norm), which [`Model::logits`] and [`Model::mtp_forward`] take. Qwen 4's are
+    /// its residual streams, `[B, L, streams · hidden_size]`.
     #[track_caller]
     pub fn forward_hidden(&self, tokens: &Array, cache: &mut [KvCache]) -> (Array, Array) {
         if cache.len() != self.model.layers.len() {
             let e = mismatched_layers(cache.len(), self.model.layers.len());
             return (e.clone(), e);
         }
-        if self.config.gemma4.is_some() {
+        if self.config.gemma.is_some() {
             let h = gemma::hidden(self, tokens, cache);
             return (gemma::logits(self, &h), h);
         }
-        // Causal (aligned to the last positions) for several tokens; one token sees all.
-        let mask = match tokens.shape().get(1) {
-            Some(&l) if l > 1 => AttentionMask::Causal,
-            _ => AttentionMask::None,
-        };
-        if let Some(stage) = &self.stage {
-            return self.forward_stage(stage, tokens, mask, cache);
+        if self.config.qwen4.is_some() {
+            let h = qwen4::hidden(self, tokens, cache);
+            return (self.logits(&h), h);
         }
+        if let Some(stage) = &self.stage {
+            return self.forward_stage(stage, tokens, causal(tokens), cache);
+        }
+        let h = self.decode(tokens, cache, false);
+        (self.head(&h), h)
+    }
+
+    /// The logits `[B, 1, vocab]` after the last of `tokens`, as [`Model::forward`] gives them:
+    /// the last layer's MLP and the head run for that position only.
+    #[track_caller]
+    pub(crate) fn last_logits(&self, tokens: &Array, cache: &mut [KvCache]) -> Array {
+        if self.stage.is_some() || cache.len() != self.model.layers.len() {
+            // A stage without the head gives zeros in place of the logits.
+            return last_position(&self.forward(tokens, cache));
+        }
+        if self.config.gemma.is_some() || self.config.qwen4.is_some() {
+            let (_, h) = self.forward_hidden(tokens, cache);
+            return self.logits(&last_position(&h));
+        }
+        self.head(&self.decode(tokens, cache, true))
+    }
+
+    /// The final hidden states of the common architectures; with `last`, of the last position.
+    #[track_caller]
+    fn decode(&self, tokens: &Array, cache: &mut [KvCache], last: bool) -> Array {
+        let mask = causal(tokens);
         let mut h = self.embed(tokens);
         let mut pending = None;
-        for (layer, c) in self.model.layers.iter().zip(cache) {
+        let end = self.model.layers.len() - 1;
+        for (i, (layer, c)) in self.model.layers.iter().zip(cache).enumerate() {
             let (next, mlp) = match self.grad_checkpoint && c.uncached {
-                true => layer.forward_checkpointed(&h, pending.as_ref(), mask, c),
+                true => {
+                    let fresh = c.clone();
+                    recomputed(
+                        &(layer.clone(), h, pending),
+                        |e| (e.clone(), e),
+                        move |(layer, h, pending): &(Block, Array, Option<Array>)| {
+                            layer.forward(h, pending.as_ref(), mask, &mut fresh.clone())
+                        },
+                    )
+                }
+                false if last && i == end => {
+                    let (x, mixed) = layer.mix(&h, pending.as_ref(), mask, c);
+                    layer.finish(&last_position(&x), &last_position(&mixed))
+                }
                 false => layer.forward(&h, pending.as_ref(), mask, c),
             };
             (h, pending) = (next, Some(mlp));
         }
-        let (_, h) = add_norm(&h, pending.as_ref(), self.model.norm.get());
-        (self.head(&h), h)
+        add_norm(&h, pending.as_ref(), self.model.norm.get()).1
     }
 
     /// [`Model::forward`], also giving the outputs of decoder layers `ids` (0-indexed: each
@@ -3159,6 +3454,24 @@ impl Model {
     /// give a failed array for the features.
     #[track_caller]
     pub fn forward_layers(
+        &self,
+        tokens: &Array,
+        cache: &mut [KvCache],
+        ids: &[usize],
+    ) -> (Array, Array) {
+        if self.stage.is_some() {
+            let failed = OpErrorKind::InvalidArgument("not supported for a pipelined model".into());
+            let logits = self.forward(tokens, cache);
+            return (logits, Array::failure("forward_layers", failed));
+        }
+        let (h, features) = self.decode_layers(tokens, cache, ids);
+        (self.logits(&h), features)
+    }
+
+    /// [`forward_layers`](Self::forward_layers) with the final hidden states in place of the
+    /// logits.
+    #[track_caller]
+    pub(crate) fn decode_layers(
         &self,
         tokens: &Array,
         cache: &mut [KvCache],
@@ -3174,24 +3487,19 @@ impl Model {
                 nuvec::OpErrorKind::InvalidArgument(format!("not supported for {what}")),
             )
         };
-        if self.stage.is_some() {
-            let logits = self.forward(tokens, cache);
-            return (logits, unsupported("a pipelined model"));
-        }
         if let Some(&i) = ids.iter().find(|&&i| i >= self.model.layers.len()) {
             return (
                 unsupported(&format!("layer {i}")),
                 unsupported(&format!("layer {i}")),
             );
         }
-        if self.config.gemma4.is_some() {
-            let (h, features) = gemma::hidden_with(self, tokens, cache, ids);
-            return (gemma::logits(self, &h), features);
+        if self.config.gemma.is_some() {
+            return gemma::hidden_with(self, tokens, cache, ids);
         }
-        let mask = match tokens.shape().get(1) {
-            Some(&l) if l > 1 => AttentionMask::Causal,
-            _ => AttentionMask::None,
-        };
+        if self.config.qwen4.is_some() {
+            return (qwen4::hidden(self, tokens, cache), unsupported("Qwen 4"));
+        }
+        let mask = causal(tokens);
         let mut h = self.embed(tokens);
         let mut pending = None;
         let mut outputs = vec![None; ids.len()];
@@ -3204,7 +3512,65 @@ impl Model {
         }
         let (_, h) = add_norm(&h, pending.as_ref(), self.model.norm.get());
         let features: Vec<Array> = outputs.into_iter().flatten().collect();
-        (self.head(&h), ops::concatenate(&features, -1))
+        (h, ops::concatenate(&features, -1))
+    }
+
+    /// One token of each of several sequences (`[B, 1]`), each with its own cache of any
+    /// length. Every product with the weights runs once for all of them.
+    #[track_caller]
+    pub(crate) fn forward_together(
+        &self,
+        tokens: &Array,
+        caches: &mut [&mut [KvCache]],
+        hidden: crate::Hidden<'_>,
+    ) -> crate::Step {
+        use crate::Hidden;
+        let ids = match hidden {
+            Hidden::Layers(ids) => ids,
+            _ => &[],
+        };
+        let (h, features) = if self.config.gemma.is_some() {
+            gemma::hidden_together(self, tokens, caches, ids)
+        } else if self.config.qwen4.is_some() {
+            (qwen4::hidden_together(self, tokens, caches), Vec::new())
+        } else {
+            let stage = self.stage.as_ref();
+            let (mut h, mut pending) = match stage {
+                Some(stage) => self.stage_input(stage, tokens),
+                None => (self.embed(tokens), None),
+            };
+            let range = stage.map_or(0..self.model.layers.len(), |s| s.layers());
+            let mut positions = Positions::default();
+            let mut outputs = vec![None; ids.len()];
+            for i in range {
+                let layer = &self.model.layers[i];
+                let mut own: Vec<&mut KvCache> = caches.iter_mut().map(|c| &mut c[i]).collect();
+                let (next, mlp) =
+                    layer.forward_together(&h, pending.as_ref(), &mut own, &mut positions);
+                for (slot, _) in ids.iter().enumerate().filter(|&(_, &id)| id == i) {
+                    outputs[slot] = Some(next.add(&mlp));
+                }
+                (h, pending) = (next, Some(mlp));
+            }
+            if let Some(stage) = stage.filter(|s| !s.is_last()) {
+                let (logits, h, _) = self.stage_output(stage, tokens, &h, pending);
+                let hidden = matches!(hidden, Hidden::Last).then_some(h);
+                return crate::Step { logits, hidden };
+            }
+            let (_, h) = add_norm(&h, pending.as_ref(), self.model.norm.get());
+            (h, outputs.into_iter().flatten().collect())
+        };
+        let logits = self.logits(&h);
+        let hidden = match hidden {
+            Hidden::None => None,
+            Hidden::Last => Some(h),
+            Hidden::Layers(ids) if features.len() < ids.len() => Some(Array::failure(
+                "forward_layers",
+                OpErrorKind::InvalidArgument(format!("not given: the outputs of layers {ids:?}")),
+            )),
+            Hidden::Layers(_) => Some(ops::concatenate(&features, -1)),
+        };
+        crate::Step { logits, hidden }
     }
 
     /// Sets whether each block recomputes its activations in the backward pass instead of
@@ -3303,12 +3669,12 @@ impl Model {
 
     /// The token embeddings of `tokens` (not evaluated), times Granite 4's
     /// `embedding_multiplier`.
-    /// The embedding table's rows times the embedding module's own scale (Gemma 4: √hidden,
+    /// The embedding table's rows times the embedding module's own scale (Gemma: √hidden,
     /// mlx-lm's `embed_scale`; not Granite's multiplier), as DFlash drafters embed.
     pub(crate) fn draft_embed(&self, tokens: &Array) -> Array {
         let h = self.model.embed_tokens.forward(tokens);
-        match self.config.gemma4 {
-            Some(_) => h.multiply((self.config.hidden_size as f32).sqrt()),
+        match &self.config.gemma {
+            Some(g) => h.multiply(g.embed_scale),
             None => h,
         }
     }
@@ -3345,13 +3711,22 @@ impl Model {
         nuvec_nn::Module::load_weights_partial(self, blank)
     }
 
-    /// The logits of final hidden states `[..., hidden_size]` ([`Model::forward_hidden`],
-    /// [`Model::mtp_forward`]): the output head (and Gemma 4's soft cap).
+    /// The logits of final hidden states ([`Model::forward_hidden`]): the output head, after
+    /// Qwen 4's last mix of its streams and with Gemma's soft cap.
     #[track_caller]
     pub fn logits(&self, hidden: &Array) -> Array {
-        match self.config.gemma4 {
+        match self.config.gemma {
             Some(_) => gemma::logits(self, hidden),
-            None => self.head(hidden),
+            None => self.head(&self.head_input(hidden)),
+        }
+    }
+
+    /// What the output head reads of final hidden states: Qwen 4's mix of them, else they.
+    #[track_caller]
+    fn head_input(&self, hidden: &Array) -> Array {
+        match self.config.qwen4 {
+            Some(_) => qwen4::mixed(self, hidden),
+            None => hidden.clone(),
         }
     }
 
@@ -3374,9 +3749,10 @@ impl Model {
     /// computes the full logits.
     #[track_caller]
     pub fn token_losses(&self, hidden: &Array, targets: &Array) -> Array {
+        let hidden = &self.head_input(hidden);
         let cap = self
             .config
-            .gemma4
+            .gemma
             .as_ref()
             .and_then(|g| g.final_logit_softcap);
         let capped = move |z: Array| match cap {
@@ -3484,93 +3860,6 @@ impl Model {
     }
 }
 
-impl Model {
-    /// The logits `[B, 1, vocab]` for one new token per sequence (`tokens` `[B, 1]`) over
-    /// a paged cache (one [`PagedLayer`] per layer), checked (not evaluated).
-    ///
-    /// The layers' pools are taken out while the step is built (so that the writes are
-    /// done in place); when the step fails, they are put back as they were, so a failed
-    /// step leaves the cache unchanged.
-    pub(crate) fn forward_paged(
-        &self,
-        tokens: &Array,
-        layers: &mut [PagedLayer],
-        step: &PagedStep,
-    ) -> Result<Array> {
-        check_layers(layers.len(), self.model.layers.len())?;
-        // Handles to the pools (not copies): dropped before anything is evaluated, so
-        // the in-place writes still own their buffers.
-        let saved = layers.to_vec();
-        let mut logits = self.forward_paged_unguarded(tokens, layers, step).check();
-        #[cfg(test)]
-        if let Some(i) = tests::FAIL_PAGED_AT.with(std::cell::Cell::get)
-            && i < layers.len()
-        {
-            // An injected failure, after every layer replaced its pools.
-            logits = Err(nuvec::Error::InvalidArgument(format!(
-                "injected failure at layer {i}"
-            )));
-        }
-        if logits.is_ok() {
-            // A pool write that failed without failing the logits fails the step too.
-            for layer in layers.iter() {
-                for pool in layer.arrays() {
-                    if let Some(e) = pool.error() {
-                        logits = Err(e.clone());
-                    }
-                }
-            }
-        }
-        if logits.is_err() {
-            layers.clone_from_slice(&saved);
-        }
-        logits
-    }
-
-    #[track_caller]
-    fn forward_paged_unguarded(
-        &self,
-        tokens: &Array,
-        layers: &mut [PagedLayer],
-        step: &PagedStep,
-    ) -> Array {
-        if self.config.gemma4.is_some() {
-            return gemma::forward_paged(self, tokens, layers, step);
-        }
-        let (mut h, mut pending, range) = match &self.stage {
-            Some(stage) => {
-                let (h, pending) = self.stage_input(stage, tokens);
-                (h, pending, stage.layers())
-            }
-            None => (self.embed(tokens), None, 0..layers.len()),
-        };
-        for (layer, pages) in self.model.layers[range.clone()]
-            .iter()
-            .zip(&mut layers[range])
-        {
-            let (next, mlp) = layer.forward_paged(&h, pending.as_ref(), pages, step);
-            (h, pending) = (next, Some(mlp));
-        }
-        match &self.stage {
-            Some(stage) if !stage.is_last() => self.stage_output(stage, tokens, &h, pending).0,
-            _ => {
-                let (_, h) = add_norm(&h, pending.as_ref(), self.model.norm.get());
-                self.head(&h)
-            }
-        }
-    }
-}
-
-/// A cache of `got` layers for a model of `layers` (a shorter one would skip layers).
-fn check_layers(got: usize, layers: usize) -> Result<()> {
-    if got != layers {
-        return Err(nuvec::Error::InvalidArgument(format!(
-            "a cache of {got} layers for a model of {layers}"
-        )));
-    }
-    Ok(())
-}
-
 /// The failed array of a forward pass given a cache of `got` layers for a model of
 /// `layers`, located at the caller of `forward`.
 #[track_caller]
@@ -3585,29 +3874,7 @@ fn mismatched_layers(got: usize, layers: usize) -> Array {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::cell::Cell;
-
     use super::*;
-
-    thread_local! {
-        /// A fault hook: `forward_paged` fails at this layer (on this thread).
-        pub(crate) static FAIL_PAGED_AT: Cell<Option<usize>> = const { Cell::new(None) };
-    }
-
-    /// Sets [`FAIL_PAGED_AT`] until the guard is dropped.
-    pub(crate) struct Fault;
-
-    impl Drop for Fault {
-        fn drop(&mut self) {
-            FAIL_PAGED_AT.with(|f| f.set(None));
-        }
-    }
-
-    /// `forward_paged` fails at `layer` until the guard is dropped.
-    pub(crate) fn fail_paged_at(layer: usize) -> Fault {
-        FAIL_PAGED_AT.with(|f| f.set(Some(layer)));
-        Fault
-    }
 
     /// Growing a cache keeps `old`'s kept positions, appends `new` and pads with zeros, in
     /// every dtype, on the CPU and the GPU (the padding is a broadcast zero, written by the
@@ -3891,39 +4158,6 @@ pub(crate) mod tests {
         assert!(plain.validate_heads([288, 288]).is_ok());
     }
 
-    #[test]
-    fn kv_bytes_per_position_match_the_pools() {
-        for name in [
-            "qwen3_f32",
-            "llama_bf16",
-            "qwen3_5_q4",
-            "gemma4_e_bf16",
-            "gpt_oss_q4",
-        ] {
-            let Some(model) = fixture_model(name) else {
-                return;
-            };
-            let mut kv = model.new_cache();
-            let _ = model.forward(&Array::from_slice(&[1u32, 2, 3], [1, 3]), &mut kv);
-            let mut cache = crate::PagedCache::new(&model, 8, 16, 1).unwrap();
-            cache.insert(&kv).unwrap();
-            let pools: usize = model
-                .paged_layers()
-                .iter()
-                .zip(&cache.layers)
-                .filter(|(k, _)| **k == PagedKind::Keys(None))
-                .map(|(_, l)| {
-                    [&l.keys, &l.values]
-                        .iter()
-                        .map(|a| a.as_ref().map_or(0, |a| a.nbytes()))
-                        .sum::<usize>()
-                })
-                .sum();
-            assert_eq!(pools, 8 * 16 * model.kv_bytes_per_position(), "{name}");
-            assert!(model.kv_bytes_per_position() > 0, "{name}");
-        }
-    }
-
     pub(crate) fn fixture_model(name: &str) -> Option<Model> {
         nuvec::set_default_stream(nuvec::Stream::default_for(nuvec::Device::gpu(0)));
         if (&Array::from(1.0f32) + 1.0).eval().is_err() {
@@ -3988,45 +4222,6 @@ pub(crate) mod tests {
                 );
             }
         }
-    }
-
-    /// `forward_paged` rejects a layer slice of another length, and a failed step leaves
-    /// the pools as they were.
-    #[test]
-    fn forward_paged_checks_layers_and_restores_pools() {
-        let Some(model) = fixture_model("qwen3_f32") else {
-            return;
-        };
-        let mut cache = crate::PagedCache::new(&model, 8, 4, 2).unwrap();
-        let mut kv = model.new_cache();
-        let prompt = Array::from_slice(&[1u32, 2, 3], [1, 3]);
-        let _ = model.forward(&prompt, &mut kv).check().unwrap();
-        let id = cache.insert(&kv).unwrap();
-        let reservation = cache.reserve(&[id]).unwrap();
-        let tokens = Array::from_slice(&[4u32], [1, 1]);
-        let layers = cache.layers.len();
-        assert!(
-            model
-                .forward_paged(&tokens, &mut cache.layers[..layers - 1], &reservation.step)
-                .is_err()
-        );
-        let before: Vec<Vec<f32>> = cache
-            .state()
-            .iter()
-            .map(|a| a.to_vec::<f32>().unwrap())
-            .collect();
-        FAIL_PAGED_AT.with(|f| f.set(Some(1)));
-        let failed = model.forward_paged(&tokens, &mut cache.layers, &reservation.step);
-        FAIL_PAGED_AT.with(|f| f.set(None));
-        assert!(failed.is_err());
-        let after: Vec<Vec<f32>> = cache
-            .state()
-            .iter()
-            .map(|a| a.to_vec::<f32>().unwrap())
-            .collect();
-        assert_eq!(before, after, "pools restored");
-        cache.rollback(reservation);
-        assert_eq!(cache.free_blocks(), 7);
     }
 }
 

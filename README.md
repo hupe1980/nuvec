@@ -18,6 +18,21 @@ Nuvec reimplements Apple MLX in pure Rust, for Metal, CUDA, the CPU and the brow
 
 [Draw a digit](https://hupe1980.github.io/nuvec/#adapter) to compare a classifier before and after fine-tuning on Metal. Python and the browser load the same Safetensors weights.
 
+Run a language model with one command, nothing to install but [uv](https://docs.astral.sh/uv/):
+
+```sh
+uvx nuvec run mlx-community/Qwen3-0.6B-4bit "Write a haiku about Rust"
+```
+
+## Which package do I need?
+
+| Package | Use it to |
+|---|---|
+| Rust: `cargo add nuvec` | Put models and arrays into an app. Everything below is available |
+| Python: `pip install nuvec` | Run code written for `mlx.core`, `mlx.nn` and mlx-lm, on macOS and Linux |
+| Node.js: `npm install nuvec` | Run language models and speech recognition from JavaScript |
+| Browser: `npm install nuvec` | Run Qwen3-0.6B and small networks on the visitor's device |
+
 ## How Nuvec runs your code
 
 ![Rust, Python and JavaScript share Nuvec’s Rust core. Native targets use CPU, Metal or CUDA. Browsers use Wasm on CPU and WebGPU on GPU.](site/static/architecture.svg)
@@ -107,11 +122,11 @@ On CPU, [four-bit projections](https://hupe1980.github.io/nuvec/docs/quantizatio
 
 [Load a named dense layer](https://hupe1980.github.io/nuvec/docs/neural-networks/#how-do-i-load-a-named-dense-layer) from the same Safetensors file in Rust, Python and JavaScript.
 
-One crate holds everything: arrays and transforms, [`nuvec::nn` and `nuvec::optimizers`](https://hupe1980.github.io/nuvec/docs/neural-networks/), and [`nuvec::lm`](https://hupe1980.github.io/nuvec/docs/llm/) for local checkpoints, batched requests and LoRA training, and [`nuvec::speech`](https://hupe1980.github.io/nuvec/docs/speech/). It also installs the `nuvec` command:
+One crate holds everything: arrays and transforms, [`nuvec::nn` and `nuvec::optimizers`](https://hupe1980.github.io/nuvec/docs/neural-networks/), [`nuvec::lm`](https://hupe1980.github.io/nuvec/docs/llm/) for local checkpoints, [batched requests](https://hupe1980.github.io/nuvec/docs/serving/) and LoRA training, and [`nuvec::speech`](https://hupe1980.github.io/nuvec/docs/speech/). It also installs the `nuvec` command:
 
 ```sh
 cargo install nuvec
-nuvec run mlx-community/Qwen3-8B-4bit "Write a haiku about Rust"
+nuvec run mlx-community/Qwen3-0.6B-4bit "Write a haiku about Rust"
 nuvec bench mlx-community/Qwen3-8B-4bit -p 2048 -g 128
 ```
 
@@ -120,19 +135,18 @@ nuvec bench mlx-community/Qwen3-8B-4bit -p 2048 -g 128
 From Rust, `cargo add nuvec`:
 
 ```rust,no_run
-use nuvec::lm::{LocalModel, Prompt};
+use nuvec::lm::{LocalModel, chat::message};
 
 fn main() -> nuvec::Result<()> {
-    let model = LocalModel::from_hub("mlx-community/Qwen3-8B-4bit")?;
-    let stream = model.stream_text(Prompt::Chat("Write a haiku about Rust"), Default::default())?;
-    for chunk in stream {
-        print!("{}", chunk?);
-    }
+    let model = LocalModel::from_hub("mlx-community/Qwen3-0.6B-4bit")?;
+    let messages = [message("user", "Write a haiku about Rust")];
+    let answer = model.chat(&messages, Default::default(), Default::default())?;
+    println!("{}", answer.output.text);
     Ok(())
 }
 ```
 
-`LocalModel::open` loads a local directory or cached model without network access. Use `Prompt::Raw` for preformatted input or `model.generate_text` to collect the response. To hide a delimiter, pass `--stop "<END>"` to the generate example. [Stop strings and streaming latency](https://hupe1980.github.io/nuvec/docs/llm/#stop-strings-and-streaming-latency)
+`LocalModel::open` loads a local directory or cached model without network access. `stream_chat` gives the answer as it is generated, with the model's [reasoning and tool calls](https://hupe1980.github.io/nuvec/docs/llm/#how-do-i-get-reasoning-and-tool-calls) apart from the text, and `generate_text` completes a text. A `Grammar` gives [output that fits a JSON schema](https://hupe1980.github.io/nuvec/docs/llm/#how-do-i-get-output-that-fits-a-schema). To hide a delimiter, pass `--stop "<END>"` to the generate example. [Stop strings and streaming latency](https://hupe1980.github.io/nuvec/docs/llm/#stop-strings-and-streaming-latency)
 
 ## Which device will run my arrays?
 
@@ -146,11 +160,11 @@ Run `python -m nuvec` or call `nuvec::device_report()` in Rust. [Choose a device
 | `cuda` | yes | [NVIDIA GPUs](https://hupe1980.github.io/nuvec/docs/gpu/#does-nuvec-support-cuda) on Linux |
 | `jaccl` | | [RDMA over Thunderbolt 5](https://hupe1980.github.io/nuvec/docs/distributed/) between Macs |
 
-For many requests at once, use [`Batcher`](https://hupe1980.github.io/nuvec/docs/llm/#serving-many-requests) on Metal or CUDA.
+To [serve many requests](https://hupe1980.github.io/nuvec/docs/serving/) from one model, use `Batcher` on Metal or CUDA.
 
 ### Reuse packed weights
 
-Check four-bit packing with `python -m nuvec --check cpu --workload packed`. In JavaScript, [load named four-bit layers from one file](javascript/README.md#load-several-packed-layers-from-one-file), chain them with `nn.Sequential` and append [`softmax()`](javascript/README.md#how-do-i-get-class-probabilities) for class probabilities. [Measure the batch-size tradeoff](https://hupe1980.github.io/nuvec/docs/benchmarks/#how-does-batch-size-affect-packed-projections) on your device.
+Check four-bit packing with `python -m nuvec --check cpu --workload packed`. In JavaScript, [load named four-bit layers from one file](javascript/README.md#load-several-packed-layers-from-one-file), chain them with `nn.Sequential` and append [`softmax()`](javascript/README.md#how-do-i-get-class-probabilities) for class probabilities. [Measure the batch-size tradeoff](https://hupe1980.github.io/nuvec/docs/benchmarks/#which-command-measures-what) on your device.
 
 ## Building and testing
 

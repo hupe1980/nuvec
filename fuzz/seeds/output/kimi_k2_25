@@ -1,0 +1,1 @@
+	<|tool_calls_section_begin|><|tool_call_begin|>functions.ls:0<|tool_call_argument_begin|>{}<|tool_call_end|><|tool_call_begin|>functions.f:1<|tool_call_argument_begin|>{"i": 1}<|tool_call_end|><|tool_calls_section_end|>

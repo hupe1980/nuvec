@@ -710,3 +710,123 @@ fn shape_n_of_the_wrong_rank_is_an_error() {
         assert!(err.to_string().contains("shape_n"), "{err}");
     }
 }
+
+// ── Edge cases with MLX's results ───────────────────────────────────────────
+
+fn ints(a: &Array) -> Vec<i32> {
+    a.astype(DType::I32).to_vec::<i32>().unwrap()
+}
+
+#[test]
+fn round_with_negative_decimals_rounds_integers() {
+    let x = Array::from([12345, -12355, 50, 150, -50]);
+    assert_eq!(ints(&ops::round(&x, -2)), [12300, -12400, 0, 200, 0]);
+    assert_eq!(ints(&ops::round(&x, 2)), ints(&x));
+    let bytes = ops::round(&Array::from([255u8, 5, 15, 25]), -1);
+    assert_eq!(bytes.to_vec::<u8>().unwrap(), [255, 0, 20, 20]);
+}
+
+#[test]
+fn no_axes_reduce_nothing() {
+    let x = Array::from([0, 1, 2, 3]);
+    let none: [i32; 0] = [];
+    assert_eq!(ints(&ops::count_nonzero(&x, none, false)), [0, 1, 1, 1]);
+    let [low, high] = ops::minmax(&x, none, false);
+    assert_eq!((ints(&low), ints(&high)), (ints(&x), ints(&x)));
+}
+
+#[test]
+fn updates_drop_leading_ones() {
+    let zeros = ops::zeros([4, 3], DType::F32);
+    let want = [0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0, 0];
+    assert_eq!(
+        ints(&zeros.clone().at(1).set(ops::ones([1, 1, 3], DType::F32))),
+        want
+    );
+    let rows = Array::from([1, 2]);
+    let set = zeros
+        .clone()
+        .at(&rows)
+        .set(ops::ones([1, 1, 2, 3], DType::F32));
+    assert_eq!(ints(&set.sum(1)), [0, 3, 3, 0]);
+    let wrong = zeros.clone().at(1).set(ops::ones([2, 3], DType::F32));
+    assert!(wrong.check().is_err());
+}
+
+#[test]
+fn diagonals_of_large_planes_and_offsets() {
+    let plane = ops::broadcast_to(&Array::from(1i32), [60_000, 60_000]);
+    assert_eq!(ints(&ops::trace(&plane, 0, 0, 1)), [60_000]);
+    let x = Array::from_slice(&(0..24).collect::<Vec<i32>>(), [2, 3, 4]);
+    assert_eq!(ints(&ops::diagonal(&x, 1, 1, 2)), [1, 6, 11, 13, 18, 23]);
+    assert_eq!(ints(&ops::diagonal(&x, -1, 0, 2)), [12, 16, 20]);
+    assert_eq!(ops::diagonal(&x, 9, 1, 2).shape(), [2, 0]);
+}
+
+#[test]
+fn empty_and_extreme_arguments() {
+    assert_eq!(ops::zeros([2, 0], DType::F32).softmax(-1).shape(), [2, 0]);
+    let empty = ops::median(&ops::zeros([0], DType::F32), None, false);
+    assert!(empty.check().is_err());
+    let x = Array::from([1, 2, 3]);
+    let end = |step| nuvec_core::graph::slice(&x, &[SliceArg::new(None, None, step)]).unwrap();
+    assert_eq!(ints(&end(isize::MAX)), [1]);
+    assert_eq!(ints(&end(isize::MIN)), [3]);
+    let m = array![[1, 2], [3, 4]];
+    for k in [i32::MIN, i32::MAX] {
+        let parts = ops::tril(&m, k) + ops::triu(&m, k);
+        assert_eq!(ints(&parts), ints(&m), "{k}");
+        assert_eq!(ints(&ops::eye(2, None, k, DType::I32)), [0; 4]);
+    }
+}
+
+#[test]
+fn roll_adds_the_shifts_of_one_axis() {
+    let x = array![[0, 1, 2], [3, 4, 5]];
+    assert_eq!(ints(&ops::roll(&x, &[1, 2], None)), [3, 4, 5, 0, 1, 2]);
+    assert_eq!(
+        ints(&ops::roll(&x, &[1, 1], Some(&[1]))),
+        [1, 2, 0, 4, 5, 3]
+    );
+}
+
+#[test]
+fn arange_of_integers_steps_by_whole_numbers() {
+    let range = |a, b, s| ints(&ops::arange_as(a, b, s, DType::I32));
+    assert_eq!(range(0.5, 5.0, 1.5), [0, 2, 4]);
+    assert_eq!(range(5.0, 0.0, -1.5), [5, 3, 1, -1]);
+    assert_eq!(range(0.0, 5.0, 0.5), [0; 10]);
+}
+
+#[test]
+fn einsum_takes_uppercase_letters() {
+    let x = array![[0, 1, 2], [3, 4, 5]];
+    let of = |s: &str| ops::einsum(s, std::slice::from_ref(&x));
+    assert_eq!(ints(&of("AB")), ints(&x));
+    assert_eq!(ints(&of("bA")), [0, 3, 1, 4, 2, 5]);
+    assert_eq!(ints(&of("A...->...A")), [0, 3, 1, 4, 2, 5]);
+    assert!(of("0b").check().is_err());
+}
+
+#[test]
+fn searchsorted_puts_nan_last() {
+    let sorted = Array::from([1.0f32, 2.0, 2.0, 3.0, f32::NAN]);
+    let values = Array::from([f32::NAN, 2.5, 4.0, 2.0, 0.0, f32::INFINITY]);
+    assert_eq!(
+        ints(&ops::searchsorted(&sorted, &values, false)),
+        [4, 3, 4, 1, 0, 4]
+    );
+    assert_eq!(
+        ints(&ops::searchsorted(&sorted, &values, true)),
+        [5, 3, 4, 3, 0, 4]
+    );
+    let empty = ops::zeros([0], DType::F32);
+    assert_eq!(ints(&ops::searchsorted(&empty, &values, false)), [0; 6]);
+    // Every length finds what a linear count does.
+    for n in 0..20 {
+        let a = ops::arange_as(0.0, f64::from(n), 1.0, DType::I32);
+        let v = ops::arange_as(-1.0, 21.0, 1.0, DType::I32);
+        let want: Vec<i32> = (-1..21).map(|v| v.clamp(0, n)).collect();
+        assert_eq!(ints(&ops::searchsorted(&a, &v, false)), want, "{n}");
+    }
+}

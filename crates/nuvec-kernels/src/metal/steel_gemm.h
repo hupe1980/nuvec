@@ -36,6 +36,15 @@ METAL_FUNC int64_t elem_to_loc(
   return loc;
 }
 
+// A caller's batch index: past the end, the last batch.
+METAL_FUNC uint batch_index(uint index, constant const int* shape, int ndim) {
+  uint count = 1;
+  for (int i = 0; i < ndim; i++) {
+    count *= uint(shape[i]);
+  }
+  return min(index, count - 1);
+}
+
 // ── defines.h ──
 // Copyright © 2024 Apple Inc.
 
@@ -1999,7 +2008,13 @@ template <
   // Find block in A, B, C
   const int c_row = tid_y * BM;
   const int c_col = tid_x * BN;
-  const int k_start = params->split_k_partition_size * tid_z;
+
+  // The first partitions take one of the remaining full K tiles each.
+  const int base_tiles = params->gemm_k_iterations_aligned;
+  const int extra_tiles =
+      params->K / BK - base_tiles * params->split_k_partitions;
+  const int k_start =
+      params->split_k_partition_size * tid_z + min(tid_z, extra_tiles) * BK;
 
   const size_t c_row_long = size_t(c_row);
   const size_t c_col_long = size_t(c_col);
@@ -2019,7 +2034,7 @@ template <
   // Prepare threadgroup mma operation
   thread mma_t mma_op(simd_group_id, simd_lane_id);
 
-  int gemm_k_iterations = params->gemm_k_iterations_aligned;
+  const int gemm_k_iterations = base_tiles + (tid_z < extra_tiles);
 
   short tgp_bm = min(BM, params->M - c_row);
   short tgp_bn = min(BN, params->N - c_col);
@@ -2077,21 +2092,18 @@ template <
 
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  if ((tid_z + 1) == (params->split_k_partitions)) {
-    int gemm_k_iter_remaining =
-        (params->K - (k_start + params->split_k_partition_size)) / BK;
-    if (!K_aligned || gemm_k_iter_remaining > 0)
-      gemm_kernel::gemm_loop(
-          As,
-          Bs,
-          gemm_k_iter_remaining,
-          loader_a,
-          loader_b,
-          mma_op,
-          tgp_bm,
-          tgp_bn,
-          leftover_bk,
-          LoopAlignment<false, false, K_aligned>{});
+  if (!K_aligned && tid_z + 1 == params->split_k_partitions) {
+    gemm_kernel::gemm_loop(
+        As,
+        Bs,
+        0,
+        loader_a,
+        loader_b,
+        mma_op,
+        tgp_bm,
+        tgp_bn,
+        leftover_bk,
+        LoopAlignment<false, false, false>{});
   }
 
   if (MN_aligned || (tgp_bm == BM && tgp_bn == BN)) {

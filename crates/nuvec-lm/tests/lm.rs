@@ -8,6 +8,7 @@ use std::path::PathBuf;
 
 use nuvec::{Array, DType, Device, Stream, set_default_stream};
 use nuvec_lm::{GenerateOptions, generate, load_model};
+use nuvec_nn::RopeScaling;
 
 #[path = "common/fixture.rs"]
 mod fixtures;
@@ -82,6 +83,7 @@ fn check_prefills(name: &str, tol: f32, prefill_steps: &[usize]) {
 #[test]
 fn qwen3_matches_mlx_lm() {
     check("qwen3_f32", 1e-4);
+    check("qwen3_h64_f32", 1e-4);
 }
 
 #[test]
@@ -165,7 +167,7 @@ fn gemma4_model_types_read_alike() {
             format!("{{\"model_type\": \"{kind}\", \"vocab_size\": 128, \"text_config\": {text}}}");
         let c = nuvec_lm::Config::from_json(&json::parse(wrapper.as_bytes()).unwrap()).unwrap();
         assert_eq!(c.model_type, "gemma4", "{kind}");
-        assert_eq!(c.gemma4, base.gemma4, "{kind}");
+        assert_eq!(c.gemma, base.gemma, "{kind}");
     }
 }
 
@@ -204,123 +206,6 @@ fn parameter_paths_are_distinct() {
     }
 }
 
-/// A one-token prompt (an empty cache) reusing a removed sequence's slot starts from zero
-/// Gated DeltaNet states: its tokens equal those of the same prompt in a fresh cache.
-#[test]
-fn empty_sequences_reuse_slots_with_zero_states() {
-    use nuvec_lm::{PagedCache, decode_batch};
-    if !gpu() {
-        return;
-    }
-    let (dir, prompt, ..) = fixture("qwen3_5_f32");
-    let model = load_model(&dir).unwrap();
-    let run = |cache: &mut PagedCache| {
-        let id = cache.insert(&model.new_cache()).unwrap();
-        let mut token = prompt[0];
-        let mut out = Vec::new();
-        for _ in 0..4 {
-            let logits = decode_batch(&model, &[token], &[id], cache).unwrap();
-            token = logits.argmax(-1).to_vec::<u32>().unwrap()[0];
-            out.push(token);
-        }
-        cache.remove(id).unwrap();
-        out
-    };
-    let want = run(&mut PagedCache::new(&model, 32, 4, 1).unwrap());
-    let mut cache = PagedCache::new(&model, 32, 4, 1).unwrap();
-    // A longer sequence first, at the same slot.
-    let mut kv = model.new_cache();
-    model
-        .forward(&Array::from_slice(&prompt, [1, prompt.len()]), &mut kv)
-        .eval()
-        .unwrap();
-    let id = cache.insert(&kv).unwrap();
-    decode_batch(&model, &[prompt[1]], &[id], &mut cache)
-        .unwrap()
-        .eval()
-        .unwrap();
-    cache.remove(id).unwrap();
-    assert_eq!(run(&mut cache), want);
-}
-
-/// A paged cache's sliding-window layers hold only their window: grown to 8·W positions,
-/// a sequence keeps at most `⌈(W − 1) / bs⌉ + 1` blocks of the window group, freed
-/// blocks serve another sequence, and every block is free once both are removed; the
-/// tokens equal contiguous decoding's.
-#[test]
-fn window_groups_hold_only_their_window() {
-    use nuvec_lm::{PagedCache, decode_batch};
-    if !gpu() {
-        return;
-    }
-    let (dir, prompt, ..) = fixture("gpt_oss_f32");
-    let model = load_model(&dir).unwrap();
-    let (w, bs) = (4usize, 2usize);
-    let mut cache = PagedCache::new(&model, 64, bs, 2).unwrap();
-    // Layer 0 slides (group 0), layer 1 is full (group 1).
-    let (window_total, window) = cache.free_blocks_in(0).unwrap();
-    assert_eq!(window, Some(w));
-    assert_eq!(cache.free_blocks_in(1).unwrap(), (64, None));
-    let held = |cache: &PagedCache| window_total - cache.free_blocks_in(0).unwrap().0;
-    let most = (w - 1).div_ceil(bs) + 1;
-    // Contiguous greedy decoding, the reference.
-    let greedy = |prompt: &[u32], steps: usize| -> Vec<u32> {
-        let mut kv = model.new_cache();
-        let mut tokens = prompt.to_vec();
-        let mut logits = model.forward(&Array::from_slice(prompt, [1, prompt.len()]), &mut kv);
-        for _ in 0..steps {
-            let last = logits.i((0, -1)).argmax(-1).item::<u32>().unwrap();
-            tokens.push(last);
-            logits = model.forward(&Array::from_slice(&[last], [1, 1]), &mut kv);
-        }
-        tokens[prompt.len()..].to_vec()
-    };
-    let insert = |cache: &mut PagedCache, prompt: &[u32]| {
-        let mut kv = model.new_cache();
-        let (rest, last) = prompt.split_at(prompt.len() - 1);
-        model
-            .forward(&Array::from_slice(rest, [1, rest.len()]), &mut kv)
-            .eval()
-            .unwrap();
-        (cache.insert(&kv).unwrap(), last[0])
-    };
-    let a_prompt = &prompt[..5];
-    let (a, mut a_next) = insert(&mut cache, a_prompt);
-    let (mut b, mut b_next, mut b_out) = (None, 0, Vec::new());
-    let mut a_out = Vec::new();
-    for step in 0..8 * w {
-        let mut ids = vec![a];
-        let mut tokens = vec![a_next];
-        if let Some(b) = b {
-            ids.push(b);
-            tokens.push(b_next);
-        }
-        let logits = decode_batch(&model, &tokens, &ids, &mut cache).unwrap();
-        let next = logits.argmax(-1).to_vec::<u32>().unwrap();
-        a_next = next[0];
-        a_out.push(a_next);
-        if b.is_some() {
-            b_next = next[1];
-            b_out.push(b_next);
-        }
-        assert!(
-            held(&cache) <= most * ids.len(),
-            "step {step}: {} window blocks",
-            held(&cache)
-        );
-        if step == 2 * w {
-            let (id, next) = insert(&mut cache, &prompt[2..9]);
-            (b, b_next) = (Some(id), next);
-        }
-    }
-    assert_eq!(a_out, greedy(a_prompt, a_out.len()));
-    assert_eq!(b_out, greedy(&prompt[2..9], b_out.len()));
-    cache.remove(a).unwrap();
-    cache.remove(b.unwrap()).unwrap();
-    assert_eq!(cache.free_blocks_in(0).unwrap().0, window_total);
-    assert_eq!(cache.free_blocks(), 64);
-}
-
 /// Gemma 4 (sliding and full layers with their own head sizes and RoPE, q/k/v norms,
 /// sandwich norms, GeGLU, the logit soft cap): with per-layer inputs and KV-shared layers
 /// (the `gemma4` wrapper, bfloat16), with K = V full layers (float32, chunked prefill
@@ -332,12 +217,258 @@ fn window_groups_hold_only_their_window() {
 fn gemma4_matches_mlx_lm() {
     check("gemma4_kv_f32", 1e-4);
     check("gemma4_e_f32", 1e-4);
+    check("gemma4_e_h64_f32", 1e-4);
     for name in ["gemma4_e_bf16", "gemma4_d512_bf16"] {
         check_prefills(name, 2e-2, &[2048]);
     }
     for name in ["gemma4_moe_q4", "gemma4_moe_hf"] {
         check_experts(name);
     }
+}
+
+/// Gemma 3 (sliding and full layers with their own RoPE, zero-centred norms) and Gemma 2
+/// (soft caps on the attention scores and the logits).
+#[test]
+fn gemma2_and_gemma3_match_mlx_lm() {
+    check("gemma3_f32", 1e-4);
+    check("gemma3_h64_f32", 1e-4);
+    check("gemma3_text_bf16", 2e-2);
+    check("gemma2_f32", 1e-4);
+    check("gemma2_bf16", 2e-2);
+}
+
+/// Ministral 3's query factor, stepping inside the prompt and between decoded tokens.
+#[test]
+fn ministral3_matches_mlx_lm() {
+    check("ministral3_f32", 1e-4);
+    check("ministral3_bf16", 2e-2);
+}
+
+/// Vision-language checkpoints of supported text models: their text weights under Hugging
+/// Face's and mlx-community's names (and Qwen 3-VL's transposed experts) give the text
+/// model's logits, and a vision tower is not read.
+#[test]
+fn vision_language_wrappers_load_their_text_model() {
+    use nuvec::ops;
+    if !gpu() {
+        return;
+    }
+    let root = std::env::temp_dir().join(format!("nuvec-vl-{}", std::process::id()));
+    for (name, kind, prefix) in [
+        ("qwen3_f32", "qwen3_vl", "model.language_model."),
+        ("qwen3_f32", "qwen3_vl", "language_model.model."),
+        ("qwen3_moe_f32", "qwen3_vl_moe", "model.language_model."),
+    ] {
+        let (dir, prompt, ..) = fixture(name);
+        let out = root.join(kind);
+        std::fs::create_dir_all(&out).unwrap();
+        let text = std::fs::read_to_string(dir.join("config.json")).unwrap();
+        std::fs::write(
+            out.join("config.json"),
+            format!("{{\"model_type\": \"{kind}\", \"tie_word_embeddings\": false, \"text_config\": {text}}}"),
+        )
+        .unwrap();
+        let mut stored = nuvec_io::load_safetensors(dir.join("model.safetensors"))
+            .unwrap()
+            .tensors;
+        let gates: Vec<String> = stored
+            .keys()
+            .filter_map(|k| Some(k.strip_suffix("switch_mlp.gate_proj.weight")?.to_owned()))
+            .collect();
+        for p in gates {
+            let mut take = |n: &str| {
+                let v = stored.remove(&format!("{p}switch_mlp.{n}_proj.weight"));
+                v.unwrap().swapaxes(-1, -2)
+            };
+            let (gate, up, down) = (take("gate"), take("up"), take("down"));
+            stored.insert(
+                format!("{p}experts.gate_up_proj"),
+                ops::concatenate(&[gate, up], -1),
+            );
+            stored.insert(format!("{p}experts.down_proj"), down);
+        }
+        let mut tensors: Vec<(String, Array)> = stored
+            .into_iter()
+            .map(|(k, v)| match k.strip_prefix("model.") {
+                Some(rest) => (format!("{prefix}{rest}"), v),
+                None if prefix.starts_with("model") => (k, v),
+                None => (format!("language_model.{k}"), v),
+            })
+            .collect();
+        tensors.push((
+            "model.visual.patch_embed.weight".into(),
+            ops::zeros([2, 2], DType::F32),
+        ));
+        let named: Vec<(&str, &Array)> = tensors.iter().map(|(k, v)| (k.as_str(), v)).collect();
+        nuvec_io::save_safetensors(out.join("model.safetensors"), &named, &[]).unwrap();
+        let tokens = Array::from_slice(&prompt, [1, prompt.len()]);
+        let logits = |dir: &std::path::Path| {
+            let model = load_model(dir).unwrap();
+            model.forward_uncached(&tokens).to_vec::<f32>().unwrap()
+        };
+        // Transposed experts are strided weights, whose products round differently.
+        for (got, want) in logits(&out).iter().zip(logits(&dir)) {
+            assert!(
+                (got - want).abs() <= 1e-5,
+                "{kind} {prefix}: {got} vs {want}"
+            );
+        }
+    }
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// A wrapped checkpoint whose text tensor is missing or has another shape than its text
+/// configuration gives fails to load, naming the tensor.
+#[test]
+fn a_wrapper_with_wrong_text_tensors_names_the_tensor() {
+    use nuvec::ops;
+    let (dir, ..) = fixture("gemma3_f32");
+    let out = std::env::temp_dir().join(format!("nuvec-vl-wrong-{}", std::process::id()));
+    std::fs::create_dir_all(&out).unwrap();
+    std::fs::copy(dir.join("config.json"), out.join("config.json")).unwrap();
+    let stored = nuvec_io::load_safetensors(dir.join("model.safetensors"))
+        .unwrap()
+        .tensors;
+    let name = "layers.1.self_attn.q_proj.weight";
+    let full = stored.keys().find(|k| k.ends_with(name)).unwrap().clone();
+    for replacement in [None, Some(ops::zeros([64, 32], DType::F32))] {
+        let mut tensors = stored.clone();
+        tensors.remove(&full);
+        tensors.extend(replacement.map(|r| (full.clone(), r)));
+        let named: Vec<(&str, &Array)> = tensors.iter().map(|(k, v)| (k.as_str(), v)).collect();
+        nuvec_io::save_safetensors(out.join("model.safetensors"), &named, &[]).unwrap();
+        let e = load_model(&out).expect_err("loaded").to_string();
+        assert!(e.contains(name), "{e}");
+    }
+    std::fs::remove_dir_all(&out).unwrap();
+}
+
+/// Settings outside their range are errors that name the key, before anything is sized by
+/// them.
+#[test]
+fn out_of_range_family_settings_name_their_key() {
+    use nuvec_io::json;
+    let read = |text: &str| nuvec_lm::Config::from_json(&json::parse(text.as_bytes()).unwrap());
+    let base = r#""hidden_size": 64, "intermediate_size": 64, "num_attention_heads": 4,
+        "num_key_value_heads": 4, "head_dim": 16, "vocab_size": 8, "rms_norm_eps": 1e-6"#;
+    let refused = |kind: &str, layers: u64, key: &str, setting: &str| {
+        let text = format!(
+            "{{\"model_type\": \"{kind}\", {base}, \"num_hidden_layers\": {layers}{setting}}}"
+        );
+        let e = read(&text).err().unwrap_or_else(|| panic!("read: {text}"));
+        assert!(e.to_string().contains(key), "{kind} {setting}: {e}");
+    };
+    for (kind, key) in [
+        ("gemma2", "attn_logit_softcapping"),
+        ("gemma2", "final_logit_softcapping"),
+        ("gemma4", "final_logit_softcapping"),
+        ("gemma2", "query_pre_attn_scalar"),
+        ("gemma3_text", "query_pre_attn_scalar"),
+    ] {
+        for value in ["0", "-1.5", "1e300"] {
+            if (key, value) != ("query_pre_attn_scalar", "1e300") {
+                refused(kind, 24, key, &format!(", \"{key}\": {value}"));
+            }
+        }
+    }
+    for value in ["0", "-1"] {
+        let key = "sliding_window_pattern";
+        refused("gemma3_text", 1, key, &format!(", \"{key}\": {value}"));
+    }
+    let positions = "original_max_position_embeddings";
+    for (key, rope) in [
+        (positions, r#""llama_4_scaling_beta": 0.1"#),
+        (
+            positions,
+            r#""llama_4_scaling_beta": 0.1, "original_max_position_embeddings": 0"#,
+        ),
+        (
+            "llama_4_scaling_beta",
+            r#""original_max_position_embeddings": 8"#,
+        ),
+        (
+            "llama_4_scaling_beta",
+            r#""original_max_position_embeddings": 8, "llama_4_scaling_beta": 1e300"#,
+        ),
+    ] {
+        let rope = format!(", \"rope_parameters\": {{\"rope_theta\": 1e6, {rope}}}");
+        refused("ministral3", 1, key, &rope);
+    }
+    for kind in ["gemma2", "gemma3_text", "qwen3", "ministral3"] {
+        refused(kind, 4_294_967_295, "num_hidden_layers", "");
+    }
+}
+
+/// Llama and Mistral attend within a window only on the layers `layer_types` names.
+#[test]
+fn llama_layers_may_slide() {
+    let read = |kind: &str, more: &str| {
+        let text = format!(
+            r#"{{"model_type": "{kind}", "hidden_size": 64, "intermediate_size": 64,
+            "num_hidden_layers": 2, "num_attention_heads": 4, "vocab_size": 8,
+            "sliding_window": 16{more}}}"#
+        );
+        nuvec_lm::Config::from_json(&nuvec_io::json::parse(text.as_bytes()).unwrap()).unwrap()
+    };
+    let types = r#", "layer_types": ["sliding_attention", "full_attention"]"#;
+    for kind in ["llama", "mistral"] {
+        assert_eq!(read(kind, types).layer_windows, [Some(16), None]);
+        assert_eq!(read(kind, "").layer_windows, [None, None]);
+    }
+}
+
+/// Configurations as the Hub's checkpoints write them: a wrapper's own end-of-sequence ids,
+/// multimodal RoPE read as plain RoPE, scalings in `rope_parameters`, Gemma 3's defaults,
+/// and an unknown text model named in the error.
+#[test]
+fn wrapper_configurations_read_as_their_text_model() {
+    use nuvec_io::json;
+    let read = |text: &str| nuvec_lm::Config::from_json(&json::parse(text.as_bytes()).unwrap());
+    let g = read(
+        r#"{"model_type": "gemma3", "eos_token_id": [1, 106], "text_config": {"eos_token_id": 1,
+        "hidden_size": 2560, "intermediate_size": 10240, "num_hidden_layers": 34}}"#,
+    )
+    .unwrap();
+    assert_eq!(g.eos_token_ids, [1, 106]);
+    let heads = (
+        g.num_attention_heads,
+        g.num_key_value_heads,
+        g.head_dim,
+        g.vocab_size,
+    );
+    assert_eq!(heads, (8, 4, 256, 262_208));
+    assert_eq!(g.layer_windows[4..7], [Some(512), None, Some(512)]);
+    let base = r#""hidden_size": 64, "intermediate_size": 64, "num_hidden_layers": 1,
+        "num_attention_heads": 4, "vocab_size": 8"#;
+    let q = read(&format!(
+        r#"{{"model_type": "qwen2_5_vl", "eos_token_id": 3, {base},
+        "rope_scaling": {{"type": "mrope", "mrope_section": [2, 3, 3]}}}}"#
+    ))
+    .unwrap();
+    assert_eq!(
+        (q.model_type.as_str(), &q.rope_scaling),
+        ("qwen2", &RopeScaling::None)
+    );
+    let q = read(&format!(
+        r#"{{"model_type": "qwen3_vl", "eos_token_id": null,
+        "text_config": {{"eos_token_id": 7, {base}}}}}"#
+    ))
+    .unwrap();
+    assert_eq!(
+        (q.model_type.as_str(), &q.eos_token_ids[..]),
+        ("qwen3", &[7][..])
+    );
+    let l = read(&format!(
+        r#"{{"model_type": "llama", {base},
+        "rope_parameters": {{"rope_type": "linear", "factor": 4.0, "rope_theta": 5.0}}}}"#
+    ))
+    .unwrap();
+    assert_eq!(l.rope_scaling, RopeScaling::Linear { factor: 4.0 });
+    let e = read(&format!(
+        r#"{{"model_type": "mistral3", "text_config": {{"model_type": "mistral4", {base}}}}}"#
+    ))
+    .unwrap_err();
+    assert!(e.to_string().contains("\"mistral4\""), "{e}");
 }
 
 /// A sliding-window layer's cache keeps its window and slack only: prefilled in chunks
@@ -510,30 +641,21 @@ fn hugging_face_lfm2_moe_checkpoints_are_sanitized() {
     check("lfm2_moe_hf", 1e-4);
 }
 
-/// Granite 4 and LFM2 keep states that cannot be paged: the paged `Batcher` refuses them,
-/// naming the family; a quantized KV cache quantizes their attention layers and leaves the
+/// Of Granite 4 and LFM2 a quantized KV cache quantizes the attention layers and leaves the
 /// states as they are.
 #[test]
-fn granite4_and_lfm2_refuse_paging() {
-    use nuvec_lm::{Batcher, BatcherOptions, KvQuant};
+fn granite4_and_lfm2_quantize_their_attention_caches() {
+    use nuvec_lm::KvQuant;
     if !gpu() {
         return;
     }
-    for (name, family) in [
-        ("granite4_moe_f32", "granitemoehybrid"),
-        ("lfm2_f32", "lfm2"),
-        ("lfm2_moe_f32", "lfm2_moe"),
-    ] {
+    for name in ["granite4_moe_f32", "lfm2_f32", "lfm2_moe_f32"] {
         let (dir, prompt, ..) = fixture(name);
         let model = load_model(&dir).unwrap();
         let options = GenerateOptions {
             max_tokens: 4,
             ..Default::default()
         };
-        let Err(err) = Batcher::new(&model, BatcherOptions::default()) else {
-            panic!("{name}: the paged Batcher not refused")
-        };
-        assert!(err.to_string().contains(family), "{name}: {err}");
         let quantized = GenerateOptions {
             kv_quant: Some(KvQuant {
                 group_size: 32,
@@ -746,164 +868,24 @@ fn logits_are_bit_identical_across_processes() {
     );
 }
 
-/// At head size 512 (Gemma 4 26B-A4B's full layers), a paged step's logits equal one-token
-/// decoding's over the contiguous cache bit for bit, for each sequence of a batch: below
-/// 1,024 keys MLX decodes those layers with its composition, not the vector kernel.
-#[test]
-fn paged_decode_at_head_512_equals_contiguous_decode() {
-    nuvec::with_row_exact(|| {
-        use nuvec_lm::{PagedCache, decode_batch};
-        if !gpu() {
-            return;
-        }
-        let (dir, prompt, ..) = fixture("gemma4_d512_bf16");
-        let model = load_model(&dir).unwrap();
-        let bits = |a: &Array| {
-            a.astype(DType::F32)
-                .view(DType::U32)
-                .to_vec::<u32>()
-                .unwrap()
-        };
-        let prompts: Vec<Vec<u32>> = [prompt.len(), 3, prompt.len() * 2]
-            .iter()
-            .map(|&n| prompt.iter().cycle().take(n).copied().collect())
-            .collect();
-        let mut cache = PagedCache::new(&model, 64, 8, 3).unwrap();
-        let mut want = Vec::new();
-        let mut ids = Vec::new();
-        for p in &prompts {
-            let mut kv = model.new_cache();
-            let head = Array::from_slice(&p[..p.len() - 1], [1, p.len() - 1]);
-            let _ = model.forward(&head, &mut kv).check().unwrap();
-            ids.push(cache.insert(&kv).unwrap());
-            let last = Array::from_slice(&p[p.len() - 1..], [1, 1]);
-            want.push(bits(&model.forward(&last, &mut kv).i((.., -1))));
-        }
-        let tokens: Vec<u32> = prompts.iter().map(|p| *p.last().unwrap()).collect();
-        let logits = decode_batch(&model, &tokens, &ids, &mut cache).unwrap();
-        for (r, want) in want.iter().enumerate() {
-            let r = r as i32;
-            assert!(
-                bits(&logits.i(r..r + 1)) == *want,
-                "sequence {r}: logits differ"
-            );
-        }
-    });
-}
-
-/// Batched greedy decoding over a paged cache gives each sequence the tokens it gets alone:
-/// sequences of different lengths, one leaving early, and its blocks (and state slot)
-/// reused by a new one.
-#[test]
-fn paged_batched_decoding_equals_decoding_each_sequence_alone() {
-    use nuvec_lm::{PagedCache, decode_batch};
-    if !gpu() {
-        return;
-    }
-    // Hybrids keep their Gated DeltaNet states at state slots.
-    for name in [
-        "qwen3_f32",
-        "llama_bf16",
-        "qwen3_moe_f32",
-        "qwen3_5_f32",
-        "qwen3_5_moe_f32",
-        "gpt_oss_f32",
-        "gemma4_e_f32",
-        "gemma4_kv_f32",
-    ] {
-        let (dir, prompt, ..) = fixture(name);
-        let model = load_model(&dir).unwrap();
-        let prompts: Vec<Vec<u32>> = [prompt.len(), prompt.len() / 2, 3, prompt.len() * 2]
-            .iter()
-            .map(|&n| prompt.iter().cycle().take(n.max(2)).copied().collect())
-            .collect();
-        let steps = 12;
-        let alone: Vec<Vec<u32>> = prompts
-            .iter()
-            .map(|p| {
-                let options = GenerateOptions {
-                    max_tokens: steps,
-                    ..Default::default()
-                };
-                generate(&model, p, options)
-                    .unwrap()
-                    .collect::<nuvec::Result<_>>()
-                    .unwrap()
-            })
-            .collect();
-        // Prefill all but the last prompt token into a contiguous cache, then page it.
-        let mut cache = PagedCache::new(&model, 64, 8, 4).unwrap();
-        let add = |cache: &mut PagedCache, p: &[u32]| {
-            let mut kv = model.new_cache();
-            let head = Array::from_slice(&p[..p.len() - 1], [1, p.len() - 1]);
-            let _ = model.forward(&head, &mut kv).check().unwrap();
-            cache.insert(&kv).unwrap()
-        };
-        // The first three decode together; the fourth joins when the second leaves.
-        let mut live: Vec<(usize, usize, u32)> = (0..3)
-            .map(|i| (i, add(&mut cache, &prompts[i]), *prompts[i].last().unwrap()))
-            .collect();
-        let mut got: Vec<Vec<u32>> = vec![Vec::new(); prompts.len()];
-        while !live.is_empty() {
-            let tokens: Vec<u32> = live.iter().map(|&(_, _, t)| t).collect();
-            let ids: Vec<usize> = live.iter().map(|&(_, id, _)| id).collect();
-            let logits = decode_batch(&model, &tokens, &ids, &mut cache).unwrap();
-            let next = logits.argmax(-1).to_vec::<u32>().unwrap();
-            for (entry, &t) in live.iter_mut().zip(&next) {
-                got[entry.0].push(t);
-                entry.2 = t;
-            }
-            let mut finished = Vec::new();
-            for &(i, id, _) in &live {
-                let limit = if i == 1 { steps / 2 } else { steps };
-                if got[i].len() == limit {
-                    finished.push((i, id));
-                }
-            }
-            for (i, id) in finished {
-                cache.remove(id).unwrap();
-                live.retain(|&(j, _, _)| j != i);
-                if i == 1 {
-                    live.push((3, add(&mut cache, &prompts[3]), *prompts[3].last().unwrap()));
-                }
-            }
-        }
-        for (i, want) in alone.iter().enumerate() {
-            let want = if i == 1 {
-                &want[..steps / 2]
-            } else {
-                &want[..]
-            };
-            assert_eq!(got[i], want, "{name}: sequence {i}");
-        }
-        assert!(
-            cache.is_empty() && cache.free_blocks() == 64,
-            "{name}: blocks returned"
-        );
-    }
-}
-
 /// A batcher serves more requests than its batch, each getting its solo greedy tokens (up
-/// to an end-of-sequence token), also when a small cache forces preemptions.
+/// to an end-of-sequence token).
 #[test]
 fn batcher_serves_each_request_its_solo_tokens() {
     use nuvec_lm::{Batcher, BatcherOptions, Event, FinishReason};
     if !gpu() {
         return;
     }
-    for (name, blocks) in [
-        ("qwen3_f32", 64),
-        ("qwen3_f32", 9),
-        ("qwen3_moe_f32", 64),
-        ("qwen3_5_f32", 64),
-        ("qwen3_5_f32", 9),
-        ("gpt_oss_f32", 64),
-        ("gpt_oss_f32", 9),
-        ("gpt_oss_bf16", 64),
-        ("gpt_oss_mxfp4", 64),
-        ("gemma4_e_f32", 64),
-        ("gemma4_e_bf16", 64),
-        ("gemma4_moe_q4", 64),
+    for name in [
+        "qwen3_f32",
+        "qwen3_moe_f32",
+        "qwen3_5_f32",
+        "gpt_oss_f32",
+        "gpt_oss_bf16",
+        "gpt_oss_mxfp4",
+        "gemma4_e_f32",
+        "gemma4_e_bf16",
+        "gemma4_moe_q4",
     ] {
         let (dir, prompt, ..) = fixture(name);
         let model = load_model(&dir).unwrap();
@@ -919,8 +901,6 @@ fn batcher_serves_each_request_its_solo_tokens() {
         let mut batcher = Batcher::new(
             &model,
             BatcherOptions {
-                blocks: Some(blocks),
-                block_size: 4,
                 max_batch: 3,
                 ..Default::default()
             },
@@ -947,14 +927,10 @@ fn batcher_serves_each_request_its_solo_tokens() {
             most = most.max(batcher.running());
         }
         assert!(most <= 3, "{name}: batch limit");
-        assert_eq!(
-            batcher.preemptions() > 0,
-            blocks < 64,
-            "{name} ({blocks} blocks): preemptions"
-        );
         for (i, (p, max)) in requests.iter().enumerate() {
             let options = GenerateOptions {
                 max_tokens: *max,
+                row_exact: true,
                 ..Default::default()
             };
             let alone: Vec<u32> = generate(&model, p, options)
@@ -962,7 +938,7 @@ fn batcher_serves_each_request_its_solo_tokens() {
                 .collect::<nuvec::Result<_>>()
                 .unwrap();
             // Both end at an end-of-sequence token without emitting it.
-            assert_eq!(got[i], alone, "{name} ({blocks} blocks): request {i}");
+            assert_eq!(got[i], alone, "{name}: request {i}");
             let reason = if alone.len() < *max {
                 FinishReason::EndOfSequence
             } else {
@@ -994,6 +970,7 @@ fn batched_prefill_gives_each_request_its_solo_tokens() {
         let model = load_model(&dir).unwrap();
         let options = GenerateOptions {
             max_tokens: 12,
+            row_exact: true,
             ..Default::default()
         };
         let prompts: Vec<Vec<u32>> = (0..4)
@@ -1002,19 +979,13 @@ fn batched_prefill_gives_each_request_its_solo_tokens() {
         let mut batcher = Batcher::new(
             &model,
             BatcherOptions {
-                blocks: Some(4 * 108 / 8 + 4),
-                block_size: 8,
                 max_batch: 4,
                 ..Default::default()
             },
         )
         .unwrap();
         for p in &prompts {
-            let options = GenerateOptions {
-                row_exact: true,
-                ..options.clone()
-            };
-            batcher.submit(p.clone(), options).unwrap();
+            batcher.submit(p.clone(), options.clone()).unwrap();
         }
         let mut got: Vec<Vec<u32>> = vec![Vec::new(); prompts.len()];
         while batcher.is_busy() {
@@ -1070,8 +1041,6 @@ fn seeded_sampling_is_reproducible_alone_and_batched() {
     let mut batcher = Batcher::new(
         &model,
         BatcherOptions {
-            blocks: Some(64),
-            block_size: 8,
             max_batch: 3,
             ..Default::default()
         },
@@ -1380,6 +1349,9 @@ fn speculative_decoding_keeps_the_greedy_output() {
         "qwen3_5_moe_f32",
         "gpt_oss_f32",
         "gemma4_e_f32",
+        "gemma2_f32",
+        "gemma3_f32",
+        "ministral3_f32",
         "granite4_moe_f32",
         "granite4_dense_f32",
         "lfm2_f32",
@@ -2056,8 +2028,8 @@ fn forward_rejects_a_cache_of_another_length() {
     assert!(model.forward(&tokens, &mut cache).check().is_err());
 }
 
-/// The end-of-sequence ids are the union of `config.json`'s and
-/// `generation_config.json`'s (as mlx-lm's stop set, recorded by `lm_fixtures.py`);
+/// `generation_config.json`'s end-of-sequence ids replace `config.json`'s (as in mlx-lm,
+/// recorded by `lm_fixtures.py`);
 /// `generate` and the batcher stop at either without yielding it.
 #[test]
 fn generation_stops_at_either_files_end_of_sequence_ids() {
@@ -2116,8 +2088,6 @@ fn generation_stops_at_either_files_end_of_sequence_ids() {
         let mut batcher = Batcher::new(
             &model,
             BatcherOptions {
-                blocks: Some(16),
-                block_size: 8,
                 max_batch: 2,
                 ..Default::default()
             },
@@ -2210,8 +2180,6 @@ fn sampler_settings_are_checked_and_filters_chain_as_mlx_lm() {
     let mut batcher = Batcher::new(
         &model,
         BatcherOptions {
-            blocks: Some(16),
-            block_size: 8,
             max_batch: 2,
             ..Default::default()
         },
@@ -3368,67 +3336,53 @@ fn prompt_caches_load_mlx_lm_files_and_round_trip() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-/// Lanes of independent sequences, a decode step built inside `with_row_exact` and evaluated
-/// outside it (as a server samples), give each lane its solo decode's logits bit for bit for
-/// 10 steps: dense, and mixtures of experts with and without a shared expert. (These tiny
-/// shapes do not separate the kernels; `row_independence.rs` `built_inside` does.)
+/// Files whose caches cannot belong to the model are errors, not panics or wrong caches.
 #[test]
-fn lanes_built_in_row_exact_equal_solo_decoding() {
-    use nuvec_lm::{PagedCache, decode_batch};
-    if !gpu() {
-        return;
-    }
-    let bits = |a: &Array| {
-        a.astype(DType::F32)
-            .view(DType::U32)
-            .to_vec::<u32>()
-            .unwrap()
-    };
-    for name in [
-        "qwen3_5_q4",
-        "qwen3_5_moe_q4",
-        "qwen3_moe_q4",
-        "gemma4_moe_q4",
-    ] {
-        let (dir, prompt, ..) = fixture(name);
-        let model = load_model(&dir).unwrap();
-        for lanes in [2, 3, 4] {
-            let mut cache = PagedCache::new(&model, 64, 8, lanes).unwrap();
-            let (mut solo, mut ids, mut tokens) = (Vec::new(), Vec::new(), Vec::new());
-            for i in 0..lanes {
-                let p: Vec<u32> = prompt
-                    .iter()
-                    .cycle()
-                    .skip(i)
-                    .take(prompt.len() + i)
-                    .copied()
-                    .collect();
-                let mut kv = model.new_cache();
-                let head = Array::from_slice(&p[..p.len() - 1], [1, p.len() - 1]);
-                let _ = model.forward(&head, &mut kv).check().unwrap();
-                ids.push(cache.insert(&kv).unwrap());
-                solo.push(kv);
-                tokens.push(*p.last().unwrap());
+fn prompt_caches_that_do_not_fit_are_refused() {
+    use nuvec_lm::load_prompt_cache;
+    let (dir, ..) = fixture("qwen3_f32");
+    let model = load_model(&dir).unwrap();
+    let layers = model.config.num_hidden_layers;
+    let file = std::env::temp_dir().join(format!("nuvec-bad-cache-{}", std::process::id()));
+    let load = |layers: usize, class: &str, shape: &[i32], state: &[i32]| {
+        let mut tensors = std::collections::BTreeMap::new();
+        let mut meta = std::collections::BTreeMap::new();
+        for i in 0..layers {
+            meta.insert(format!("1.{i}"), class.to_string());
+            for side in 0..2 {
+                let a = nuvec::ops::zeros(shape, nuvec::DType::F32);
+                tensors.insert(format!("{i}.{side}"), a);
             }
-            for step in 0..10 {
-                let logits =
-                    nuvec::with_row_exact(|| decode_batch(&model, &tokens, &ids, &mut cache))
-                        .unwrap();
-                let logits = bits(&logits);
-                let vocab = logits.len() / lanes;
-                for (r, kv) in solo.iter_mut().enumerate() {
-                    let x = Array::from_slice(&[tokens[r]], [1, 1]);
-                    let one = nuvec::with_row_exact(|| model.forward(&x, kv).i((.., -1)));
-                    assert!(
-                        logits[r * vocab..(r + 1) * vocab] == bits(&one)[..],
-                        "{name}, {lanes} lanes, step {step}: lane {r} differs from its solo decode"
-                    );
-                    // A varied next token per lane.
-                    tokens[r] = (one.argmax(-1).item::<u32>().unwrap() + step) % 100;
-                }
+            for (j, v) in state.iter().enumerate() {
+                tensors.insert(format!("{i}.{}", j + 2), Array::from_slice(&[*v], [1]));
             }
         }
+        let tensors: Vec<_> = tensors.iter().map(|(k, a)| (k.as_str(), a)).collect();
+        let meta: Vec<_> = meta.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        nuvec_io::save_safetensors(&file, &tensors, &meta).unwrap();
+        load_prompt_cache(&file, &model).map(|(c, _)| c.len())
+    };
+    let shape = &[1, 2, 256, 8];
+    assert_eq!(load(layers, "KVCache", shape, &[200]).unwrap(), layers);
+    let rotating = "RotatingKVCache";
+    load(layers, rotating, shape, &[300, 0, 256, 44]).unwrap();
+    for (layers, class, shape, state) in [
+        (layers - 1, "KVCache", &shape[..], &[200][..]),
+        (layers, "KVCache", shape, &[400]),
+        (layers, "KVCache", shape, &[-1]),
+        (layers, "KVCache", &[256], &[200]),
+        (layers, rotating, &[256], &[300, 0, 256, 44]),
+        (layers, rotating, shape, &[300, 0, 256, 257]),
+        (layers, rotating, shape, &[300, 0, 256, -1]),
+        (layers, rotating, shape, &[-300, 0, 256, 44]),
+        (layers, rotating, shape, &[300, 0, 0, 44]),
+    ] {
+        assert!(
+            load(layers, class, shape, state).is_err(),
+            "{layers} {class} {shape:?} {state:?}"
+        );
     }
+    std::fs::remove_file(&file).ok();
 }
 
 /// mlx-lm's quantized KV caches (`kv_bits`, `kv_group_size`, `quantized_kv_start`), quantized
@@ -3570,10 +3524,10 @@ fn kv_quant_cache_bytes() {
 }
 
 /// Invalid KV quantizations are refused: bits and groups MLX does not quantize with, head
-/// dimensions that are not multiples of the group, and the paged `Batcher`.
+/// dimensions that are not multiples of the group (a batcher finishes only that request).
 #[test]
 fn kv_quant_refusals() {
-    use nuvec_lm::{Batcher, BatcherOptions, KvQuant};
+    use nuvec_lm::{Batcher, BatcherOptions, Event, FinishReason, KvQuant};
     if !gpu() {
         return;
     }
@@ -3599,10 +3553,10 @@ fn kv_quant_refusals() {
         generate(&model, &prompt, options(8, 32)).and_then(|g| g.collect());
     assert!(ids.is_err(), "head dimension 16");
     let mut batcher = Batcher::new(&model, BatcherOptions::default()).unwrap();
-    assert!(
-        batcher.submit(prompt.clone(), options(8, 32)).is_err(),
-        "batcher"
-    );
+    let bad = batcher.submit(prompt.clone(), options(8, 32)).unwrap();
+    let events = batcher.step().unwrap();
+    let failed = |e: &Event| matches!(e, Event::Finished { id, reason: FinishReason::Error(_) } if *id == bad);
+    assert!(events.iter().any(failed), "{events:?}");
 }
 
 /// Speculative decoding with a quantized cache gives plain greedy generation's tokens with

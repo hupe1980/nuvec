@@ -257,6 +257,10 @@ pub(crate) fn logsumexp(a: &Array, axes: &[isize], keepdims: bool) -> Result<Arr
 /// and rounded once.
 pub(crate) fn softmax(a: &Array, axes: &[isize], precise: bool) -> Result<Array> {
     let a = astype(a, at_least_float(a.dtype()))?;
+    if a.size() == 0 {
+        // The sum checks the axes.
+        return sum(&a, axes, true).map(|_| a);
+    }
     let op = crate::fast::imp::FastOp::Softmax { precise };
     if last_axis_only(&a, axes) && op.has_kernel(std::slice::from_ref(&a)) {
         return single(Primitive::Fast(op), [a]);
@@ -743,7 +747,8 @@ pub(crate) fn constant(shape: &[usize], dtype: DType, value: Canon) -> Result<Ar
 }
 
 /// Evenly spaced values `start, start + step, …` below `stop` (above it for negative
-/// steps), converted to `dtype`. The length is `ceil((stop - start) / step)`, as in MLX.
+/// steps), converted to `dtype`. The length is `ceil((stop - start) / step)`, and integers
+/// step by the difference of the first two, as in MLX.
 pub(crate) fn arange(start: f64, stop: f64, step: f64, dtype: DType) -> Result<Array> {
     let invalid = |msg: &str| Err(Error::InvalidArgument(format!("arange: {msg}")));
     if dtype == DType::Bool {
@@ -764,6 +769,10 @@ pub(crate) fn arange(start: f64, stop: f64, step: f64, dtype: DType) -> Result<A
             return invalid("maximum size exceeded");
         }
         real.max(0.0) as usize
+    };
+    let (start, step) = match dtype.category() {
+        Category::Float | Category::Complex => (start, step),
+        _ => (start.trunc(), (start + step).trunc() - start.trunc()),
     };
     let bytes = shape::checked_nbytes(&[len], dtype.size())?;
     // An upload to CUDA waits for the copy, a kernel does not.
@@ -969,18 +978,17 @@ pub(crate) fn repeat(a: &Array, repeats: usize, axis: Option<isize>) -> Result<A
     )
 }
 
-/// `a` in row-major memory: itself if it already is, else a copy (MLX's `contiguous`).
 /// The body of [`crate::ops::copy`] (the `Copy` primitive).
 pub(crate) fn copy(a: &Array) -> Result<Array> {
     crate::primitive::copy(a)
 }
 
+/// `a` in row-major memory: itself if it already is, else a copy (MLX's `contiguous`).
 pub(crate) fn contiguous(a: &Array) -> Result<Array> {
-    if a.flags().row_contiguous {
-        return Ok(a.clone());
+    match a.flags().row_contiguous {
+        true => Ok(a.clone()),
+        false => copy(a),
     }
-    let shape: Vec<isize> = a.dims().iter().map(|&d| d as isize).collect();
-    reshape(&reshape(a, &[-1])?, &shape)
 }
 
 #[cfg(test)]
@@ -994,6 +1002,20 @@ mod tests {
         let out = f();
         out.eval().unwrap();
         live::count() - before
+    }
+
+    #[test]
+    fn contiguous_never_returns_a_strided_view() {
+        let x = arange(0.0, 12.0, 1.0, DType::I32).unwrap();
+        let every = |step| slice(&x, &[crate::SliceArg::new(None, None, step)]).unwrap();
+        let one = arange(1.0, 2.0, 1.0, DType::I32).unwrap();
+        for view in [every(2), every(-1), broadcast_to(&one, &[5]).unwrap()] {
+            let dense = contiguous(&view).unwrap();
+            dense.eval().unwrap();
+            assert!(dense.flags().row_contiguous);
+            let values = |a: &Array| a.to_vec::<i32>().unwrap();
+            assert_eq!(values(&dense), values(&view));
+        }
     }
 
     #[test]

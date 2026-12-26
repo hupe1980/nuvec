@@ -27,6 +27,7 @@ link = "@/docs/transforms.md"
 "Rust Metal" = ["crates/nuvec-core/tests/autodiff.rs::gradients_on_the_gpu_match_the_cpu", "crates/nuvec-core/tests/vmap.rs::vmap_on_the_gpu_matches_the_cpu"]
 "Rust CUDA" = ["crates/nuvec-core/tests/gpu_primitives.rs::gradients"]
 "Python" = ["python/tests/test_transforms.py::test_higher_order", "python/tests/test_transforms.py::test_vmap"]
+"Node.js" = { limit = "Gradients on the CPU", tests = ["javascript/tests/portable.mjs"] }
 "Browser" = { limit = "Gradients on the CPU", tests = ["javascript/tests/portable.mjs"] }
 
 [[row]]
@@ -72,8 +73,8 @@ link = "@/docs/llm.md"
 
 [[row]]
 name = "Continuous batching"
-link = "@/docs/llm.md"
-"Rust Metal" = ["crates/nuvec-lm/tests/batcher.rs::paged_cache_edge_cases"]
+link = "@/docs/serving.md"
+"Rust Metal" = ["crates/nuvec-lm/tests/batcher.rs::four_requests_yield_the_tokens_of_each_alone"]
 "Rust CUDA" = ["crates/nuvec-lm/tests/batcher.rs::four_requests_yield_the_tokens_of_each_alone"]
 
 [[row]]

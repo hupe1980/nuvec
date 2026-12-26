@@ -80,7 +80,8 @@ fn scan_owner(
         &ops::arange(first as f64, last as f64, 1.0, DType::I32)?,
         &index_shape,
     )?;
-    let fill = if reverse { n as f64 } else { -1.0 };
+    // An integer: a float would make the indices float32.
+    let fill = if reverse { n as i64 } else { -1 };
     let masked = where_(&equal(&in_window, &extreme_window)?, &iota, fill)?;
     let a = Some(axis as isize);
     let owner = if reverse {
@@ -496,7 +497,7 @@ impl Primitive {
                     (BinaryOp::LogAddExp, _) => {
                         multiply(v, subtract(1, ops::sigmoid(&subtract(a, b)?)?)?)?
                     }
-                    // MLX's: `b · a^(b − 1)`, and `log(a) · a^b` (0 where `a ≤ 0`).
+                    // MLX's: `b · a^(b − 1)`, and `log(a) · a^b` (0 where `a^b` is).
                     (BinaryOp::Power, 0) => multiply(
                         v,
                         multiply(
@@ -505,8 +506,7 @@ impl Primitive {
                         )?,
                     )?,
                     (BinaryOp::Power, _) => {
-                        let positive = greater(a, 0)?;
-                        let log_a = ops::log(&where_(&positive, a, 1)?)?;
+                        let log_a = ops::log(&where_(&equal(out, 0)?, 1, a)?)?;
                         multiply(v, multiply(log_a, out)?)?
                     }
                     // ∂atan2(a, b) = (b, −a) / (a² + b²)
@@ -759,6 +759,7 @@ impl Primitive {
             | Self::ArgReduce { .. }
             | Self::RandomBits { .. }
             | Self::Arange { .. }
+            | Self::FileRows(_)
             | Self::SortedOffsets { .. } => Ok(vec![None]),
             Self::View(_) | Self::ToFp8 | Self::FromFp8(_) => match wanted[0] {
                 true => Err(Error::InvalidArgument(format!(
@@ -1040,6 +1041,7 @@ impl Primitive {
             | Self::ArgReduce { .. }
             | Self::RandomBits { .. }
             | Self::Arange { .. }
+            | Self::FileRows(_)
             | Self::SortedOffsets { .. } => {
                 one(zeros_like(out))
             }

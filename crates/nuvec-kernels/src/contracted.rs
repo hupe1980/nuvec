@@ -7,7 +7,7 @@
 /// compiled as MLX compiles them.
 const CONTRACTED: &[&str] = &[
     "sdpa.metal",
-    "paged_attention.metal",
+    "attention_step.metal",
     "sdpa_quantized.metal",
     "quantized.metal",
     "fp_quantized.metal",

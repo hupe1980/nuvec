@@ -1,0 +1,1 @@
+[TOOL_CALLS][{"name": "f", "arguments": {"s": "Oslo"}, "id": "abc"}, {"name": "ls", "arguments": {}}]

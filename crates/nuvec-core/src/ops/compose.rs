@@ -3,7 +3,7 @@
 
 use std::panic::Location;
 
-use super::{arrays_of, imp, isize_axes, resolve_pair};
+use super::{arrays_of, imp, isize_axes};
 use crate::axes::Axes;
 use crate::scalar::ScalarOrArray;
 use crate::transforms::IntoResult;
@@ -223,7 +223,7 @@ fn logical(
     let (a, b) = (a.into(), b.into());
     let inputs = arrays_of(&a, &b);
     Array::sticky(name, Location::caller(), &inputs, || {
-        let (a, b) = resolve_pair(&a, &b)?;
+        let (a, b) = crate::scalar::resolve(a.clone(), b.clone())?;
         f(
             &imp::astype(&a, DType::Bool)?,
             &imp::astype(&b, DType::Bool)?,
@@ -557,10 +557,12 @@ pub fn count_nonzero(a: &Array, axes: impl Axes, keepdims: bool) -> Array {
     let spec = axes.axes_spec();
     sticky1("count_nonzero", a, || {
         let axes = isize_axes(&spec.sorted(a.ndim())?);
-        imp::astype(
-            &imp::sum(&imp::not_equal(a, 0)?, &axes, keepdims)?,
-            DType::I32,
-        )
+        let counts = imp::not_equal(a, 0)?;
+        let counts = match axes.is_empty() {
+            true => counts,
+            false => imp::sum(&counts, &axes, keepdims)?,
+        };
+        imp::astype(&counts, DType::I32)
     })
 }
 
@@ -568,11 +570,13 @@ pub fn count_nonzero(a: &Array, axes: impl Axes, keepdims: bool) -> Array {
 #[track_caller]
 pub fn minmax(a: &Array, axes: impl Axes, keepdims: bool) -> [Array; 2] {
     let spec = axes.axes_spec();
-    let axes = || spec.sorted(a.ndim()).map(|x| isize_axes(&x));
-    [
-        sticky1("minmax", a, || imp::min(a, &axes()?, keepdims)),
-        sticky1("minmax", a, || imp::max(a, &axes()?, keepdims)),
-    ]
+    let over = |reduce: fn(&Array, &[isize], bool) -> Result<Array>| {
+        sticky1("minmax", a, || match &*spec.sorted(a.ndim())? {
+            [] => Ok(a.clone()),
+            axes => reduce(a, &isize_axes(axes), keepdims),
+        })
+    };
+    [over(imp::min), over(imp::max)]
 }
 
 /// # Element-wise compositions (MLX's array methods)

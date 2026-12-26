@@ -3,7 +3,7 @@
 
 use nuvec_core::{Error, Result};
 
-use crate::json::{self, Value};
+use nuvec_io::json::{self, Json};
 
 pub(super) const MAX_PEERS: usize = 8;
 const MAX_CABLES: usize = 4;
@@ -38,7 +38,7 @@ pub enum Topology {
 /// cable; the `k`-th cable of a pair is the `k`-th name on both sides).
 pub fn parse_devices(text: &str) -> Result<Vec<Vec<Vec<String>>>> {
     let invalid = |what: String| Error::InvalidArgument(format!("jaccl: device file: {what}"));
-    let Value::Array(ranks) = json::parse(text, "jaccl: device file")? else {
+    let Json::Array(ranks) = json::parse(text.as_bytes())? else {
         return Err(invalid("expected an array of arrays".into()));
     };
     let size = ranks.len();
@@ -46,7 +46,7 @@ pub fn parse_devices(text: &str) -> Result<Vec<Vec<Vec<String>>>> {
         .into_iter()
         .enumerate()
         .map(|(rank, row)| {
-            let Value::Array(peers) = row else {
+            let Json::Array(peers) = row else {
                 return Err(invalid(format!("rank {rank}: expected an array")));
             };
             if peers.len() != size {
@@ -59,12 +59,12 @@ pub fn parse_devices(text: &str) -> Result<Vec<Vec<Vec<String>>>> {
                 .into_iter()
                 .enumerate()
                 .map(|(peer, entry)| match entry {
-                    Value::Null => Ok(Vec::new()),
-                    Value::String(name) => Ok(vec![name]),
-                    Value::Array(names) => names
+                    Json::Null => Ok(Vec::new()),
+                    Json::Str(name) => Ok(vec![name]),
+                    Json::Array(names) => names
                         .into_iter()
                         .map(|n| match n {
-                            Value::String(n) => Ok(n),
+                            Json::Str(n) => Ok(n),
                             _ => Err(invalid(format!(
                                 "rank {rank} → {peer}: device names are strings"
                             ))),

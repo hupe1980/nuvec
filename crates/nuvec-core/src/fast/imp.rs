@@ -90,14 +90,10 @@ pub enum FastOp {
         scale: u32,
         /// The position of the first row.
         offset: usize,
-        /// Whether the first input is a cache written at the rows' positions (or, with
-        /// `paged`, a pool written at their slots).
+        /// Whether the first input is a cache written at the rows' positions.
         cache: bool,
         /// Whether per-row positions (`[B]`, int32) follow the weight.
         positions: bool,
-        /// Whether the first inputs are a pool `[blocks, H, block_size, D]` and slots
-        /// `[B, L]` (int32; out-of-range slots skipped). Implies `cache`.
-        paged: bool,
     },
     /// `(a, b, segments)`: [`segmented_mm`](crate::ops::segmented_mm), `a [M, K]` and `b [K, N]`
     /// of one dtype, `segments [..., 2]` uint32.
@@ -157,23 +153,19 @@ pub enum FastOp {
         /// Whether per-head sinks follow.
         sinks: bool,
     },
-    /// Eight-bit affine group-64 KV pages, a per-sequence block table and live lengths.
-    PagedQuantizedAttention {
+    /// `(q[, k, v][, sinks], k_cache, v_cache, …)`, a pair of caches for each sequence:
+    /// [`attention_step`](crate::fast::attention_step). The outputs are the attention and,
+    /// with new keys and values, the caches that hold them.
+    AttentionStep {
         /// `f32::to_bits` of the score scale.
         scale: u32,
-    },
-    /// `(q, k_cache, v_cache, block_tables, lengths[, sinks])`:
-    /// [`paged_attention`](crate::fast::paged_attention).
-    PagedAttention {
-        /// `f32::to_bits` of the score scale.
-        scale: u32,
-        /// A sliding window of this many keys (0: none).
-        window: u32,
-        /// Whether per-head attention sinks (`[Hq]`) are the last input.
+        /// Whether new keys and values follow the queries, else the caches hold them.
+        writes: bool,
+        /// Whether per-head attention sinks (`[Hq]`) come before the caches.
         sinks: bool,
+        /// Each sequence's first attended position and the position of the step.
+        spans: Box<[(u32, u32)]>,
     },
-    /// `(cache, new, slots)`: [`paged_write`](crate::fast::paged_write).
-    PagedWrite,
     /// `(probs)`: [`moe_route`](crate::fast::moe_route): the indices (uint32) of the `k`
     /// largest probabilities along the last axis in the stable ascending order (as
     /// `argpartition`), and those probabilities, divided by their sum if `normalize`.
@@ -186,10 +178,8 @@ pub enum FastOp {
     /// `(x, w)`: [`weighted_sum`](crate::fast::weighted_sum): `x` (`[..., k, D]`) times `w`
     /// (`[..., k]`), summed over `k`.
     WeightedSum,
-    /// `(x, w, pool, slots)`: [`causal_conv1d_slots`](crate::fast::causal_conv1d_slots): each
-    /// sequence's state `pool[slots[b]]` then its new inputs, convolved depthwise (and
-    /// `silu`); the outputs and the pool with each slot's last `K − 1` inputs.
-    ConvSlots {
+    /// `(x, w, state)`: [`causal_conv1d`](crate::fast::causal_conv1d).
+    CausalConv {
         /// Whether `silu` follows the convolution.
         silu: bool,
     },
@@ -256,9 +246,6 @@ pub enum FastOp {
         /// The state after every step (`[B, T, Hv, Dv, Dk]`) instead of the final one.
         steps: bool,
     },
-    /// `(q, k, v, g, beta, pool, slots)`: [`gated_delta_slots`](crate::fast::gated_delta_slots),
-    /// with the outputs and the updated pool.
-    GatedDeltaSlots,
     /// `(a, b, lhs_indices, rhs_indices[, offsets])`: matrix products of gathered batches
     /// (see [`gather_mm`](crate::ops::gather_mm)), as [`FastOp::GatherQmm`] in full precision.
     GatherMm,
@@ -336,10 +323,16 @@ impl FastOp {
             Self::Softmax { .. } | Self::LogSumExp | Self::CausalSoftmax { .. } => {
                 rows_on_gpu(x.dtype(), x.size(), x.dims().last().copied().unwrap_or(1))
             }
-            // Packed KV codes use the same in-place scatter as floating-point paged caches.
-            Self::PagedWrite if x.dtype() == DType::U32 => {
-                default_stream().device.kind == DeviceKind::Gpu
-                    && (1..u32::MAX as usize).contains(&x.size())
+            // One threadgroup holds the SIMD-groups of a key head's queries (the first of
+            // two passes).
+            Self::AttentionStep { writes, sinks, .. } => {
+                let caches = &inputs[step_caches(*writes, *sinks)..];
+                let kv_heads = caches[0].dims()[1];
+                let small = |a: &Array| a.dims()[2] < i32::MAX as usize / 2;
+                matches!(x.dims()[3], 64 | 128 | 256 | 512)
+                    && x.dims()[1] <= 32 * kv_heads
+                    && caches.iter().all(small)
+                    && on_gpu(x.dtype(), x.size())
             }
             _ => on_gpu(x.dtype(), x.size()),
         }
@@ -349,12 +342,6 @@ impl FastOp {
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     pub(crate) fn on_cuda(&self, inputs: &[&crate::array::Output]) -> bool {
         let x = inputs[0];
-        if matches!(self, Self::PagedWrite) {
-            let &[_, _, block, width] = x.shape.as_slice() else {
-                return false;
-            };
-            return block.is_power_of_two() && (width * x.dtype.size()).is_multiple_of(16);
-        }
         let float = |d: DType| matches!(d, DType::F32 | DType::BF16 | DType::F16);
         if x.size == 0 || !float(x.dtype) || x.shape.len() > nuvec_gpu::cuda::ptx::MAX_DIMS {
             return false;
@@ -366,14 +353,15 @@ impl FastOp {
             }
             Self::Softmax { .. } => last <= 1024,
             Self::MoeRoute { .. } | Self::WeightedSum => true,
-            // One position for all rows.
+            // One position for all rows, or for each sequence.
             Self::Rope {
                 forward: true,
                 dims,
                 ..
             } => {
                 inputs[1].dtype == DType::I32
-                    && inputs[1].size == 1
+                    && (inputs[1].size == 1
+                        || x.shape.len() > 2 && *inputs[1].shape == x.shape[..1])
                     && last == *dims
                     && inputs.get(2).is_none_or(|f| f.dtype == DType::F32)
             }
@@ -383,16 +371,14 @@ impl FastOp {
                 traditional: false,
                 cache,
                 positions,
-                paged,
                 ..
             } => {
-                // `[cache | pool, slots,] x, w[, positions][, freqs]`.
-                let first = usize::from(*cache) + usize::from(*paged);
+                // `[cache,] x, w[, positions][, freqs]`.
+                let first = usize::from(*cache);
                 let (x, w) = (inputs[first], inputs[first + 1]);
                 let freqs = inputs.get(first + 2 + usize::from(*positions));
                 [inputs[0], w].iter().all(|a| a.dtype == x.dtype)
                     && freqs.is_none_or(|f| f.dtype == DType::F32)
-                    && (!paged || inputs[0].shape[2].is_power_of_two())
                     && x.size > 0
                     && x.shape[3] == *dims
                     && dims.is_multiple_of(64)
@@ -406,11 +392,10 @@ impl FastOp {
                 let vectors = x.shape.len() >= 2 && x.shape[x.shape.len() - 2] == 1;
                 vectors && crate::quantized::cuda_format(*quant).is_some()
             }
-            Self::PagedAttention { .. } => {
-                matches!(last, 64 | 128 | 256)
-                    && inputs[1].shape[2].is_power_of_two()
-                    && inputs[3].size > 0
-                    && x.size > 0
+            Self::AttentionStep { writes, sinks, .. } => {
+                let caches = &inputs[step_caches(*writes, *sinks)..];
+                let fits = |a: &&crate::array::Output| a.size <= i32::MAX as usize;
+                matches!(last, 64 | 128 | 256) && caches.iter().all(fits)
             }
             Self::Attention {
                 causal,
@@ -758,9 +743,17 @@ fn one_hot(y: &Array, classes: usize, dtype: DType) -> Result<Array> {
     equal(&expand_dims(y, -1)?, &positions)?.try_astype(dtype)
 }
 
-/// Class indices with negative values counted from the end.
+/// Class indices with negative values counted from the end, within the classes.
 fn wrap(y: &Array, classes: usize) -> Result<Array> {
-    where_(less(y, 0)?, add(y, classes as f64)?, y)
+    let classes = classes as i64;
+    let y = where_(less(y, 0)?, add(y, classes)?, y)?;
+    ops::maximum(&ops::minimum(&y, classes - 1)?, 0)
+}
+
+/// The logit of each row's class `y`.
+fn logit(x: &Array, y: &Array) -> Result<Array> {
+    let at = expand_dims(y, -1)?;
+    squeeze(&crate::indexing::take_along_axis(x, &at, -1)?, &[-1])
 }
 
 impl FastOp {
@@ -803,13 +796,11 @@ impl FastOp {
             Self::SegmentedMm => "segmented_mm",
             Self::BlockMaskedMm { .. } => "block_masked_mm",
             Self::QuantizeDequantize { .. } => "quantize_dequantize",
-            Self::PagedAttention { .. } => "paged_attention",
             Self::QuantizedAttention { .. } => "quantized_attention",
-            Self::PagedQuantizedAttention { .. } => "paged_quantized_attention",
-            Self::PagedWrite => "paged_write",
+            Self::AttentionStep { .. } => "attention_step",
             Self::MoeRoute { .. } => "moe_route",
             Self::WeightedSum => "weighted_sum",
-            Self::ConvSlots { .. } => "causal_conv1d_slots",
+            Self::CausalConv { .. } => "causal_conv1d",
             Self::Softmax { precise: false } => "softmax",
             Self::Softmax { precise: true } => "softmax_precise",
             Self::CausalSoftmax { .. } => "causal_softmax",
@@ -818,7 +809,7 @@ impl FastOp {
             Self::CrossEntropyVjp => "cross_entropy_vjp",
             Self::Attention { .. } => "scaled_dot_product_attention",
             Self::AttentionVjp { .. } => "scaled_dot_product_attention_vjp",
-            Self::GatedDelta { .. } | Self::GatedDeltaSlots => "gated_delta",
+            Self::GatedDelta { .. } => "gated_delta",
             Self::GatherQmm { .. } => "gather_qmm",
             Self::GatherMm => "gather_mm",
         }
@@ -842,27 +833,26 @@ impl FastOp {
                 out_mask, op_mask, ..
             } => 2 + usize::from(*out_mask) + 2 * usize::from(*op_mask),
             Self::QuantizeDequantize { .. } => inputs.len().clamp(1, 2),
-            Self::PagedAttention { sinks, .. } => 5 + usize::from(*sinks),
             Self::QuantizedAttention { sinks, .. } => 7 + usize::from(*sinks),
-            Self::PagedQuantizedAttention { .. } => 9,
-            Self::PagedWrite => 3,
-            Self::ConvSlots { .. } => 4,
+            Self::AttentionStep {
+                writes,
+                sinks,
+                spans,
+                ..
+            } => step_caches(*writes, *sinks) + 2 * spans.len(),
+            Self::CausalConv { .. } => 3,
             Self::AddRmsNorm { .. } | Self::RmsNormVjp { .. } | Self::LayerNorm { .. } => 3,
             Self::LayerNormVjp { .. } | Self::CrossEntropyVjp => 4,
             Self::Rope { .. } => inputs.len().clamp(2, 3),
             Self::NormRope {
-                cache,
-                positions,
-                paged,
-                ..
+                cache, positions, ..
             } => {
-                let n = 2 + usize::from(*cache) + usize::from(*paged) + usize::from(*positions);
+                let n = 2 + usize::from(*cache) + usize::from(*positions);
                 inputs.len().clamp(n, n + 1)
             }
             Self::Attention { mask, sinks, .. } => 3 + usize::from(*mask) + usize::from(*sinks),
             Self::AttentionVjp { .. } => 6,
             Self::GatedDelta { .. } => 6,
-            Self::GatedDeltaSlots => 7,
             Self::GatherQmm {
                 quant,
                 global_scale,
@@ -902,11 +892,13 @@ impl FastOp {
                 Some(_) => vec![like(x), like(x)],
                 None => vec![like(x)],
             },
-            Self::PagedAttention { .. }
-            | Self::PagedQuantizedAttention { .. }
-            | Self::PagedWrite
-            | Self::QuantizedAttention { .. } => {
+            Self::QuantizedAttention { .. } => {
                 vec![like(x)]
+            }
+            Self::AttentionStep { writes, sinks, .. } => {
+                let caches = &inputs[step_caches(*writes, *sinks)..];
+                let written = caches.iter().filter(|_| *writes);
+                std::iter::once(x).chain(written).map(like).collect()
             }
             Self::MoeRoute { k, .. } => {
                 let mut shape = x.dims().to_vec();
@@ -918,7 +910,7 @@ impl FastOp {
                 shape.remove(x.ndim() - 2);
                 vec![(x.dtype(), shape)]
             }
-            Self::ConvSlots { .. } => vec![like(x), like(&inputs[2])],
+            Self::CausalConv { .. } => vec![like(x), like(&inputs[2])],
             Self::Hadamard { .. } => vec![like(x)],
             Self::QuantizeDequantize { .. } => vec![like(x)],
             Self::BlockMaskedMm { .. } => {
@@ -954,9 +946,6 @@ impl FastOp {
                     out.push((DType::F32, vec![d[0], d[1], d[2], 1]));
                 }
                 out
-            }
-            Self::GatedDeltaSlots => {
-                vec![(x.dtype(), inputs[2].dims().to_vec()), like(&inputs[5])]
             }
             Self::GatedDelta { steps } => {
                 let state = match steps {
@@ -1013,8 +1002,7 @@ impl FastOp {
             p.dtype() == x.dtype() && (p.ndim() == 0 || (p.ndim() == 1 && p.size() == last(x)))
         };
         let like = |a: &Array| a.dtype() == x.dtype() && a.dims() == x.dims();
-        let packed_codes = *self == Self::PagedWrite && x.dtype() == DType::U32;
-        if !(kernel_float(x) || packed_codes) {
+        if !kernel_float(x) {
             return Err(Error::unsupported_dtype(name, x.dtype()));
         }
         let rotation = |dims: usize, x: &Array, freqs: Option<&Array>| {
@@ -1058,10 +1046,9 @@ impl FastOp {
                 offset,
                 cache,
                 positions,
-                paged,
                 ..
             } => {
-                let at = usize::from(*cache) + usize::from(*paged);
+                let at = usize::from(*cache);
                 let (y, w) = (&inputs[at], &inputs[at + 1]);
                 let s = y.dims();
                 let Some(end) = offset.checked_add(s.get(2).copied().unwrap_or(0)) else {
@@ -1080,14 +1067,8 @@ impl FastOp {
                         && x.ndim() == 4
                         && x.dims()[1] == s[1]
                         && x.dims()[3] == s[3]
-                        && match paged {
-                            true => {
-                                let slots = &inputs[1];
-                                slots.dtype() == DType::I32 && slots.dims() == [s[0], s[2]]
-                            }
-                            false => x.dims()[0] == s[0] && x.dims()[2] >= end,
-                        });
-                let paged_fits = !paged || *cache;
+                        && x.dims()[0] == s[0]
+                        && x.dims()[2] >= end);
                 let weight = || {
                     w.dtype() == x.dtype()
                         && match eps {
@@ -1097,7 +1078,6 @@ impl FastOp {
                 };
                 fits && positions_fit
                     && cache_fits
-                    && paged_fits
                     && weight()
                     && rotation(*dims, y, inputs.get(at + 2 + usize::from(*positions)))
             }
@@ -1193,47 +1173,46 @@ impl FastOp {
                         .try_fold(1usize, |p, &v| p.checked_mul(v))
                         .is_some_and(fits)
             }
-            Self::PagedQuantizedAttention { .. } => paged_quantized_fits(inputs),
             Self::QuantizedAttention {
                 group_size,
                 bits,
                 sinks,
                 ..
             } => quantized_attention_fits(inputs, *group_size as usize, *bits as usize, *sinks),
-            Self::PagedAttention { sinks, .. } => {
-                let [q, k, v, tables, lengths] = &inputs[..5] else {
-                    unreachable!("five inputs")
-                };
-                let sinks_ok = !sinks || {
-                    let s = &inputs[5];
-                    s.ndim() == 1 && Some(&s.size()) == q.dims().get(1) && s.dtype() == q.dtype()
-                };
-                let (b, hq, d) = (q.dims().first(), q.dims().get(1), q.dims().get(3));
-                q.ndim() == 4
-                    && k.ndim() == 4
-                    && k.dims() == v.dims()
-                    && k.dtype() == q.dtype()
-                    && v.dtype() == q.dtype()
-                    && Some(&k.dims()[3]) == d
-                    && k.dims()[1] > 0
-                    && hq.is_some_and(|h| h % k.dims()[1] == 0)
-                    && matches!(d, Some(64 | 128 | 256 | 512))
-                    && sinks_ok
-                    && k.dims()[2].is_power_of_two()
-                    && k.size() < u32::MAX as usize
-                    && tables.ndim() == 2
-                    && tables.dims().first() == b
-                    && tables.dtype() == DType::I32
-                    && lengths.ndim() == 1
-                    && lengths.dims().first() == b
-                    && lengths.dtype() == DType::I32
+            Self::AttentionStep {
+                writes,
+                sinks,
+                spans,
+                ..
+            } => {
+                let d = x.dims();
+                let caches = &inputs[step_caches(*writes, *sinks)..];
+                let kv_heads = caches.first().and_then(|c| c.dims().get(1)).copied();
+                let kv_heads = kv_heads.unwrap_or(0);
+                let new = if *writes { &inputs[1..3] } else { &[] };
+                let sink = sinks.then(|| &inputs[inputs.len() - caches.len() - 1]);
+                x.ndim() == 4
+                    && [d[0], d[2]] == [spans.len(), 1]
+                    && kv_heads > 0
+                    && d[1].is_multiple_of(kv_heads)
+                    && new.iter().all(|a| a.dims() == [d[0], kv_heads, 1, d[3]])
+                    && sink.is_none_or(|s| s.dims() == [d[1]])
+                    && inputs.iter().all(|a| a.dtype() == x.dtype())
+                    && caches.chunks(2).zip(spans).all(|(pair, &(first, at))| {
+                        let s = pair[0].dims();
+                        pair[0].dims() == pair[1].dims()
+                            && s.len() == 4
+                            && [s[0], s[1], s[3]] == [1, kv_heads, d[3]]
+                            && first <= at
+                            && (at as usize) < s[2]
+                    })
             }
             Self::MoeRoute { k, .. } => {
                 x.dtype().category() == Category::Float && (1..=x.dims()[x.ndim() - 1]).contains(k)
             }
-            Self::ConvSlots { .. } => {
-                let [_, w, pool, slots] = inputs else {
-                    unreachable!("four inputs")
+            Self::CausalConv { .. } => {
+                let [_, w, state] = inputs else {
+                    unreachable!("three inputs")
                 };
                 let k = w.dims().get(1).copied().unwrap_or(0);
                 x.ndim() == 3
@@ -1242,13 +1221,9 @@ impl FastOp {
                     && w.dims()[0] == x.dims()[2]
                     && w.dims()[2] == 1
                     && k >= 1
-                    && pool.ndim() == 3
-                    && pool.dims()[1] == k - 1
-                    && pool.dims()[2] == x.dims()[2]
-                    && slots.dims() == [x.dims()[0]]
-                    && slots.dtype() == DType::I32
+                    && state.dims() == [x.dims()[0], k - 1, x.dims()[2]]
                     && w.dtype() == x.dtype()
-                    && pool.dtype() == x.dtype()
+                    && state.dtype() == x.dtype()
             }
             Self::WeightedSum => {
                 let w = &inputs[1];
@@ -1256,19 +1231,6 @@ impl FastOp {
                     && x.dtype().category() == Category::Float
                     && w.dtype() == x.dtype()
                     && w.dims() == &x.dims()[..x.ndim() - 1]
-            }
-            Self::PagedWrite => {
-                let [cache, new, slots] = inputs else {
-                    unreachable!("three inputs")
-                };
-                let r = new.ndim();
-                cache.ndim() == 4
-                    && matches!(r, 3 | 4)
-                    && new.dtype() == cache.dtype()
-                    && new.dims()[r - 2] == cache.dims()[1]
-                    && new.dims()[r - 1] == cache.dims()[3]
-                    && slots.dims() == &new.dims()[..r - 2]
-                    && slots.dtype() == DType::I32
             }
             Self::CrossEntropy | Self::CrossEntropyVjp => {
                 let rows = &x.dims()[..x.ndim() - 1];
@@ -1338,7 +1300,7 @@ impl FastOp {
                 };
                 shapes && mask_ok && sinks_ok && attention_config(self, inputs)
             }
-            Self::GatedDelta { .. } | Self::GatedDeltaSlots => {
+            Self::GatedDelta { .. } => {
                 let (q, k, v, g, beta) =
                     (&inputs[0], &inputs[1], &inputs[2], &inputs[3], &inputs[4]);
                 if q.ndim() != 4 || v.ndim() != 4 || q.dims() != k.dims() {
@@ -1346,17 +1308,7 @@ impl FastOp {
                 }
                 let (b, t, hk, dk) = (q.dims()[0], q.dims()[1], q.dims()[2], q.dims()[3]);
                 let (hv, dv) = (v.dims()[2], v.dims()[3]);
-                let state = match self {
-                    Self::GatedDeltaSlots => {
-                        let (pool, slots) = (&inputs[5], &inputs[6]);
-                        pool.ndim() == 4
-                            && pool.dims()[1..] == [hv, dv, dk]
-                            && slots.dims() == [b]
-                            && slots.dtype() == DType::I32
-                            && kernel_float(pool)
-                    }
-                    _ => inputs[5].dims() == [b, hv, dv, dk] && kernel_float(&inputs[5]),
-                };
+                let state = inputs[5].dims() == [b, hv, dv, dk] && kernel_float(&inputs[5]);
                 k.dtype() == q.dtype()
                     && v.dtype() == q.dtype()
                     && v.dims()[..2] == [b, t]
@@ -1607,9 +1559,8 @@ impl FastOp {
                 offset,
                 cache,
                 positions,
-                paged,
             } => {
-                let at = usize::from(*cache) + usize::from(*paged);
+                let at = usize::from(*cache);
                 let (x, w) = (&inputs[at], &inputs[at + 1]);
                 let mut h = x.clone();
                 if let Some(eps) = eps {
@@ -1631,12 +1582,6 @@ impl FastOp {
                 };
                 let r = record_or_fallback(op, rope_inputs)?.swap_remove(0);
                 vec![match cache {
-                    true if *paged => {
-                        // `[B, H, L, D]` as rows `[B, L, H, D]` at their slots.
-                        let rows = crate::ops::imp::transpose(&r, &[0, 2, 1, 3])?;
-                        let all = vec![inputs[0].clone(), rows, inputs[1].clone()];
-                        record_or_fallback(Self::PagedWrite, all)?.swap_remove(0)
-                    }
                     true => {
                         let mut region = vec![SliceArg::full(); 4];
                         let end = (offset + r.dims()[2]) as isize;
@@ -1686,33 +1631,12 @@ impl FastOp {
                 (*group_size as i32, *bits as i32),
                 *sinks,
             )],
-            Self::PagedQuantizedAttention { scale } => {
-                let dense = |idx: usize| {
-                    crate::Quantized::affine(
-                        inputs[idx].clone(),
-                        inputs[idx + 1].clone(),
-                        inputs[idx + 2].clone(),
-                        64,
-                        8,
-                    )
-                    .dequantize(x.dtype())
-                };
-                vec![paged_attention_graph(
-                    &[
-                        x.clone(),
-                        dense(1),
-                        dense(4),
-                        inputs[7].clone(),
-                        inputs[8].clone(),
-                    ],
-                    float(*scale),
-                    0,
-                )?]
-            }
-            Self::PagedAttention { scale, window, .. } => {
-                vec![paged_attention_graph(inputs, float(*scale), *window)?]
-            }
-            Self::PagedWrite => vec![paged_write_graph(inputs)?],
+            Self::AttentionStep {
+                scale,
+                writes,
+                sinks,
+                spans,
+            } => attention_step_graph(inputs, float(*scale), (*writes, *sinks), spans)?,
             Self::MoeRoute { k, normalize } => {
                 let e = x.dims()[x.ndim() - 1];
                 let order = crate::sorting::argpartition(x, (e - k) as isize, Some(-1))?;
@@ -1729,13 +1653,12 @@ impl FastOp {
                 let w = expand_dims(&inputs[1], -1)?;
                 vec![sum(&multiply(x, &w)?, &[-2], false)?]
             }
-            Self::ConvSlots { silu } => {
-                let [x, w, pool, slots] = inputs else {
-                    unreachable!("four inputs")
+            Self::CausalConv { silu } => {
+                let [x, w, state] = inputs else {
+                    unreachable!("three inputs")
                 };
                 let (l, c, k) = (x.dims()[1], x.dims()[2], w.dims()[1]);
-                let states = crate::indexing::take(pool, slots, Some(0))?;
-                let input = crate::indexing::concatenate(&[states, x.clone()], 1)?;
+                let input = crate::indexing::concatenate(&[state.clone(), x.clone()], 1)?;
                 let mut y = crate::conv::conv1d(&input, w, 1, 0, 1, c)?;
                 if *silu {
                     y = multiply(&y, &ops::sigmoid(&y)?)?;
@@ -1748,26 +1671,13 @@ impl FastOp {
                         SliceArg::full(),
                     ],
                 )?;
-                let at = broadcast_to(&reshape(slots, &[-1, 1, 1])?, kept.dims())?;
-                vec![y, crate::indexing::put_along_axis(pool, &at, &kept, 0)?]
+                vec![y, crate::ops::imp::contiguous(&kept)?]
             }
             Self::Softmax { precise } => vec![softmax_graph(x, *precise)?],
             Self::CausalSoftmax { rows } => {
                 vec![softmax_graph(&causal_masked(x, *rows as usize)?, true)?]
             }
             Self::GatedDelta { steps } => gated_delta_graph(inputs, *steps)?,
-            Self::GatedDeltaSlots => {
-                // The states at the slots, the rule, then the new states back at the slots.
-                let (pool, slots) = (&inputs[5], &inputs[6]);
-                let states = crate::indexing::take(pool, slots, Some(0))?;
-                let mut args = inputs[..5].to_vec();
-                args.push(states);
-                let mut out = gated_delta_graph(&args, false)?;
-                let new = out.pop().expect("two outputs");
-                let at = broadcast_to(&reshape(slots, &[-1, 1, 1, 1])?, new.dims())?;
-                let pool = crate::indexing::put_along_axis(pool, &at, &new, 0)?;
-                vec![out.pop().expect("two outputs"), pool]
-            }
             Self::GatherMm => vec![crate::ops::imp::matmul(
                 &crate::quantized::gather_matrices(x, &inputs[2])?,
                 &crate::quantized::gather_matrices(&inputs[1], &inputs[3])?,
@@ -1786,16 +1696,14 @@ impl FastOp {
             Self::CrossEntropy => {
                 let classes = x.dims()[x.ndim() - 1];
                 let y = wrap(&inputs[1], classes)?;
-                let hit = one_hot(&y, classes, DType::Bool)?;
-                let score = sum(&where_(&hit, x, 0.0)?, &[-1], false)?;
+                let score = logit(x, &y)?;
                 let lse = squeeze(&logsumexp_graph(x)?, &[-1])?;
                 vec![subtract(&lse, &score)?.try_astype(DType::F32)?]
             }
             Self::CrossEntropyVjp => {
                 let classes = x.dims()[x.ndim() - 1];
                 let (y, loss, g) = (wrap(&inputs[1], classes)?, &inputs[2], &inputs[3]);
-                let hit = one_hot(&y, classes, DType::Bool)?;
-                let score = sum(&where_(&hit, x, 0.0)?, &[-1], false)?;
+                let score = logit(x, &y)?;
                 let lse = add(loss, score.try_astype(DType::F32)?)?;
                 let p = exp(&subtract(&f32x()?, expand_dims(&lse, -1)?)?)?;
                 let gx = multiply(
@@ -1943,13 +1851,11 @@ impl FastOp {
             Self::AddRmsNorm { .. }
             | Self::ResidualRmsNorm { .. }
             | Self::NormRope { .. }
-            | Self::PagedAttention { .. }
             | Self::QuantizedAttention { .. }
-            | Self::PagedQuantizedAttention { .. }
-            | Self::PagedWrite
+            | Self::AttentionStep { .. }
             | Self::MoeRoute { .. }
             | Self::WeightedSum
-            | Self::ConvSlots { .. }
+            | Self::CausalConv { .. }
             | Self::Conv { .. }
             | Self::Hadamard { .. }
             | Self::SegmentedMm
@@ -1960,7 +1866,6 @@ impl FastOp {
             | Self::CrossEntropyVjp
             | Self::AttentionVjp { .. }
             | Self::GatedDelta { .. }
-            | Self::GatedDeltaSlots
             | Self::GatherQmm { .. }
             | Self::GatherMm => self.fallback_vjp(inputs, cotangents, wanted),
             // With the forward's log-sum-exp: MLX's backward (its cotangent is not used:
@@ -2577,7 +2482,6 @@ pub(crate) fn norm_rope(
         offset,
         cache: cache.is_some(),
         positions: false,
-        paged: false,
     };
     one(op, inputs)
 }
@@ -2588,7 +2492,6 @@ pub(crate) fn norm_rope_at(
     norm: Option<(&Array, f32)>,
     rotation: Rotation<'_>,
     positions: &Array,
-    pool: Option<(&Array, &Array)>,
 ) -> Result<Array> {
     let integer = |a: &Array| matches!(a.dtype().category(), Category::Signed | Category::Unsigned);
     let rdims = usize::try_from(rotation.dims).unwrap_or(0);
@@ -2597,15 +2500,6 @@ pub(crate) fn norm_rope_at(
         && x.dims()[3] <= NORM_ROPE_MAX
         && integer(positions)
         && positions.dims() == [x.dims()[0]];
-    if let Some((p, slots)) = pool {
-        fused &= p.ndim() == 4
-            && p.dtype() == x.dtype()
-            && x.ndim() == 4
-            && p.dims()[1] == x.dims()[1]
-            && p.dims()[3] == x.dims()[3]
-            && integer(slots)
-            && slots.dims() == [x.dims()[0], x.dims()[2]];
-    }
     if let Some((w, _)) = norm {
         fused &= w.dtype() == x.dtype() && w.ndim() == 1 && w.size() == x.dims()[x.ndim() - 1];
     }
@@ -2617,13 +2511,9 @@ pub(crate) fn norm_rope_at(
     if !fused || !freqs_valid || !dims_valid || rotation.base.is_some() == rotation.freqs.is_some()
     {
         // The composition (which also reports invalid arguments).
-        return norm_rope_at_graph(x, norm, rotation, positions, pool);
+        return norm_rope_at_graph(x, norm, rotation, positions);
     }
-    let mut inputs = Vec::with_capacity(6);
-    if let Some((p, slots)) = pool {
-        inputs.push(p.clone());
-        inputs.push(astype(slots, DType::I32)?);
-    }
+    let mut inputs = Vec::with_capacity(4);
     inputs.push(x.clone());
     inputs.push(match norm {
         Some((w, _)) => w.clone(),
@@ -2640,20 +2530,18 @@ pub(crate) fn norm_rope_at(
         base: rotation.base.unwrap_or(1.0).to_bits(),
         scale: rotation.scale.to_bits(),
         offset: 0,
-        cache: pool.is_some(),
+        cache: false,
         positions: true,
-        paged: pool.is_some(),
     };
     one(op, inputs)
 }
 
-/// [`norm_rope_at`] composed of [`rms_norm`], [`rope`] and [`paged_write`].
+/// [`norm_rope_at`] composed of [`rms_norm`] and [`rope`].
 fn norm_rope_at_graph(
     x: &Array,
     norm: Option<(&Array, f32)>,
     rotation: Rotation<'_>,
     positions: &Array,
-    pool: Option<(&Array, &Array)>,
 ) -> Result<Array> {
     let rdims = usize::try_from(rotation.dims).map_err(|_| {
         Error::InvalidArgument(format!(
@@ -2665,7 +2553,7 @@ fn norm_rope_at_graph(
         Some((w, eps)) => rms_norm(x, Some(w), eps)?,
         None => x.clone(),
     };
-    let r = rope(
+    rope(
         &x,
         rdims,
         rotation.traditional,
@@ -2673,19 +2561,7 @@ fn norm_rope_at_graph(
         rotation.scale,
         positions,
         rotation.freqs,
-    )?;
-    match pool {
-        Some((p, slots)) => {
-            if r.ndim() != 4 {
-                return Err(Error::InvalidArgument(format!(
-                    "norm_rope_at: a pool takes x of [B, H, L, D], got {:?}",
-                    r.dims()
-                )));
-            }
-            paged_write(p, &crate::ops::imp::transpose(&r, &[0, 2, 1, 3])?, slots)
-        }
-        None => Ok(r),
-    }
+    )
 }
 
 /// [`norm_rope`] composed of [`rms_norm`], [`rope`] and [`crate::slice_update`].
@@ -2729,92 +2605,6 @@ fn norm_rope_graph(
     }
 }
 
-/// The body of [`crate::fast::paged_attention`].
-pub(crate) fn paged_attention(
-    q: &Array,
-    k_cache: &Array,
-    v_cache: &Array,
-    block_tables: &Array,
-    lengths: &Array,
-    scale: f32,
-    options: &crate::fast::AttentionOptions<'_>,
-) -> Result<Array> {
-    let invalid = |msg: String| Err(Error::InvalidArgument(format!("paged_attention: {msg}")));
-    floating("paged_attention", q.dtype())?;
-    if matches!(options.mask, AttentionMask::Array(_)) {
-        return invalid(
-            "an array mask is not supported (the attention is causal by lengths)".into(),
-        );
-    }
-    let window = match options.window {
-        Some(w) if w < 1 => return invalid(format!("the window must be at least 1, got {w}")),
-        Some(w) => w as u32,
-        None => 0,
-    };
-    if q.ndim() != 4 || k_cache.ndim() != 4 || k_cache.dims() != v_cache.dims() {
-        return invalid(format!(
-            "q must be [B, Hq, L, D] and the caches [blocks, Hkv, block_size, D], got {:?}, \
-             {:?}, {:?}",
-            q.dims(),
-            k_cache.dims(),
-            v_cache.dims()
-        ));
-    }
-    let (b, hq, d) = (q.dims()[0], q.dims()[1], q.dims()[3]);
-    let hkv = k_cache.dims()[1];
-    if k_cache.dims()[3] != d || hkv == 0 || hq % hkv != 0 {
-        return invalid(format!(
-            "q's heads ({hq}) must be a multiple of the caches' ({hkv}), with head size {d}"
-        ));
-    }
-    let integer = |a: &Array| matches!(a.dtype().category(), Category::Signed | Category::Unsigned);
-    if block_tables.ndim() != 2 || block_tables.dims()[0] != b || !integer(block_tables) {
-        return invalid(format!(
-            "block_tables must be [{b}, max_blocks] integers, got {} {:?}",
-            block_tables.dtype(),
-            block_tables.dims()
-        ));
-    }
-    if lengths.dims() != [b] || !integer(lengths) {
-        return invalid(format!(
-            "lengths must be [{b}] integers, got {} {:?}",
-            lengths.dtype(),
-            lengths.dims()
-        ));
-    }
-    if k_cache.dims()[0] == 0 {
-        return invalid("the caches hold no blocks".into());
-    }
-    if let Some(s) = options.sinks
-        && (s.ndim() != 1 || s.size() != hq)
-    {
-        return invalid(format!("sinks must be [{hq}], got {:?}", s.dims()));
-    }
-    let dtype = q.dtype();
-    let mut inputs = vec![
-        q.clone(),
-        astype(k_cache, dtype)?,
-        astype(v_cache, dtype)?,
-        astype(block_tables, DType::I32)?,
-        astype(lengths, DType::I32)?,
-    ];
-    if let Some(s) = options.sinks {
-        inputs.push(astype(s, dtype)?);
-    }
-    let op = FastOp::PagedAttention {
-        scale: scale.to_bits(),
-        window,
-        sinks: options.sinks.is_some(),
-    };
-    // The kernels use 32-bit offsets into the caches.
-    let small = k_cache.size() < u32::MAX as usize;
-    if matches!(d, 64 | 128 | 256 | 512) && k_cache.dims()[2].is_power_of_two() && small {
-        one(op, inputs)
-    } else {
-        Ok(op.fallback(&inputs)?.swap_remove(0))
-    }
-}
-
 /// The largest expert count [`moe_route`]'s kernel takes (one thread per expert).
 const MOE_ROUTE_MAX: usize = 1024;
 /// The reduction length from which a sum over the second-to-last axis leaves
@@ -2845,59 +2635,42 @@ pub(crate) fn moe_route(probs: &Array, k: i32, normalize: bool) -> Result<(Array
     Ok((out.pop().expect("two outputs"), scores))
 }
 
-/// The longest window (`L + K − 1` positions) [`causal_conv1d_slots`]'s kernel holds per
-/// thread.
-const CONV_SLOTS_WINDOW: usize = 64;
+/// The most positions, state included, [`causal_conv1d`]'s kernel holds per channel
+/// (`conv.metal`'s `CAUSAL_CONV_WINDOW`).
+const CAUSAL_CONV_WINDOW: usize = 64;
 
-/// The body of [`crate::fast::causal_conv1d_slots`].
-pub(crate) fn causal_conv1d_slots(
+/// The body of [`crate::fast::causal_conv1d`].
+pub(crate) fn causal_conv1d(
     x: &Array,
     w: &Array,
-    pool: &Array,
-    slots: &Array,
+    state: &Array,
     silu: bool,
 ) -> Result<(Array, Array)> {
-    floating("causal_conv1d_slots", x.dtype())?;
-    let k = w.dims().get(1).copied().unwrap_or(0);
-    let fits = x.ndim() == 3
-        && w.ndim() == 3
-        && w.dims()[0] == x.dims()[2]
-        && w.dims()[2] == 1
-        && k >= 1
-        && pool.ndim() == 3
-        && pool.dims()[1] == k - 1
-        && pool.dims()[2] == x.dims()[2]
-        && slots.dims() == [x.dims()[0]]
-        && matches!(
-            slots.dtype().category(),
-            Category::Signed | Category::Unsigned
-        );
+    floating("causal_conv1d", x.dtype())?;
+    let (xs, ws) = (x.dims(), w.dims());
+    let fits = xs.len() == 3
+        && ws.len() == 3
+        && ws[0] == xs[2]
+        && ws[2] == 1
+        && ws[1] >= 1
+        && state.dims() == [xs[0], ws[1] - 1, xs[2]];
     if !fits {
         return Err(Error::InvalidArgument(format!(
-            "causal_conv1d_slots: x must be [B, L, C], w [C, K, 1], pool [slots, K - 1, C] and \
-             slots [B] integers, got {:?}, {:?}, {:?} and {} {:?}",
-            x.dims(),
-            w.dims(),
-            pool.dims(),
-            slots.dtype(),
-            slots.dims()
+            "causal_conv1d: x must be [B, L, C], w [C, K, 1] and state [B, K - 1, C], got \
+             {xs:?}, {ws:?} and {:?}",
+            state.dims()
         )));
     }
-    let inputs = vec![
-        x.clone(),
-        w.clone(),
-        pool.clone(),
-        astype(slots, DType::I32)?,
-    ];
-    let op = FastOp::ConvSlots { silu };
-    let same = w.dtype() == x.dtype() && pool.dtype() == x.dtype();
-    let mut out = if same && x.dims()[1] + k - 1 <= CONV_SLOTS_WINDOW {
+    let inputs = vec![x.clone(), w.clone(), state.clone()];
+    let op = FastOp::CausalConv { silu };
+    let same = w.dtype() == x.dtype() && state.dtype() == x.dtype();
+    let mut out = if same && xs[1] + ws[1] - 1 <= CAUSAL_CONV_WINDOW {
         record_or_fallback(op, inputs)?
     } else {
         op.fallback(&inputs)?
     };
-    let pool = out.pop().expect("two outputs");
-    Ok((out.pop().expect("two outputs"), pool))
+    let state = out.pop().expect("two outputs");
+    Ok((out.pop().expect("two outputs"), state))
 }
 
 /// The body of [`crate::fast::weighted_sum`].
@@ -2919,172 +2692,102 @@ pub(crate) fn weighted_sum(x: &Array, w: &Array) -> Result<Array> {
     sum(&multiply(x, &w)?, &[-2], false)
 }
 
-/// The body of [`crate::fast::paged_write`].
-pub(crate) fn paged_write(cache: &Array, new: &Array, slots: &Array) -> Result<Array> {
-    let invalid = |msg: String| Err(Error::InvalidArgument(format!("paged_write: {msg}")));
-    let r = new.ndim();
-    let fits = cache.ndim() == 4
-        && matches!(r, 3 | 4)
-        && new.dims()[r - 2] == cache.dims()[1]
-        && new.dims()[r - 1] == cache.dims()[3];
-    if !fits || slots.dims() != &new.dims()[..r - 2] {
-        return invalid(format!(
-            "cache must be [blocks, Hkv, block_size, D], new [T, Hkv, D] or [B, T, Hkv, D] \
-             and slots its leading shape, got {:?}, {:?}, {:?}",
-            cache.dims(),
-            new.dims(),
-            slots.dims()
-        ));
+/// The body of [`crate::fast::attention_step`].
+pub(crate) fn attention_step(
+    q: &Array,
+    new: Option<[&Array; 2]>,
+    caches: Vec<[Array; 2]>,
+    spans: &[std::ops::RangeInclusive<usize>],
+    scale: f32,
+    sinks: Option<&Array>,
+) -> Result<(Array, Vec<[Array; 2]>)> {
+    floating("attention_step", q.dtype())?;
+    let invalid = |msg: String| Err(Error::InvalidArgument(format!("attention_step: {msg}")));
+    if spans.len() != caches.len() || caches.is_empty() {
+        return invalid(format!("{} caches, {} spans", caches.len(), spans.len()));
     }
-    if !matches!(
-        slots.dtype().category(),
-        Category::Signed | Category::Unsigned
-    ) {
-        return invalid(format!("slots must be integers, got {}", slots.dtype()));
-    }
-    let inputs = vec![
-        cache.clone(),
-        astype(new, cache.dtype())?,
-        astype(slots, DType::I32)?,
-    ];
-    one(FastOp::PagedWrite, inputs)
-}
-
-/// The keys of every listed block per sequence, `[B, Hkv, max_blocks · block_size, D]`.
-/// Block ids are clamped to `0..blocks`, as the kernels do.
-fn paged_keys(cache: &Array, tables: &Array) -> Result<Array> {
-    let (b, max_blocks) = (tables.dims()[0], tables.dims()[1]);
-    let (blocks, hkv, bs, d) = (
-        cache.dims()[0],
-        cache.dims()[1],
-        cache.dims()[2],
-        cache.dims()[3],
-    );
-    let last = i32::try_from(blocks.saturating_sub(1)).unwrap_or(i32::MAX);
-    let ids = ops::minimum(ops::maximum(reshape(tables, &[-1])?, 0i32)?, last)?;
-    let gathered = crate::indexing::take(cache, &ids, Some(0))?; // [B·M, Hkv, bs, D]
-    let gathered = reshape(
-        &gathered,
-        &[
-            b as isize,
-            max_blocks as isize,
-            hkv as isize,
-            bs as isize,
-            d as isize,
-        ],
-    )?;
-    let gathered = crate::ops::imp::transpose(&gathered, &[0, 2, 1, 3, 4])?;
-    reshape(
-        &gathered,
-        &[
-            b as isize,
-            hkv as isize,
-            (max_blocks * bs) as isize,
-            d as isize,
-        ],
-    )
-}
-
-/// [`paged_attention`] from ordinary operations: every listed block gathered, then
-/// attention with a mask of each sequence's positions.
-fn paged_attention_graph(inputs: &[Array], scale: f32, window: u32) -> Result<Array> {
-    let [q, k_cache, v_cache, tables, lengths] = &inputs[..5] else {
-        unreachable!("five inputs")
+    let position = |p: usize| {
+        u32::try_from(p).map_err(|_| Error::InvalidArgument("attention_step: too long".into()))
     };
-    let sinks = inputs.get(5);
-    let (b, lq) = (q.dims()[0], q.dims()[2]);
-    let (k, v) = (paged_keys(k_cache, tables)?, paged_keys(v_cache, tables)?);
-    let s = k.dims()[2];
-    // Lengths past the capacity see every listed position (clamped first, so that the
-    // arithmetic below cannot wrap).
-    let capacity = i32::try_from(s).unwrap_or(i32::MAX);
-    let lengths = &ops::minimum(ops::maximum(lengths, 0i32)?, capacity)?;
-    // Query `l` sees positions up to `lengths[b] − L + l`.
-    let positions = reshape(
-        &arange(0.0, s as f64, 1.0, DType::I32)?,
-        &[1, 1, 1, s as isize],
-    )?;
-    let queries = reshape(
-        &arange(0.0, lq as f64, 1.0, DType::I32)?,
-        &[1, 1, lq as isize, 1],
-    )?;
-    let end = add(
-        reshape(lengths, &[b as isize, 1, 1, 1])?,
-        subtract(&queries, (lq - 1) as f64)?,
-    )?;
-    let mut mask = less(&positions, &end)?;
-    if window > 0 {
-        // Position `p` is in the window of the query whose last key is `end − 1` when
-        // `p ≥ end − window`.
-        mask = multiply(
-            &mask,
-            &crate::ops::imp::greater_equal(&positions, &subtract(&end, f64::from(window))?)?,
-        )?;
+    let spans = (spans.iter())
+        .map(|s| Ok((position(*s.start())?, position(*s.end())?)))
+        .collect::<Result<_>>()?;
+    let mut inputs = vec![q.clone()];
+    for a in new.into_iter().flatten().chain(sinks) {
+        inputs.push(astype(a, q.dtype())?);
     }
-    // Positions no query of a sequence attends (before its first window, after its length)
-    // may hold another sequence's keys, NaN included: their values are zeroed, so masked
-    // probabilities (zero) never meet them (the kernels never read them).
-    let lens = reshape(lengths, &[b as isize, 1, 1, 1])?;
-    let mut live = less(&positions, &lens)?;
-    if window > 0 {
-        let start = subtract(&lens, (lq as u32 + window - 1) as f64)?;
-        live = multiply(&live, &crate::ops::imp::greater_equal(&positions, &start)?)?;
+    let unwritten = new.is_none().then(|| caches.clone());
+    for cache in caches.into_iter().flatten() {
+        // Converted only where needed: a cache already of the type stays its own handle.
+        inputs.push(match cache.dtype() == q.dtype() {
+            true => cache,
+            false => astype(&cache, q.dtype())?,
+        });
     }
-    let live = crate::ops::imp::transpose(&live, &[0, 1, 3, 2])?;
-    let v = where_(&live, &v, 0.0)?;
-    let options = crate::fast::AttentionOptions::default()
-        .mask(&mask)
-        .sinks(sinks);
-    scaled_dot_product_attention(q, &k, &v, scale, &options)
+    let op = FastOp::AttentionStep {
+        scale: scale.to_bits(),
+        writes: new.is_some(),
+        sinks: sinks.is_some(),
+        spans,
+    };
+    // Shapes first: the kernel's conditions read them.
+    op.outputs(&inputs)?;
+    let mut out = record_or_fallback(op, inputs)?.into_iter();
+    let attention = out.next().expect("the attention and the caches");
+    if let Some(caches) = unwritten {
+        return Ok((attention, caches));
+    }
+    let caches = std::iter::from_fn(|| Some([out.next()?, out.next()?])).collect();
+    Ok((attention, caches))
 }
 
-/// [`paged_write`] from ordinary operations: the cache as one row per slot, the rows of
-/// `slots` replaced. Out-of-range slots write a scratch row past the end, dropped after.
-fn paged_write_graph(inputs: &[Array]) -> Result<Array> {
-    let [cache, new, slots] = inputs else {
-        unreachable!("three inputs")
+/// Where the caches start in the inputs of [`FastOp::AttentionStep`].
+pub(crate) fn step_caches(writes: bool, sinks: bool) -> usize {
+    1 + 2 * usize::from(writes) + usize::from(sinks)
+}
+
+/// [`attention_step`]'s operations: each cache written, then attended to.
+fn attention_step_graph(
+    inputs: &[Array],
+    scale: f32,
+    (writes, sinks): (bool, bool),
+    spans: &[(u32, u32)],
+) -> Result<Vec<Array>> {
+    let along = |axis: usize, first: usize, last: usize| {
+        let mut args = [SliceArg::full(); 4];
+        args[axis] = SliceArg::new(Some(first as isize), Some(last as isize + 1), 1);
+        args
     };
-    // `[B, T, Hkv, D]` rows as `[B·T, Hkv, D]`.
-    let r = new.ndim();
-    let new = &reshape(
-        new,
-        &[-1, new.dims()[r - 2] as isize, new.dims()[r - 1] as isize],
-    )?;
-    let slots = &reshape(slots, &[-1])?;
-    let (blocks, hkv, bs, d) = (
-        cache.dims()[0],
-        cache.dims()[1],
-        cache.dims()[2],
-        cache.dims()[3],
-    );
-    let rows = reshape(
-        &crate::ops::imp::transpose(cache, &[0, 2, 1, 3])?,
-        &[(blocks * bs) as isize, hkv as isize, d as isize],
-    )?;
-    let end = i32::try_from(blocks * bs)
-        .map_err(|_| Error::InvalidArgument("paged_write: more than 2^31 slots".into()))?;
-    let slots = where_(
-        less(slots, 0i32)?,
-        end,
-        where_(less(slots, end)?, slots, end)?,
-    )?;
-    let scratch = zeros(&[1, hkv, d], rows.dtype())?;
-    let rows = crate::indexing::concatenate(&[rows, scratch], 0)?;
-    let at = broadcast_to(&reshape(&slots, &[-1, 1, 1])?, new.dims())?;
-    let rows = crate::indexing::put_along_axis(&rows, &at, new, 0)?;
-    let rows = slice(
-        &rows,
-        &[
-            SliceArg::new(Some(0), Some(end as isize), 1),
-            SliceArg::full(),
-            SliceArg::full(),
-        ],
-    )?;
-    let rows = reshape(
-        &rows,
-        &[blocks as isize, bs as isize, hkv as isize, d as isize],
-    )?;
-    crate::ops::imp::transpose(&rows, &[0, 2, 1, 3])
+    let (steps, caches) = inputs.split_at(step_caches(writes, sinks));
+    let options = crate::fast::AttentionOptions::default().sinks(steps.last().filter(|_| sinks));
+    let mut held = caches.to_vec();
+    let mut rows = Vec::with_capacity(spans.len());
+    for (i, (pair, &(first, at))) in held.chunks_mut(2).zip(spans).enumerate() {
+        let row = |a: &Array| slice(a, &along(0, i, i));
+        if writes {
+            for (cache, new) in pair.iter_mut().zip(&steps[1..]) {
+                *cache = crate::ops::imp::slice_update(
+                    cache,
+                    &row(new)?,
+                    &along(2, at as usize, at as usize),
+                )?;
+            }
+        }
+        let span = along(2, first as usize, at as usize);
+        let (k, v) = (slice(&pair[0], &span)?, slice(&pair[1], &span)?);
+        rows.push(scaled_dot_product_attention(
+            &row(&steps[0])?,
+            &k,
+            &v,
+            scale,
+            &options,
+        )?);
+    }
+    let mut out = vec![crate::indexing::concatenate(&rows, 0)?];
+    if writes {
+        out.append(&mut held);
+    }
+    Ok(out)
 }
 
 /// The routing key of an attention call from its shapes, dtype and options, validated as
@@ -4120,61 +3823,6 @@ pub(crate) fn gated_delta_update(
     Ok((y, s))
 }
 
-/// The body of [`crate::fast::gated_delta_slots`].
-pub(crate) fn gated_delta_slots(
-    q: &Array,
-    k: &Array,
-    v: &Array,
-    g: &Array,
-    beta: &Array,
-    pool: &Array,
-    slots: &Array,
-) -> Result<(Array, Array)> {
-    let b = q.dims().first().copied().unwrap_or(0);
-    let fits = pool.ndim() == 4
-        && slots.dims() == [b]
-        && matches!(
-            slots.dtype().category(),
-            Category::Signed | Category::Unsigned
-        );
-    if !fits {
-        return Err(Error::InvalidArgument(format!(
-            "gated_delta_slots: pool must be [slots, Hv, Dv, Dk] and slots [{b}] integers, got \
-             {:?} and {} {:?}",
-            pool.dims(),
-            slots.dtype(),
-            slots.dims()
-        )));
-    }
-    // The checks of `gated_delta`, on one slot's state.
-    let one = crate::indexing::take(pool, &reshape(&astype(slots, DType::I32)?, &[-1])?, Some(0))?;
-    let _validated = gated_delta_op(q, k, v, g, beta, &one, false)?;
-    let inputs = vec![
-        q.clone(),
-        k.clone(),
-        v.clone(),
-        g.clone(),
-        beta.clone(),
-        pool.clone(),
-        astype(slots, DType::I32)?,
-    ];
-    let kernel = on_gpu(q.dtype(), q.size())
-        && q.dtype() == k.dtype()
-        && q.dtype() == v.dtype()
-        && q.dims()[3].is_multiple_of(32)
-        && [g, beta, pool]
-            .iter()
-            .all(|a| matches!(a.dtype(), DType::F16 | DType::BF16 | DType::F32));
-    let op = FastOp::GatedDeltaSlots;
-    let mut out = if kernel {
-        Array::from_op(Primitive::Fast(op), inputs)?
-    } else {
-        op.fallback(&inputs)?
-    };
-    let pool = out.pop().expect("two outputs");
-    Ok((out.pop().expect("two outputs"), pool))
-}
-
 fn gated_delta_op(
     q: &Array,
     k: &Array,
@@ -4301,53 +3949,6 @@ fn gated_delta_graph(inputs: &[Array], steps: bool) -> Result<Vec<Array>> {
         (true, true) => zeros(&[b, 0, hv, dv, dk], state.dtype())?,
     };
     Ok(vec![y, s])
-}
-
-/// Validate the rows and the 32-bit page-index arithmetic of the packed Metal kernel.
-fn paged_quantized_fits(inputs: &[Array]) -> bool {
-    let [q, kw, ks, kb, vw, vs, vb, tables, lengths] = inputs else {
-        return false;
-    };
-    let ([b, hq, 1, d], [pages, hkv, bs, words], [tb, columns]) =
-        (q.dims(), kw.dims(), tables.dims())
-    else {
-        return false;
-    };
-    let capacity = columns.saturating_mul(*bs);
-    matches!(d, 64 | 128)
-        && *pages > 0
-        && *hkv > 0
-        && hq.is_multiple_of(*hkv)
-        && matches!(hq / hkv, 1 | 2 | 4 | 8)
-        && bs.is_power_of_two()
-        && *columns > 0
-        && capacity <= i32::MAX as usize / 2
-        && words * 4 == *d
-        && kw.size() < i32::MAX as usize
-        && q.size() < i32::MAX as usize / 1024
-        && matches!(q.dtype(), DType::F16 | DType::BF16 | DType::F32)
-        && b == tb
-        && lengths.dims() == [*b]
-        && tables.dtype() == DType::I32
-        && lengths.dtype() == DType::I32
-        && kw.dtype() == DType::U32
-        && vw.dtype() == DType::U32
-        && kw.dims() == vw.dims()
-        && [ks, kb, vs, vb]
-            .iter()
-            .all(|a| a.dtype() == q.dtype() && a.dims() == [*pages, *hkv, *bs, d / 64])
-}
-
-pub(crate) fn paged_quantized_attention(inputs: Vec<Array>, scale: f32) -> Result<Array> {
-    if !paged_quantized_fits(&inputs) {
-        return Err(Error::InvalidArgument("paged_quantized_attention: incompatible queries, affine eight-bit page layout, block tables or lengths".into()));
-    }
-    one(
-        FastOp::PagedQuantizedAttention {
-            scale: scale.to_bits(),
-        },
-        inputs,
-    )
 }
 
 /// Whether [`FastOp::QuantizedAttention`]'s kernel takes these inputs: one query row per

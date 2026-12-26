@@ -19,6 +19,8 @@ pub enum Selection {
     Directory,
     /// The cached main ref had a configuration.
     Main,
+    /// The revision that was asked for.
+    Revision,
     /// Most recent snapshot containing a configuration, ties by revision.
     Latest,
     /// No usable directory.
@@ -61,6 +63,8 @@ pub struct Shard {
     pub mapped: u64,
     /// Bytes copied by the ordinary uncached read plan.
     pub copied: u64,
+    /// Bytes read from the file as tokens need them, never held whole.
+    pub on_demand: u64,
 }
 /// A read-only structural report. Byte totals cover successfully inspected files.
 /// They exclude conversion, aligned cache copies, KV state and runtime allocations.
@@ -88,6 +92,8 @@ pub struct CheckpointReport {
     pub mapped: u64,
     /// Total copied bytes.
     pub copied: u64,
+    /// Total bytes read from the files as tokens need them (Qwen 4's n-gram tables).
+    pub on_demand: u64,
     /// Problems in stable file order.
     pub issues: Vec<Finding>,
     /// Caveats for interpreting the estimate.
@@ -120,11 +126,12 @@ impl CheckpointReport {
             .iter()
             .map(|s| {
                 format!(
-                    r#"{{"file":{},"bytes":{},"mapped":{},"copied":{}}}"#,
+                    r#"{{"file":{},"bytes":{},"mapped":{},"copied":{},"on_demand":{}}}"#,
                     quote(&s.file),
                     s.bytes,
                     s.mapped,
-                    s.copied
+                    s.copied,
+                    s.on_demand
                 )
             })
             .collect::<Vec<_>>()
@@ -150,7 +157,7 @@ impl CheckpointReport {
             .collect::<Vec<_>>()
             .join(",");
         format!(
-            r#"{{"version":1,"directory":{},"selection":"{:?}","revision":{},"model":"{:?}","text":"{:?}","family":{},"quantization":{},"bytes":{},"mapped":{},"copied":{},"files":[{files}],"issues":[{issues}],"warnings":[{warnings}]}}"#,
+            r#"{{"version":1,"directory":{},"selection":"{:?}","revision":{},"model":"{:?}","text":"{:?}","family":{},"quantization":{},"bytes":{},"mapped":{},"copied":{},"on_demand":{},"files":[{files}],"issues":[{issues}],"warnings":[{warnings}]}}"#,
             quote(&self.directory.to_string_lossy()),
             self.selection,
             optional(&self.revision),
@@ -160,7 +167,8 @@ impl CheckpointReport {
             optional(&self.quantization),
             self.bytes,
             self.mapped,
-            self.copied
+            self.copied,
+            self.on_demand
         )
     }
 }
@@ -192,21 +200,29 @@ fn bounded(path: &Path, limit: u64) -> Result<Vec<u8>> {
     }
     Ok(bytes)
 }
-pub(super) fn select_checkpoint(model: &str) -> Result<(PathBuf, Selection)> {
-    let path = Path::new(model);
-    if path.is_dir() {
-        return Ok((path.to_owned(), Selection::Directory));
-    }
-    let hub = std::env::var_os("HF_HUB_CACHE")
+/// The Hugging Face hub cache directory: `HF_HUB_CACHE`, else `$HF_HOME/hub`, else
+/// `~/.cache/huggingface/hub`.
+pub(crate) fn cache_dir() -> Result<PathBuf> {
+    std::env::var_os("HF_HUB_CACHE")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HF_HOME").map(|h| PathBuf::from(h).join("hub")))
         .or_else(|| {
             std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache/huggingface/hub"))
         })
-        .ok_or_else(|| invalid("no Hugging Face cache directory"))?;
-    cached(&hub, model)
+        .ok_or_else(|| invalid("no Hugging Face cache directory: set HF_HUB_CACHE or HOME"))
 }
-fn cached(hub: &Path, model: &str) -> Result<(PathBuf, Selection)> {
+/// The directory `path` is, or the snapshot of the Hub id it names: that of `revision`, or by
+/// default `main`'s, else the latest.
+pub(super) fn select_checkpoint(
+    path: &Path,
+    revision: Option<&str>,
+) -> Result<(PathBuf, Selection)> {
+    if path.is_dir() {
+        return Ok((path.to_owned(), Selection::Directory));
+    }
+    cached(&cache_dir()?, &path.to_string_lossy(), revision)
+}
+fn cached(hub: &Path, model: &str, revision: Option<&str>) -> Result<(PathBuf, Selection)> {
     if !model.split('/').all(basename) {
         return Err(invalid(format!(
             "{model}: not a local directory or a Hub id (owner/name)"
@@ -214,11 +230,15 @@ fn cached(hub: &Path, model: &str) -> Result<(PathBuf, Selection)> {
     }
     let repo = hub.join(format!("models--{}", model.replace('/', "--")));
     let snapshots = repo.join("snapshots");
-    let main = repo.join("refs/main");
+    let named = repo.join("refs").join(revision.unwrap_or("main"));
     let missing = || {
+        let (at, flag) = match revision {
+            Some(r) => (format!(" at {r}"), format!(" --revision {r}")),
+            None => Default::default(),
+        };
         invalid(format!(
-            "{model}: not a local directory and not in the Hugging Face cache at {}; \
-             download it with `nuvec pull {model}` or `LocalModel::from_hub`",
+            "{model}: not a local directory and not in the Hugging Face cache at {}{at}; \
+             download it with `nuvec pull {model}{flag}` or `LocalModel::from_hub`",
             hub.display()
         ))
     };
@@ -232,20 +252,30 @@ fn cached(hub: &Path, model: &str) -> Result<(PathBuf, Selection)> {
     let valid = |p: &Path| {
         p.symlink_metadata().is_ok_and(|m| m.is_dir()) && p.join("config.json").is_file()
     };
-    if main.exists() {
-        let path = main.canonicalize().map_err(io)?;
+    let selection = match revision {
+        Some(_) => Selection::Revision,
+        None => Selection::Main,
+    };
+    if let Some(commit) = revision.filter(|r| basename(r) && valid(&snapshots.join(r))) {
+        return Ok((snapshots.join(commit), selection));
+    }
+    if named.exists() {
+        let path = named.canonicalize().map_err(io)?;
         if !path.starts_with(&root) || !path.is_file() {
             return Err(invalid("invalid cache ref"));
         }
         let bytes = bounded(&path, 4096)?;
         let rev = std::str::from_utf8(&bytes).map_err(invalid)?.trim();
         if !basename(rev) {
-            return Err(invalid("invalid snapshot revision in refs/main"));
+            return Err(invalid("invalid snapshot revision in a cache ref"));
         }
         let dir = snapshots.join(rev);
         if valid(&dir) {
-            return Ok((dir, Selection::Main));
+            return Ok((dir, selection));
         }
+    }
+    if revision.is_some() {
+        return Err(missing());
     }
     let mut choice = None;
     for entry in fs::read_dir(snapshots).map_err(io)? {
@@ -352,18 +382,32 @@ fn check_index(
         .get("weight_map")
         .and_then(Json::as_object)
         .ok_or_else(|| invalid("expected a weight_map object"))?;
+    let mut missing = std::collections::BTreeSet::new();
     for (key, value) in weights {
         let file = value
             .as_str()
             .filter(|s| basename(s) && s.starts_with("model") && s.ends_with(".safetensors"))
             .ok_or_else(|| invalid(format!("invalid shard reference for {key}")))?;
         if !report.files.iter().any(|f| f.file == file) {
-            if !report.issues.iter().any(|i| i.file == file) {
-                report.issue(file, Readiness::Missing, "shard listed in index");
-            }
+            missing.insert(file);
         } else if actual.get(key).map(String::as_str) != Some(file) {
             return Err(invalid(format!("{key} absent from {file}")));
         }
+    }
+    // Conversions to one file can keep the index of the shards they were made from.
+    let unsharded = |f: &Shard| f.file == "model.safetensors";
+    if report.files.iter().any(unsharded)
+        && !weights
+            .iter()
+            .any(|(_, f)| f.as_str() == Some("model.safetensors"))
+    {
+        report
+            .warnings
+            .push("The index names shards of another checkpoint and is ignored.");
+        return Ok(());
+    }
+    for file in missing {
+        report.issue(file, Readiness::Missing, "shard listed in index");
     }
     if weights.len() != actual.len() && report.model == Readiness::Ready {
         return Err(invalid("index does not cover all tensors"));
@@ -374,7 +418,16 @@ fn check_index(
 /// Inspects the selected local snapshot without loading weights or writing cache files.
 /// Inspect [CheckpointReport::text] before using the tokenizer. This is a structural
 /// check for a stable directory, not an integrity check on the weight payload.
-pub fn inspect(model: &str) -> Result<CheckpointReport> {
+pub fn inspect(model: impl AsRef<Path>) -> Result<CheckpointReport> {
+    report(model.as_ref(), None)
+}
+
+/// [`inspect`] for a branch, tag or commit of a Hub id in the local cache.
+pub fn inspect_revision(model: impl AsRef<Path>, revision: &str) -> Result<CheckpointReport> {
+    report(model.as_ref(), Some(revision))
+}
+
+fn report(model: &Path, revision: Option<&str>) -> Result<CheckpointReport> {
     let mut r = CheckpointReport {
         directory: model.into(),
         selection: Selection::Unresolved,
@@ -387,10 +440,11 @@ pub fn inspect(model: &str) -> Result<CheckpointReport> {
         bytes: 0,
         mapped: 0,
         copied: 0,
+        on_demand: 0,
         issues: vec![],
         warnings: vec![],
     };
-    let (dir, selection) = match select_checkpoint(model) {
+    let (dir, selection) = match select_checkpoint(model, revision) {
         Ok(v) => v,
         Err(e @ Error::Io(_)) => return Err(e),
         Err(e) => {
@@ -407,7 +461,21 @@ pub fn inspect(model: &str) -> Result<CheckpointReport> {
     const CONFIG: &str = "config.json";
     const TOK: &str = "tokenizer.json";
     let mut config = None;
+    const RANKS: &str = "tiktoken.model";
+    let exists = |name: &str| root.join(name).try_exists().map_err(io);
+    let tiktoken = !exists(TOK)? && exists(RANKS)?;
+    if tiktoken {
+        let ranks = checked_file(&root, RANKS).and_then(|p| bounded(&p, 64 << 20));
+        let config = sidecar(&root, "tokenizer_config.json", 4 << 20);
+        let read = ranks.and_then(|r| Tokenizer::from_tiktoken(&r, &config?));
+        if let Err(e) = read {
+            r.issue(TOK, status(&e), e);
+        }
+    }
     for name in [CONFIG, "generation_config.json", TOK] {
+        if name == TOK && tiktoken {
+            continue;
+        }
         if !root.join(name).try_exists().map_err(io)? {
             if name != "generation_config.json" {
                 r.issue(name, Readiness::Missing, "required file absent");
@@ -465,7 +533,12 @@ pub fn inspect(model: &str) -> Result<CheckpointReport> {
                 r.issue(&name, Readiness::Missing, "broken shard link");
                 continue;
             }
-            let result = checked_file(&root, &name).and_then(|p| safetensors_layout(p, keep));
+            let streamed = |k: &str| {
+                c.qwen4.as_ref().is_some_and(|q| q.ngrams.is_some())
+                    && crate::model::qwen4::in_tables(k)
+            };
+            let result = checked_file(&root, &name)
+                .and_then(|p| safetensors_layout(p, |k| keep(k) && !streamed(k)));
             let (tensors, footprint) = match result {
                 Ok(v) => v,
                 Err(e @ Error::Io(_)) => return Err(e),
@@ -474,10 +547,13 @@ pub fn inspect(model: &str) -> Result<CheckpointReport> {
                     continue;
                 }
             };
-            let mut bytes = 0;
+            let (mut bytes, mut on_demand) = (0, 0);
             for tensor in tensors {
                 if keep(&tensor.name) {
                     bytes = add(bytes, tensor.bytes as u64)?;
+                    if streamed(&tensor.name) {
+                        on_demand = add(on_demand, tensor.bytes as u64)?;
+                    }
                 }
                 if actual
                     .insert(tensor.name.clone(), name.to_string())
@@ -493,11 +569,13 @@ pub fn inspect(model: &str) -> Result<CheckpointReport> {
             r.bytes = add(r.bytes, bytes)?;
             r.mapped = add(r.mapped, footprint.mapped)?;
             r.copied = add(r.copied, footprint.copied)?;
+            r.on_demand = add(r.on_demand, on_demand)?;
             r.files.push(Shard {
                 file: name.into_owned(),
                 bytes,
                 mapped: footprint.mapped,
                 copied: footprint.copied,
+                on_demand,
             });
         }
         if !paths.is_empty() && r.files.len() == paths.len() && r.bytes == 0 {

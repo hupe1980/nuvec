@@ -1,0 +1,23 @@
+<tool_call>
+<function=f>
+<parameter=s>
+Tōkyō "2"
+East
+</parameter>
+<parameter=i>
+3
+</parameter>
+<parameter=scale>
+0.5
+</parameter>
+<parameter=metric>
+true
+</parameter>
+<parameter=o>
+{"lat": 1.5, "tags": ["a", null]}
+</parameter>
+<parameter=tags>
+["x", "y z"]
+</parameter>
+</function>
+</tool_call>

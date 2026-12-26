@@ -138,9 +138,6 @@ driver! {
     cuMemFree_v2(CUdeviceptr);
     cuMemcpyDtoHAsync_v2(*mut c_void, CUdeviceptr, usize, CUstream);
     cuMemcpyHtoDAsync_v2(CUdeviceptr, *const c_void, usize, CUstream);
-    cuMemsetD8Async(CUdeviceptr, u8, usize, CUstream);
-    cuMemsetD16Async(CUdeviceptr, u16, usize, CUstream);
-    cuMemsetD32Async(CUdeviceptr, c_uint, usize, CUstream);
     cuMemPrefetchAsync_v2(CUdeviceptr, usize, CUmemLocation, c_uint, CUstream);
 }
 

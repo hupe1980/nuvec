@@ -28,7 +28,7 @@
 //! - `--phase memory-load|memory-decode|memory-prefill:N --ids-file F`: one phase in this
 //!   process, then the peak memory (allocator plus mapped files) and its parts.
 //! - `--phase load --first-token-ids F`: seconds to a loaded model and to the first token.
-//! - `--paged-kv8` selects eight-bit pages for batch timing. `--timing-only` skips the solo replay.
+//! - `--kv-bits B` quantizes the caches (groups of 64). `--timing-only` skips the solo replay.
 //! - `--batch N --ids-file F`: the first `N` lines served together by a `Batcher`
 //!   (128 tokens each, end-of-sequence ignored), compared with each prompt alone.
 //!
@@ -41,7 +41,7 @@
 use std::time::Instant;
 
 use nuvec::lm::{
-    Batcher, BatcherOptions, DraftPolicy, Drafter, Event, GenerateOptions, MtpDrafter,
+    Batcher, BatcherOptions, DraftPolicy, Drafter, Event, GenerateOptions, KvQuant, MtpDrafter,
     PromptLookup, Stop, SuffixDecoding, WiredLimit, generate, load, speculative_generate,
 };
 
@@ -122,6 +122,13 @@ fn main() -> nuvec::Result<()> {
     let mut options = GenerateOptions {
         max_tokens: number("--max-tokens", 128),
         row_exact: args.iter().any(|a| a == "--row-exact"),
+        kv_quant: value("--kv-bits").map(|bits| KvQuant {
+            bits: bits
+                .parse()
+                .unwrap_or_else(|_| fail("--kv-bits: not a number")),
+            start: 0,
+            ..Default::default()
+        }),
         ..Default::default()
     };
     let stops = number("--stops", 0);
@@ -353,22 +360,12 @@ fn main() -> nuvec::Result<()> {
             fail(&format!("{path}: fewer than {n} prompts"));
         }
         warm_up()?;
-        let longest = prompts.iter().map(Vec::len).max().unwrap_or(0);
-        let block_size = 16;
-        let blocks = n * (longest + options.max_tokens).div_ceil(block_size) + n;
         let config = BatcherOptions {
-            blocks: Some(blocks),
-            block_size,
             max_batch: n,
             ..Default::default()
         };
-        let kv8 = args.iter().any(|s| s == "--paged-kv8");
-        let mut batcher = if kv8 {
-            Batcher::new_quantized(&model, config)?
-        } else {
-            Batcher::new(&model, config)?
-        };
-        let kv_capacity_bytes = batcher.kv_capacity_bytes();
+        let mut batcher = Batcher::new(&model, config)?;
+        let mut state_bytes = 0;
         nuvec::memory::reset_peak_memory();
         let mut prefill_peak = 0;
         let mut first_token_s = 0.0;
@@ -386,7 +383,9 @@ fn main() -> nuvec::Result<()> {
         let mut decode_tokens = 0;
         let mut decode_start = start;
         while finished < n {
-            for event in batcher.step()? {
+            let events = batcher.step()?;
+            state_bytes = state_bytes.max(batcher.nbytes());
+            for event in events {
                 match event {
                     Event::Token { id, token } => {
                         let i = ids
@@ -436,8 +435,8 @@ fn main() -> nuvec::Result<()> {
             fail("incomplete batch output");
         }
         let total: usize = outputs.iter().map(Vec::len).sum();
-        let matches = if kv8 || args.iter().any(|s| s == "--timing-only") {
-            None // The dense solo generator uses a different first-position quantization schedule.
+        let matches = if args.iter().any(|s| s == "--timing-only") {
+            None
         } else {
             let mut matches = true;
             for (prompt, out) in prompts.iter().zip(&outputs) {
@@ -451,11 +450,10 @@ fn main() -> nuvec::Result<()> {
         let optional =
             |value: Option<&f64>| value.map_or_else(|| "null".to_owned(), ToString::to_string);
         let matches = matches.map_or("null", |yes| if yes { "true" } else { "false" });
-        let format = if kv8 { "affine8-g64" } else { "dense" };
         println!(
             "{{\"level\": {n}, \"total_tokens\": {total}, \"wall_s\": {wall:.4}, \
              \"decode_wall_s\": {decode_wall:.4}, \"decode_tokens\": {}, \"matches_solo\": {matches}, \
-             \"kv_format\": \"{format}\", \"kv_capacity_bytes\": {kv_capacity_bytes}, \
+             \"state_bytes\": {state_bytes}, \
              \"prefill_peak_bytes\": {prefill_peak}, \"decode_peak_bytes\": {decode_peak}, \
              \"first_token_s\": {first_token_s}, \"itl_p50_s\": {}, \"itl_p95_s\": {}}}",
             decode_tokens,

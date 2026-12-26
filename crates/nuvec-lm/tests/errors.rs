@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use checkpoint::Fixture;
 use nuvec::{DType, Device};
 use nuvec_lm::{
-    Batcher, BatcherOptions, GenerateOptions, LocalModel, Penalties, Prompt, Sampler, generate, hub,
+    Batcher, BatcherOptions, GenerateOptions, LocalModel, Penalties, Sampler, generate, hub,
 };
 
 /// The error of `r`, with the run-specific temporary directory replaced by `<dir>`.
@@ -124,17 +124,21 @@ fn common_mistakes_name_cause_and_action() {
 
         // Generating.
         let m = open(&dir).unwrap();
-        let run = |o: GenerateOptions| m.generate_text(Prompt::Raw("a"), o).map(|_| ());
+        let run = |o: GenerateOptions| m.generate_text("a", o).map(|_| ());
         cases.push((
             "no chat template",
             message(
-                m.generate_text(Prompt::Chat("a"), Default::default()),
+                m.chat(
+                    &[nuvec_lm::chat::message("user", "a")],
+                    Default::default(),
+                    Default::default(),
+                ),
                 &base,
             ),
         ));
         cases.push((
             "empty prompt",
-            message(m.generate_text(Prompt::Raw(""), Default::default()), &base),
+            message(m.generate_text("", Default::default()), &base),
         ));
         cases.push((
             "token outside vocabulary",

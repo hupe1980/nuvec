@@ -38,7 +38,7 @@ fn main() -> nuvec::Result<()> {
             .and_then(|i| args.get(i + 1))
             .cloned()
     };
-    let dir = nuvec::lm::resolve(&value("--model").expect("--model"))?;
+    let dir = nuvec::lm::resolve(value("--model").expect("--model"))?;
     let prompt = value("--prompt").unwrap_or_else(|| "Hello".into());
     let split = match value("--split").as_deref() {
         None | Some("even") => Split::Even,
@@ -70,7 +70,7 @@ fn main() -> nuvec::Result<()> {
         nuvec::lm::load_model_pipelined(&dir, &group, split)?
     };
     let load_seconds = start.elapsed().as_secs_f64();
-    let tokenizer = Tokenizer::from_file(dir.join("tokenizer.json"))?;
+    let tokenizer = Tokenizer::from_dir(&dir)?;
     let ids = match value("--random-prompt").map(|n| n.parse::<usize>().expect("a number")) {
         // A fixed-seed generator: every rank builds the same prompt.
         Some(n) => {
@@ -103,8 +103,6 @@ fn main() -> nuvec::Result<()> {
         let mut batcher = Batcher::new(
             &model,
             BatcherOptions {
-                blocks: Some(64 * n),
-                block_size: 64,
                 max_batch: n,
                 micro_batches,
                 ..Default::default()

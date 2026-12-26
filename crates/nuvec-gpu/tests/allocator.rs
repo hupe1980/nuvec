@@ -674,3 +674,48 @@ fn file_ranges_map_only_their_pages() {
     assert!(e.contains("past the end"), "{e}");
     let _ = std::fs::remove_file(path);
 }
+
+/// Memory passes from an owner with committed work to one whose command buffer is abandoned:
+/// the first owner's work still writes it, so the CPU does not get it.
+#[test]
+fn an_abandoned_command_buffer_does_not_free_memory_that_earlier_work_writes() {
+    let Some(device) = device() else { return };
+    let add = device.pipeline("nuvec_add_f32").unwrap();
+    let n = 17 << 20; // large enough to be reused from the latest command buffer
+    let a = device.buffer_from(&vec![0u8; n * 4]).unwrap();
+    let count = (n as u32).to_le_bytes();
+    let event = nuvec_gpu::Event::new(&device).unwrap();
+    let encode = |out: &mut nuvec_gpu::Buffer, waits: bool| {
+        let mut cmd = device.ordered_command_buffer().unwrap();
+        if waits {
+            cmd.wait_event(&event, 1);
+        }
+        let args = [
+            Arg::read(&a),
+            Arg::read(&a),
+            Arg::write(out),
+            Arg::bytes(&count),
+        ];
+        // SAFETY: `nuvec_add_f32` touches the first `n` floats of each buffer, which all
+        // hold `n` floats.
+        unsafe { cmd.dispatch(&add, &args, n) }.unwrap();
+        cmd
+    };
+    device.clear_cache();
+    let mut first = device.new_buffer(n * 4).unwrap();
+    let pending = encode(&mut first, true).commit_then(record_failure);
+    drop(first);
+    let allocations = device.memory().system_allocations;
+    let mut second = device.new_gpu_buffer(n * 4).unwrap();
+    assert_eq!(device.memory().system_allocations, allocations, "reused");
+    let abandoned = encode(&mut second, false);
+    drop(second);
+    drop(abandoned);
+    let fresh = device.new_buffer(n * 4).unwrap();
+    let made = device.memory().system_allocations - allocations;
+    event.signal(1);
+    pending.wait();
+    assert_eq!(made, 1, "the CPU got memory that the GPU writes");
+    drop(fresh);
+    assert_gpu_ok();
+}

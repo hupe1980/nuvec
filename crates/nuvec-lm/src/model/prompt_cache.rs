@@ -7,7 +7,7 @@ use std::path::Path;
 
 use nuvec::{Array, DType, Result};
 
-use super::{KvCache, KvQuant, Model};
+use super::{CACHE_STEP, KvCache, KvQuant, Model};
 
 fn invalid(msg: String) -> nuvec::Error {
     nuvec::Error::InvalidArgument(format!("prompt cache: {msg}"))
@@ -27,6 +27,7 @@ pub fn save_prompt_cache(
     caches: &[KvCache],
     metadata: &BTreeMap<String, String>,
 ) -> Result<()> {
+    supported(model)?;
     let keys = |i: usize, k: Array| match model.cached_key_factor(i, k.dtype()) {
         1.0 => k,
         f => k.multiply(f64::from(f)),
@@ -39,7 +40,8 @@ pub fn save_prompt_cache(
     // mlx-lm's scalar list starts with "" (so it is never empty).
     let mut scalars: Vec<(String, &str)> = Vec::new();
     let none = || Array::from_slice::<f32>(&[], [0]);
-    for (i, c) in caches.iter().enumerate() {
+    // As mlx-lm, nothing for the last layers of Gemma 4 E models, which read another's keys.
+    for (i, c) in caches.iter().take(model.own_caches()).enumerate() {
         let mut put = |key: String, a: Array| tensors.push((key, a));
         let class = if c.conv.is_some() || c.recurrent.is_some() {
             put(format!("{i}.0.0"), c.conv.clone().unwrap_or_else(none));
@@ -126,6 +128,16 @@ pub fn save_prompt_cache(
     nuvec_io::save_safetensors(path, &tensors, &meta)
 }
 
+/// Refuses models whose caches hold more than the files do.
+fn supported(model: &Model) -> Result<()> {
+    match model.config.qwen4 {
+        Some(_) => Err(invalid(
+            "prompt files of Qwen 4 models are not supported".into(),
+        )),
+        None => Ok(()),
+    }
+}
+
 /// Loads a prompt cache for `model` saved by [`save_prompt_cache`] or mlx-lm's
 /// `save_prompt_cache`: one cache per layer and the caller's metadata. Keys of layers whose
 /// YaRN mscale `model` folds into the attention scale are divided by it (one rounding).
@@ -135,8 +147,9 @@ pub fn load_prompt_cache(
     path: impl AsRef<Path>,
     model: &Model,
 ) -> Result<(Vec<KvCache>, BTreeMap<String, String>)> {
-    let file = nuvec_io::load_safetensors(path)?;
-    let (t, m) = (&file.tensors, &file.metadata);
+    supported(model)?;
+    let file = nuvec_io::LazySafetensors::open(path)?;
+    let m = file.metadata();
     let metadata = m
         .iter()
         .filter_map(|(k, v)| k.strip_prefix("0.").map(|k| (k.to_string(), v.clone())))
@@ -146,30 +159,71 @@ pub fn load_prompt_cache(
         .filter_map(|(k, v)| k.strip_prefix("1.")?.parse().ok().map(|i| (i, v.as_str())))
         .collect();
     classes.sort_unstable();
-    let tensor = |key: String| {
-        t.get(&key)
-            .cloned()
-            .ok_or_else(|| invalid(format!("no tensor `{key}`")))
+    let tensor = |key: String| file.tensor(&key);
+    let shape = |key: &str| file.info(key).map_or(&[][..], |t| &t.shape);
+    // Attention state, read to where the next tokens have room.
+    let roomy = |key: &str| {
+        let (n, step) = (shape(key).get(2).copied().unwrap_or(0), CACHE_STEP as usize);
+        file.tensor_with_room(key, (2, (n / step + 1) * step))
     };
     let scalar = |key: String| -> Result<i32> {
-        let v = tensor(key.clone())?.astype(DType::I64).to_vec::<i64>()?;
-        v.first()
-            .and_then(|&v| i32::try_from(v).ok())
-            .ok_or_else(|| invalid(format!("`{key}` is not a scalar")))
+        let a = tensor(key.clone())?;
+        let v = match a.dtype() {
+            DType::I32 => a.to_vec::<i32>()?.first().copied(),
+            _ => {
+                let v = a.astype(DType::I64).to_vec::<i64>()?;
+                v.first().and_then(|&v| i32::try_from(v).ok())
+            }
+        };
+        v.ok_or_else(|| invalid(format!("`{key}` is not a scalar")))
     };
     let present = |a: Array| (a.size() > 0).then_some(a);
+    // Keys, values or their quantized parts: `[1, heads, positions, _]`.
+    let positions = |i: usize, parts: &[String]| -> Result<i32> {
+        let first = shape(&parts[0]);
+        let same = |key: &String| shape(key).len() == 4 && shape(key)[..3] == first[..3];
+        match parts.iter().all(same) {
+            true => Ok(first[2] as i32),
+            false => Err(invalid(format!("layer {i}: keys and values do not match"))),
+        }
+    };
+    let within = |i: usize, what: &str, v: i32, range: std::ops::RangeInclusive<i32>| match range
+        .contains(&v)
+    {
+        true => Ok(v),
+        false => Err(invalid(format!("layer {i}: {what} {v} is out of range"))),
+    };
+    let own = model.own_caches();
+    if classes.len() != own {
+        return Err(invalid(format!(
+            "{} layers for a model of {own}",
+            classes.len(),
+        )));
+    }
     let mut caches = Vec::with_capacity(classes.len());
     for (n, &(i, class)) in classes.iter().enumerate() {
         if i != n {
             return Err(invalid(format!("no class for layer {n}")));
         }
         let cache = match class {
-            "KVCache" => KvCache {
-                keys: present(tensor(format!("{i}.0"))?),
-                values: present(tensor(format!("{i}.1"))?),
-                offset: scalar(format!("{i}.2"))?,
-                ..KvCache::default()
-            },
+            "KVCache" => {
+                let parts = [format!("{i}.0"), format!("{i}.1")];
+                let read = |key: &String| match shape(key).contains(&0) {
+                    true => Ok(None),
+                    false => roomy(key).map(Some),
+                };
+                let n = match parts.each_ref().map(|key| shape(key).contains(&0)) {
+                    [false, false] => positions(i, &parts)?,
+                    [true, true] => 0,
+                    _ => return Err(invalid(format!("layer {i}: keys without values"))),
+                };
+                KvCache {
+                    keys: read(&parts[0])?,
+                    values: read(&parts[1])?,
+                    offset: within(i, "offset", scalar(format!("{i}.2"))?, 0..=n)?,
+                    ..KvCache::default()
+                }
+            }
             "RotatingKVCache" => {
                 let (offset, keep) = (scalar(format!("{i}.2"))?, scalar(format!("{i}.3"))?);
                 let (max_size, idx) = (scalar(format!("{i}.4"))?, scalar(format!("{i}.5"))?);
@@ -178,22 +232,26 @@ pub fn load_prompt_cache(
                         "layer {i}: a rotating cache keeping {keep} positions"
                     )));
                 }
+                let parts = [format!("{i}.0"), format!("{i}.1")];
+                let n = positions(i, &parts)?;
+                within(i, "window", max_size, 1..=i32::MAX)?;
+                within(i, "index", idx, 0..=n)?;
+                within(i, "offset", offset, 0..=i32::MAX)?;
                 // mlx-lm's `_temporal_order` (no kept positions).
-                let order = |a: Array| {
-                    let len = a.shape()[2];
-                    if idx == len {
-                        a
-                    } else if idx < offset {
+                let order = |key: &String| -> Result<Array> {
+                    if idx == n {
+                        return roomy(key);
+                    }
+                    let a = file.tensor(key)?;
+                    Ok(if idx < offset {
                         nuvec::ops::concatenate(&[a.i((.., .., idx..)), a.i((.., .., ..idx))], 2)
                     } else {
                         a.i((.., .., ..idx))
-                    }
+                    })
                 };
-                let (k, v) = (
-                    order(tensor(format!("{i}.0"))?),
-                    order(tensor(format!("{i}.1"))?),
-                );
-                let n = k.shape()[2];
+                let (k, v) = (order(&parts[0])?, order(&parts[1])?);
+                let n = if idx < offset { n } else { idx };
+                within(i, "offset", offset, n..=i32::MAX)?;
                 KvCache {
                     keys: Some(k),
                     values: Some(v),
@@ -204,12 +262,10 @@ pub fn load_prompt_cache(
                 }
             }
             "QuantizedKVCache" => {
-                let triple = |side: usize| -> Result<[Array; 3]> {
-                    Ok([
-                        tensor(format!("{i}.{side}.0"))?,
-                        tensor(format!("{i}.{side}.1"))?,
-                        tensor(format!("{i}.{side}.2"))?,
-                    ])
+                let parts = [0, 1].map(|side| [0, 1, 2].map(|j| format!("{i}.{side}.{j}")));
+                let n = positions(i, &parts.concat())?;
+                let triple = |[a, b, c]: &[String; 3]| -> Result<[Array; 3]> {
+                    Ok([roomy(a)?, roomy(b)?, roomy(c)?])
                 };
                 let quant = KvQuant {
                     bits: scalar(format!("{i}.4"))?,
@@ -218,7 +274,7 @@ pub fn load_prompt_cache(
                     rotate: false,
                 };
                 quant.validate()?;
-                let (qk, qv) = (triple(0)?, triple(1)?);
+                let (qk, qv) = (triple(&parts[0])?, triple(&parts[1])?);
                 if model.cached_key_factor(i, qk[1].dtype()) != 1.0 {
                     return Err(invalid(format!(
                         "layer {i}: quantized keys with a folded mscale cannot be rescaled"
@@ -228,7 +284,7 @@ pub fn load_prompt_cache(
                     qkeys: Some(qk),
                     qvalues: Some(qv),
                     quant: Some(quant),
-                    offset: scalar(format!("{i}.2"))?,
+                    offset: within(i, "offset", scalar(format!("{i}.2"))?, 0..=n)?,
                     ..KvCache::default()
                 }
             }
@@ -236,7 +292,10 @@ pub fn load_prompt_cache(
             // short convolution).
             "ArraysCache" => KvCache {
                 conv: present(tensor(format!("{i}.0.0"))?),
-                recurrent: t.get(&format!("{i}.0.1")).cloned().and_then(present),
+                recurrent: match format!("{i}.0.1") {
+                    key if file.info(&key).is_some() => present(tensor(key)?),
+                    _ => None,
+                },
                 ..KvCache::default()
             },
             other => {
@@ -266,5 +325,6 @@ pub fn load_prompt_cache(
             c.keys = Some(if f == 1.0 { k } else { k.divide(f64::from(f)) });
         }
     }
+    caches.extend(model.new_cache().into_iter().skip(own));
     Ok((caches, metadata))
 }

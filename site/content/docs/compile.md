@@ -120,7 +120,7 @@ Operations whose parameters hold traced sizes fail the trace with an error namin
 
 Fusion saves memory traffic when several operations process the same arrays. For example, an Adam step can return the updated parameters and both moments from one kernel. Evaluate the three outputs together to measure the complete update. The first call also pays for tracing and kernel compilation.
 
-[Compare eager and compiled Adam](@/docs/benchmarks.md#does-compilation-make-an-adam-step-faster) at your input size and precision. A lower dispatch count alone cannot predict latency.
+[Compare eager and compiled Adam](@/docs/benchmarks.md#which-command-measures-what) at your input size and precision. A lower dispatch count alone cannot predict latency.
 
 ## Limits
 

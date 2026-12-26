@@ -1,7 +1,7 @@
 //! Memory a model needs before it is loaded, from its configuration and weight headers.
 use crate::config::LayerType;
 use crate::inspection::{Readiness, inspect};
-use crate::{Config, GenerateOptions, KvQuant};
+use crate::{Config, GenerateOptions};
 use nuvec::{DType, Error, Result, fast};
 use nuvec_io::safetensors_layout;
 
@@ -11,17 +11,19 @@ use nuvec_io::safetensors_layout;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct MemoryFootprint {
-    /// Weights, mapped or copied.
+    /// Weights, mapped or copied. Qwen 4's n-gram tables stay in their files.
     pub weights: u64,
-    /// Attention keys and values for `context` positions, in the cache's growth steps.
+    /// Attention keys and values for `context` positions, in the cache's growth steps, and
+    /// Qwen 4's index of the keys.
     pub kv: u64,
-    /// Convolution and recurrent states (Gated DeltaNet, Mamba-2, short convolutions).
+    /// Convolution and recurrent states (Gated DeltaNet, Mamba-2, short convolutions,
+    /// n-grams).
     pub recurrent: u64,
     /// Activations of the largest prefill step.
     pub scratch: u64,
     /// The sum of the above.
     pub total: u64,
-    /// Key and value bytes per position of the full-attention layers (a paged cache's rate).
+    /// Key and value bytes per position of the full-attention layers.
     pub kv_per_token: u64,
 }
 
@@ -111,7 +113,7 @@ fn layers(c: &Config, dtype: DType) -> Vec<Kind> {
                 .unwrap_or(LayerType::Attention)
             {
                 LayerType::Attention => {
-                    let kv = match &c.gemma4 {
+                    let kv = match &c.gemma {
                         Some(g)
                             if g.first_shared(c.num_hidden_layers) <= i
                                 && g.kv_shared_layers > 0 =>
@@ -196,6 +198,111 @@ fn capacity(window: Option<usize>, context: usize, step: usize) -> usize {
     peak
 }
 
+/// The bytes of one sequence's state, from the configuration alone.
+#[derive(Debug, Clone)]
+pub(crate) struct StateSize {
+    /// What layers hold, and how many hold the same.
+    layers: Vec<(Kind, usize)>,
+    /// Bytes per element of the activations.
+    element: usize,
+    /// Of Qwen 4's key indexes: how many, the bytes of a row, and the keys per block.
+    index: Option<(usize, usize, usize)>,
+    /// Of Qwen 4's n-gram layers.
+    ngrams: usize,
+}
+
+impl StateSize {
+    fn new(c: &Config, dtype: DType) -> Self {
+        Self::with(c, dtype, layers(c, dtype))
+    }
+
+    /// Of `model` as loaded: a shard has part of the heads. Of a pipeline, all stages'.
+    pub(crate) fn of(model: &crate::Model) -> Self {
+        let (dtype, keys) = model.kv_layer_bytes();
+        let mut kinds = layers(&model.config, dtype);
+        for (kind, own) in kinds.iter_mut().zip(keys) {
+            if let Kind::Keys { bytes, .. } = kind {
+                *bytes = own;
+            }
+        }
+        Self::with(&model.config, dtype, kinds)
+    }
+
+    fn with(c: &Config, dtype: DType, kinds: Vec<Kind>) -> Self {
+        let element = dtype.size();
+        let mut layers: Vec<(Kind, usize)> = Vec::new();
+        for kind in kinds {
+            match layers.iter_mut().find(|(k, _)| *k == kind) {
+                Some((_, n)) => *n += 1,
+                None => layers.push((kind, 1)),
+            }
+        }
+        let q = c.qwen4.as_ref();
+        let index = q.map(|q| {
+            let attention = c.layer_types.iter().filter(|t| **t == LayerType::Attention);
+            (attention.count(), q.index.head_dim * element, q.index.ratio)
+        });
+        let ngrams = q.and_then(|q| Some((q, q.ngrams.as_ref()?))).map(|(q, n)| {
+            let conv = (n.conv_kernel - 1) * n.size * q.streams * c.hidden_size * element;
+            n.layers.len() * (conv + (n.size - 1) * 8)
+        });
+        Self {
+            layers,
+            element,
+            index,
+            ngrams: ngrams.unwrap_or(0),
+        }
+    }
+
+    /// The most bytes at `context` positions of keys and values, and of recurrent states.
+    fn parts(&self, context: usize, options: &GenerateOptions) -> (usize, usize) {
+        let step = options.prefill_step.max(1);
+        let quant = options.kv_quant.filter(|q| context > q.start);
+        // Codes plus a scale and a bias per group, once the cache reaches `start` positions.
+        let stored = |bytes: usize| match quant {
+            Some(q) => {
+                let elements = bytes / self.element;
+                elements * q.bits.unsigned_abs() as usize / 8
+                    + elements / q.group_size.unsigned_abs().max(1) as usize * 2 * self.element
+            }
+            None => bytes,
+        };
+        let (mut kv, mut recurrent) = (0, self.ngrams);
+        for &(kind, n) in &self.layers {
+            match kind {
+                Kind::Keys { bytes, window } => {
+                    kv += n * stored(bytes) * capacity(window, context, step);
+                }
+                Kind::State { bytes } => recurrent += n * bytes,
+                Kind::Shared => {}
+            }
+        }
+        if let Some((n, row, ratio)) = self.index {
+            let rows = capacity(None, context, step);
+            kv += n * (rows + capacity(None, rows / ratio, step)) * row;
+        }
+        (kv, recurrent)
+    }
+
+    /// The most bytes at `context` positions.
+    pub(crate) fn bytes(&self, context: usize, options: &GenerateOptions) -> usize {
+        let (kv, recurrent) = self.parts(context, options);
+        kv + recurrent
+    }
+
+    /// Key and value bytes per position of the layers without a window.
+    fn per_position(&self) -> usize {
+        let full = |&(kind, n): &(Kind, usize)| match kind {
+            Kind::Keys {
+                bytes,
+                window: None,
+            } => n * bytes,
+            _ => 0,
+        };
+        self.layers.iter().map(full).sum()
+    }
+}
+
 fn estimate(
     c: &Config,
     dtype: DType,
@@ -203,30 +310,10 @@ fn estimate(
     context: usize,
     options: &GenerateOptions,
 ) -> MemoryFootprint {
-    let size = dtype.size();
     let step = options.prefill_step.max(1);
-    // Codes plus a scale and a bias per group, once the cache reaches `start` positions.
-    let quantized = |bytes: usize, q: KvQuant| {
-        let elements = bytes / size;
-        elements * q.bits.unsigned_abs() as usize / 8
-            + elements / q.group_size.unsigned_abs().max(1) as usize * 2 * size
-    };
-    let kv_quant = options.kv_quant.filter(|q| context > q.start);
-    let (mut kv, mut recurrent, mut kv_per_token) = (0, 0, 0);
-    for kind in layers(c, dtype) {
-        match kind {
-            Kind::Keys { bytes, window } => {
-                let per = kv_quant.map_or(bytes, |q| quantized(bytes, q));
-                kv += per * capacity(window, context, step);
-                if window.is_none() {
-                    kv_per_token += bytes;
-                }
-            }
-            Kind::State { bytes } => recurrent += bytes,
-            Kind::Shared => {}
-        }
-    }
-    let scratch = scratch(c, size, step.min(context.saturating_sub(1)).max(1))
+    let state = StateSize::new(c, dtype);
+    let (kv, recurrent) = state.parts(context, options);
+    let scratch = scratch(c, dtype.size(), step.min(context.saturating_sub(1)).max(1))
         + attention(c, dtype, context, step);
     let [kv, recurrent, scratch] = [kv, recurrent, scratch].map(|b| b as u64);
     MemoryFootprint {
@@ -235,7 +322,7 @@ fn estimate(
         recurrent,
         scratch,
         total: weights + kv + recurrent + scratch,
-        kv_per_token: kv_per_token as u64,
+        kv_per_token: state.per_position() as u64,
     }
 }
 
@@ -253,7 +340,7 @@ fn attention(c: &Config, dtype: DType, context: usize, step: usize) -> usize {
             continue;
         }
         let window = c.layer_windows.get(i).copied().flatten();
-        let (kv_heads, d) = match &c.gemma4 {
+        let (kv_heads, d) = match &c.gemma {
             Some(g) if window.is_none() => (
                 if g.k_eq_v {
                     g.global_kv_heads
@@ -275,7 +362,13 @@ fn attention(c: &Config, dtype: DType, context: usize, step: usize) -> usize {
         let mut done = 0;
         while done < prompt {
             let lq = (prompt - done).min(step);
-            let lk = window.map_or(done + lq, |w| (done + lq).min(w.saturating_sub(1) + lq));
+            let mut lk = window.map_or(done + lq, |w| (done + lq).min(w.saturating_sub(1) + lq));
+            let mut scores = 0;
+            if let Some(q) = &c.qwen4 {
+                // Past its budget a query reads its best blocks, after a float32 score of each.
+                scores = lq * (lk / q.index.ratio) * 4;
+                lk = lk.min(q.index.budget + lq);
+            }
             let options = match window {
                 Some(w) => fast::AttentionOptions::causal().window(int(w)),
                 None => fast::AttentionOptions::causal(),
@@ -283,7 +376,7 @@ fn attention(c: &Config, dtype: DType, context: usize, step: usize) -> usize {
             let q = [1, int(c.num_attention_heads), int(lq), int(d)];
             let k = [1, int(kv_heads), int(lk), int(d)];
             if let Ok(plan) = fast::plan_attention(&q, &k, &k, dtype, &options) {
-                peak = peak.max(plan.scratch_bytes);
+                peak = peak.max(plan.scratch_bytes + scores);
             }
             done += lq;
         }
@@ -385,8 +478,11 @@ mod tests {
             "llama_bf16",
             "qwen3_5_q4",
             "gemma4_e_bf16",
+            "gemma3_text_bf16",
+            "gemma2_bf16",
             "gpt_oss_q4",
             "lfm2_q4",
+            "qwen4_moe_q4",
         ] {
             let Some(model) = fixture_model(name) else {
                 return;
@@ -399,13 +495,46 @@ mod tests {
                     _ => 0,
                 })
                 .collect();
-            assert_eq!(derived, model.kv_layer_bytes(), "{name}");
+            assert_eq!(derived, model.kv_layer_bytes().1, "{name}");
             let path = dir.join(name);
             let f = footprint(path.to_str().unwrap(), 64).unwrap();
             assert_eq!(
                 f.kv_per_token as usize,
                 model.kv_bytes_per_position(),
                 "{name}"
+            );
+        }
+    }
+
+    /// Qwen 4's caches, its key index and n-gram states included, hold the derived bytes.
+    #[test]
+    fn qwen4_caches_hold_the_derived_bytes() {
+        let name = "qwen4_moe_bf16";
+        let Some(model) = fixture_model(name) else {
+            return;
+        };
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let options = GenerateOptions::default();
+        for context in [41, 700] {
+            let f = footprint_with(dir.join(name).to_str().unwrap(), context, &options).unwrap();
+            let tokens = vec![1u32; context - 1];
+            let mut cache = model.new_cache();
+            let prompt = nuvec::Array::from_slice(&tokens, [1, context - 1]);
+            let last = nuvec::Array::from_slice(&[1u32], [1, 1]);
+            let _ = model.forward(&prompt, &mut cache);
+            let _ = model.forward(&last, &mut cache);
+            let held: usize = cache
+                .iter()
+                .flat_map(|c| c.state())
+                .map(|a| a.nbytes())
+                .sum();
+            let tail = (context % 4) * 2 * model.config.qwen4.as_ref().unwrap().index.head_dim;
+            let indexed = model.config.layer_types.iter();
+            let indexed = indexed.filter(|t| **t == LayerType::Attention).count();
+            assert_eq!(
+                held - tail * indexed,
+                (f.kv + f.recurrent) as usize,
+                "{context}"
             );
         }
     }

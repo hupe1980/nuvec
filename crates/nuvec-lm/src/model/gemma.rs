@@ -1,11 +1,13 @@
-//! Gemma 4's text model, as mlx-lm's `gemma4_text`: sliding and full layers with their own
-//! head sizes and RoPE, q/k norms and an unweighted v norm, attention scale 1, sandwich
-//! norms around a GeGLU MLP, per-layer inputs (E2B/E4B), KV-shared last layers, a
+//! The text models of Gemma 2, 3 and 4, as mlx-lm's `gemma2`, `gemma3_text` and
+//! `gemma4_text`: sandwich norms around a GeGLU MLP and a scaled embedding. Gemma 2 caps its
+//! attention scores and logits. Gemma 3 has q/k norms and sliding layers. Gemma 4 has
+//! sliding and full layers with their own head sizes and RoPE, q/k norms and an unweighted
+//! v norm, attention scale 1, per-layer inputs (E2B/E4B), KV-shared last layers, a
 //! mixture-of-experts branch beside the MLP (26B-A4B), a per-layer scalar and the logits'
 //! tanh soft cap.
 
 use super::*;
-use crate::config::Gemma4;
+use crate::config::Gemma;
 
 /// A decoder layer's Gemma-only parts (named as mlx-lm's `DecoderLayer`).
 #[derive(Debug, Clone, Module)]
@@ -15,7 +17,7 @@ pub(super) struct Parts {
     per_layer_input_gate: Option<Projection>,
     per_layer_projection: Option<Projection>,
     post_per_layer_input_norm: Option<RmsNorm>,
-    layer_scalar: Param,
+    layer_scalar: Option<Param>,
     router: Option<Router>,
     experts: Option<Experts>,
     post_feedforward_layernorm_1: Option<RmsNorm>,
@@ -97,7 +99,7 @@ impl PerLayer {
 }
 
 /// The model's structure with placeholder parameters.
-pub(super) fn model(b: &Builder<'_>, c: &Config, g: &Gemma4) -> Result<Model> {
+pub(super) fn model(b: &Builder<'_>, c: &Config, g: &Gemma) -> Result<Model> {
     let (d, eps, layers) = (c.hidden_size, c.rms_norm_eps, c.num_hidden_layers);
     let first_shared = g.first_shared(layers);
     let sliding = |i: usize| c.layer_windows.get(i).copied().flatten().is_some();
@@ -143,19 +145,22 @@ pub(super) fn model(b: &Builder<'_>, c: &Config, g: &Gemma4) -> Result<Model> {
                     .then(|| b.projection(&a("v_proj"), d, kv, false))
                     .transpose()?,
                 o_proj: OutProj::O(b.projection(&a("o_proj"), q, d, false)?),
-                q_norm: Some(norm(hd)),
-                k_norm: (!shared).then(|| norm(hd)),
+                q_norm: c.qk_norm.then(|| norm(hd)),
+                k_norm: (c.qk_norm && !shared).then(|| norm(hd)),
                 q_layernorm: None,
                 k_layernorm: None,
                 heads: int(&a(""), c.num_attention_heads)?,
                 kv_heads: int(&a(""), kv_heads)?,
-                scale: 1.0,
+                scale: g.attention_scale,
                 rope: Rope::with(hd, rope, c.rope_traditional)?,
                 gate: false,
                 sinks: None,
                 window: c.layer_windows[i].map(|w| int(&a(""), w)).transpose()?,
                 mscale: 1.0,
-                v_norm: Some(eps),
+                v_norm: g.value_norm.then_some(eps),
+                softcap: g.attention_softcap,
+                position_scale: None,
+                indexer: None,
             };
             let wide = if g.double_wide_mlp && shared { 2 } else { 1 };
             let mut mlp = Mlp::new(b, &path("mlp"), d, c.intermediate_size * wide, false)?;
@@ -174,7 +179,7 @@ pub(super) fn model(b: &Builder<'_>, c: &Config, g: &Gemma4) -> Result<Model> {
                 per_layer_input_gate: per_layer("per_layer_input_gate", d, ple)?,
                 per_layer_projection: per_layer("per_layer_projection", ple, d)?,
                 post_per_layer_input_norm: (ple > 0).then(|| norm(d)),
-                layer_scalar: param(&[1], DType::F32),
+                layer_scalar: g.layer_scalar.then(|| param(&[1], DType::F32)),
                 router: moe
                     .map(|m| -> Result<Router> {
                         Ok(Router {
@@ -206,6 +211,7 @@ pub(super) fn model(b: &Builder<'_>, c: &Config, g: &Gemma4) -> Result<Model> {
                 residual_multiplier: None,
                 group: None,
                 gemma: Some(Box::new(parts)),
+                ngrams: None,
             })
         })
         .collect::<Result<_>>()?;
@@ -249,6 +255,26 @@ pub(super) fn model(b: &Builder<'_>, c: &Config, g: &Gemma4) -> Result<Model> {
     })
 }
 
+/// [`residual`] in float16, whose range Gemma's residual stream leaves: the sum in float32,
+/// clipped to float16's range (mlx-lm's `clip_residual`).
+#[track_caller]
+fn clipped_residual(
+    h: &Array,
+    x: &Array,
+    norm: &RmsNorm,
+    scale: Option<&Array>,
+    next: Option<&RmsNorm>,
+) -> (Array, Option<Array>) {
+    let sum = h.astype(DType::F32) + norm.forward(x).astype(DType::F32);
+    let sum = match scale {
+        Some(s) => sum * s.astype(DType::F32),
+        None => sum,
+    };
+    let y = ops::clip(&sum, -65504.0, 65504.0).astype(DType::F16);
+    let n = next.map(|n| n.forward(&y));
+    (y, n)
+}
+
 /// `(h + norm(x)) · scale` and, with `next`, its normalisation, in one kernel
 /// ([`fast::residual_rms_norm`]).
 #[track_caller]
@@ -259,6 +285,9 @@ fn residual(
     scale: Option<&Array>,
     next: Option<&RmsNorm>,
 ) -> (Array, Option<Array>) {
+    if h.dtype() == DType::F16 {
+        return clipped_residual(h, x, norm, scale, next);
+    }
     let next = next.map(|n| (&*n.weight, n.eps));
     fast::residual_rms_norm(h, x, (&norm.weight, norm.eps), scale, next)
 }
@@ -291,7 +320,7 @@ fn after_attention(
         let y = fast::weighted_sum(&y, &weights);
         f = residual(&post1.forward(&f), &y, post2, None, None).0;
     }
-    let scalar = p.layer_scalar.value();
+    let scalar = p.layer_scalar.as_ref().map(Param::value);
     let post = &p.post_feedforward_layernorm;
     let (h, n) = match (
         per_layer,
@@ -303,9 +332,9 @@ fn after_attention(
             let h = residual(&h1, &f, post, None, None).0;
             let input = inputs.i((.., .., i as i32));
             let g = nuvec_nn::geglu(&gate.forward(&h), &input);
-            residual(&h, &proj.forward(&g), norm, Some(scalar), Some(next))
+            residual(&h, &proj.forward(&g), norm, scalar, Some(next))
         }
-        _ => residual(&h1, &f, post, Some(scalar), Some(next)),
+        _ => residual(&h1, &f, post, scalar, Some(next)),
     };
     (h, n.expect("a next norm"))
 }
@@ -314,11 +343,7 @@ fn after_attention(
 #[track_caller]
 fn embed(m: &Model, tokens: &Array) -> (Array, Option<Array>) {
     let body = &m.model;
-    let d = m.config.hidden_size;
-    let h = body
-        .embed_tokens
-        .forward(tokens)
-        .multiply((d as f32).sqrt());
+    let h = m.draft_embed(tokens);
     let per_layer = body.per_layer.as_ref().map(|p| p.inputs(tokens, &h));
     (h, per_layer)
 }
@@ -327,27 +352,27 @@ fn embed(m: &Model, tokens: &Array) -> (Array, Option<Array>) {
 #[track_caller]
 pub(super) fn logits(m: &Model, normed: &Array) -> Array {
     let logits = m.head(normed);
-    match m.config.gemma4.as_ref().and_then(|g| g.final_logit_softcap) {
+    match m.config.gemma.as_ref().and_then(|g| g.final_logit_softcap) {
         Some(cap) => nuvec_nn::logit_softcap(&logits, cap),
         None => logits,
     }
 }
 
-/// The attention layer and Gemma parts of a Gemma 4 block.
+/// The attention layer and Gemma parts of a block.
 fn parts(layer: &Block) -> (&Attention, &Parts) {
     match (&layer.mixer, &layer.gemma) {
         (Mixer::Attention(a), Some(p)) => (a, p),
-        _ => unreachable!("Gemma 4 layers are attention layers with Gemma parts"),
+        _ => unreachable!("Gemma layers are attention layers with Gemma parts"),
     }
 }
 
-/// [`Model::forward`] of a Gemma 4 model.
+/// [`Model::forward`] of a Gemma model.
 #[track_caller]
 pub(super) fn forward(m: &Model, tokens: &Array, cache: &mut [KvCache]) -> Array {
     logits(m, &hidden(m, tokens, cache))
 }
 
-/// The final norm's output of a Gemma 4 model ([`Model::forward_hidden`]).
+/// The final norm's output of a Gemma model ([`Model::forward_hidden`]).
 #[track_caller]
 pub(super) fn hidden(m: &Model, tokens: &Array, cache: &mut [KvCache]) -> Array {
     hidden_with(m, tokens, cache, &[]).0
@@ -379,12 +404,26 @@ pub(super) fn hidden_with(
             .kv_source
             .and_then(|s| kvs[s].as_ref())
             .map(|(kv, at)| (kv, *at));
-        let n = normed
-            .take()
-            .unwrap_or_else(|| layer.norms.input().forward(&h));
-        let (o, kv) = attention.forward_kv(&n, mask, c, shared);
-        kvs[i] = Some((kv, shared.map_or(at, |(_, at)| at)));
-        let (next, n) = after_attention(layer, p, (&h, &o), per_layer.as_ref(), i, next_norm(m, i));
+        let input = (h, normed.take(), per_layer.clone());
+        let (next, n) = if m.grad_checkpoint && c.uncached {
+            let read_later = m
+                .model
+                .layers
+                .iter()
+                .any(|l| parts(l).1.kv_source == Some(i));
+            let shared = shared.and_then(|(kv, _)| kv.floats());
+            let (next, n, kv) = recomputed(i, layer, next_norm(m, i), (input, shared), (mask, c));
+            kvs[i] = kv.filter(|_| read_later).map(|kv| (kv.into(), at));
+            (next, n)
+        } else {
+            let n = input
+                .1
+                .unwrap_or_else(|| layer.norms.input().forward(&input.0));
+            let (o, kv) = attention.forward_kv(&n, mask, c, shared);
+            kvs[i] = Some((kv, shared.map_or(at, |(_, at)| at)));
+            let per_layer = input.2.as_ref();
+            after_attention(layer, p, (&input.0, &o), per_layer, i, next_norm(m, i))
+        };
         for (slot, _) in ids.iter().enumerate().filter(|&(_, &id)| id == i) {
             outputs[slot] = Some(next.clone());
         }
@@ -398,30 +437,84 @@ pub(super) fn hidden_with(
     (normed, features)
 }
 
-/// [`Model::forward_paged`] of a Gemma 4 model: KV-shared layers attend to their source
-/// layer's pools.
+/// A layer's residual stream, its input norm where the layer before computed it, and the
+/// per-layer inputs.
+type LayerInput = (Array, Option<Array>, Option<Array>);
+
+/// Layer `i` through a gradient checkpoint: the residual stream, its normalisation by `next`
+/// and the layer's own keys and values. `shared` are the keys and values it reads instead.
 #[track_caller]
-pub(super) fn forward_paged(
+fn recomputed(
+    i: usize,
+    layer: &Block,
+    next: &RmsNorm,
+    (input, shared): (LayerInput, Option<(Array, Array)>),
+    (mask, cache): (AttentionMask<'static>, &KvCache),
+) -> (Array, Array, Option<(Array, Array)>) {
+    let fresh = cache.clone();
+    type Input = (Block, RmsNorm, LayerInput, Option<(Array, Array)>);
+    super::recomputed(
+        &(layer.clone(), next.clone(), input, shared),
+        |e| (e.clone(), e, None),
+        move |(layer, next, (h, normed, per_layer), shared): &Input| {
+            let (attention, p) = parts(layer);
+            let own = normed.is_none().then(|| layer.norms.input().forward(h));
+            let n = normed.as_ref().or(own.as_ref()).unwrap_or(h);
+            let shared = shared.clone().map(super::Kv::from);
+            let cache = &mut fresh.clone();
+            let (o, kv) = attention.forward_kv(n, mask, cache, shared.as_ref().map(|kv| (kv, 0)));
+            let (h, n) = after_attention(layer, p, (h, &o), per_layer.as_ref(), i, next);
+            (h, n, kv.floats())
+        },
+    )
+}
+
+/// The layers with `attend` for the attention of layer `i`: the final norm's output and the
+/// outputs of layers `ids`.
+#[track_caller]
+fn run(
     m: &Model,
     tokens: &Array,
-    layers: &mut [PagedLayer],
-    step: &PagedStep,
-) -> Array {
+    ids: &[usize],
+    mut attend: impl FnMut(usize, &Attention, &Parts, &Array) -> Array,
+) -> (Array, Vec<Array>) {
+    let mut outputs = vec![None; ids.len()];
     let (mut h, per_layer) = embed(m, tokens);
-    let mut pools: Vec<Option<(Array, Array, usize)>> = vec![None; m.model.layers.len()];
     let mut normed = None;
-    for (i, (layer, pages)) in m.model.layers.iter().zip(layers).enumerate() {
+    for (i, layer) in m.model.layers.iter().enumerate() {
         let (attention, p) = parts(layer);
-        let shared = p.kv_source.and_then(|s| pools[s].as_ref());
         let n = normed
             .take()
             .unwrap_or_else(|| layer.norms.input().forward(&h));
-        let (o, kv) = attention.forward_paged_kv(&n, pages, step, shared);
-        pools[i] = Some(kv);
+        let o = attend(i, attention, p, &n);
         let (next, n) = after_attention(layer, p, (&h, &o), per_layer.as_ref(), i, next_norm(m, i));
+        for (slot, _) in ids.iter().enumerate().filter(|&(_, &id)| id == i) {
+            outputs[slot] = Some(next.clone());
+        }
         (h, normed) = (next, Some(n));
     }
-    logits(m, &normed.unwrap_or_else(|| m.model.norm.get().forward(&h)))
+    let normed = normed.unwrap_or_else(|| m.model.norm.get().forward(&h));
+    (normed, outputs.into_iter().flatten().collect())
+}
+
+/// [`hidden_with`] for one token of each of several sequences, each with its own caches.
+#[track_caller]
+pub(super) fn hidden_together(
+    m: &Model,
+    tokens: &Array,
+    caches: &mut [&mut [KvCache]],
+    ids: &[usize],
+) -> (Array, Vec<Array>) {
+    let mut positions = Positions::default();
+    run(m, tokens, ids, |i, attention, p, n| {
+        let from = p.kv_source.unwrap_or(i);
+        let mut held: Vec<&mut KvCache> = caches.iter_mut().map(|c| &mut c[from]).collect();
+        let o = attention.forward_together(n, &mut held, &mut positions, from != i);
+        if from != i {
+            caches.iter_mut().for_each(|c| c[i].offset += 1);
+        }
+        o
+    })
 }
 
 /// The norm after layer `i`: the next layer's input norm, or the final norm.

@@ -805,5 +805,8 @@ pub fn save_gguf(
     tensors: &[(&str, &Array)],
     metadata: &[(&str, &GgufValue)],
 ) -> Result<()> {
-    crate::safetensors::write_atomically(path.as_ref(), &encode_gguf(tensors, metadata)?)
+    let bytes = encode_gguf(tensors, metadata)?;
+    crate::safetensors::write_atomically(path.as_ref(), |out| {
+        std::io::Write::write_all(out, &bytes).map_err(|e| Error::Io(e.to_string()))
+    })
 }

@@ -193,6 +193,48 @@ fn large_arrays_on_two_and_four_ranks() {
     }
 }
 
+/// Segments of an odd number of elements, long enough to arrive in several packets: every
+/// packet holds whole elements, in every element size.
+fn odd_segments(g: Group) {
+    let (rank, size) = (g.rank(), g.size());
+    let n = size * 65_537;
+    let want: Vec<f64> = (0..n)
+        .map(|i| {
+            (0..size)
+                .map(|r| f64::from(((i * 7 + r * 13) % 23) as u8))
+                .sum()
+        })
+        .collect();
+    for dtype in [
+        DType::U8,
+        DType::BF16,
+        DType::F16,
+        DType::F32,
+        DType::I32,
+        DType::I64,
+    ] {
+        let mine: Vec<f32> = (0..n).map(|i| ((i * 7 + rank * 13) % 23) as f32).collect();
+        let x = Array::from_slice(&mine, [size, 65_537]).astype(dtype);
+        let sum = as_f64(&distributed::all_sum(&x, None));
+        assert!(sum == want, "all_sum of {}", dtype.name());
+        let part = as_f64(&distributed::sum_scatter(&x, None));
+        assert!(
+            part == want[rank * 65_537..][..65_537],
+            "sum_scatter of {}",
+            dtype.name()
+        );
+    }
+}
+
+#[test]
+fn odd_segments_reduce_whole_elements() {
+    for n in [2, 3] {
+        if ranks("odd_segments_reduce_whole_elements", n, odd_segments).is_none() {
+            return;
+        }
+    }
+}
+
 /// Split all-reduces (both ring directions over every connection) of 256 KB to 64 MB with
 /// a different value per element, exact against the reference: one part (256 KB), parts in
 /// pairs, and on two ranks over two connections a pair and one part alone (1.5 MB).

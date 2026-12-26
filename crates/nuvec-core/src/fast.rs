@@ -1,8 +1,7 @@
 //! Fused operations with dedicated GPU kernels, as MLX's `mx.fast`: [`rms_norm`],
 //! [`layer_norm`], [`rope`], [`cross_entropy`], [`scaled_dot_product_attention`] and
 //! [`gated_delta`] (mlx-lm's Gated DeltaNet kernels); nuvec's [`add_rms_norm`] (a residual
-//! connection and its norm), [`norm_rope`] (norm, RoPE and a cache write) and
-//! [`paged_attention`] with [`paged_write`] (a block-table KV cache); and, through
+//! connection and its norm) and [`norm_rope`] (norm, RoPE and a cache write); and, through
 //! [`crate::Array::softmax`] and [`crate::Array::logsumexp`] over the last axis, MLX's
 //! softmax and log-sum-exp kernels.
 //!
@@ -17,7 +16,7 @@
 //! # Memory
 //!
 //! The norms, RoPE, `norm_rope`, cross entropy, softmax, log-sum-exp, the gated delta rule
-//! and the paged kernels hold no scratch beyond their inputs and outputs on the GPU (the
+//! and the causal convolution hold no scratch beyond their inputs and outputs on the GPU (the
 //! fallback graphs on the CPU hold their intermediates). Attention's scratch depends on its
 //! plan: see [`scaled_dot_product_attention`]. Rotation frequencies are computed per call,
 //! never cached.
@@ -267,46 +266,27 @@ pub fn norm_rope<'a>(
 /// [`rms_norm`] with `norm = (weight, eps)`, then rotated as [`rope`] at position
 /// `positions[b] + l` (`positions`: `[B]` integers).
 ///
-/// Without `pool`, the result is a new `[B, H, L, D]` array. With `pool = (pool, slots)`
-/// (`[blocks, H, block_size, D]` and `[B, L]` integers), the result is the pool with each
-/// row written at its slot as [`paged_write`] writes it (in place when the evaluation owns
-/// the pool; out-of-range slots skipped), so keys go into a paged cache without a separate
-/// write.
-///
-/// The results equal [`rms_norm`], [`rope`] and [`paged_write`] composed (on the GPU, bit
-/// for bit); differing dtypes, other ranks and head sizes over 1024 run that composition.
+/// The results equal [`rms_norm`] and [`rope`] composed (on the GPU, bit for bit); differing
+/// dtypes, other ranks and head sizes over 1024 run that composition.
 ///
 /// ```
 /// use nuvec_core::{Array, DType, fast::{self, Rotation}, ops};
 ///
 /// let x = ops::ones([2, 1, 1, 8], DType::F32);
 /// let rotation = Rotation { dims: 8, traditional: false, base: Some(1e4), scale: 1.0, freqs: None };
-/// let pool = ops::zeros([4, 1, 4, 8], DType::F32);
-/// let slots = Array::from_slice(&[5i32, 9], [2, 1]);
-/// let at = Array::from([5i32, 9]);
-/// let pool = fast::norm_rope_at(&x, None, rotation, &at, (&pool, &slots));
-/// assert_eq!(pool.shape(), &[4, 1, 4, 8]);
+/// let y = fast::norm_rope_at(&x, None, rotation, &Array::from([5i32, 9]));
+/// assert_eq!(y.shape(), &[2, 1, 1, 8]);
 /// ```
 #[track_caller]
-pub fn norm_rope_at<'a>(
+pub fn norm_rope_at(
     x: &Array,
     norm: Option<(&Array, f32)>,
     rotation: Rotation<'_>,
     positions: &Array,
-    pool: impl Into<Option<(&'a Array, &'a Array)>>,
 ) -> Array {
-    let pool = pool.into();
-    let ins = operands(
-        &[x, positions],
-        &[
-            norm.map(|n| n.0),
-            rotation.freqs,
-            pool.map(|p| p.0),
-            pool.map(|p| p.1),
-        ],
-    );
+    let ins = operands(&[x, positions], &[norm.map(|n| n.0), rotation.freqs]);
     Array::sticky("norm_rope_at", Location::caller(), &ins, || {
-        imp::norm_rope_at(x, norm, rotation, positions, pool)
+        imp::norm_rope_at(x, norm, rotation, positions)
     })
 }
 
@@ -373,62 +353,50 @@ pub fn norm_rope_kv<'a>(
     (k, v)
 }
 
-/// Attention over a paged KV cache, for a batch of sequences of different lengths.
+/// One decoding step of attention for several sequences, each with a cache of its own.
 ///
-/// Keys and values live in blocks of positions, `k_cache` and `v_cache` being
-/// `[blocks, kv_heads, block_size, D]`; sequence `b` keeps its positions in the blocks
-/// `block_tables[b]` lists (`[B, max_blocks]`, integers; entries past the sequence's blocks
-/// are ignored). `q` is `[B, Hq, L, D]` (`Hq` a multiple of `kv_heads`): the last `L`
-/// positions of each sequence, whose keys are already in the cache. Query `l` of sequence
-/// `b` attends positions `0..=lengths[b] − L + l` (causal at the end; `lengths[b] ≥ L`),
-/// with `options`' window only the last `window` of those, and its sinks (`[Hq]`) in the
-/// softmax; an array mask is an error (`max_score_bytes` bounds only the composition).
-/// Returns `[B, Hq, L, D]`. Blocks wholly before a sequence's window are never read, so
-/// they may already hold other sequences' keys.
+/// `q` is `[B, Hq, 1, D]`: a rotated query for each sequence. `caches` holds each sequence's
+/// keys and values, `[1, Hkv, capacity, D]`, and `spans` the positions its query attends, whose
+/// last is the step's own. `new`, the step's keys and values (`[B, Hkv, 1, D]`, rotated), is
+/// written there first; without it, the caches hold the step already, as for a layer that
+/// attends to another's keys. Returns the attention (`[B, Hq, 1, D]`) and the caches, written
+/// in place where the evaluation owns them (they are taken by value for that).
 ///
-/// Out-of-range inputs never read outside the caches: block ids are clamped to
-/// `0..blocks` and lengths to `0..=max_blocks · block_size` (the table's capacity), on
-/// every device.
+/// On a GPU this is one kernel for all sequences, for head sizes 64, 128 and 256 (and 512 on
+/// Metal), in which each sequence gets the bits of its own [`scaled_dot_product_attention`]
+/// (up to 256). Elsewhere that is what runs.
 ///
-/// On the GPU this is MLX's vector attention (one pass, or two for long caches) reading
-/// keys through the block table, for head sizes 64, 128, 256 and 512 and power-of-two block
-/// sizes (others run the composition). Each sequence's result equals
-/// [`scaled_dot_product_attention`]'s vector kernel over the same keys stored contiguously
-/// when both take the same number of passes.
+/// ```
+/// use nuvec_core::{DType, eval, fast, ops};
+///
+/// let q = ops::ones([2, 4, 1, 64], DType::F32);
+/// let cache = || [(); 2].map(|()| ops::zeros([1, 4, 256, 64], DType::F32));
+/// // One sequence is at position 10, the other at 200 with a window of 100.
+/// let spans = [0..=10, 101..=200];
+/// let caches = vec![cache(), cache()];
+/// let (out, caches) = fast::attention_step(&q, Some([&q, &q]), caches, &spans, 0.125, None);
+/// eval(&(out.clone(), caches))?;
+/// assert_eq!(out.shape(), [2, 4, 1, 64]);
+/// # Ok::<(), nuvec_core::Error>(())
+/// ```
 #[track_caller]
-pub fn paged_attention(
+pub fn attention_step(
     q: &Array,
-    k_cache: &Array,
-    v_cache: &Array,
-    block_tables: &Array,
-    lengths: &Array,
+    new: Option<[&Array; 2]>,
+    caches: Vec<[Array; 2]>,
+    spans: &[std::ops::RangeInclusive<usize>],
     scale: f32,
-    options: &AttentionOptions<'_>,
-) -> Array {
-    let ins = operands(
-        &[q, k_cache, v_cache, block_tables, lengths],
-        &[options.sinks],
-    );
-    Array::sticky("paged_attention", Location::caller(), &ins, || {
-        imp::paged_attention(q, k_cache, v_cache, block_tables, lengths, scale, options)
-    })
-}
-
-/// `cache` (`[blocks, kv_heads, block_size, D]`) with the positions `new` holds
-/// (`[T, kv_heads, D]`, or `[B, T, kv_heads, D]` for several sequences) written into their
-/// slots: `slots` (integers, `new`'s leading shape) holds block `slot / block_size`,
-/// position `slot % block_size` of each. Slots must be distinct; out-of-range slots
-/// (negative, or at least `blocks · block_size`) are skipped. In place when the evaluation
-/// owns the cache; on the GPU, `new` is read through its strides (a transposed view of a
-/// contiguous cache needs no copy).
-#[track_caller]
-pub fn paged_write(cache: &Array, new: &Array, slots: &Array) -> Array {
-    Array::sticky(
-        "paged_write",
-        Location::caller(),
-        &[cache, new, slots],
-        || imp::paged_write(cache, new, slots),
-    )
+    sinks: Option<&Array>,
+) -> (Array, Vec<[Array; 2]>) {
+    let n = caches.len();
+    match imp::attention_step(q, new, caches, spans, scale, sinks) {
+        Ok(out) => out,
+        Err(e) => {
+            let failed = Array::sticky("attention_step", Location::caller(), &[q], || Err(e));
+            let caches = vec![[failed.clone(), failed.clone()]; n];
+            (failed, caches)
+        }
+    }
 }
 
 /// The options of [`scaled_dot_product_attention`] and [`plan_attention`]: the mask,
@@ -728,31 +696,6 @@ pub fn quantized_attention(
     })
 }
 
-/// One decode query per sequence over eight-bit affine group-64 key/value pages.
-/// Keys and values are `[codes, scales, biases]`, each `[blocks, KV heads, block size, packed width]`.
-/// Block tables and live lengths are int32. The block size is a power of two.
-/// Head widths 64 and 128 and GQA ratios 1, 2, 4 and 8 are supported.
-/// As in [`paged_attention`], block indices and live lengths are clamped to storage bounds.
-#[track_caller]
-pub fn paged_quantized_attention(
-    q: &Array,
-    keys: [&Array; 3],
-    values: [&Array; 3],
-    tables: &Array,
-    lengths: &Array,
-    scale: f32,
-) -> Array {
-    let inputs = [
-        q, keys[0], keys[1], keys[2], values[0], values[1], values[2], tables, lengths,
-    ];
-    Array::sticky(
-        "paged_quantized_attention",
-        Location::caller(),
-        &inputs,
-        || imp::paged_quantized_attention(inputs.into_iter().cloned().collect(), scale),
-    )
-}
-
 /// A mixture of experts' routing from its router's probabilities `probs` (`[..., E]`): the
 /// indices (uint32) of each row's `k` largest probabilities and those probabilities
 /// (`[..., k]` each), divided by their sum with `normalize` (mlx-lm's `norm_topk_prob`).
@@ -780,46 +723,33 @@ pub fn moe_route(probs: &Array, k: i32, normalize: bool) -> (Array, Array) {
     (top, scores)
 }
 
-/// A causal depthwise convolution for a batch of sequences whose last inputs live in a
-/// pool (Gated DeltaNet's convolution state): sequence `b`'s window is `pool[slots[b]]`
-/// (`pool` is `[slots, K − 1, C]`, `slots` `[B]` distinct integers in range) followed by its
-/// new inputs `x[b]` (`x` is `[B, L, C]`), convolved with `w` (`[C, K, 1]`, one filter per
-/// channel) and, with `silu`, passed through `silu`. Returns the outputs (`[B, L, C]`) and
-/// the pool with each slot holding its window's last `K − 1` inputs, written in place when
-/// the evaluation owns it.
+/// A causal depthwise convolution that goes on from `state`, the last `K − 1` inputs of each
+/// sequence (`[B, K − 1, C]`, zeros at first): `state` followed by the new inputs `x`
+/// (`[B, L, C]`), convolved with `w` (`[C, K, 1]`, one filter per channel) and, with `silu`,
+/// passed through `silu`. Returns the outputs (`[B, L, C]`) and the next state.
 ///
-/// The results equal `take`, `concatenate`, `conv1d` (`groups = C`), `silu` and
-/// `put_along_axis` composed; on the GPU it is one kernel, bit for bit (up to 64 positions
-/// per window; longer windows and mixed dtypes run the composition).
+/// The results equal `concatenate`, `conv1d` (`groups = C`), `silu` and a slice; on Metal it
+/// is one kernel, bit for bit (up to 64 positions with the state; longer inputs and mixed
+/// dtypes run the composition).
 ///
 /// ```
-/// use nuvec_core::{Array, DType, fast, ops};
+/// use nuvec_core::{DType, fast, ops};
 ///
 /// let x = ops::ones([1, 1, 2], DType::F32);
 /// let w = ops::ones([2, 3, 1], DType::F32);
-/// let pool = ops::full([2, 2, 2], 2.0f32);
-/// let (y, pool) = fast::causal_conv1d_slots(&x, &w, &pool, &Array::from([1i32]), false);
+/// let state = ops::full([1, 2, 2], 2.0f32);
+/// let (y, state) = fast::causal_conv1d(&x, &w, &state, false);
 /// assert_eq!(y.to_vec::<f32>().unwrap(), [5.0, 5.0]);
-/// assert_eq!(pool.to_vec::<f32>().unwrap(), [2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 1.0, 1.0]);
+/// assert_eq!(state.to_vec::<f32>().unwrap(), [2.0, 2.0, 1.0, 1.0]);
 /// ```
 #[track_caller]
-pub fn causal_conv1d_slots(
-    x: &Array,
-    w: &Array,
-    pool: &Array,
-    slots: &Array,
-    silu: bool,
-) -> (Array, Array) {
-    let [y, pool] = Array::sticky_n(
-        "causal_conv1d_slots",
-        Location::caller(),
-        &[x, w, pool, slots],
-        || {
-            let (y, pool) = imp::causal_conv1d_slots(x, w, pool, slots, silu)?;
-            Ok([y, pool])
-        },
-    );
-    (y, pool)
+pub fn causal_conv1d(x: &Array, w: &Array, state: &Array, silu: bool) -> (Array, Array) {
+    let at = Location::caller();
+    let [y, state] = Array::sticky_n("causal_conv1d", at, &[x, w, state], || {
+        let (y, state) = imp::causal_conv1d(x, w, state, silu)?;
+        Ok([y, state])
+    });
+    (y, state)
 }
 
 /// The experts' outputs `x` (`[..., k, D]`) weighted by `w` (`[..., k]`) and summed over the
@@ -1177,32 +1107,4 @@ pub fn gated_delta_steps_with(
         },
     );
     (y, s)
-}
-
-/// [`gated_delta`] for a batch of sequences whose states live in a pool: sequence `b`
-/// starts from `pool[slots[b]]` (`pool` is `[slots, Hv, Dv, Dk]`, `slots` `[B]` integers,
-/// distinct) and its final state replaces it. Returns the outputs and the updated pool,
-/// which is written in place when the evaluation owns it, so decoding many sequences
-/// moves no states. Each sequence's results equal [`gated_delta`]'s on its state alone.
-#[track_caller]
-#[allow(clippy::too_many_arguments)]
-pub fn gated_delta_slots(
-    q: &Array,
-    k: &Array,
-    v: &Array,
-    g: &Array,
-    beta: &Array,
-    pool: &Array,
-    slots: &Array,
-) -> (Array, Array) {
-    let [y, p] = Array::sticky_n(
-        "gated_delta_slots",
-        Location::caller(),
-        &[q, k, v, g, beta, pool, slots],
-        || {
-            let (y, p) = imp::gated_delta_slots(q, k, v, g, beta, pool, slots)?;
-            Ok([y, p])
-        },
-    );
-    (y, p)
 }

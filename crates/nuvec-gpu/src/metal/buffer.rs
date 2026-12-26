@@ -299,6 +299,13 @@ impl Buffer {
             .or_else(|| self.pool.placeholder().map(|r| &**r))
     }
 
+    /// Where the GPU finds the buffer, for kernels that take addresses in their arguments:
+    /// pass the buffer as [`Arg::Reach`](crate::Arg::Reach) (or
+    /// [`Arg::ReachMut`](crate::Arg::ReachMut)) of the same dispatch.
+    pub fn gpu_address(&self) -> u64 {
+        self.raw().map_or(0, |raw| raw.gpuAddress())
+    }
+
     pub(crate) fn retained(&self) -> Option<Raw> {
         self.raw
             .clone()
@@ -536,14 +543,10 @@ impl Drop for Buffer {
                 drop(raw);
                 return;
             }
-            // Its own GPU work runs after the previous owner's: while that is pending, it
-            // orders reuse; otherwise the previous owner's (if pending) does.
-            let busy = if self.in_use() {
-                Some(self.in_flight.clone())
-            } else {
-                self.previous.take().filter(|p| !p.idle())
-            };
-            self.pool.free(raw, self.size, busy);
+            // Its own work is ordered after the previous owner's only once it is committed.
+            let own = self.in_use().then(|| self.in_flight.clone());
+            let previous = self.previous.take().filter(|p| !p.idle());
+            self.pool.free(raw, self.size, [own, previous]);
         });
     }
 }

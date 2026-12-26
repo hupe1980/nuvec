@@ -1,0 +1,839 @@
+{
+ "tools": [
+  {
+   "type": "function",
+   "function": {
+    "name": "get_weather",
+    "description": "Weather",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "city": {
+       "type": "string"
+      },
+      "days": {
+       "type": "integer"
+      },
+      "scale": {
+       "type": "number"
+      },
+      "metric": {
+       "type": "boolean"
+      },
+      "where": {
+       "type": "object"
+      },
+      "tags": {
+       "type": "array"
+      },
+      "note": {
+       "type": [
+        "string",
+        "null"
+       ]
+      }
+     }
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "ls",
+    "parameters": {
+     "type": "object",
+     "properties": {}
+    }
+   }
+  }
+ ],
+ "cases": [
+  {
+   "parser": "json_tools",
+   "output": "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Tōkyō \\\"2\\\"\\nEast\", \"days\": 3, \"scale\": 0.5, \"metric\": true, \"where\": {\"lat\": 1.5, \"tags\": [\"a\", null]}, \"tags\": [\"x\", \"y z\"]}}\n</tool_call>",
+   "calls": [
+    {
+     "id": null,
+     "name": "get_weather",
+     "arguments": {
+      "city": "Tōkyō \"2\"\nEast",
+      "days": 3,
+      "scale": 0.5,
+      "metric": true,
+      "where": {
+       "lat": 1.5,
+       "tags": [
+        "a",
+        null
+       ]
+      },
+      "tags": [
+       "x",
+       "y z"
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "parser": "json_tools",
+   "output": "<tool_call>{\"arguments\": {\"path\": \"a </tool> {\"}, \"name\": \"ls\"}</tool_call>",
+   "calls": [
+    {
+     "id": null,
+     "name": "ls",
+     "arguments": {
+      "path": "a </tool> {"
+     }
+    }
+   ]
+  },
+  {
+   "parser": "json_tools",
+   "output": "<tool_call>\n{\"name\": \"ls\", \"arguments\": {}}\n</tool_call>",
+   "calls": [
+    {
+     "id": null,
+     "name": "ls",
+     "arguments": {}
+    }
+   ]
+  },
+  {
+   "parser": "qwen3_coder",
+   "output": "<tool_call>\n<function=get_weather>\n<parameter=city>\nTōkyō \"2\"\nEast\n</parameter>\n<parameter=days>\n3\n</parameter>\n<parameter=scale>\n0.5\n</parameter>\n<parameter=metric>\ntrue\n</parameter>\n<parameter=where>\n{\"lat\": 1.5, \"tags\": [\"a\", null]}\n</parameter>\n<parameter=tags>\n[\"x\", \"y z\"]\n</parameter>\n</function>\n</tool_call>",
+   "calls": [
+    {
+     "id": null,
+     "name": "get_weather",
+     "arguments": {
+      "city": "Tōkyō \"2\"\nEast",
+      "days": 3,
+      "scale": 0.5,
+      "metric": true,
+      "where": {
+       "lat": 1.5,
+       "tags": [
+        "a",
+        null
+       ]
+      },
+      "tags": [
+       "x",
+       "y z"
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "parser": "qwen3_coder",
+   "output": "<tool_call>\n<function=ls>\n</function>\n</tool_call>",
+   "calls": [
+    {
+     "id": null,
+     "name": "ls",
+     "arguments": {}
+    }
+   ]
+  },
+  {
+   "parser": "glm47",
+   "output": "<tool_call>get_weather\n<arg_key>city</arg_key>\n<arg_value>Tōkyō \"2\"\nEast</arg_value>\n<arg_key>days</arg_key>\n<arg_value>3</arg_value>\n<arg_key>scale</arg_key>\n<arg_value>0.5</arg_value>\n<arg_key>metric</arg_key>\n<arg_value>true</arg_value>\n<arg_key>where</arg_key>\n<arg_value>{\"lat\": 1.5, \"tags\": [\"a\", null]}</arg_value>\n<arg_key>tags</arg_key>\n<arg_value>[\"x\", \"y z\"]</arg_value>\n</tool_call>",
+   "calls": [
+    {
+     "id": null,
+     "name": "get_weather",
+     "arguments": {
+      "city": "Tōkyō \"2\"\nEast",
+      "days": 3,
+      "scale": 0.5,
+      "metric": true,
+      "where": {
+       "lat": 1.5,
+       "tags": [
+        "a",
+        null
+       ]
+      },
+      "tags": [
+       "x",
+       "y z"
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "parser": "glm47",
+   "output": "<tool_call>ls</tool_call>",
+   "calls": [
+    {
+     "id": null,
+     "name": "ls",
+     "arguments": {}
+    }
+   ]
+  },
+  {
+   "parser": "glm47",
+   "output": "<tool_call>ls </tool_call>",
+   "calls": [
+    {
+     "id": null,
+     "name": "ls",
+     "arguments": {}
+    }
+   ]
+  },
+  {
+   "parser": "glm47",
+   "output": "<tool_call>{\"name\": \"ls\", \"arguments\": {\"a\": 1}}</tool_call>",
+   "calls": [
+    {
+     "id": null,
+     "name": "ls",
+     "arguments": {
+      "a": 1
+     }
+    }
+   ]
+  },
+  {
+   "parser": "glm47",
+   "output": "<tool_call>ls {\"a\": [1, 2]}</tool_call>",
+   "calls": [
+    {
+     "id": null,
+     "name": "ls",
+     "arguments": {
+      "a": [
+       1,
+       2
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "parser": "glm47",
+   "output": "<tool_call>ls path=/tmp depth=2 name='two words'</tool_call>",
+   "calls": [
+    {
+     "id": null,
+     "name": "ls",
+     "arguments": {
+      "path": "/tmp",
+      "depth": 2,
+      "name": "two words"
+     }
+    }
+   ]
+  },
+  {
+   "parser": "glm47",
+   "output": "<tool_call>ls\n{\"a\": 1}</tool_call>",
+   "calls": [
+    {
+     "id": null,
+     "name": "ls",
+     "arguments": {
+      "a": 1
+     }
+    }
+   ]
+  },
+  {
+   "parser": "laguna",
+   "output": "<tool_call>get_weather<arg_key>city</arg_key><arg_value>Tōkyō \"2\"\nEast</arg_value><arg_key>days</arg_key><arg_value>3</arg_value><arg_key>scale</arg_key><arg_value>0.5</arg_value><arg_key>metric</arg_key><arg_value>true</arg_value><arg_key>where</arg_key><arg_value>{\"lat\": 1.5, \"tags\": [\"a\", null]}</arg_value><arg_key>tags</arg_key><arg_value>[\"x\", \"y z\"]</arg_value></tool_call>",
+   "calls": [
+    {
+     "id": null,
+     "name": "get_weather",
+     "arguments": {
+      "city": "Tōkyō \"2\"\nEast",
+      "days": 3,
+      "scale": 0.5,
+      "metric": true,
+      "where": {
+       "lat": 1.5,
+       "tags": [
+        "a",
+        null
+       ]
+      },
+      "tags": [
+       "x",
+       "y z"
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "parser": "longcat",
+   "output": "<longcat_tool_call>get_weather\n<longcat_arg_key>city</longcat_arg_key>\n<longcat_arg_value>Tōkyō \"2\"\nEast</longcat_arg_value>\n<longcat_arg_key>days</longcat_arg_key>\n<longcat_arg_value>3</longcat_arg_value>\n<longcat_arg_key>scale</longcat_arg_key>\n<longcat_arg_value>0.5</longcat_arg_value>\n<longcat_arg_key>metric</longcat_arg_key>\n<longcat_arg_value>true</longcat_arg_value>\n<longcat_arg_key>where</longcat_arg_key>\n<longcat_arg_value>{\"lat\": 1.5, \"tags\": [\"a\", null]}</longcat_arg_value>\n<longcat_arg_key>tags</longcat_arg_key>\n<longcat_arg_value>[\"x\", \"y z\"]</longcat_arg_value>\n</longcat_tool_call>",
+   "calls": [
+    {
+     "id": null,
+     "name": "get_weather",
+     "arguments": {
+      "city": "Tōkyō \"2\"\nEast",
+      "days": 3,
+      "scale": 0.5,
+      "metric": true,
+      "where": {
+       "lat": 1.5,
+       "tags": [
+        "a",
+        null
+       ]
+      },
+      "tags": [
+       "x",
+       "y z"
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "parser": "longcat",
+   "output": "<longcat_tool_call>{\"name\": \"ls\", \"arguments\": {\"a\": 1}}</longcat_tool_call>",
+   "calls": [
+    {
+     "id": null,
+     "name": "ls",
+     "arguments": {
+      "a": 1
+     }
+    }
+   ]
+  },
+  {
+   "parser": "mistral",
+   "output": "[TOOL_CALLS]get_weather[ARGS]{\"city\": \"Tōkyō \\\"2\\\"\\nEast\", \"days\": 3, \"scale\": 0.5, \"metric\": true, \"where\": {\"lat\": 1.5, \"tags\": [\"a\", null]}, \"tags\": [\"x\", \"y z\"]}",
+   "calls": [
+    {
+     "id": null,
+     "name": "get_weather",
+     "arguments": {
+      "city": "Tōkyō \"2\"\nEast",
+      "days": 3,
+      "scale": 0.5,
+      "metric": true,
+      "where": {
+       "lat": 1.5,
+       "tags": [
+        "a",
+        null
+       ]
+      },
+      "tags": [
+       "x",
+       "y z"
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "parser": "mistral",
+   "output": "[TOOL_CALLS]ls[ARGS]{}get_weather[ARGS]{\"days\": 2}",
+   "calls": [
+    {
+     "id": null,
+     "name": "ls",
+     "arguments": {}
+    },
+    {
+     "id": null,
+     "name": "get_weather",
+     "arguments": {
+      "days": 2
+     }
+    }
+   ]
+  },
+  {
+   "parser": "mistral",
+   "output": "[TOOL_CALLS][{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Oslo\"}, \"id\": \"abc\"}, {\"name\": \"ls\", \"arguments\": {}}]",
+   "calls": [
+    {
+     "id": "abc",
+     "name": "get_weather",
+     "arguments": {
+      "city": "Oslo"
+     }
+    },
+    {
+     "id": null,
+     "name": "ls",
+     "arguments": {}
+    }
+   ]
+  },
+  {
+   "parser": "mistral",
+   "output": "[TOOL_CALLS][{\"name\": \"get_weather\", \"arguments\": \"{\\\"city\\\": \\\"Oslo\\\"}\"}]",
+   "calls": [
+    {
+     "id": null,
+     "name": "get_weather",
+     "arguments": {
+      "city": "Oslo"
+     }
+    }
+   ]
+  },
+  {
+   "parser": "gemma4",
+   "output": "<|tool_call>call:get_weather{city:<|\"|>Tōkyō \"2\"\nEast<|\"|>,days:3,scale:0.5,metric:true,where:{lat:1.5,tags:[<|\"|>a<|\"|>,null]},tags:[<|\"|>x<|\"|>,<|\"|>y z<|\"|>]}<tool_call|>",
+   "calls": [
+    {
+     "id": null,
+     "name": "get_weather",
+     "arguments": {
+      "city": "Tōkyō \"2\"\nEast",
+      "days": 3,
+      "scale": 0.5,
+      "metric": true,
+      "where": {
+       "lat": 1.5,
+       "tags": [
+        "a",
+        null
+       ]
+      },
+      "tags": [
+       "x",
+       "y z"
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "parser": "gemma4",
+   "output": "<|tool_call>call:ls{}<tool_call|>",
+   "calls": [
+    {
+     "id": null,
+     "name": "ls",
+     "arguments": {}
+    }
+   ]
+  },
+  {
+   "parser": "gemma4",
+   "output": "<|tool_call>call:ls{}call:get_weather{days:2,city:<|\"|>{a, b}<|\"|>}<tool_call|>",
+   "calls": [
+    {
+     "id": null,
+     "name": "ls",
+     "arguments": {}
+    },
+    {
+     "id": null,
+     "name": "get_weather",
+     "arguments": {
+      "days": 2,
+      "city": "{a, b}"
+     }
+    }
+   ]
+  },
+  {
+   "parser": "function_gemma",
+   "output": "<start_function_call>call:get_weather{city:<escape>Oslo, N<escape>,days:3,metric:true}<end_function_call>",
+   "calls": [
+    {
+     "id": null,
+     "name": "get_weather",
+     "arguments": {
+      "city": "Oslo, N",
+      "days": 3,
+      "metric": true
+     }
+    }
+   ]
+  },
+  {
+   "parser": "function_gemma",
+   "output": "<start_function_call>call:ls{}<end_function_call>",
+   "calls": [
+    {
+     "id": null,
+     "name": "ls",
+     "arguments": {}
+    }
+   ]
+  },
+  {
+   "parser": "kimi_k2",
+   "output": "<|tool_calls_section_begin|><|tool_call_begin|>functions.get_weather:0<|tool_call_argument_begin|>{\"city\": \"Tōkyō \\\"2\\\"\\nEast\", \"days\": 3, \"scale\": 0.5, \"metric\": true, \"where\": {\"lat\": 1.5, \"tags\": [\"a\", null]}, \"tags\": [\"x\", \"y z\"]}<|tool_call_end|><|tool_calls_section_end|>",
+   "calls": [
+    {
+     "id": "functions.get_weather:0",
+     "name": "get_weather",
+     "arguments": {
+      "city": "Tōkyō \"2\"\nEast",
+      "days": 3,
+      "scale": 0.5,
+      "metric": true,
+      "where": {
+       "lat": 1.5,
+       "tags": [
+        "a",
+        null
+       ]
+      },
+      "tags": [
+       "x",
+       "y z"
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "parser": "kimi_k2",
+   "output": "<|tool_calls_section_begin|><|tool_call_begin|>functions.ls:0<|tool_call_argument_begin|>{}<|tool_call_end|><|tool_call_begin|>functions.get_weather:1<|tool_call_argument_begin|>{\"days\": 1}<|tool_call_end|><|tool_calls_section_end|>",
+   "calls": [
+    {
+     "id": "functions.ls:0",
+     "name": "ls",
+     "arguments": {}
+    },
+    {
+     "id": "functions.get_weather:1",
+     "name": "get_weather",
+     "arguments": {
+      "days": 1
+     }
+    }
+   ]
+  },
+  {
+   "parser": "kimi_k2",
+   "output": "<|tool_calls_section_begin|>functions.ls:0<|tool_call_argument_begin|>{\"a\": 1}<|tool_calls_section_end|>",
+   "calls": [
+    {
+     "id": "functions.ls:0",
+     "name": "ls",
+     "arguments": {
+      "a": 1
+     }
+    }
+   ]
+  },
+  {
+   "parser": "kimi_k3",
+   "output": "<|open|>tools<|sep|><|open|>call tool=\"get_weather\" index=\"1\"<|sep|><|open|>argument key=\"city\" type=\"string\"<|sep|>Tōkyō \"2\"\nEast<|close|>argument<|sep|><|open|>argument key=\"days\" type=\"number\"<|sep|>3<|close|>argument<|sep|><|open|>argument key=\"scale\" type=\"number\"<|sep|>0.5<|close|>argument<|sep|><|open|>argument key=\"metric\" type=\"boolean\"<|sep|>true<|close|>argument<|sep|><|open|>argument key=\"where\" type=\"object\"<|sep|>{\"lat\": 1.5, \"tags\": [\"a\", null]}<|close|>argument<|sep|><|open|>argument key=\"tags\" type=\"array\"<|sep|>[\"x\", \"y z\"]<|close|>argument<|sep|><|close|>call<|sep|><|close|>tools<|sep|>",
+   "calls": [
+    {
+     "id": null,
+     "name": "get_weather",
+     "arguments": {
+      "city": "Tōkyō \"2\"\nEast",
+      "days": 3,
+      "scale": 0.5,
+      "metric": true,
+      "where": {
+       "lat": 1.5,
+       "tags": [
+        "a",
+        null
+       ]
+      },
+      "tags": [
+       "x",
+       "y z"
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "parser": "kimi_k3",
+   "output": "<|open|>tools<|sep|><|open|>call tool=\"a&quot;b\" index=\"1\"<|sep|><|open|>json type=\"object\"<|sep|>{\"city\": \"Tōkyō \\\"2\\\"\\nEast\", \"days\": 3, \"scale\": 0.5, \"metric\": true, \"where\": {\"lat\": 1.5, \"tags\": [\"a\", null]}, \"tags\": [\"x\", \"y z\"]}<|close|>json<|sep|><|close|>call<|sep|><|open|>call tool=\"get_weather\" index=\"1\"<|sep|><|open|>argument key=\"city\" type=\"string\"<|sep|>Tōkyō \"2\"\nEast<|close|>argument<|sep|><|open|>argument key=\"days\" type=\"number\"<|sep|>3<|close|>argument<|sep|><|open|>argument key=\"scale\" type=\"number\"<|sep|>0.5<|close|>argument<|sep|><|open|>argument key=\"metric\" type=\"boolean\"<|sep|>true<|close|>argument<|sep|><|open|>argument key=\"where\" type=\"object\"<|sep|>{\"lat\": 1.5, \"tags\": [\"a\", null]}<|close|>argument<|sep|><|open|>argument key=\"tags\" type=\"array\"<|sep|>[\"x\", \"y z\"]<|close|>argument<|sep|><|close|>call<|sep|><|close|>tools<|sep|>",
+   "calls": [
+    {
+     "id": null,
+     "name": "a\"b",
+     "arguments": {
+      "city": "Tōkyō \"2\"\nEast",
+      "days": 3,
+      "scale": 0.5,
+      "metric": true,
+      "where": {
+       "lat": 1.5,
+       "tags": [
+        "a",
+        null
+       ]
+      },
+      "tags": [
+       "x",
+       "y z"
+      ]
+     }
+    },
+    {
+     "id": null,
+     "name": "get_weather",
+     "arguments": {
+      "city": "Tōkyō \"2\"\nEast",
+      "days": 3,
+      "scale": 0.5,
+      "metric": true,
+      "where": {
+       "lat": 1.5,
+       "tags": [
+        "a",
+        null
+       ]
+      },
+      "tags": [
+       "x",
+       "y z"
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "parser": "minimax_m2",
+   "output": "<minimax:tool_call>\n<invoke name=\"get_weather\">\n<parameter name=\"city\">Tōkyō \"2\"\nEast</parameter>\n<parameter name=\"days\">3</parameter>\n<parameter name=\"scale\">0.5</parameter>\n<parameter name=\"metric\">true</parameter>\n<parameter name=\"where\">{\"lat\": 1.5, \"tags\": [\"a\", null]}</parameter>\n<parameter name=\"tags\">[\"x\", \"y z\"]</parameter>\n</invoke>\n</minimax:tool_call>",
+   "calls": [
+    {
+     "id": null,
+     "name": "get_weather",
+     "arguments": {
+      "city": "Tōkyō \"2\"\nEast",
+      "days": 3,
+      "scale": 0.5,
+      "metric": true,
+      "where": {
+       "lat": 1.5,
+       "tags": [
+        "a",
+        null
+       ]
+      },
+      "tags": [
+       "x",
+       "y z"
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "parser": "minimax_m2",
+   "output": "<minimax:tool_call>\n<invoke name=\"ls\">\n</invoke>\n\n<invoke name=\"get_weather\">\n<parameter name=\"city\">Tōkyō \"2\"\nEast</parameter>\n<parameter name=\"days\">3</parameter>\n<parameter name=\"scale\">0.5</parameter>\n<parameter name=\"metric\">true</parameter>\n<parameter name=\"where\">{\"lat\": 1.5, \"tags\": [\"a\", null]}</parameter>\n<parameter name=\"tags\">[\"x\", \"y z\"]</parameter>\n</invoke>\n</minimax:tool_call>",
+   "calls": [
+    {
+     "id": null,
+     "name": "ls",
+     "arguments": {}
+    },
+    {
+     "id": null,
+     "name": "get_weather",
+     "arguments": {
+      "city": "Tōkyō \"2\"\nEast",
+      "days": 3,
+      "scale": 0.5,
+      "metric": true,
+      "where": {
+       "lat": 1.5,
+       "tags": [
+        "a",
+        null
+       ]
+      },
+      "tags": [
+       "x",
+       "y z"
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "parser": "minicpm5",
+   "output": "<function name=\"get_weather\"><param name=\"city\">Tōkyō \"2\"\nEast</param><param name=\"days\">3</param><param name=\"scale\">0.5</param><param name=\"metric\">true</param><param name=\"where\">{\"lat\": 1.5, \"tags\": [\"a\", null]}</param><param name=\"tags\">[\"x\", \"y z\"]</param></function>",
+   "calls": [
+    {
+     "id": null,
+     "name": "get_weather",
+     "arguments": {
+      "city": "Tōkyō \"2\"\nEast",
+      "days": 3,
+      "scale": 0.5,
+      "metric": true,
+      "where": {
+       "lat": 1.5,
+       "tags": [
+        "a",
+        null
+       ]
+      },
+      "tags": [
+       "x",
+       "y z"
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "parser": "minicpm5",
+   "output": "<function name=\"get_weather\"><param name=\"city\"><![CDATA[a < b\n& c]]></param><param name=\"days\">4</param></function>",
+   "calls": [
+    {
+     "id": null,
+     "name": "get_weather",
+     "arguments": {
+      "city": "a < b\n& c",
+      "days": 4
+     }
+    }
+   ]
+  },
+  {
+   "parser": "minicpm5",
+   "output": "<function name=\"ls\"></function>",
+   "calls": [
+    {
+     "id": null,
+     "name": "ls",
+     "arguments": {}
+    }
+   ]
+  },
+  {
+   "parser": "muse_spark",
+   "output": "<atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Tōkyō \"2\"\nEast</atem:parameter>\n<atem:parameter name=\"days\">3</atem:parameter>\n<atem:parameter name=\"scale\">0.5</atem:parameter>\n<atem:parameter name=\"metric\">true</atem:parameter>\n<atem:parameter name=\"where\">{\"lat\": 1.5, \"tags\": [\"a\", null]}</atem:parameter>\n<atem:parameter name=\"tags\">[\"x\", \"y z\"]</atem:parameter>\n</atem:invoke>\n</atem:function_calls>",
+   "calls": [
+    {
+     "id": null,
+     "name": "get_weather",
+     "arguments": {
+      "city": "Tōkyō \"2\"\nEast",
+      "days": 3,
+      "scale": 0.5,
+      "metric": true,
+      "where": {
+       "lat": 1.5,
+       "tags": [
+        "a",
+        null
+       ]
+      },
+      "tags": [
+       "x",
+       "y z"
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "parser": "muse_spark",
+   "output": "<atem:function_calls><atem:invoke name=\"ls\">\n</atem:invoke>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Tōkyō \"2\"\nEast</atem:parameter>\n<atem:parameter name=\"days\">3</atem:parameter>\n<atem:parameter name=\"scale\">0.5</atem:parameter>\n<atem:parameter name=\"metric\">true</atem:parameter>\n<atem:parameter name=\"where\">{\"lat\": 1.5, \"tags\": [\"a\", null]}</atem:parameter>\n<atem:parameter name=\"tags\">[\"x\", \"y z\"]</atem:parameter>\n</atem:invoke>\n</atem:function_calls>",
+   "calls": [
+    {
+     "id": null,
+     "name": "ls",
+     "arguments": {}
+    },
+    {
+     "id": null,
+     "name": "get_weather",
+     "arguments": {
+      "city": "Tōkyō \"2\"\nEast",
+      "days": 3,
+      "scale": 0.5,
+      "metric": true,
+      "where": {
+       "lat": 1.5,
+       "tags": [
+        "a",
+        null
+       ]
+      },
+      "tags": [
+       "x",
+       "y z"
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "parser": "pythonic",
+   "output": "<|tool_call_start|>[get_weather(city='Tōkyō \"2\"\\nEast', days=3, scale=0.5, metric=True, where={'lat': 1.5, 'tags': ['a', None]}, tags=['x', 'y z'])]<|tool_call_end|>",
+   "calls": [
+    {
+     "id": null,
+     "name": "get_weather",
+     "arguments": {
+      "city": "Tōkyō \"2\"\nEast",
+      "days": 3,
+      "scale": 0.5,
+      "metric": true,
+      "where": {
+       "lat": 1.5,
+       "tags": [
+        "a",
+        null
+       ]
+      },
+      "tags": [
+       "x",
+       "y z"
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "parser": "pythonic",
+   "output": "<|tool_call_start|>[ls(), files.read(path=\"a, b\", opts={\"deep\": true, \"n\": null})]<|tool_call_end|>",
+   "calls": [
+    {
+     "id": null,
+     "name": "ls",
+     "arguments": {}
+    },
+    {
+     "id": null,
+     "name": "files.read",
+     "arguments": {
+      "path": "a, b",
+      "opts": {
+       "deep": true,
+       "n": null
+      }
+     }
+    }
+   ]
+  },
+  {
+   "parser": "pythonic",
+   "output": "<|tool_call_start|>[ls(path=two words, n=2)]<|tool_call_end|>",
+   "calls": [
+    {
+     "id": null,
+     "name": "ls",
+     "arguments": {
+      "path": "two words",
+      "n": 2
+     }
+    }
+   ]
+  }
+ ]
+}

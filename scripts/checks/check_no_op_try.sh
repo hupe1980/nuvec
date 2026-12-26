@@ -25,9 +25,9 @@ ops+='|reshape|transpose|broadcast_to|expand_dims|squeeze|repeat|split|split_n|s
 ops+='|concatenate|stack|take|take_along_axis|put_along_axis|scatter_add_along_axis'
 ops+='|slice_update|i|at|set|t|from_slice|zeros|ones|full|arange|zeros_like|ones_like'
 ops+='|full_like|quantize|dequantize|quantized_matmul|gather_mm|gather_qmm|conv1d'
-ops+='|rms_norm|add_rms_norm|layer_norm|rope|norm_rope|cross_entropy'
-ops+='|scaled_dot_product_attention|paged_attention|paged_write|gated_delta'
-ops+='|gated_delta_steps|gated_delta_slots|uniform|normal|bits|gumbel|categorical|randint'
+ops+='|rms_norm|add_rms_norm|layer_norm|rope|norm_rope|norm_rope_at|cross_entropy'
+ops+='|scaled_dot_product_attention|gated_delta|causal_conv1d'
+ops+='|gated_delta_steps|uniform|normal|bits|gumbel|categorical|randint'
 ops+='|bernoulli|next_key'
 
 if [ "$#" -gt 0 ]; then

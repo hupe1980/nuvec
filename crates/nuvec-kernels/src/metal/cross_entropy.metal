@@ -32,7 +32,7 @@ template <
   threadgroup AccT local_normalizer[SIMD_SIZE];
 
   int y_n = targets[gid];
-  y_n = (y_n < 0) ? y_n + axis_size : y_n;
+  y_n = clamp((y_n < 0) ? y_n + axis_size : y_n, 0, axis_size - 1);
   AccT x_t = AccT(in[y_n]);
 
   AccT prevmax;
@@ -112,7 +112,7 @@ template <
   out += row_offset;
 
   int y_n = targets[gid];
-  y_n = (y_n < 0) ? y_n + axis_size : y_n;
+  y_n = clamp((y_n < 0) ? y_n + axis_size : y_n, 0, axis_size - 1);
   AccT x_t = AccT(in[y_n]);
   AccT g = AccT(cotan[gid]);
   AccT l = AccT(loss[gid]);

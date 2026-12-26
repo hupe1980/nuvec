@@ -3,10 +3,11 @@ from . import _linalg as _linalg, _metal as _metal, fast as fast, fft as fft, ra
 from _typeshed import SupportsGetItem
 from collections.abc import Sequence
 from nuvec._native import Device as Device2, DeviceType as DeviceType2, Dtype as Dtype2, Stream as Stream2, array as array2
+from os import PathLike
 from types import ModuleType
 from typing import Any, Final, SupportsFloat, SupportsIndex, final
 
-__all__ = ["__version__", "ArrayAt", "ArrayIterator", "Device", "DeviceType", "Dtype", "DtypeCategory", "PrintOptions", "Stream", "StreamContext", "_AttentionCache", "_Compiled", "_CustomFunction", "_Model", "_Stream", "array", "finfo", "iinfo", "_backend", "_cli", "_cuda_stats", "_current_backend", "_device_report", "_inspect", "_is_evaluated", "_lstsq", "_metal_allocator", "_set_backend", "_transform", "_validate", "abs", "acos", "acosh", "add", "addmm", "all", "allclose", "any", "arange", "arccos", "arccosh", "arcsin", "arcsinh", "arctan", "arctan2", "arctanh", "argmax", "argmin", "argpartition", "argsort", "array_equal", "as_strided", "asarray", "asin", "asinh", "astype", "async_eval", "atan", "atan2", "atanh", "atleast_1d", "atleast_2d", "atleast_3d", "bartlett", "bitwise_and", "bitwise_invert", "bitwise_left_shift", "bitwise_or", "bitwise_right_shift", "bitwise_xor", "blackman", "block_masked_mm", "broadcast_arrays", "broadcast_shapes", "broadcast_to", "can_cast", "ceil", "clear_cache", "clear_streams", "clip", "concat", "concatenate", "conj", "conjugate", "contiguous", "conv1d", "conv2d", "conv3d", "conv_general", "conv_transpose1d", "conv_transpose2d", "conv_transpose3d", "convolve", "cos", "cosh", "count_nonzero", "cummax", "cummin", "cumprod", "cumsum", "cumulative_prod", "cumulative_sum", "default_device", "default_stream", "degrees", "depends", "dequantize", "device_count", "device_info", "diag", "diagonal", "diff", "divide", "divmod", "einsum", "einsum_path", "empty", "empty_like", "equal", "erf", "erfinv", "eval", "exp", "expand_dims", "expm1", "eye", "flatten", "flip", "floor", "floor_divide", "from_dlpack", "from_fp8", "full", "full_like", "gather_mm", "gather_qmm", "gather_qqmm", "get_active_memory", "get_array_buffer_size", "get_cache_memory", "get_memory_limit", "get_peak_memory", "get_printoptions", "greater", "greater_equal", "hadamard_transform", "hamming", "hanning", "identity", "imag", "inner", "is_available", "isclose", "isdtype", "isfinite", "isinf", "isnan", "isneginf", "isposinf", "issubdtype", "kron", "left_shift", "less", "less_equal", "linspace", "load", "log", "log10", "log1p", "log2", "logaddexp", "logcumsumexp", "logical_and", "logical_not", "logical_or", "logical_xor", "logsumexp", "matmul", "matrix_norm", "matrix_transpose", "max", "maximum", "mean", "median", "meshgrid", "min", "minimum", "minmax", "moveaxis", "multiply", "nan_to_num", "negative", "new_stream", "new_thread_local_stream", "new_thread_unsafe_stream", "not_equal", "ones", "ones_like", "outer", "pad", "partition", "permute_dims", "positive", "pow", "power", "prod", "put_along_axis", "qqmm", "quantize", "quantized_matmul", "radians", "real", "reciprocal", "remainder", "repeat", "reset_peak_memory", "reshape", "result_type", "right_shift", "roll", "round", "rsqrt", "save", "save_gguf", "save_safetensors", "searchsorted", "segmented_mm", "set_cache_limit", "set_default_device", "set_default_stream", "set_memory_limit", "set_printoptions", "set_tf32", "set_wired_limit", "sigmoid", "sign", "signbit", "sin", "sinh", "slice", "slice_update", "softmax", "sort", "split", "sqrt", "square", "squeeze", "stack", "std", "stop_gradient", "stream", "subtract", "sum", "swapaxes", "synchronize", "take", "take_along_axis", "tan", "tanh", "tensordot", "tile", "to_fp8", "topk", "trace", "transpose", "tri", "tril", "triu", "trunc", "unflatten", "unique", "unstack", "var", "vecdot", "view", "where", "zeros", "zeros_like", "_linalg", "_metal", "fast", "fft", "random", "speech"]
+__all__ = ["__version__", "ArrayAt", "ArrayIterator", "Device", "DeviceType", "Dtype", "DtypeCategory", "PrintOptions", "Stream", "StreamContext", "_AttentionCache", "_Chunks", "_Compiled", "_CustomFunction", "_Model", "_Session", "_Stream", "array", "finfo", "iinfo", "_backend", "_cli", "_cuda_stats", "_current_backend", "_device_report", "_inspect", "_is_evaluated", "_lstsq", "_metal_allocator", "_set_backend", "_transform", "_validate", "abs", "acos", "acosh", "add", "addmm", "all", "allclose", "any", "arange", "arccos", "arccosh", "arcsin", "arcsinh", "arctan", "arctan2", "arctanh", "argmax", "argmin", "argpartition", "argsort", "array_equal", "as_strided", "asarray", "asin", "asinh", "astype", "async_eval", "atan", "atan2", "atanh", "atleast_1d", "atleast_2d", "atleast_3d", "bartlett", "bitwise_and", "bitwise_invert", "bitwise_left_shift", "bitwise_or", "bitwise_right_shift", "bitwise_xor", "blackman", "block_masked_mm", "broadcast_arrays", "broadcast_shapes", "broadcast_to", "can_cast", "ceil", "clear_cache", "clear_streams", "clip", "concat", "concatenate", "conj", "conjugate", "contiguous", "conv1d", "conv2d", "conv3d", "conv_general", "conv_transpose1d", "conv_transpose2d", "conv_transpose3d", "convolve", "cos", "cosh", "count_nonzero", "cummax", "cummin", "cumprod", "cumsum", "cumulative_prod", "cumulative_sum", "default_device", "default_stream", "degrees", "depends", "dequantize", "device_count", "device_info", "diag", "diagonal", "diff", "divide", "divmod", "einsum", "einsum_path", "empty", "empty_like", "equal", "erf", "erfinv", "eval", "exp", "expand_dims", "expm1", "eye", "flatten", "flip", "floor", "floor_divide", "from_dlpack", "from_fp8", "full", "full_like", "gather_mm", "gather_qmm", "gather_qqmm", "get_active_memory", "get_array_buffer_size", "get_cache_memory", "get_memory_limit", "get_peak_memory", "get_printoptions", "greater", "greater_equal", "hadamard_transform", "hamming", "hanning", "identity", "imag", "inner", "is_available", "isclose", "isdtype", "isfinite", "isinf", "isnan", "isneginf", "isposinf", "issubdtype", "kron", "left_shift", "less", "less_equal", "linspace", "load", "log", "log10", "log1p", "log2", "logaddexp", "logcumsumexp", "logical_and", "logical_not", "logical_or", "logical_xor", "logsumexp", "matmul", "matrix_norm", "matrix_transpose", "max", "maximum", "mean", "median", "meshgrid", "min", "minimum", "minmax", "moveaxis", "multiply", "nan_to_num", "negative", "new_stream", "new_thread_local_stream", "new_thread_unsafe_stream", "not_equal", "ones", "ones_like", "outer", "pad", "partition", "permute_dims", "positive", "pow", "power", "prod", "put_along_axis", "qqmm", "quantize", "quantized_matmul", "radians", "real", "reciprocal", "remainder", "repeat", "reset_peak_memory", "reshape", "result_type", "right_shift", "roll", "round", "rsqrt", "save", "save_gguf", "save_safetensors", "searchsorted", "segmented_mm", "set_cache_limit", "set_default_device", "set_default_stream", "set_memory_limit", "set_printoptions", "set_tf32", "set_wired_limit", "sigmoid", "sign", "signbit", "sin", "sinh", "slice", "slice_update", "softmax", "sort", "split", "sqrt", "square", "squeeze", "stack", "std", "stop_gradient", "stream", "subtract", "sum", "swapaxes", "synchronize", "take", "take_along_axis", "tan", "tanh", "tensordot", "tile", "to_fp8", "topk", "trace", "transpose", "tri", "tril", "triu", "trunc", "unflatten", "unique", "unstack", "var", "vecdot", "view", "where", "zeros", "zeros_like", "_linalg", "_metal", "fast", "fft", "random", "speech"]
 
 __version__: Final[str]
 
@@ -179,6 +180,14 @@ class _AttentionCache:
     def truncate(self, /, length: SupportsIndex) -> None: ...
 
 @final
+class _Chunks:
+    """
+    Text, reasoning or a tool call at a time; the last chunk has an [`End`].
+    """
+    def __iter__(self, /) -> _Chunks: ...
+    def __next__(self, /) -> tuple[str, str, tuple[str | None, str, str, bool] | None, tuple[int, int, int, str, float | None, float | None, str] | None]: ...
+
+@final
 class _Compiled:
     """
     A traced program with its own signature cache.
@@ -209,11 +218,16 @@ class _Model:
         The chat template applied to `messages` (JSON), with extra template variables
         (`kwargs`, a JSON object).
         """
+    def chunks(self, /, prompt: str | None, messages: str, template: str, max_tokens: SupportsIndex, min_tokens: SupportsIndex, sampler: tuple[SupportsFloat | SupportsIndex, SupportsFloat | SupportsIndex, SupportsFloat | SupportsIndex, SupportsIndex, SupportsIndex, SupportsFloat | SupportsIndex, SupportsFloat | SupportsIndex, SupportsGetItem[int, SupportsIndex]], penalties: tuple[SupportsGetItem[int, tuple[SupportsIndex, SupportsFloat | SupportsIndex]], SupportsFloat | SupportsIndex, SupportsIndex, SupportsFloat | SupportsIndex, SupportsIndex, SupportsFloat | SupportsIndex, SupportsIndex], seed: SupportsIndex | None, stops: SupportsGetItem[int, str], constraint: tuple[str, str] | None, session: _Session | None) -> _Chunks:
+        """
+        Starts answering `messages` (JSON) with the template's variables `template` (a JSON
+        object), or completing `prompt` ([`Chunks`]). `constraint` is a kind of grammar and its
+        text: `schema`, `regex` or `grammar`, or `tools` and the tool choice.
+        """
     def decode(self, /, ids: SupportsGetItem[int, SupportsIndex]) -> str: ...
     def encode(self, /, text: str, add_special_tokens: bool) -> list[int]: ...
     @property
     def eos_token_ids(self, /) -> list[int]: ...
-    def generate(self, /, prompt: str, chat: bool, max_tokens: SupportsIndex, temperature: SupportsFloat | SupportsIndex, seed: SupportsIndex | None, stops: SupportsGetItem[int, str], on_text: Any | None) -> tuple[str, int, int, str, float | None, float | None]: ...
     @staticmethod
     def load(source: str, revision: str | None = None) -> _Model:
         """
@@ -223,8 +237,22 @@ class _Model:
         """
         Starts generating after `ids`, one response per token ([`Stream`]).
         """
+    def unread(self, /, names: SupportsGetItem[int, str], tools: bool) -> list[str]:
+        """
+        Those of `names` that the chat template does not read.
+        """
     @property
     def vocab_size(self, /) -> int: ...
+
+@final
+class _Session:
+    """
+    What a model has read of a conversation.
+    """
+    def __new__(cls, /, model: _Model, path: str | PathLike[str] | None = None) -> _Session: ...
+    def save(self, /, path: str | PathLike[str]) -> None: ...
+    @property
+    def tokens(self, /) -> int: ...
 
 @final
 class _Stream:
@@ -602,7 +630,7 @@ def _current_backend() -> str:
     """
 
 def _device_report() -> list[tuple[str, bool, bool, str, str | None]]: ...
-def _inspect(path: str) -> str: ...
+def _inspect(path: str, revision: str | None = None) -> str: ...
 
 def _is_evaluated(a: array) -> bool:
     """

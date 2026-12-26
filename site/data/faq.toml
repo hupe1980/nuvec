@@ -39,6 +39,19 @@ page = "benchmarks.md"
 link = "benchmarks"
 
 [[questions]]
+question = "Can one local model serve several users at once?"
+answer = "Yes. In Rust, `Batcher` decodes many requests together, keeps them within a memory limit and lets a follow-up question continue from what was read before. It runs every supported language model on Metal and CUDA."
+page = "serving.md"
+link = "Serve many requests"
+
+[[questions]]
+question = "Can a local model return JSON or call tools?"
+answer = "Yes. Give a JSON schema, a regular expression or a grammar and the output fits it. Tool calls and reasoning come apart from the text, from Rust, Python and Node.js."
+page = "llm.md"
+anchor = "#how-do-i-get-output-that-fits-a-schema"
+link = "See an example"
+
+[[questions]]
 question = "How do I reuse attention keys and values?"
 answer = "Create one attention cache per layer. Process the prompt once, then append only new tokens. Rust, Python and JavaScript support cached attention."
 page = "neural-networks.md"

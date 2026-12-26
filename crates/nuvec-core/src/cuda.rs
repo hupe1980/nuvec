@@ -93,6 +93,7 @@ pub(crate) fn supports(op: &Primitive, inputs: &[Array], outputs: &[Output]) -> 
         op,
         Primitive::Linalg(_)
             | Primitive::Fft(_)
+            | Primitive::FileRows(_)
             | Primitive::Collective { .. }
             | Primitive::MetalKernel(_)
     ) && arrays.all(|out| {
@@ -808,17 +809,12 @@ pub(crate) fn norm_rope(
         offset,
         cache,
         positions,
-        paged,
         ..
     } = op
     else {
         return Err(Error::Backend("expected a CUDA norm and rotation".into()));
     };
     let d = runtime()?;
-    let (slots, inputs) = match inputs {
-        [slots, rest @ ..] if *paged => (Some(Strided::new(*slots)?.dense(d)?), rest),
-        _ => (None, inputs),
-    };
     let shape = &inputs[0].0.shape;
     let [batch, heads, length, width] = [shape[0], shape[1], shape[2], shape[3]];
     let steps = &inputs[0].0.strides;
@@ -844,16 +840,9 @@ pub(crate) fn norm_rope(
     };
     let own = if *positions { dense(2)? } else { None };
     let freqs = dense(2 + usize::from(*positions))?;
-    let target = match &slots {
-        Some(slots) => kernels::RopeTarget::Pages {
-            blocks: out.shape[0],
-            block: out.shape[2],
-            slots: slots.at(),
-        },
-        None => kernels::RopeTarget::Heads {
-            at: if *cache { *offset } else { 0 },
-            capacity: out.shape[2],
-        },
+    let target = kernels::RopeTarget {
+        at: if *cache { *offset } else { 0 },
+        capacity: out.shape[2],
     };
     let position = i32::try_from(*offset)
         .map_err(|_| Error::Backend("CUDA rotation position overflow".into()))?;
@@ -872,23 +861,78 @@ pub(crate) fn norm_rope(
     .map_err(error)
 }
 
-/// `(rows, slots)` written into the paged cache `result`.
-pub(crate) fn paged_write(out: &Output, result: &mut Buffer, inputs: &[Operand<'_>]) -> Result<()> {
-    let d = runtime()?;
-    let &[blocks, heads, block, width] = out.shape.as_slice() else {
-        return Err(Error::Backend("expected a paged CUDA cache".into()));
+/// [`FastOp::AttentionStep`] of the step's operands over `caches`, keys and values by turns, of
+/// these shapes: row-major, and the caller's own if the step writes them.
+pub(crate) fn attention_step(
+    op: &FastOp,
+    steps: &[Operand<'_>],
+    (mut caches, shapes): (Vec<Data>, &[&[usize]]),
+    outputs: &[Output],
+) -> Result<Vec<Data>> {
+    let FastOp::AttentionStep {
+        scale,
+        writes,
+        sinks,
+        spans,
+    } = op
+    else {
+        return Err(Error::Backend("expected a CUDA attention step".into()));
     };
-    let (rows, slots) = (
-        Strided::new(inputs[0])?.dense_on(d, 16)?,
-        Strided::new(inputs[1])?.dense(d)?,
-    );
-    // The kernel's offsets count 16-byte chunks.
-    let bytes = width * out.dtype.size();
-    let (buffer, offset) = rows.at();
-    let chunk = offset * out.dtype.size() / 16;
-    let dims = [inputs[1].0.size, bytes];
-    let pool = [blocks, heads, block];
-    kernels::paged_write(d, result, pool, (buffer, chunk), slots.at(), dims).map_err(error)
+    let (d, out) = (runtime()?, &outputs[0]);
+    if *writes {
+        for cache in &mut caches {
+            // Nothing else may read what the kernel writes.
+            if std::sync::Arc::get_mut(&mut cache.buffer).is_none() {
+                return Err(Error::Backend("CUDA step lost exclusive storage".into()));
+            }
+        }
+    }
+    let ty = float(out.dtype)?;
+    let (heads, width, kv_heads) = (out.shape[1], out.shape[3], shapes[0][1]);
+    let dense = |i: usize| Strided::new(steps[i])?.dense_on(d, 16);
+    let mut held = Vec::with_capacity(spans.len());
+    for ((pair, shape), &(first, last)) in caches.chunks(2).zip(shapes.chunks(2)).zip(spans) {
+        held.push(kernels::StepCache {
+            cache: [(pair[0].buffer.cuda()?, 0), (pair[1].buffer.cuda()?, 0)],
+            pitch: shape[0][2],
+            span: [first as usize, last as usize],
+        });
+    }
+    if *writes {
+        let (k, v) = (dense(1)?, dense(2)?);
+        kernels::step_write(d, ty, &held, [k.at(), v.at()], [kv_heads, width]).map_err(error)?;
+    }
+    let sinks = match (sinks, steps.last()) {
+        (true, Some(&s)) => Some(Strided::new(s)?.dense(d)?),
+        _ => None,
+    };
+    let q = dense(0)?;
+    let mut result = allocate(d, out.dtype, out.size)?;
+    kernels::step_attention(
+        d,
+        ty,
+        &mut result,
+        q.at(),
+        &held,
+        [heads, kv_heads, width],
+        f32::from_bits(*scale),
+        sinks.as_ref().map(Dense::at),
+    )
+    .map_err(error)?;
+    drop(held);
+    let mut data = vec![published(result)];
+    if *writes {
+        data.append(&mut caches);
+    }
+    Ok(data)
+}
+
+/// The elements of an array in a buffer of their own, in row-major order.
+pub(crate) fn copied((meta, data): Operand<'_>) -> Result<Data> {
+    let d = runtime()?;
+    let mut result = allocate(d, meta.dtype, meta.size)?;
+    Strided::new((meta, data))?.copy_to(d, &mut result, None)?;
+    Ok(published(result))
 }
 
 /// `(x, w, scales[, biases])` multiplied, `x · wᵀ`, with the `[lhs, rhs]` that each row takes.
@@ -971,7 +1015,7 @@ fn fast(
                 Some(strides) => (Dense::Shared(x.buffer, x.offset), strides),
                 None => (x.dense(d)?, [*dims, length * dims]),
             };
-            let position = Strided::new(inputs[1])?;
+            let position = Strided::new(inputs[1])?.dense(d)?;
             let freqs = match inputs.get(2) {
                 Some(&f) => Some(Strided::new(f)?.dense(d)?),
                 None => None,
@@ -982,7 +1026,7 @@ fn fast(
                 result,
                 x.at(),
                 strides,
-                (position.buffer, position.offset),
+                (position.at(), metas[1].size),
                 [out.size / dims, length, *dims],
                 [f32::from_bits(*base), f32::from_bits(*scale)],
                 freqs.as_ref().map(Dense::at),
@@ -995,49 +1039,6 @@ fn fast(
             }
             norm_rope(op, out, result, &inputs[usize::from(*cache)..])?;
             Ok(())
-        }
-        FastOp::PagedWrite => {
-            Strided::new(inputs[0])?.copy_to(d, result, None)?;
-            paged_write(out, result, &inputs[1..])?;
-            Ok(())
-        }
-        FastOp::PagedAttention {
-            scale,
-            window,
-            sinks,
-        } => {
-            let q = Strided::new(inputs[0])?.dense_on(d, 16)?;
-            let [k, v] = [inputs[1], inputs[2]].map(|x| Strided::new(x)?.dense_on(d, 16));
-            let [tables, lengths] = [inputs[3], inputs[4]].map(|x| Strided::new(x)?.dense(d));
-            let (k, v, tables, lengths) = (k?, v?, tables?, lengths?);
-            let sinks = match sinks {
-                true => Some(Strided::new(inputs[5])?.dense(d)?),
-                false => None,
-            };
-            let (&[b, hq, lq, width], &[blocks, hkv, block, _]) =
-                (out.shape.as_slice(), metas[1].shape.as_slice())
-            else {
-                return Ok(false);
-            };
-            let columns = metas[3].shape[1];
-            let op = kernels::Attention {
-                pitch: block,
-                causal: true,
-                window: (*window > 0).then_some(*window as usize),
-                sinks: sinks.as_ref().map(Dense::at),
-                scale: f32::from_bits(*scale),
-                pages: Some(kernels::Pages {
-                    tables: tables.at(),
-                    columns,
-                    lengths: lengths.at(),
-                    blocks,
-                }),
-                ..kernels::Attention::new(
-                    [q.at(), k.at(), v.at()],
-                    [b, hq, hkv, lq, columns * block, width],
-                )
-            };
-            kernels::attention(d, float(out.dtype)?, result, &op)
         }
         FastOp::Attention {
             scale,
@@ -1382,13 +1383,31 @@ pub(crate) mod tests {
         pub(super) static FAIL_COMPLETION: Cell<bool> = const { Cell::new(false) };
     }
 
-    /// Held by tests that read the counters of the one runtime they share.
-    static COUNTERS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    /// Whether this process runs only `test`; if not, runs it in one that does. All tests share
+    /// one runtime, so its counters are a test's own only there.
+    fn alone(test: &str) -> bool {
+        const ALONE: &str = "NUVEC_TEST_ALONE";
+        if std::env::var_os(ALONE).is_some() {
+            return true;
+        }
+        let run = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([&format!("cuda::tests::{test}"), "--exact", "--nocapture"])
+            .env(ALONE, "1")
+            .output()
+            .unwrap();
+        let (out, err) = (&run.stdout, &run.stderr);
+        let said = String::from_utf8_lossy(&[&out[..], err].concat()).into_owned();
+        assert!(run.status.success() && said.contains("1 passed"), "{said}");
+        eprintln!("{said}");
+        false
+    }
 
     /// Operations only submit: the host waits once per evaluation, and only when it reads.
     #[test]
     fn evaluation_waits_once() {
-        let _counters = COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+        if !alone("evaluation_waits_once") {
+            return;
+        }
         let device = match Device::cuda(0) {
             Ok(d) => d,
             Err(_) if std::env::var("NUVEC_REQUIRE_GPU").as_deref() != Ok("1") => return,
@@ -1446,7 +1465,9 @@ pub(crate) mod tests {
 
     #[test]
     fn projection_and_failed_completion() {
-        let _counters = COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+        if !alone("projection_and_failed_completion") {
+            return;
+        }
         let device = match Device::cuda(0) {
             Ok(d) => d,
             Err(_) if std::env::var("NUVEC_REQUIRE_GPU").as_deref() != Ok("1") => return,

@@ -28,10 +28,14 @@ const MODELS: &[&str] = &[
     "gpt_oss_q4",
     "gpt_oss_mxfp4",
     "gemma4_e_f32",
+    "gemma2_f32",
+    "gemma3_f32",
+    "ministral3_f32",
     "gemma4_moe_q4",
     "granite4_dense_f32",
     "lfm2_f32",
     "qwen3_5_f32",
+    "qwen4_moe_f32",
 ];
 
 /// Widens half types to float32, where a rounding step cannot send a token to another expert.

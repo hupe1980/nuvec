@@ -588,7 +588,7 @@ mod rowwise {
                         "attention B={b} row {row}"
                     );
                 }
-                // The gated delta rule over per-sequence states, and through a state pool.
+                // The gated delta rule over per-sequence states.
                 let (hk, hv, dk, dv) = (2, 4, 64, 32);
                 let gq = pattern(&[b, 1, hk, dk], dt, 7) * 0.1;
                 let gk = pattern(&[b, 1, hk, dk], dt, 8) * 0.1;
@@ -597,10 +597,6 @@ mod rowwise {
                 let beta = pattern(&[b, 1, hv], DType::F32, 11).sigmoid();
                 let state = pattern(&[b, hv, dv, dk], DType::F32, 12) * 0.1;
                 let (y, s) = fast::gated_delta(&gq, &gk, &gv, &g, &beta, &state);
-                let pool = pattern(&[b + 3, hv, dv, dk], DType::F32, 13) * 0.1;
-                let slots =
-                    Array::from((0..b).map(|i| (i * 2 + 1) % (b + 3)).collect::<Vec<i32>>());
-                let (ys, _) = fast::gated_delta_slots(&gq, &gk, &gv, &g, &beta, &pool, &slots);
                 for row in 0..b {
                     let i = row..row + 1;
                     let (y1, s1) = fast::gated_delta(
@@ -618,19 +614,6 @@ mod rowwise {
                     assert!(
                         bits(&s.i(i.clone())) == bits(&s1),
                         "gated_delta state B={b} row {row}"
-                    );
-                    let (ys1, _) = fast::gated_delta_slots(
-                        &gq.i(i.clone()),
-                        &gk.i(i.clone()),
-                        &gv.i(i.clone()),
-                        &g.i(i.clone()),
-                        &beta.i(i.clone()),
-                        &pool,
-                        &slots.i(i.clone()),
-                    );
-                    assert!(
-                        bits(&ys.i(i)) == bits(&ys1),
-                        "gated_delta_slots B={b} row {row}"
                     );
                 }
             }

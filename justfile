@@ -87,7 +87,7 @@ metal-check:
     # Runtime-compiled kernels give the precompiled results (MLX fixtures, bit-exact fused ops).
     NUVEC_METALLIB=off cargo test -p nuvec-core --test gpu --test back_pressure --test fast --test mlx
     # Out-of-bounds GPU reads and writes do not panic: shader validation turns them into
-    # errors (paged and indexing kernels, Fourier transforms, random primitives).
+    # errors (indexing kernels, Fourier transforms, random primitives).
     MTL_SHADER_VALIDATION=1 cargo test -p nuvec-core --test fast --test fft --test primitive_fuzz
     MTL_DEBUG_LAYER=1 cargo test -p nuvec-core --test gpu --test back_pressure --test fast --test donation --test determinism
     # Determinism across processes with runtime-compiled kernels (and the hash for
@@ -182,10 +182,6 @@ bench-special *filter:
 bench-packed:
     cargo bench -q --locked -p nuvec-cpu --bench packed_submission
 
-
-# Paged decode attention (window and sinks) against the same keys stored contiguously.
-bench-paged:
-    cargo bench -q -p nuvec-core --bench paged
 
 # GPU compiled element-wise functions (GELU, SwiGLU gating, Adam step): nuvec vs MLX.
 [positional-arguments]
@@ -374,6 +370,7 @@ layering:
     nuvec-compile -> nuvec-core
     nuvec-io -> nuvec-core
     nuvec-distributed -> nuvec-core
+    nuvec-distributed -> nuvec-io
     nuvec-gpu -> nuvec-kernels
     nuvec-nn -> nuvec-core
     nuvec-nn -> nuvec-compile
@@ -548,17 +545,9 @@ qualify-mlx *args:
     #!/bin/sh
     exec uv run --python 3.13 scripts/qualify_mlx.py "$@"
 
-# Benchmark sparse latent attention against its dense reference.
-bench-sparse-mla *args:
-    uv run scripts/bench_sparse_mla.py {{args}}
-
 # Compare exact DFlash widths using the same prompts, tokens and checkpoint revisions.
 bench-exact-verify *args:
     python3 scripts/bench_exact_verify.py {{args}}
-
-# Exercise quantized paged KV capacity, memory and throughput against dense pages.
-bench-paged-quantized-kv *args:
-    uv run scripts/bench_paged_quantized_kv.py {{args}}
 
 # Build the Python wheel, check annotations and test the installed package.
 python:

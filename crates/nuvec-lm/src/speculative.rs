@@ -11,16 +11,18 @@
 //! pass computes each row as serial decode would (nuvec's row independence, up to
 //! [`nuvec::ROW_INDEPENDENT_ROWS`] rows: [`nuvec::with_row_exact`]; and its attention
 //! planner's serial rule), and the verify width is capped where that holds. Speculation
-//! is batch 1 on the contiguous cache; the [`Batcher`](crate::Batcher) and paged caches
-//! decode without it.
+//! is for one sequence; the [`Batcher`](crate::Batcher) decodes without it.
 //!
 //! Drafters: [`DFlashDrafter`](crate::DFlashDrafter) (DFlash and DSpark block drafters over
 //! the model's hidden states), [`PromptLookup`] (n-grams of the context, no model),
-//! [`MtpDrafter`] (the model's own multi-token-prediction head, Qwen 3.5–3.8) and
+//! [`MtpDrafter`] (the model's own multi-token-prediction head, Qwen 3.5–4) and
 //! [`SuffixDecoding`] (a suffix index over the prompt and earlier outputs).
+
+use std::borrow::Cow;
 
 use nuvec::{Array, Result, async_eval, eval, ops};
 
+use crate::context::Context;
 use crate::generate::{FinishReason, GenerateOptions, Keys, WiredLimit, judge};
 use crate::model::{KvCache, Model};
 use crate::stop::StopState;
@@ -144,69 +146,43 @@ pub struct Auto {
     pub break_even: f32,
 }
 
-impl<D: Drafter + ?Sized> Drafter for &mut D {
-    fn draft(&mut self, model: &Model, context: &[u32], max: usize) -> Result<Draft> {
-        (**self).draft(model, context, max)
-    }
+/// A drafter behind a pointer.
+macro_rules! forward {
+    ($($pointer:ty),*) => {$(
+        impl<D: Drafter + ?Sized> Drafter for $pointer {
+            fn draft(&mut self, model: &Model, context: &[u32], max: usize) -> Result<Draft> {
+                (**self).draft(model, context, max)
+            }
 
-    fn candidates(
-        &mut self,
-        model: &Model,
-        context: &[u32],
-        depth: usize,
-        k: usize,
-    ) -> Result<Option<Candidates>> {
-        (**self).candidates(model, context, depth, k)
-    }
+            fn candidates(
+                &mut self,
+                model: &Model,
+                context: &[u32],
+                depth: usize,
+                k: usize,
+            ) -> Result<Option<Candidates>> {
+                (**self).candidates(model, context, depth, k)
+            }
 
-    fn observe(&mut self, model: &Model, tokens: &Array, hidden: Option<&Array>) -> Result<()> {
-        (**self).observe(model, tokens, hidden)
-    }
+            fn observe(&mut self, model: &Model, tokens: &Array, hidden: Option<&Array>) -> Result<()> {
+                (**self).observe(model, tokens, hidden)
+            }
 
-    fn needs_hidden(&self) -> bool {
-        (**self).needs_hidden()
-    }
+            fn needs_hidden(&self) -> bool {
+                (**self).needs_hidden()
+            }
 
-    fn hidden_layers(&self) -> Option<Vec<usize>> {
-        (**self).hidden_layers()
-    }
+            fn hidden_layers(&self) -> Option<Vec<usize>> {
+                (**self).hidden_layers()
+            }
 
-    fn auto(&self, model: &Model) -> Auto {
-        (**self).auto(model)
-    }
+            fn auto(&self, model: &Model) -> Auto {
+                (**self).auto(model)
+            }
+        }
+    )*};
 }
-
-impl<D: Drafter + ?Sized> Drafter for Box<D> {
-    fn draft(&mut self, model: &Model, context: &[u32], max: usize) -> Result<Draft> {
-        (**self).draft(model, context, max)
-    }
-
-    fn candidates(
-        &mut self,
-        model: &Model,
-        context: &[u32],
-        depth: usize,
-        k: usize,
-    ) -> Result<Option<Candidates>> {
-        (**self).candidates(model, context, depth, k)
-    }
-
-    fn observe(&mut self, model: &Model, tokens: &Array, hidden: Option<&Array>) -> Result<()> {
-        (**self).observe(model, tokens, hidden)
-    }
-
-    fn needs_hidden(&self) -> bool {
-        (**self).needs_hidden()
-    }
-
-    fn hidden_layers(&self) -> Option<Vec<usize>> {
-        (**self).hidden_layers()
-    }
-
-    fn auto(&self, model: &Model) -> Auto {
-        (**self).auto(model)
-    }
-}
+forward!(&mut D, Box<D>);
 
 /// Prompt lookup (n-gram) drafting: the tokens that followed the most recent earlier
 /// occurrence of the context's last `n` tokens, trying the longest `n` first (by default
@@ -256,7 +232,7 @@ impl Drafter for PromptLookup {
     }
 }
 
-/// Drafts with the model's multi-token-prediction head (Qwen 3.5–3.8,
+/// Drafts with the model's multi-token-prediction head (Qwen 3.5–4,
 /// [`Model::attach_mtp`]), as mlx-vlm's `qwen3_5_mtp` drafter: the first draft token comes
 /// from the head on the last verified position, each further one from the head on its own
 /// previous hidden state. After a verification the drafted positions are dropped from the
@@ -269,7 +245,13 @@ pub struct MtpDrafter {
     seed: Option<(Array, Array)>,
     /// Positions the drafting added to the head's cache since the last observation.
     drafted: usize,
+    /// What was observed since the last draft: the tokens and the hidden states before them.
+    behind: Vec<(Array, Array)>,
 }
+
+/// The positions [`MtpDrafter`] lets the head fall behind: a prompt's hidden states wait for the
+/// first draft, so that the first token does not wait for the head, and take a few megabytes.
+const BEHIND: i32 = 4096;
 
 impl MtpDrafter {
     /// A drafter for `model`; an error if it has no MTP head.
@@ -283,12 +265,28 @@ impl MtpDrafter {
             cache: model.new_mtp_cache(),
             seed: None,
             drafted: 0,
+            behind: Vec::new(),
         })
+    }
+
+    /// Runs the head over what was observed, in one pass.
+    fn catch_up(&mut self, model: &Model) {
+        if self.behind.is_empty() {
+            return;
+        }
+        let (tokens, hidden): (Vec<_>, Vec<_>) = self.behind.drain(..).unzip();
+        let tokens = ops::concatenate(&tokens, 0).reshape([1, -1]);
+        let hidden = ops::concatenate(&hidden, 1);
+        let h = model.mtp_forward(&tokens, &hidden, &mut self.cache);
+        let last = h.i((.., -1.., ..));
+        let token = model.mtp_logits(&last).argmax(-1).reshape([1]);
+        self.seed = Some((token, last));
     }
 }
 
 impl Drafter for MtpDrafter {
     fn draft(&mut self, model: &Model, _: &[u32], max: usize) -> Result<Draft> {
+        self.catch_up(model);
         let Some((first, hidden)) = self.seed.clone().filter(|_| max > 0) else {
             return Ok(Draft::empty());
         };
@@ -297,7 +295,7 @@ impl Drafter for MtpDrafter {
         while tokens.len() < max {
             h = model.mtp_forward(&token.reshape([1, 1]), &h, &mut self.cache);
             self.drafted += 1;
-            token = model.logits(&h).argmax(-1).reshape([1]);
+            token = model.mtp_logits(&h).argmax(-1).reshape([1]);
             tokens.push(token.clone());
         }
         Ok(Draft::new(ops::concatenate(&tokens, 0)))
@@ -313,27 +311,39 @@ impl Drafter for MtpDrafter {
             c.trim(self.drafted)?;
         }
         self.drafted = 0;
-        let n = tokens.shape()[0];
-        if n == 0 {
+        if tokens.size() == 0 {
             return Ok(());
         }
-        let h = model.mtp_forward(&tokens.reshape([1, n]), hidden, &mut self.cache);
-        let last = h.i((.., n - 1.., ..));
-        let token = model.logits(&last).argmax(-1).reshape([1]);
-        self.seed = Some((token, last));
-        Ok(())
+        self.behind.push((tokens.clone(), hidden.clone()));
+        if self.behind.iter().map(|(t, _)| t.shape()[0]).sum::<i32>() < BEHIND {
+            return Ok(());
+        }
+        self.catch_up(model);
+        let state = self.cache.iter().flat_map(KvCache::state);
+        let seed = self
+            .seed
+            .iter()
+            .flat_map(|(token, h)| [token.clone(), h.clone()]);
+        async_eval(&state.chain(seed).collect::<Vec<_>>())
     }
 
     fn needs_hidden(&self) -> bool {
         true
     }
 
-    /// One draft token (further depths reuse the head's own hidden state, and are rarely
-    /// accepted). Measured on an M4 Pro (natural text, 256 tokens): one draft token gives
+    /// One draft token, with Qwen 4 three (its head is trained for them; elsewhere further
+    /// depths are rarely accepted). Measured on an M4 Pro (natural text, 256 tokens): one draft token gives
     /// Qwen3.5-9B 1.36× and Qwen3.8-27B 1.66× plain decode (a verification costs 1.24 and
     /// 1.07 plain steps); on Qwen3.6-35B-A3B, whose two rows read different experts, 1.01×
     /// (1.67 plain steps).
     fn auto(&self, model: &Model) -> Auto {
+        if model.config.qwen4.is_some() {
+            // Four rows cost 1.62 plain steps, and most of a step does not depend on the rows.
+            return Auto {
+                len: 3,
+                break_even: 0.8,
+            };
+        }
         // Below the measured break-even (1.67 − 1) for MoE models: a window of 16
         // verifications scatters around the mean, and pausing at the mean itself flaps.
         let break_even = match &model.config.moe {
@@ -454,6 +464,27 @@ fn forward_for<D: Drafter + ?Sized>(
     }
 }
 
+/// The logits after the last of `tokens`, `[1, 1, vocab]`, and what `drafter` observes of all of
+/// them, if anything.
+fn last_for<D: Drafter + ?Sized>(
+    model: &Model,
+    drafter: &D,
+    tokens: &Array,
+    cache: &mut [KvCache],
+) -> (Array, Option<Array>) {
+    if !drafter.needs_hidden() {
+        return (model.last_logits(tokens, cache), None);
+    }
+    let (h, observed) = match drafter.hidden_layers() {
+        Some(ids) => model.decode_layers(tokens, cache, &ids),
+        None => {
+            let (_, h) = model.forward_hidden(tokens, cache);
+            (h.clone(), h)
+        }
+    };
+    (model.logits(&h.i((.., -1.., ..))), Some(observed))
+}
+
 /// The most rows a verification has. Row-exact ([`GenerateOptions::row_exact`]), each row
 /// is computed as serial decode computes it: nuvec's row bound and, for head sizes 192
 /// and 256 (whose float32 rows need the one-key-per-step kernel, and compose beyond one
@@ -473,9 +504,12 @@ pub fn verify_rows(model: &Model, row_exact: bool) -> usize {
 
 /// The tokens generated after a prompt with speculative decoding, one per `next`.
 pub struct SpeculativeGeneration<'a, D: Drafter> {
-    model: &'a Model,
+    model: Cow<'a, Model>,
     drafter: D,
-    cache: Vec<KvCache>,
+    /// What the model has read. Its tokens are filled in when the generation ends.
+    kept: Context,
+    /// How many tokens of the prompt did not run.
+    cached: usize,
     options: GenerateOptions,
     policy: DraftPolicy,
     /// The draft length and break-even of [`DraftPolicy::Auto`].
@@ -543,42 +577,43 @@ pub fn speculative_generate<'a, D: Drafter>(
     model: &'a Model,
     prompt: &[u32],
     options: GenerateOptions,
+    drafter: D,
+    policy: DraftPolicy,
+) -> Result<SpeculativeGeneration<'a, D>> {
+    start(Cow::Borrowed(model), prompt, options, drafter, policy)
+}
+
+/// [`speculative_generate`] on a borrowed or an owned handle to the model.
+pub(crate) fn start<'a, D: Drafter>(
+    handle: Cow<'a, Model>,
+    prompt: &[u32],
+    options: GenerateOptions,
     mut drafter: D,
     policy: DraftPolicy,
 ) -> Result<SpeculativeGeneration<'a, D>> {
+    let model: &Model = &handle;
     let invalid = |m: &str| Err(nuvec::Error::InvalidArgument(format!("speculative: {m}")));
-    if prompt.is_empty() {
-        return invalid("empty prompt");
-    }
     if model.stage().is_some() {
         return invalid("not supported on a pipelined model");
     }
-    options.validate()?;
+    if options.constrained() {
+        return invalid("cannot apply a constraint");
+    }
     let auto = drafter.auto(model);
     let wired = WiredLimit::new();
-    let mut cache = model.new_cache_for(&options)?;
-    // The prompt but its last token, in chunks; a drafter that wants them sees each chunk's
-    // hidden states (paired with the tokens that follow, all known here).
-    let head = &prompt[..prompt.len() - 1];
-    let step = options.prefill_step.max(1);
-    let mut start = 0;
-    while start < head.len() {
-        let n = (head.len() - start).min(step);
-        let chunk = Array::from_slice(&head[start..start + n], [1, n as i32]);
-        let mut states: Vec<Array> = Vec::new();
-        if drafter.needs_hidden() {
-            let (_, hidden) = forward_for(model, &drafter, &chunk, &mut cache);
-            let next = Array::from_slice(&prompt[start + 1..start + n + 1], [n as i32]);
-            drafter.observe(model, &next, Some(&hidden))?;
-            states.push(hidden);
-        } else {
-            let _ = model.forward(&chunk, &mut cache).check()?;
+    let (mut kept, mark) = match &options.session {
+        Some(session) => session.take(model)?,
+        None => (Context::new(model), None),
+    };
+    let cached = match read(model, &mut kept, &mut drafter, prompt, mark, &options) {
+        Ok(cached) => cached,
+        Err(e) => {
+            if let Some(session) = &options.session {
+                session.put(kept);
+            }
+            return Err(e);
         }
-        states.extend(cache.iter().flat_map(KvCache::state));
-        eval(&states)?;
-        crate::generate::release_cache();
-        start += n;
-    }
+    };
     let keys = Keys::new(options.seed);
     let modes = modes::Modes::new(
         policy == DraftPolicy::Auto
@@ -586,10 +621,11 @@ pub fn speculative_generate<'a, D: Drafter>(
             && model.attention_only()
             && options.penalties.is_empty(),
     );
-    Ok(SpeculativeGeneration {
-        model,
+    let mut generation = SpeculativeGeneration {
+        model: handle,
         drafter,
-        cache,
+        kept,
+        cached,
         options,
         policy,
         auto,
@@ -612,10 +648,70 @@ pub fn speculative_generate<'a, D: Drafter>(
         stops: StopState::default(),
         finished: None,
         _wired: wired,
-    })
+    };
+    // Row-exact, the last token is a decode step's row instead.
+    if !generation.options.row_exact
+        && generation.options.max_tokens > 0
+        && let Err(e) = generation.first()
+    {
+        generation.finished = Some(FinishReason::Error(e.clone()));
+        return Err(e);
+    }
+    Ok(generation)
+}
+
+/// Reads `prompt` into `kept`, in chunks, but its last one ([`SpeculativeGeneration::first`]), or
+/// its last token if nothing starts there, and gives how much of it was read before. A drafter that wants them sees the hidden states of what is new, paired with the
+/// tokens that follow.
+fn read<D: Drafter>(
+    model: &Model,
+    kept: &mut Context,
+    drafter: &mut D,
+    prompt: &[u32],
+    mark: Option<usize>,
+    options: &GenerateOptions,
+) -> Result<usize> {
+    let cached = crate::generate::open(model, kept, prompt, options)?;
+    let mark = mark.filter(|&m| m > cached && m < prompt.len());
+    let step = options.prefill_step.max(1);
+    let head = match options.row_exact || options.max_tokens == 0 {
+        true => prompt.len() - 1,
+        false => prompt.len() - 1 - (prompt.len() - 1 - mark.unwrap_or(cached)) % step,
+    };
+    let mut run = || {
+        while kept.len() < head {
+            let start = kept.len();
+            let until = mark.filter(|&m| m > start).unwrap_or(head);
+            let end = until.min(start + step);
+            let chunk = Array::from_slice(&prompt[start..end], [1, (end - start) as i32]);
+            let mut states: Vec<Array> = Vec::new();
+            if drafter.needs_hidden() {
+                let (_, hidden) = forward_for(model, drafter, &chunk, &mut kept.cache);
+                let next = Array::from_slice(&prompt[start + 1..=end], [(end - start) as i32]);
+                drafter.observe(model, &next, Some(&hidden))?;
+                states.push(hidden);
+            } else {
+                let _ = model.forward(&chunk, &mut kept.cache).check()?;
+            }
+            states.extend(kept.cache.iter().flat_map(KvCache::state));
+            eval(&states)?;
+            crate::generate::release_cache();
+            kept.tokens.extend(&prompt[start..end]);
+            if mark == Some(end) {
+                kept.checkpoint();
+            }
+        }
+        Ok(cached)
+    };
+    run().inspect_err(|_| kept.clear())
 }
 
 impl<D: Drafter> SpeculativeGeneration<'_, D> {
+    /// How many tokens of the prompt had been read before ([`GenerateOptions::session`]).
+    pub fn cached_tokens(&self) -> usize {
+        self.cached
+    }
+
     /// The draft length the policy asks for.
     fn draft_len(&self) -> usize {
         match self.policy {
@@ -690,23 +786,31 @@ impl<D: Drafter> SpeculativeGeneration<'_, D> {
         Ok(sampler.sample_with(&logprobs, key.as_ref())?.reshape([1]))
     }
 
+    /// Submits the rest of the prompt and the first token, not read.
+    fn first(&mut self) -> Result<()> {
+        let at = self.kept.cache.iter().map(KvCache::offset).max();
+        let rest = &self.context[at.unwrap_or(0)..];
+        let input = Array::from_slice(rest, [1, rest.len() as i32]);
+        let after = Array::from_slice(&rest[1..], [rest.len() as i32 - 1]);
+        let (logits, hidden) = last_for(&self.model, &self.drafter, &input, &mut self.kept.cache);
+        let next = self.choose(&logits, 1, None)?;
+        async_eval(std::slice::from_ref(&next))?;
+        let seen = ops::concatenate(&[after, next.astype(nuvec::DType::U32)], 0);
+        self.drafter.observe(&self.model, &seen, hidden.as_ref())?;
+        self.inflight = Some(next);
+        self.draft_due = self.drafter.needs_hidden();
+        Ok(())
+    }
+
     /// Submits a single-token step after `token` (`[1]`, maybe not computed yet; `fresh`
     /// when the context lacks it) and returns its token, the `n`-th generated, not read.
     fn submit(&mut self, token: &Array, n: usize, fresh: bool) -> Result<Array> {
         let fresh = fresh.then_some(token);
         let input = token.reshape([1, 1]);
-        let next = if self.drafter.needs_hidden() {
-            let (logits, hidden) = forward_for(self.model, &self.drafter, &input, &mut self.cache);
-            let next = self.choose(&logits, n, fresh)?;
-            self.drafter.observe(self.model, &next, Some(&hidden))?;
-            next
-        } else {
-            let logits = self.model.forward(&input, &mut self.cache);
-            let next = self.choose(&logits, n, fresh)?;
-            self.drafter.observe(self.model, &next, None)?;
-            next
-        };
+        let (logits, hidden) = last_for(&self.model, &self.drafter, &input, &mut self.kept.cache);
+        let next = self.choose(&logits, n, fresh)?;
         async_eval(std::slice::from_ref(&next))?;
+        self.drafter.observe(&self.model, &next, hidden.as_ref())?;
         self.stats.steps += 1;
         Ok(next)
     }
@@ -724,7 +828,7 @@ impl<D: Drafter> SpeculativeGeneration<'_, D> {
         } else {
             let d = self
                 .drafter
-                .draft(self.model, &self.context, self.draft_len())?
+                .draft(&self.model, &self.context, self.draft_len())?
                 .checked()?;
             self.draft_due = !d.is_empty();
             self.probed = self.draft_due.then_some(d);
@@ -739,14 +843,15 @@ impl<D: Drafter> SpeculativeGeneration<'_, D> {
         let k = draft.len();
         let input = ops::concatenate(&[Array::from_slice(&[last], [1]), draft.tokens.clone()], 0)
             .reshape([1, k as i32 + 1]);
-        for cache in &mut self.cache {
+        for cache in &mut self.kept.cache {
             cache.keep_steps(true);
         }
         let (logits, hidden) = if self.drafter.needs_hidden() {
-            let (logits, hidden) = forward_for(self.model, &self.drafter, &input, &mut self.cache);
+            let (logits, hidden) =
+                forward_for(&self.model, &self.drafter, &input, &mut self.kept.cache);
             (logits, Some(hidden))
         } else {
-            (self.model.forward(&input, &mut self.cache), None)
+            (self.model.forward(&input, &mut self.kept.cache), None)
         };
         let mut rows = logits.reshape([k as i32 + 1, -1]);
         if !self.options.penalties.is_empty() {
@@ -788,13 +893,17 @@ impl<D: Drafter> SpeculativeGeneration<'_, D> {
         };
         // One host read: the decision and the draft.
         eval(&[&decision, &draft.tokens])?;
-        let (accepted, next, _) = nuvec::speculative::read(&decision)?;
+        let (mut accepted, mut next, _) = nuvec::speculative::read(&decision)?;
         let target_time = start.map(|t| t.elapsed());
         if let Some(time) = target_time {
             self.stats.verify_time += time;
         }
         let draft_v = draft.tokens.to_vec::<u32>()?;
-        for cache in &mut self.cache {
+        // Nothing after an end is read: a recurrent layer could not go back over it.
+        if let Some(end) = draft_v[..accepted].iter().position(|&t| self.ends(t)) {
+            (accepted, next) = (end, draft_v[end]);
+        }
+        for cache in &mut self.kept.cache {
             cache.trim(k - accepted)?;
             cache.keep_steps(false);
         }
@@ -803,7 +912,8 @@ impl<D: Drafter> SpeculativeGeneration<'_, D> {
         let new = &new[..];
         let hidden = hidden.map(|h| h.i((.., 0..accepted as i32 + 1, ..)));
         let tokens = Array::from_slice(new, [new.len() as i32]);
-        self.drafter.observe(self.model, &tokens, hidden.as_ref())?;
+        self.drafter
+            .observe(&self.model, &tokens, hidden.as_ref())?;
         self.stats.steps += 1;
         self.stats.verifies += 1;
         self.stats.max_verify_rows = self.stats.max_verify_rows.max(k + 1);
@@ -840,6 +950,17 @@ impl<D: Drafter> SpeculativeGeneration<'_, D> {
         Ok(())
     }
 
+    fn failed(&self) -> bool {
+        matches!(self.finished, Some(FinishReason::Error(_)))
+    }
+
+    /// Whether `token` ends the generation.
+    fn ends(&self, token: u32) -> bool {
+        let eos = &self.model.config.eos_token_ids;
+        !self.options.ignore_eos && eos.contains(&token)
+            || self.options.stop.stop_tokens().contains(&token)
+    }
+
     /// Whether [`DraftPolicy::Auto`] times plain decoding, chains and trees (model drafters)
     /// instead of its kill switch.
     fn timed(&self) -> bool {
@@ -863,7 +984,7 @@ impl<D: Drafter> SpeculativeGeneration<'_, D> {
         let start = std::time::Instant::now();
         let Some(c) = self
             .drafter
-            .candidates(self.model, &self.context, depth, k)?
+            .candidates(&self.model, &self.context, depth, k)?
         else {
             return Ok(None);
         };
@@ -934,19 +1055,20 @@ impl<D: Drafter> SpeculativeGeneration<'_, D> {
                 a = nodes[a - 1].parent;
             }
         }
-        let base = self.cache.first().map_or(0, KvCache::offset);
+        let base = self.kept.cache.first().map_or(0, KvCache::offset);
         let mask = crate::model::TreeMask::new(
             Array::from_slice(&depth, [l as i32]),
             Array::from_slice(&ancestors, [l as i32, l as i32]),
             base,
         );
-        for cache in &mut self.cache {
+        for cache in &mut self.kept.cache {
             cache.set_tree(Some(mask.clone()));
         }
         let start = std::time::Instant::now();
         let input = Array::from_slice(&tokens, [1, l as i32]);
-        let (logits, hidden) = forward_for(self.model, &self.drafter, &input, &mut self.cache);
-        for cache in &mut self.cache {
+        let (logits, hidden) =
+            forward_for(&self.model, &self.drafter, &input, &mut self.kept.cache);
+        for cache in &mut self.kept.cache {
             cache.set_tree(None);
         }
         let chosen = self.tree_choices(&logits, &depth)?;
@@ -974,18 +1096,20 @@ impl<D: Drafter> SpeculativeGeneration<'_, D> {
         );
         let hidden = ops::take(&hidden, &index, 1);
         let rows = self
+            .kept
             .cache
             .iter()
             .map(|c| c.path_rows(base, &path))
             .collect::<Result<Vec<_>>>()?;
         eval(&rows.iter().flatten().chain([&hidden]).collect::<Vec<_>>())?;
-        for (cache, rows) in self.cache.iter_mut().zip(rows) {
+        for (cache, rows) in self.kept.cache.iter_mut().zip(rows) {
             cache.keep_path(base, &path, rows);
         }
         let mut new: Vec<u32> = path[1..].iter().map(|&j| tokens[j]).collect();
         new.push(next);
         let observed = Array::from_slice(&new, [new.len() as i32]);
-        self.drafter.observe(self.model, &observed, Some(&hidden))?;
+        self.drafter
+            .observe(&self.model, &observed, Some(&hidden))?;
         let expected: f64 = nodes.iter().map(|n| f64::from(n.score).exp()).sum();
         let ema = |old: f64, new: f64| 0.9 * old + 0.1 * new;
         self.calibration = (
@@ -1045,11 +1169,11 @@ impl<D: Drafter> SpeculativeGeneration<'_, D> {
         let left = self.options.max_tokens - self.produced;
         let max = self
             .draft_len()
-            .min(verify_rows(self.model, self.options.row_exact) - 1)
+            .min(verify_rows(&self.model, self.options.row_exact) - 1)
             .min(left.saturating_sub(1));
         let probed = self.probed.take();
         let start = std::time::Instant::now();
-        let timed = self.pause.0 == 0 && max > 0 && probed.is_none() && self.timed();
+        let mut timed = self.pause.0 == 0 && max > 0 && probed.is_none() && self.timed();
         if timed && self.modes.mode() == modes::Mode::Plain {
             return self.plain_step();
         }
@@ -1059,7 +1183,7 @@ impl<D: Drafter> SpeculativeGeneration<'_, D> {
         };
         if self.pause.0 == 0 && max > 0 && probed.is_none() && tree_due {
             // Depth is capped by the tokens left (`max`); a node count is not.
-            let nodes = verify_rows(self.model, false) - 1;
+            let nodes = verify_rows(&self.model, false) - 1;
             let depth = match self.policy {
                 DraftPolicy::Tree(_) => max,
                 _ => self.auto.len.min(max).max(1),
@@ -1078,7 +1202,11 @@ impl<D: Drafter> SpeculativeGeneration<'_, D> {
                     }
                     return Ok(self.pending.pop_front().expect("verification adds a token"));
                 }
-                None if timed => self.modes.without_trees(),
+                None if timed => {
+                    self.modes.without_trees();
+                    // This chain counts only if chains are what is timed next.
+                    timed = self.modes.mode() == modes::Mode::Chain;
+                }
                 None => {}
             }
         }
@@ -1088,7 +1216,7 @@ impl<D: Drafter> SpeculativeGeneration<'_, D> {
                     Some(d) => d,
                     None => self
                         .drafter
-                        .draft(self.model, &self.context, max)?
+                        .draft(&self.model, &self.context, max)?
                         .checked()?,
                 };
                 match d.len() > max {
@@ -1119,11 +1247,25 @@ impl<D: Drafter> SpeculativeGeneration<'_, D> {
 
 impl<D: Drafter> Drop for SpeculativeGeneration<'_, D> {
     /// Waits for the submitted step before its memory is unwired (errors were or would
-    /// have been reported by `next`), as [`crate::Generation`] does.
+    /// have been reported by `next`), and hands a session its context back, as
+    /// [`crate::Generation`] does.
     fn drop(&mut self) {
-        if let (true, Some(y)) = (self._wired.active, self.inflight.take()) {
-            let _ = self.row_exact(|_| eval(std::slice::from_ref(&y)));
+        let session = self.options.session.take();
+        if !self._wired.active && session.is_none() {
+            return;
         }
+        let submitted = self.inflight.take();
+        let sound = submitted.is_none_or(|y| self.row_exact(|_| eval(&[y])).is_ok());
+        let Some(session) = session else { return };
+        let mut kept = std::mem::replace(&mut self.kept, Context::from_cache(Vec::new()));
+        let read = kept.cache.iter().map(KvCache::offset).max().unwrap_or(0);
+        if sound && read <= self.context.len() && !self.failed() {
+            kept.tokens.clear();
+            kept.tokens.extend(&self.context[..read]);
+        } else {
+            kept.clear();
+        }
+        session.put(kept);
     }
 }
 
@@ -1269,7 +1411,15 @@ mod tree_verification {
             p
         };
         // Windows of 4 (gpt-oss, Gemma 4), sinks (gpt-oss), shared keys (Gemma 4).
-        for name in ["qwen3_f32", "llama_bf16", "gpt_oss_f32", "gemma4_e_f32"] {
+        for name in [
+            "qwen3_f32",
+            "llama_bf16",
+            "gpt_oss_f32",
+            "gemma4_e_f32",
+            "gemma2_f32",
+            "gemma3_f32",
+            "ministral3_f32",
+        ] {
             let quant = false;
             let (model, prompt) = fixture(name);
             let mut base = model.new_cache();

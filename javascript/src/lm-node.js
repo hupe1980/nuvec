@@ -4,9 +4,12 @@ const counts = ["maxTokens", "minTokens", "minTokensToKeep", "topK", "repetition
   "presenceContextSize", "frequencyContextSize", "seed"];
 const reals = ["temperature", "topP", "minP", "xtcProbability", "xtcThreshold",
   "repetitionPenalty", "presencePenalty", "frequencyPenalty"];
-const known = new Set([...counts, ...reals, "xtcSpecialTokens", "logitBias", "stop", "template", "signal", "onText"]);
+const known = new Set([...counts, ...reals, "xtcSpecialTokens", "logitBias", "stop", "tools", "toolChoice", "strict",
+  "schema", "regex", "grammar", "template", "session", "signal", "onText"]);
 
-function parse(prompt, { template, stop, logitBias, signal, onText, ...options }) {
+function parse(prompt, {
+  tools, toolChoice = "auto", strict = false, schema, regex, grammar, template, session, stop, logitBias, signal, onText, ...options
+}) {
   for (const name of Object.keys(options)) {
     if (!known.has(name)) throw new TypeError(`Unknown option ${name}`);
     if (options[name] === undefined) delete options[name];
@@ -18,13 +21,43 @@ function parse(prompt, { template, stop, logitBias, signal, onText, ...options }
   options.seed ??= Number(crypto.getRandomValues(new BigUint64Array(1))[0] >> 11n);
   if (stop !== undefined) options.stop = typeof stop === "string" ? [stop] : [...stop];
   if (logitBias) options.logitBias = Object.entries(logitBias).map(([id, bias]) => [Number(id), bias]);
+  const calls = strict || toolChoice !== "auto" ? toolChoice : undefined;
+  if ([schema, regex, grammar, calls].filter(v => v !== undefined).length > 1) {
+    throw new TypeError("Only one of schema, regex, grammar and strict or forced tool calls can apply");
+  }
+  if (schema !== undefined) options.schema = JSON.stringify(schema);
+  if (regex !== undefined) options.regex = typeof regex === "string" ? regex : regex.source;
+  if (grammar !== undefined) options.grammar = grammar;
   let input;
   if (typeof prompt === "string") input = { text: prompt };
   else if (!Array.isArray(prompt)) throw new TypeError("The prompt must be text, messages or token ids");
   else if (typeof prompt[0] === "number") input = { tokens: prompt };
-  else input = { messages: JSON.stringify(prompt), template: template && JSON.stringify(template) };
-  if (template && !input.messages) throw new TypeError("template needs messages as the prompt");
-  return [input, options];
+  else input = { messages: JSON.stringify(prompt), template: JSON.stringify({ ...template, tools }) };
+  if ((tools || template) && !input.messages) {
+    throw new TypeError(`${tools ? "tools" : "template"} needs messages as the prompt`);
+  }
+  if (calls) {
+    if (!tools?.length) throw new TypeError(`${strict ? "strict" : "toolChoice"} needs tools`);
+    input.toolChoice = calls;
+  }
+  if (session !== undefined && !(session instanceof Session)) throw new TypeError("session must come from model.session()");
+  return [input, options, session && Session.native(session)];
+}
+
+class Session {
+  #native;
+  constructor(native) {
+    this.#native = native;
+  }
+  static native(session) {
+    return session.#native;
+  }
+  get tokens() {
+    return this.#native.tokens;
+  }
+  save(file) {
+    return this.#native.save(path(file, "file"));
+  }
 }
 
 class LanguageModel {
@@ -32,7 +65,14 @@ class LanguageModel {
   constructor(model) {
     this.#model = model;
   }
-  async *stream(prompt, options = {}) {
+  async session(file) {
+    return new Session(await this.#model.session(file === undefined ? undefined : path(file, "file")));
+  }
+  stream(prompt, options = {}) {
+    if (options.onText) throw new TypeError("onText belongs to generate(); loop over stream() instead");
+    return this.#stream(prompt, options);
+  }
+  async *#stream(prompt, options) {
     const { signal } = options;
     const request = parse(prompt, options);
     signal?.throwIfAborted();
@@ -42,6 +82,7 @@ class LanguageModel {
         signal?.throwIfAborted();
         const chunk = await stream.next();
         signal?.throwIfAborted();
+        if (chunk.message) chunk.message = JSON.parse(chunk.message);
         yield chunk;
         if (chunk.finishReason) return;
       }
@@ -50,14 +91,16 @@ class LanguageModel {
     }
   }
   async generate(prompt, options = {}) {
-    let text = "", last;
-    const tokens = [];
-    for await (last of this.stream(prompt, options)) {
+    let text = "", reasoning = "", last;
+    const tokens = [], toolCalls = [];
+    for await (last of this.#stream(prompt, options)) {
       text += last.text;
+      reasoning += last.reasoning ?? "";
+      if (last.toolCall) toolCalls.push(last.toolCall);
       tokens.push(...last.tokens);
       if (last.text) options.onText?.(last.text);
     }
-    return { ...last, text, tokens };
+    return { ...last, text, reasoning, toolCalls, tokens };
   }
   encode(text) {
     return this.#model.encode(text);

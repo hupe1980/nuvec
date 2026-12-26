@@ -196,18 +196,35 @@ impl std::fmt::Debug for Options {
 /// The Hugging Face hub cache directory: `HF_HUB_CACHE`, else `$HF_HOME/hub`, else
 /// `~/.cache/huggingface/hub`.
 pub fn cache_dir() -> Result<PathBuf> {
-    std::env::var_os("HF_HUB_CACHE")
+    crate::inspection::cache_dir()
+}
+
+/// The access token: `HF_TOKEN`, else the one `hf auth login` stored, unless
+/// `HF_HUB_DISABLE_IMPLICIT_TOKEN` forbids that.
+fn token() -> Option<String> {
+    let given = |t: String| Some(t.trim().to_owned()).filter(|t| !t.is_empty());
+    if let Some(token) = std::env::var("HF_TOKEN").ok().and_then(given) {
+        return Some(token);
+    }
+    if switched_on("HF_HUB_DISABLE_IMPLICIT_TOKEN") {
+        return None;
+    }
+    let path = std::env::var_os("HF_TOKEN_PATH")
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HF_HOME").map(|h| PathBuf::from(h).join("hub")))
+        .or_else(|| std::env::var_os("HF_HOME").map(|h| PathBuf::from(h).join("token")))
         .or_else(|| {
-            std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache/huggingface/hub"))
-        })
-        .ok_or_else(|| invalid("no Hugging Face cache directory: set HF_HUB_CACHE or HOME"))
+            std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache/huggingface/token"))
+        })?;
+    fs::read_to_string(path).ok().and_then(given)
+}
+
+fn switched_on(name: &str) -> bool {
+    std::env::var(name)
+        .is_ok_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
 }
 
 fn offline() -> bool {
-    std::env::var("HF_HUB_OFFLINE")
-        .is_ok_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+    switched_on("HF_HUB_OFFLINE")
 }
 
 fn endpoint() -> String {
@@ -227,10 +244,16 @@ fn io_err(path: &Path) -> impl Fn(io::Error) -> Error + '_ {
     move |e| Error::Io(format!("{}: {e}", path.display()))
 }
 
+/// The folder of named chat templates, the only one with files a model needs.
+const TEMPLATES: &str = "additional_chat_templates";
+
 /// Whether a repository file is needed to run a model (as mlx-lm's download patterns).
 fn wanted(name: &str) -> bool {
-    if name.contains('/') {
-        return false;
+    if let Some((dir, file)) = name.split_once('/') {
+        return dir == TEMPLATES
+            && file.ends_with(".jinja")
+            && !file.starts_with('.')
+            && !file.contains('/');
     }
     let ext = name.rsplit_once('.').map_or("", |(_, e)| e);
     match ext {
@@ -257,6 +280,13 @@ fn valid_repo(repo: &str) -> bool {
         })
     };
     ok(parts.next()) && ok(parts.next()) && parts.next().is_none()
+}
+
+/// A branch, tag or commit; `refs/pr/1` is one too. It becomes a path in the cache.
+fn valid_revision(rev: &str) -> bool {
+    rev.split('/').all(|part| {
+        !part.is_empty() && !part.starts_with('.') && !part.contains(['\\', '\0', '\n'])
+    })
 }
 
 fn is_commit(rev: &str) -> bool {
@@ -287,6 +317,12 @@ pub fn download(repo: &str, options: &Options) -> Result<PathBuf> {
             "{repo}: not a Hub id (expected owner/name)"
         )));
     }
+    if !valid_revision(&options.revision) {
+        return Err(invalid(format!(
+            "{repo}: `{}` is not a branch, tag or commit",
+            options.revision
+        )));
+    }
     let store = match &options.store {
         Some(s) => s.clone(),
         None => Store::HfCache(cache_dir()?),
@@ -304,7 +340,7 @@ pub fn download(repo: &str, options: &Options) -> Result<PathBuf> {
         });
     }
     let transport: Arc<dyn Transport> = options.transport.clone().unwrap_or(Arc::new(Curl));
-    let token = std::env::var("HF_TOKEN").ok().filter(|t| !t.is_empty());
+    let token = token();
     let (commit, entries) = match list(&*transport, repo, &options.revision, token.as_deref()) {
         Ok(found) => found,
         Err(e) => {
@@ -350,9 +386,9 @@ fn list(
             io::ErrorKind::PermissionDenied | io::ErrorKind::NotFound => invalid(format!(
                 "{repo}: no such model at {revision}, or it is private; check the id{}",
                 if token.is_some() {
-                    " and that HF_TOKEN can read it"
+                    " and that your token can read it"
                 } else {
-                    ", or set HF_TOKEN to a token that can read it"
+                    ", or run `hf auth login`"
                 }
             )),
             _ => Error::Io(format!("{repo}: cannot list files at {revision}: {e}")),
@@ -394,6 +430,8 @@ fn list(
             git_blob,
         });
     }
+    // A snapshot counts as complete once it has its configuration.
+    entries.sort_by_key(|e| e.name == "config.json");
     if !entries.iter().any(|e| e.name == "config.json") {
         return Err(invalid(format!(
             "{repo}: no config.json at {revision}; not a model repository"
@@ -430,7 +468,8 @@ fn snapshot_dir(store: &Store, repo: &str, commit: &str) -> PathBuf {
 
 /// A complete snapshot for `commit`. Aligned stores mark completion with a file; in the
 /// shared Hugging Face cache (also written by other tools) a snapshot counts as complete
-/// when it has a config and every weight file its index names.
+/// when it has a config and every weight file its index names, or the unsharded weights
+/// (some conversions keep the index of the checkpoint they were made from).
 fn complete_snapshot(store: &Store, repo: &str, commit: &str) -> Option<PathBuf> {
     let dir = snapshot_dir(store, repo, commit);
     let complete = match store {
@@ -441,6 +480,9 @@ fn complete_snapshot(store: &Store, repo: &str, commit: &str) -> Option<PathBuf>
 }
 
 fn weights_present(dir: &Path) -> bool {
+    if dir.join("model.safetensors").is_file() {
+        return true;
+    }
     let index = dir.join("model.safetensors.index.json");
     if let Ok(bytes) = fs::read(&index) {
         let Ok(info) = json::parse(&bytes) else {
@@ -528,17 +570,12 @@ impl Plan<'_> {
         match self.store {
             Store::HfCache(_) => {
                 if !is_commit(revision) {
-                    let refs = repo.join("refs");
-                    fs::create_dir_all(&refs).map_err(io_err(&refs))?;
-                    write_atomic(&refs.join(revision), self.commit.as_bytes())?;
+                    write_ref(&repo.join("refs").join(revision), self.commit)?;
                 }
             }
             Store::Aligned(_) => {
                 if !is_commit(revision) {
-                    write_atomic(
-                        &repo.join(format!("{revision}.ref")),
-                        self.commit.as_bytes(),
-                    )?;
+                    write_ref(&repo.join(format!("{revision}.ref")), self.commit)?;
                 }
                 let _ = fs::remove_dir_all(&staging);
             }
@@ -570,8 +607,18 @@ impl Plan<'_> {
             endpoint(),
             self.repo,
             self.commit,
-            percent_encode(&entry.name)
+            entry
+                .name
+                .split('/')
+                .map(percent_encode)
+                .collect::<Vec<_>>()
+                .join("/")
         );
+        let state_path = blob.with_extension("ranges");
+        // The ranges describe the partial file: without it they say nothing.
+        if !fs::metadata(&part).is_ok_and(|m| m.len() == entry.size) {
+            let _ = fs::remove_file(&state_path);
+        }
         let file = OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -589,7 +636,6 @@ impl Plan<'_> {
         } else {
             std::iter::once(0..entry.size).collect()
         };
-        let state_path = blob.with_extension("ranges");
         let resumed = read_state(&state_path, ranges.len());
         let progress = ranges
             .iter()
@@ -663,9 +709,9 @@ impl Plan<'_> {
                     "{repo} is gated: accept its terms at {}/{repo}, then {}",
                     endpoint(),
                     if self.token.is_some() {
-                        "check that HF_TOKEN belongs to that account"
+                        "check that your token belongs to that account"
                     } else {
-                        "set HF_TOKEN to a token of that account"
+                        "run `hf auth login`, or set HF_TOKEN"
                     }
                 ))
             } else {
@@ -673,7 +719,10 @@ impl Plan<'_> {
             });
         }
         drop(file);
-        verify(&part, entry)?;
+        if let Err(e) = verify(&part, entry) {
+            let _ = fs::remove_file(&state_path);
+            return Err(e);
+        }
         fs::rename(&part, blob).map_err(io_err(blob))?;
         let _ = fs::remove_file(&state_path);
         let _ = fs::remove_file(&lock_path);
@@ -693,9 +742,15 @@ impl Plan<'_> {
 
     /// Makes a verified blob visible at `dst`.
     fn place(&self, entry: &Entry, blob: &Path, dst: &Path) -> Result<()> {
+        let up = entry.name.matches('/').count();
+        if let Some(dir) = dst.parent().filter(|_| up > 0) {
+            fs::create_dir_all(dir).map_err(io_err(dir))?;
+        }
         match self.store {
             Store::HfCache(_) => {
-                let target = Path::new("../../blobs").join(&entry.blob);
+                let target = Path::new(&"../".repeat(up + 2))
+                    .join("blobs")
+                    .join(&entry.blob);
                 let tmp = temp_beside(dst);
                 std::os::unix::fs::symlink(&target, &tmp).map_err(io_err(&tmp))?;
                 fs::rename(&tmp, dst).map_err(io_err(dst))
@@ -712,6 +767,14 @@ impl Plan<'_> {
             }
         }
     }
+}
+
+/// Records which commit a branch or tag names.
+fn write_ref(path: &Path, commit: &str) -> Result<()> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).map_err(io_err(dir))?;
+    }
+    write_atomic(path, commit.as_bytes())
 }
 
 /// The hex digest of `path`'s bytes, after what `hasher` already holds.
@@ -911,6 +974,9 @@ mod tests {
             "/etc/x.json",
             "..",
             "sub/model.safetensors",
+            "additional_chat_templates/../x.jinja",
+            "additional_chat_templates/.x.jinja",
+            "additional_chat_templates/x.json",
         ] {
             assert!(!wanted(name), "{name}");
         }
@@ -1027,6 +1093,18 @@ mod tests {
     }
 
     #[test]
+    fn unsharded_weights_beside_a_stale_index_are_complete() {
+        let dir = tempdir("hub-stale-index");
+        fs::create_dir_all(&dir).unwrap();
+        let index = r#"{"weight_map": {"a": "model-00001-of-00002.safetensors"}}"#;
+        fs::write(dir.join("model.safetensors.index.json"), index).unwrap();
+        assert!(!weights_present(&dir));
+        fs::write(dir.join("model.safetensors"), b"").unwrap();
+        assert!(weights_present(&dir));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn refuses_downloads_larger_than_the_free_space() {
         assert!(check_space("o/m", 10, Some(20)).is_ok());
         assert!(check_space("o/m", 10, None).is_ok());
@@ -1112,6 +1190,72 @@ mod tests {
         t.files[2].1 = b"WEIGHTS".to_vec();
         let err = download("o/m", &options(&dir, Arc::new(t))).unwrap_err();
         assert!(err.to_string().contains("does not match"), "{err}");
+        // The next try starts over.
+        let snap = download("o/m", &options(&dir, Arc::new(fake(b"weights")))).unwrap();
+        assert_eq!(
+            fs::read(snap.join("model.safetensors")).unwrap(),
+            b"weights"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_cut_download_of_a_commit_is_not_complete() {
+        let dir = tempdir("hub-cut-commit");
+        let (weights, template) = (b"weights", b"named");
+        let mut whole = fake(weights);
+        let listing = String::from_utf8(whole.files[0].1.clone()).unwrap();
+        let more = format!(
+            r#",{{"rfilename":"additional_chat_templates/tool_use.jinja","blobId":"{}","size":5}}]}}"#,
+            git_blob(template)
+        );
+        whole.files[0].1 = (listing.trim_end_matches("]}").to_owned() + &more).into_bytes();
+        let listing = whole.files[0].1.clone();
+        // The template cannot be fetched: everything before it is in place.
+        let commit = |t: Fake| Options {
+            revision: "a".repeat(40),
+            ..options(&dir, Arc::new(t))
+        };
+        let cut = Fake {
+            files: whole.files,
+            requests: AtomicU64::new(0),
+        };
+        for _ in 0..2 {
+            assert!(download("o/m", &commit(fake_copy(&cut))).is_err());
+        }
+        let mut whole = fake(weights);
+        whole.files[0].1 = listing;
+        whole.files.push((
+            "/additional_chat_templates/tool_use.jinja".into(),
+            template.to_vec(),
+        ));
+        let snap = download("o/m", &commit(whole)).unwrap();
+        let file = snap.join("additional_chat_templates/tool_use.jinja");
+        assert_eq!(fs::read(file).unwrap(), template);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn fake_copy(t: &Fake) -> Fake {
+        Fake {
+            files: t.files.clone(),
+            requests: AtomicU64::new(0),
+        }
+    }
+
+    #[test]
+    fn revisions_may_be_references_but_not_paths() {
+        let dir = tempdir("hub-revision");
+        let at = |revision: &str| Options {
+            revision: revision.into(),
+            ..options(&dir, Arc::new(fake(b"weights")))
+        };
+        download("o/m", &at("refs/pr/3")).unwrap();
+        assert!(dir.join("models--o--m/refs/refs/pr/3").is_file());
+        for bad in ["", "..", "/etc", "a/../b", "a//b"] {
+            let err = download("o/m", &at(bad)).unwrap_err();
+            assert!(err.to_string().contains("not a branch"), "{bad}: {err}");
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

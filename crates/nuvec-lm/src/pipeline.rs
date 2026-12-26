@@ -6,7 +6,7 @@
 //! Each rank reads only its stage's tensors ([`load_model_pipelined`]): its layers, the
 //! embeddings on the first stage (the highest rank) and the final norm and output head on
 //! the last (rank 0). Only rank 0 computes the head and samples; every rank receives its
-//! tokens ([`Model::share_tokens`]), so `generate`, `decode_batch` and the
+//! tokens ([`Model::share_tokens`]), so `generate` and the
 //! [`Batcher`](crate::Batcher) yield the same events on every rank. Every rank runs the
 //! same program with the same requests.
 
@@ -392,10 +392,15 @@ fn plan(model: &Model, group: &Group, split: Split) -> Result<Option<Stage>> {
 
 /// The stage of `group.rank()` (a group of more than one) for a model of `config` and `sizes`.
 fn decide(config: &crate::Config, sizes: &Sizes, group: &Group, split: Split) -> Result<Stage> {
-    if config.gemma4.is_some() {
+    if config.gemma.is_some() {
         return Err(Error::InvalidArgument(
-            "pipeline: Gemma 4 is not supported: its per-layer inputs and shared KV layers \
-             would cross stages (as mlx-lm, which does not pipeline it either)"
+            "pipeline: Gemma models are not supported (as mlx-lm, which does not pipeline them)"
+                .into(),
+        ));
+    }
+    if config.qwen4.is_some() {
+        return Err(Error::InvalidArgument(
+            "pipeline: Qwen 4 models are not supported (as mlx-lm, which does not pipeline them)"
                 .into(),
         ));
     }

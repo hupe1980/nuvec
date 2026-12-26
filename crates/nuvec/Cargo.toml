@@ -49,7 +49,7 @@ accelerate = ["nuvec-core/accelerate", "nuvec-lm?/accelerate"]
 # The experimental JACCL backend of `distributed` (RDMA over Thunderbolt 5).
 jaccl = ["nuvec-distributed/jaccl"]
 # Language models (`nuvec::lm`) and the `nuvec` command.
-lm = ["dep:nuvec-lm", "nuvec-lm/chat"]
+lm = ["dep:nuvec-lm", "nuvec-lm/chat", "nuvec-lm/constrain"]
 # Mixture-of-experts routing diagnostics (`lm::model::record_routes`); adds a check to every
 # expert-routed forward pass.
 diagnostics = ["lm", "nuvec-lm/diagnostics"]

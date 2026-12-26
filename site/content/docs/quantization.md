@@ -90,7 +90,7 @@ let y = x.gather_qmm(&q, None, Some(&experts), GatherQmm::default().sorted_indic
 assert_eq!(y.shape(), [4, 1, 128]);
 ```
 
-With rows sorted by expert (`sorted_indices`), at least 16 of them (more than 64 under `with_row_exact`) and at least four per expert on average, a grouped kernel reads each expert's weights once; otherwise each row gets its own product. NVFP4 experts can carry one float32 global scale each (`Quantized::global_scale`, shape `[experts]`), as mlx-lm's `quantize_model(..., global_scale=True)` writes them. `gather_mm` is the same for full-precision weights.
+With rows sorted by expert (`sorted_indices`), at least 16 of them (more than 64 under `with_row_exact`), and enough per expert (one to four on average, depending on the format), a grouped kernel reads each expert's weights once; otherwise each row gets its own product. NVFP4 experts can carry one float32 global scale each (`Quantized::global_scale`, shape `[experts]`), as mlx-lm's `quantize_model(..., global_scale=True)` writes them. Indices count from 0, and one past the end takes the last expert. `gather_mm` is the same for full-precision weights.
 
 ## Can I train through quantized weights?
 

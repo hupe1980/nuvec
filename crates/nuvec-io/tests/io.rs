@@ -348,6 +348,16 @@ fn deeply_nested_json_is_an_error_not_a_stack_overflow() {
 }
 
 #[test]
+fn json_text_reads_back() {
+    let text = r#"{"a":[null,true,-3,1.5,1e300,"\"\\\n\u0001é"],"b":{},"a":[]}"#;
+    assert_eq!(
+        nuvec_io::json::parse(text.as_bytes()).unwrap().to_string(),
+        text
+    );
+    assert_eq!(nuvec_io::json::Json::Float(f64::NAN).to_string(), "null");
+}
+
+#[test]
 fn json_is_strict() {
     use nuvec_io::json::{Json, parse};
     for bad in [

@@ -12,7 +12,7 @@ SPDX-License-Identifier: MIT
 
 --------------------------------------------------------------------------------
 mlx-lm
-https://github.com/ml-explore/mlx-lm (version 0.32.2)
+https://github.com/ml-explore/mlx-lm (version 0.32.2 and commit bd0c171d)
 Used in: nuvec-lm (model definitions, sampling, generation), nuvec-nn
 SPDX-License-Identifier: MIT
 

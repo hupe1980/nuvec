@@ -323,6 +323,34 @@ impl Parser<'_> {
     }
 }
 
+/// Compact JSON text. Numbers that JSON cannot write are `null`.
+impl std::fmt::Display for Json {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Null => f.write_str("null"),
+            Self::Bool(b) => write!(f, "{b}"),
+            Self::Int(i) => write!(f, "{i}"),
+            Self::Float(x) if !x.is_finite() => f.write_str("null"),
+            Self::Float(x) => write!(f, "{x:?}"),
+            Self::Str(s) => f.write_str(&quote(s)),
+            Self::Array(items) => {
+                f.write_str("[")?;
+                for (i, item) in items.iter().enumerate() {
+                    write!(f, "{}{item}", if i > 0 { "," } else { "" })?;
+                }
+                f.write_str("]")
+            }
+            Self::Object(items) => {
+                f.write_str("{")?;
+                for (i, (key, item)) in items.iter().enumerate() {
+                    write!(f, "{}{}:{item}", if i > 0 { "," } else { "" }, quote(key))?;
+                }
+                f.write_str("}")
+            }
+        }
+    }
+}
+
 /// Parses one JSON value (trailing whitespace allowed).
 ///
 /// Strict RFC 8259: lone surrogates, leading zeros and malformed numbers are errors, and

@@ -114,7 +114,7 @@ mkdir -p .qualification/trace
 .venv/bin/python scripts/forecasting/chronos_forecast.py cuda model.safetensors .qualification/trace --trace
 ```
 
-The [stage benchmark](@/docs/benchmarks.md#how-do-i-check-group-isolation) isolates embedding, attention and the first block.
+The [stage benchmark](@/docs/benchmarks.md#which-command-measures-what) isolates embedding, attention and the first block.
 
 ### How do I forecast my own delivery window?
 

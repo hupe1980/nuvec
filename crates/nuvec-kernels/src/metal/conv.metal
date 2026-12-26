@@ -147,33 +147,27 @@ template <typename T>
   y[((size_t(n) * s[3] + h) * s[4] + w) * s[5] + c] = v;
 }
 
-// `causal_conv1d_slots` (nuvec's own): for sequence `n` at pool slot `slots[n]`, the window
-// `pool[slot, 0..K − 1, c]` then `x[n, 0..L, c]`, convolved as `depthwise_conv` (taps in
-// order, float32 fused multiply-adds, rounded once) and, with `silu`, `v · sigmoid(v)` as the
-// element-wise kernels round it; then the window's last `K − 1` entries written back to
-// the slot. One thread per (channel, sequence) owns its channel's window, so the slot is
-// read before it is written. Slots outside `0..S` read slot `S − 1` clamped and write
-// nothing (the paged cache never passes them).
-static constant constexpr int CONV_SLOTS_WINDOW = 64;
+// `causal_conv1d` (nuvec's own): sequence `n`'s window `state[n, 0..K − 1, c]` then
+// `x[n, 0..L, c]`, convolved as `depthwise_conv` (taps in order, float32 fused multiply-adds,
+// rounded once) and, with `silu`, `v · sigmoid(v)` as the element-wise kernels round it; the
+// window's last `K − 1` entries are the next state. One thread per channel and sequence.
+static constant constexpr int CAUSAL_CONV_WINDOW = 64;
 
 template <typename T>
-[[kernel]] void causal_conv1d_slots(
+[[kernel]] void causal_conv1d(
     const device T* x [[buffer(0)]],
     const device T* w [[buffer(1)]],
-    device T* pool [[buffer(2)]],
-    const device int* slots [[buffer(3)]],
+    const device T* state [[buffer(2)]],
+    device T* next [[buffer(3)]],
     device T* out [[buffer(4)]],
-    constant int* sizes [[buffer(5)]], // L, C, K, S
-    constant int& silu [[buffer(6)]],
+    constant int* sizes [[buffer(5)]], // L, C, K, silu
     uint2 pos [[thread_position_in_grid]]) {
-  const int l = sizes[0], c = sizes[1], k = sizes[2], s = sizes[3];
+  const int l = sizes[0], c = sizes[1], k = sizes[2];
   const int ch = pos.x, n = pos.y;
-  const int slot = slots[n];
-  const bool valid = slot >= 0 && slot < s;
-  const size_t at = size_t(metal::clamp(slot, 0, s - 1)) * (k - 1) * c + ch;
-  T win[CONV_SLOTS_WINDOW];
+  const size_t at = size_t(n) * (k - 1) * c + ch;
+  T win[CAUSAL_CONV_WINDOW];
   for (int i = 0; i < k - 1; ++i) {
-    win[i] = pool[at + size_t(i) * c];
+    win[i] = state[at + size_t(i) * c];
   }
   const device T* xn = x + size_t(n) * l * c + ch;
   for (int t = 0; t < l; ++t) {
@@ -186,21 +180,19 @@ template <typename T>
       sum += static_cast<float>(win[t + j]) * static_cast<float>(wc[j]);
     }
     T v = static_cast<T>(sum);
-    if (silu) {
+    if (sizes[3]) {
       v = nuvec::op_mul(v, nuvec::op_sigmoid(v));
     }
     out[(size_t(n) * l + t) * c + ch] = v;
   }
-  if (valid) {
-    for (int i = 0; i < k - 1; ++i) {
-      pool[at + size_t(i) * c] = win[l + i];
-    }
+  for (int i = 0; i < k - 1; ++i) {
+    next[at + size_t(i) * c] = win[l + i];
   }
 }
 
-template [[host_name("nuvec_causal_conv1d_slots_float32")]] [[kernel]] decltype(causal_conv1d_slots<float>) causal_conv1d_slots<float>;
-template [[host_name("nuvec_causal_conv1d_slots_float16")]] [[kernel]] decltype(causal_conv1d_slots<half>) causal_conv1d_slots<half>;
-template [[host_name("nuvec_causal_conv1d_slots_bfloat16")]] [[kernel]] decltype(causal_conv1d_slots<bfloat16_t>) causal_conv1d_slots<bfloat16_t>;
+template [[host_name("nuvec_causal_conv1d_float32")]] [[kernel]] decltype(causal_conv1d<float>) causal_conv1d<float>;
+template [[host_name("nuvec_causal_conv1d_float16")]] [[kernel]] decltype(causal_conv1d<half>) causal_conv1d<half>;
+template [[host_name("nuvec_causal_conv1d_bfloat16")]] [[kernel]] decltype(causal_conv1d<bfloat16_t>) causal_conv1d<bfloat16_t>;
 
 #define CONV(NAME, T) \
   template [[host_name("nuvec_depthwise_conv_" NAME)]] [[kernel]] decltype(depthwise_conv<T>) depthwise_conv<T>; \

@@ -117,6 +117,11 @@ allow-build-scripts = [
     { crate = "nano-gemm-c64" },
     { crate = "private-gemm-x86" },
     { crate = "syn" },
+    # Via `llguidance` (constrained generation): compiler version, target feature and
+    # sanitizer probes that set cfg flags, no native code.
+    { crate = "ahash" },
+    { crate = "anyhow" },
+    { crate = "getrandom" },
     # Metal access: Apple-target cfg probe only, no native code.
     { crate = "objc2" },
 ]

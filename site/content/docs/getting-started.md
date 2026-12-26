@@ -78,12 +78,12 @@ nuvec run mlx-community/Qwen3-0.6B-4bit "The capital of France is"
 From Rust, run `cargo add nuvec`. `from_hub` downloads the model once into the Hugging Face cache (shared with mlx-lm); later runs work offline.
 
 ```rust,no_run
-use nuvec::lm::{GenerateOptions, LocalModel, Prompt};
+use nuvec::lm::{GenerateOptions, LocalModel};
 
 fn main() -> nuvec::Result<()> {
     let model = LocalModel::from_hub("mlx-community/Qwen3-0.6B-4bit")?;
     let options = GenerateOptions { max_tokens: 64, ..Default::default() };
-    let answer = model.generate_text(Prompt::Raw("The capital of France is"), options)?;
+    let answer = model.generate_text("The capital of France is", options)?;
     println!("{}", answer.text);
     Ok(())
 }

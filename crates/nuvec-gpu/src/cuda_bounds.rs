@@ -201,24 +201,38 @@ fn accesses(body: &str, names: &[&str]) -> Option<[u64; 2]> {
         }
         let address = operands.split_once('[').map(|(_, a)| a);
         if op.starts_with("ld.param") {
-            let name = address?.split([']', '+']).next()?.trim();
-            let bit = names.iter().position(|&n| n == name)?;
-            for r in registers(operands) {
-                *from.entry(r).or_default() |= 1 << bit;
+            let (to, address) = (registers(operands.split('[').next()?), address?);
+            let name = address.split([']', '+']).next()?.trim();
+            match names.iter().position(|&n| n == name) {
+                Some(bit) => {
+                    for r in to {
+                        *from.entry(r).or_default() |= 1 << bit;
+                    }
+                }
+                // An entry of an array of parameters, by its address.
+                None => {
+                    let table = registers(address);
+                    if table.is_empty() {
+                        return None;
+                    }
+                    moves.extend(to.into_iter().map(|r| (r, table.clone())));
+                }
             }
         } else if op.contains(".global") && !op.starts_with("cvta") {
             // A copy into shared memory names the global address second.
             let writes = op.starts_with("st.") || op.starts_with("atom.");
             uses.push((usize::from(writes), registers(address?)));
         } else if !op.starts_with("ld.") {
-            // `mov.u64 %rd1, table`: the address of a table by its name.
+            // `mov.u64 %rd1, table`: the address of a table, or of a parameter, by its name.
             let named = operands.split_once(',').map(|(_, from)| from.trim());
             let named = named.filter(|n| n.starts_with(|c: char| c.is_ascii_alphabetic()));
             let table = named.is_some() && registers(operands).len() == 1;
+            let bit = named.and_then(|n| names.iter().position(|&p| p == n));
+            let bit = bit.map_or(TABLE, |bit| 1 << bit);
             let mut wide = registers(operands).into_iter();
             if let Some(to) = wide.next() {
                 if table && op.starts_with("mov.") {
-                    *from.entry(to.clone()).or_default() |= TABLE;
+                    *from.entry(to.clone()).or_default() |= bit;
                 }
                 moves.push((to, wide.collect()));
             }
@@ -282,10 +296,10 @@ mod tests {
         assert_eq!(sizes(".entry f() {", "f"), Some(vec![]));
     }
 
-    /// Of a paged cache's kernels, only the output is written.
+    /// Of a cache's kernels, only the output is written.
     #[cfg(feature = "cuda")]
     #[test]
-    fn paged_kernels_write_their_output_alone() {
+    fn cache_kernels_write_their_output_alone() {
         use nuvec_kernels::cuda::ptx::{self, DType, Kernel};
         let check = |k: Kernel, reads: &[usize]| {
             let uses =
@@ -299,11 +313,12 @@ mod tests {
                 assert_eq!(r#use, want, "{} parameter {i}", k.name);
             }
         };
-        check(ptx::paged_write(), &[1, 2]);
+        check(ptx::step_write(), &[1]);
+        check(ptx::constant(4096), &[]);
         for dtype in [DType::F32, DType::F16, DType::BF16] {
             for width in [64, 128, 256] {
-                check(ptx::paged_attention(dtype, width), &[1, 2, 3, 13, 14, 15]);
-                check(ptx::norm_rope(dtype, width, true), &[1, 2, 14, 15, 16]);
+                check(ptx::norm_rope(dtype, width, true), &[1, 2, 14, 15]);
+                check(ptx::step_attention(dtype, width), &[1, 2, 3, 9]);
             }
         }
     }
@@ -350,6 +365,17 @@ mod tests {
             [Use::Value; 4]
         );
         assert_eq!(uses(&format!("{table} st.global.u32 [%rd5], %r1;")), None);
+        // An entry of an array of parameters is its address.
+        let list = ".param .u64 out, .param .align 8 .b8 xs[64], .param .align 4 .b8 ns[32]";
+        let body = "
+            .reg .b32 %r<9>; .reg .b64 %rd<9>;
+            ld.param.u64 %rd1, [out]; mov.b64 %rd2, xs; mul.wide.u32 %rd3, %r1, 8;
+            add.s64 %rd4, %rd2, %rd3; ld.param.u64 %rd5, [%rd4]; mov.b64 %rd6, ns;
+            ld.param.u32 %r2, [%rd6+4]; ld.global.u32 %r3, [%rd5+8]; st.global.u32 [%rd1], %r3;";
+        assert_eq!(
+            parameters(&format!(".entry f({list}) {{{body}}}"), "f"),
+            Some(vec![(8, Use::Write), (64, Use::Read), (32, Use::Value)])
+        );
         // What cannot be followed has no answer.
         assert_eq!(uses("st.global.u8 [%rd6], %r1;"), None);
         assert_eq!(uses(&format!("{load} call helper;")), None);

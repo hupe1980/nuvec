@@ -3,8 +3,8 @@
 //! and round to nearest even on store.
 
 pub use super::attention::{
-    PAGE_CHUNK, PREFILL_QUERIES, attention, decode_attention, paged_attention, paged_write,
-    prefill_attention,
+    COPY_CHUNK, PREFILL_QUERIES, STEP_SEQUENCES, attention, constant, decode_attention,
+    prefill_attention, step_attention, step_write,
 };
 use std::fmt::Write;
 
@@ -1071,25 +1071,6 @@ pub fn norm_rope(dtype: DType, width: usize, norm: bool) -> Kernel {
     b.i(format!("mad.lo.u32 {from}, {token}, {row_step}, {lane}"));
     b.i(format!("mad.lo.u32 {from}, {head}, {head_step}, {from}"));
     b.i(format!("mad.lo.u32 {from}, {batch}, {batch_step}, {from}"));
-    // Rows for the token slots of a paged cache. A slot outside it is skipped.
-    let (slots, paged, contiguous, skip) = (b.rd(), b.p(), b.label(), b.p());
-    b.i(format!("ld.param.u64 {slots}, [slots]"));
-    b.i(format!("setp.ne.u64 {paged}, {slots}, 0"));
-    b.i(format!("@!{paged} bra.uni {contiguous}"));
-    let [shift, capacity] = ["shift", "capacity"].map(|p| {
-        let r = b.r();
-        b.i(format!("ld.param.u32 {r}, [{p}]"));
-        r
-    });
-    let (index, slot) = (b.r(), b.r());
-    b.i(format!("mad.lo.u32 {index}, {batch}, {length}, {token}"));
-    let at = b.address(&slots, &index, 4);
-    b.i(format!("ld.global.u32 {slot}, [{at}]"));
-    b.i(format!("setp.ge.u32 {skip}, {slot}, {capacity}"));
-    b.i(format!("@{skip} bra {end}"));
-    let target = super::attention::page_row(&mut b, &slot, &head, &heads, &shift);
-    b.i(format!("mad.lo.u32 {to}, {target}, {width}, {lane}"));
-    b.at(&contiguous);
     let source = b.address(&src, &from, size);
     let target = b.address(&dst, &to, size);
     let items = width / 32;
@@ -1170,9 +1151,6 @@ pub fn norm_rope(dtype: DType, width: usize, norm: bool) -> Kernel {
         ".param .f32 epsilon",
         ".param .u64 freqs",
         ".param .u64 positions",
-        ".param .u64 slots",
-        ".param .u32 shift",
-        ".param .u32 capacity",
     ]
     .map(String::from);
     Kernel {
@@ -1189,8 +1167,8 @@ fn head_norms_and_rotations_abi() {
             let code = norm_rope(dtype, width, norm).ptx;
             assert_eq!(code.matches("sin.approx").count(), width / 64);
             assert_eq!(code.matches("st.global").count(), width / 32);
-            // With the wavelengths of half the features, a position and a slot.
-            let loads = width / 32 * (1 + usize::from(norm)) + width / 64 + 2;
+            // With the wavelengths of half the features, and a position.
+            let loads = width / 32 * (1 + usize::from(norm)) + width / 64 + 1;
             assert_eq!(code.matches("ld.global").count(), loads);
         }
     }

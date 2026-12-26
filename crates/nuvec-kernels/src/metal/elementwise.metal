@@ -201,7 +201,12 @@ template <typename T, typename U, typename Op, int N = NUVEC_PER_THREAD(T)>
     device const T* y = b + b_off;
     uint i = index * N;
     uint end = min(i + N, size);
-    if (scalars & 1) {
+    if (scalars == 3) {
+        U v = Op()(x[0], y[0]);
+        for (; i < end; ++i) {
+            out[i] = v;
+        }
+    } else if (scalars & 1) {
         T s = x[0];
         for (; i < end; ++i) {
             out[i] = Op()(s, y[i]);
