@@ -6,6 +6,8 @@ All notable changes to nuvec are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.30.0] - 2026-12-26
+
 ### Added
 
 - Output that fits a JSON schema, a regular expression, a Lark grammar or the tools' schemas: `GenerateOptions::constraint` with `LocalModel::constraint` and `tool_calls` in Rust, `schema`, `regex`, `grammar`, `tool_choice` and `strict` in Python and Node.js, and `--schema`, `--regex` and `--grammar` in the `nuvec` command. Reasoning stays free. On an M4 Pro a schema adds 0.3% to the time per token of Qwen3-8B-4bit. The engine is llguidance.
@@ -1246,7 +1248,8 @@ The first release: MLX's programming model in pure Rust, with an LLM runtime at 
 - Decode at 0.97–1.04× and prefill at a geometric mean of 1.04× of mlx-lm 0.32.2 across
   seven models on an Apple M4 Pro (`just bench-parity`).
 
-[Unreleased]: https://github.com/hupe1980/nuvec/compare/v0.29.0...HEAD
+[Unreleased]: https://github.com/hupe1980/nuvec/compare/v0.30.0...HEAD
+[0.30.0]: https://github.com/hupe1980/nuvec/compare/v0.29.0...v0.30.0
 [0.29.0]: https://github.com/hupe1980/nuvec/compare/v0.28.0...v0.29.0
 [0.28.0]: https://github.com/hupe1980/nuvec/compare/v0.27.0...v0.28.0
 [0.27.0]: https://github.com/hupe1980/nuvec/compare/v0.26.0...v0.27.0

@@ -15,7 +15,7 @@ keywords = ["mlx", "llm", "inference", "metal", "cuda"]
 categories = ["science", "text-processing"]
 
 [dependencies]
-nuvec = { package = "nuvec-core", path = "../nuvec-core", version = "0.29.0", default-features = false }
+nuvec = { package = "nuvec-core", path = "../nuvec-core", version = "0.30.0", default-features = false }
 nuvec-compile.workspace = true
 nuvec-io.workspace = true
 nuvec-nn.workspace = true
