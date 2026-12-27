@@ -394,7 +394,7 @@ jobs:
     needs: [check, npm-package, crates]
     if: needs.check.outputs.prerelease == 'false'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 30
     environment: npm
     permissions:
       contents: read
@@ -433,9 +433,21 @@ jobs:
             npm publish "$archive" --tag "$2" --access public \
               --registry="$registry" --ignore-scripts --provenance
           }
-          # nuvec last: it names the add-ons as optional dependencies.
+          # npm processes an upload for minutes. The query keeps the CDN from caching a 404 for the real URL.
+          wait_for() {
+            for ((i = 0; i < 90; i++)); do
+              if [[ -n "$(npm view "nuvec@$1" version --prefer-online --registry="$registry" 2>/dev/null || true)" ]] &&
+                curl -fsI -o /dev/null --max-time 20 "${registry}nuvec/-/nuvec-$1.tgz?wait=$GITHUB_RUN_ID-$i"; then return; fi
+              sleep 10
+            done
+            echo "npm does not serve nuvec@$1 yet; rerun this job" >&2; exit 1
+          }
+          # nuvec last, once the add-ons can be downloaded: npm skips an optional dependency it cannot fetch.
           for platform in darwin-arm64 linux-arm64 linux-x64; do
             publish "$VERSION-$platform" "$platform"
+          done
+          for platform in darwin-arm64 linux-arm64 linux-x64; do
+            wait_for "$VERSION-$platform"
           done
           publish "$VERSION" latest
 

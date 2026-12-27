@@ -33,7 +33,7 @@ bash javascript/scripts/pack.sh "$(python3 scripts/checks/version.py)" javascrip
 
 The packer installs the tarball in a clean consumer directory and runs the public examples. CI and the release packer also compile the strict TypeScript consumer there. With TypeScript installed, run `NUVEC_TSC=tsc bash javascript/scripts/check-pack.sh` to include that check locally.
 
-The GPU add-ons are platform versions of the same package (`nuvec@VERSION-linux-x64`), and `nuvec` names them as optional dependencies. The release builds them on hosted runners and publishes `nuvec` last. Hosted runners have no GPU: before tagging, run `bash javascript/scripts/pack-native.sh` on Apple Silicon and on a Linux host with an NVIDIA GPU. It tests the installed packages on the device.
+The GPU add-ons are platform versions of the same package (`nuvec@VERSION-linux-x64`), and `nuvec` names them as optional dependencies. The release builds them on hosted runners and publishes `nuvec` last, once npm serves the add-ons. Hosted runners have no GPU: before tagging, run `bash javascript/scripts/pack-native.sh` on Apple Silicon and on a Linux host with an NVIDIA GPU. It tests the installed packages on the device.
 
 Before tagging, record `npm view nuvec@latest version dist.integrity`. If validation fails after publication, an authorized maintainer can run `npm dist-tag add "nuvec@$previous" latest` and confirm `npm view nuvec@latest version dist.integrity`. Consumers pinned to the affected version need a new release.
 

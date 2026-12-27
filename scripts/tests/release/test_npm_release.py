@@ -257,7 +257,7 @@ class NpmRelease(unittest.TestCase):
 
     def test_reject_weaker_workflows(self):
         for old, new in [
-            ("    if: needs.check.outputs.prerelease == 'false'\n    runs-on: ubuntu-latest\n    timeout-minutes: 10\n    environment: npm", "    runs-on: ubuntu-latest\n    timeout-minutes: 10\n    environment: npm"),
+            ("    if: needs.check.outputs.prerelease == 'false'\n    runs-on: ubuntu-latest\n    timeout-minutes: 30\n    environment: npm", "    runs-on: ubuntu-latest\n    timeout-minutes: 30\n    environment: npm"),
             ("needs: [check, npm-addons]", "needs: check"),
             ("name: Check the archives against the package job", "name: Skip"),
             ("EXPECTED: ${{ needs.npm-package.outputs.digest }}", "EXPECTED: ''"),
@@ -320,7 +320,8 @@ class NpmRelease(unittest.TestCase):
                         self.assertIn(line, result.stdout)
 
     def test_publish_order(self):
-        # With a stub npm: the add-ons come first, and a rerun skips what is published.
+        # With a stub npm: the add-ons come first, nuvec only once npm serves them, and a rerun
+        # skips what is published.
         step = FLOW.split("name: Publish the tested archives with provenance\n", 1)[1]
         script = textwrap.dedent(step.split("        run: |\n", 1)[1].split("\n\n", 1)[0])
         with tempfile.TemporaryDirectory() as tmp:
@@ -330,19 +331,35 @@ class NpmRelease(unittest.TestCase):
             npm = Path(tmp) / "npm"
             npm.write_text(
                 "#!/bin/bash\n"
+                "if [[ $1 == view && $3 == version ]]; then echo 1.0.0; exit; fi\n"
                 'if [[ $1 == view ]]; then [[ $2 == "$PUBLISHED" ]] && echo "$SHASUM"; exit; fi\n'
                 'echo "$2 $4"\n'
             )
             npm.chmod(0o755)
+            # An archive is served from the second request on, unless it is $MISSING.
+            curl = Path(tmp) / "curl"
+            curl.write_text(
+                "#!/bin/bash\n"
+                'url="${!#}"; [[ $url == *"?"* ]] || exit 2\n'
+                'file="${url##*/}"; file="${file%%\\?*}"\n'
+                'echo "$file" >> requests\n'
+                '[[ $file != "$MISSING" && $(grep -cxF "$file" requests) -ge 2 ]]\n'
+            )
+            curl.chmod(0o755)
+            sleep = Path(tmp) / "sleep"
+            sleep.write_text("#!/bin/bash\n")
+            sleep.chmod(0o755)
             order = [f"./approved/nuvec-1.0.0{s}.tgz {s[1:]}" for s in ADDONS]
             order.append("./approved/nuvec-1.0.0.tgz latest")
             shasum = hashlib.sha1(ADDONS[0].encode()).hexdigest()
-            for published, digest, expected in [
-                ("", "", order),
-                (f"nuvec@1.0.0{ADDONS[0]}", shasum, order[1:]),
-                (f"nuvec@1.0.0{ADDONS[0]}", "0" * 40, order),
+            for published, digest, missing, expected in [
+                ("", "", "", order),
+                (f"nuvec@1.0.0{ADDONS[0]}", shasum, "", order[1:]),
+                (f"nuvec@1.0.0{ADDONS[0]}", "0" * 40, "", order),
+                ("", "", f"nuvec-1.0.0{ADDONS[1]}.tgz", order[:-1]),
             ]:
-                with self.subTest(published=published, digest=digest):
+                with self.subTest(published=published, digest=digest, missing=missing):
+                    (Path(tmp) / "requests").unlink(missing_ok=True)
                     result = subprocess.run(
                         ["bash", "-eo", "pipefail", "-c", script],
                         cwd=tmp,
@@ -351,11 +368,15 @@ class NpmRelease(unittest.TestCase):
                             "VERSION": "1.0.0",
                             "PUBLISHED": published,
                             "SHASUM": digest,
+                            "MISSING": missing,
+                            "GITHUB_RUN_ID": "1",
                         },
                         text=True,
                         capture_output=True,
-                        check=True,
+                        check=False,
+                        timeout=60,
                     )
+                    self.assertEqual(result.returncode == 0, not missing, result.stderr)
                     self.assertEqual(result.stdout.splitlines(), expected)
 
     def test_addons_are_the_optional_dependencies(self):
