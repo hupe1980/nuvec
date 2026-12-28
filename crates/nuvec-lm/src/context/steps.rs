@@ -99,6 +99,18 @@ impl Reading {
     }
 
     fn run(&mut self, layers: usize) -> Result<bool> {
+        self.submit(layers)?;
+        if self.next < self.before.len() {
+            return Ok(false);
+        }
+        self.running.extend(self.hidden.clone());
+        eval(&std::mem::take(&mut self.running))?;
+        Ok(true)
+    }
+
+    /// Submits up to `layers` more layers, and waits for all of them but the last.
+    /// [`finish`](Self::finish) waits for that.
+    pub(crate) fn submit(&mut self, layers: usize) -> Result<()> {
         let end = self.next.saturating_add(layers).min(self.before.len());
         while self.next < end {
             let cache = &self.context.cache[self.next];
@@ -117,12 +129,22 @@ impl Reading {
                 eval(&std::mem::replace(&mut self.running, state))?;
             }
         }
-        if self.next < self.before.len() {
-            return Ok(false);
-        }
-        self.running.extend(self.hidden.clone());
-        eval(&std::mem::take(&mut self.running))?;
-        Ok(true)
+        Ok(())
+    }
+
+    /// The state while it is being read, for its size.
+    pub(crate) fn context(&self) -> &Context {
+        &self.context
+    }
+
+    /// How many tokens it reads.
+    pub(crate) fn tokens(&self) -> usize {
+        self.tokens.len()
+    }
+
+    /// How many layers are left.
+    pub(crate) fn left(&self) -> usize {
+        self.before.len() - self.next
     }
 
     /// Runs the layers left and gives back the context, with the hidden states asked for.
@@ -175,13 +197,25 @@ impl Context {
     /// # }
     /// ```
     pub fn begin(&mut self, model: &Model, tokens: &[u32], hidden: Hidden<'_>) -> Result<Reading> {
-        self.check(model, tokens)?;
+        self.begin_rows(model, &[tokens], hidden)
+    }
+
+    /// [`begin`](Self::begin) for a batch of sequences of the same length. The context holds all
+    /// of them in its caches, and counts the tokens of the first.
+    pub(crate) fn begin_rows(
+        &mut self,
+        model: &Model,
+        rows: &[&[u32]],
+        hidden: Hidden<'_>,
+    ) -> Result<Reading> {
+        let (tokens, all) = (rows[0], rows.concat());
+        self.check(model, &all)?;
         if tokens.is_empty() {
             return Err(invalid("nothing to read"));
         }
         self.settle();
         let before: Vec<_> = self.cache.iter().cloned().map(Some).collect();
-        let ids = Array::from_slice(tokens, [1, tokens.len() as i32]);
+        let ids = Array::from_slice(&all, [rows.len() as i32, tokens.len() as i32]);
         let step = Step::run(model, &ids, &mut self.cache, hidden);
         if let Err(e) = step
             .logits

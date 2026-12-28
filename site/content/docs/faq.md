@@ -48,7 +48,7 @@ Yes. [`nuvec transcribe`](@/docs/speech.md) and the Rust, Python and Node.js API
 
 ## Can one model serve several users at once?
 
-Yes. [`Batcher`](@/docs/serving.md) decodes many requests together within a memory limit, on Metal and CUDA. nuvec has no HTTP server of its own.
+Yes. [A batch](@/docs/serving.md) answers many requests together within a memory limit, from Rust, Python and Node.js, on Metal and CUDA. Prompts that start alike are read once, and each request can have its own tools, schema and session. nuvec has no HTTP server of its own.
 
 ## Can a model return JSON or call tools?
 

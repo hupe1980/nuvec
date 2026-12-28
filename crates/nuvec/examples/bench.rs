@@ -383,8 +383,8 @@ fn main() -> nuvec::Result<()> {
         let mut decode_tokens = 0;
         let mut decode_start = start;
         while finished < n {
-            let events = batcher.step()?;
-            state_bytes = state_bytes.max(batcher.nbytes());
+            let events = batcher.step();
+            state_bytes = state_bytes.max(batcher.stats().nbytes);
             for event in events {
                 match event {
                     Event::Token { id, token } => {
@@ -412,7 +412,7 @@ fn main() -> nuvec::Result<()> {
                         }
                         outputs[i].push(token);
                     }
-                    Event::Finished { id, reason } => {
+                    Event::Finished { id, reason, .. } => {
                         if reason != nuvec::lm::FinishReason::Length {
                             fail(&format!("batch request {id} ended early: {reason:?}"));
                         }

@@ -19,7 +19,8 @@ Every cell is backed by at least one test in the repository. The Python wheel in
 | [Quantized products](@/docs/quantization.md) | Yes | Yes | Yes | Yes | — | Affine, 4-bit |
 | [Neural-network layers and training](@/docs/neural-networks.md) | Yes | Yes | Yes | Yes | — | — |
 | [Text generation](@/docs/llm.md) | Yes | Yes | Yes | Yes | Yes | Qwen3-0.6B-4bit |
-| [Continuous batching](@/docs/serving.md) | — | Yes | Yes | — | — | — |
+| [Continuous batching](@/docs/serving.md) | — | Yes | Yes | Yes | Yes | — |
+| [Text embeddings](@/docs/llm.md#how-do-i-search-my-own-texts) | Yes | Yes | Yes | Yes | Yes | — |
 | [Sharing arrays with NumPy and DLPack](@/docs/python.md#share-arrays-with-pytorch-jax-and-other-libraries) | — | — | — | Yes | — | — |
 | [Fourier transforms](@/docs/arrays.md#fourier-transforms) | Yes | Yes | Spectrograms; others on the CPU | Yes | — | — |
 | [Speech recognition (Parakeet-TDT)](@/docs/speech.md) | Yes | Yes | Yes | Yes | Yes | — |

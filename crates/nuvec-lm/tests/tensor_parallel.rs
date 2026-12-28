@@ -93,7 +93,7 @@ fn serve(model: &Model) -> Vec<Vec<Event>> {
     }
     let mut events = Vec::new();
     while b.is_busy() {
-        events.extend(b.step().unwrap());
+        events.extend(b.step());
     }
     per_request(&events)
 }

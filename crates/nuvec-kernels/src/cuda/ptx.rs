@@ -3,8 +3,9 @@
 //! and round to nearest even on store.
 
 pub use super::attention::{
-    COPY_CHUNK, PREFILL_QUERIES, STEP_SEQUENCES, attention, constant, decode_attention,
-    prefill_attention, step_attention, step_write,
+    COPY_CHUNK, PART_KEYS, PREFILL_FEATURES, PREFILL_PART_KEYS, PREFILL_QUERIES, STEP_SEQUENCES,
+    constant, decode_attention, merge_attention, part_words, prefill_attention, step_attention,
+    step_write,
 };
 use std::fmt::Write;
 

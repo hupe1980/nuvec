@@ -1,5 +1,5 @@
-"""Load, inspect and run language models, with mlx-lm's `load`, `generate` and
-`stream_generate`."""
+"""Load, inspect and run language models, with mlx-lm's `load`, `generate`,
+`stream_generate` and `batch_generate`."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import sys
 import warnings
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import astuple, dataclass, field
-from typing import Any
+from typing import Any, Self
 
 from . import _native
 
@@ -28,7 +28,7 @@ class ToolCall:
 @dataclass(frozen=True, slots=True)
 class Completion:
     """An answer and its token counts. Prompt tokens include chat formatting;
-    `cached_tokens` of them were read before by the session.
+    `cached_tokens` of them were read before, by the session or in the batch.
 
     `message` continues the conversation: append it to the messages. A string stop can
     hide generated tokens. Times are seconds after encoding.
@@ -98,21 +98,11 @@ def _caller() -> int:
     return level
 
 
-class LocalModel:
-    """Load one local directory or cached repository ID for repeated requests."""
+class _Answers:
+    """What a `LocalModel` and a `Batch` answer."""
 
-    def __init__(self, source: str | os.PathLike[str]):
-        self._model = _native._Model(os.fspath(source))
-
-    @classmethod
-    def _wrap(cls, native: Any) -> LocalModel:
-        model = cls.__new__(cls)
-        model._model = native
-        return model
-
-    def session(self, path: str | os.PathLike[str] | None = None) -> Session:
-        """What this model has read of a conversation: nothing, or what `Session.save` wrote."""
-        return Session(self, path)
+    _model: Any
+    _batch: Any = None
 
     def stream(
         self,
@@ -207,6 +197,7 @@ class LocalModel:
             stops,
             constraint,
             None if session is None else session._session,
+            self._batch,
         )
         return _collect(chunks)
 
@@ -266,6 +257,81 @@ class LocalModel:
             if chunk.completion is not None:
                 return chunk.completion
         raise RuntimeError("incomplete generation")
+
+
+class LocalModel(_Answers):
+    """Load one local directory or cached repository ID for repeated requests."""
+
+    def __init__(self, source: str | os.PathLike[str]):
+        self._model = _native._Model(os.fspath(source))
+
+    @classmethod
+    def _wrap(cls, native: Any) -> LocalModel:
+        model = cls.__new__(cls)
+        model._model = native
+        return model
+
+    def session(self, path: str | os.PathLike[str] | None = None) -> Session:
+        """What this model has read of a conversation: nothing, or what `Session.save` wrote."""
+        return Session(self, path)
+
+    def embed(
+        self, texts: Sequence[str], *, prompt: str | None = None, dimensions: int | None = None
+    ) -> _native.array:
+        """One float32 row of length 1 per text, from an embedding checkpoint such as
+        `mlx-community/Qwen3-Embedding-0.6B-4bit-DWQ`. The product of two rows is their
+        cosine similarity.
+
+        `prompt` names the checkpoint's instruction in front of every text: Qwen3-Embedding
+        wants "query" for questions and none for passages. `dimensions` keeps the first
+        features of a model trained for it.
+        """
+        vectors: _native.array = self._model.embed(texts, prompt, dimensions)
+        return vectors
+
+    def batch(
+        self,
+        *,
+        max_batch: int | None = None,
+        max_waiting: int | None = None,
+        shared_prefixes: int | None = None,
+        memory: int | None = None,
+    ) -> Batch:
+        """Answers requests from many threads together, with this model's methods.
+
+        `max_batch` (32) requests run at once, as far as `memory` bytes (90% of what is free)
+        hold their state; `max_waiting` (1,024) more wait, and the next one raises `queue.Full`.
+        A prompt that starts like one of the last `shared_prefixes` (16) reads only the rest;
+        0 keeps requests from learning, by how fast they are, what others have sent.
+        """
+        return Batch(self, self._model.batch(max_batch, max_waiting, shared_prefixes, memory))
+
+
+class Batch(_Answers):
+    """Answers requests from many threads together: `LocalModel.batch`.
+
+    `stream` and `generate` are the model's. Leaving the loop over a stream cancels its
+    request. As a context manager it closes at the end.
+    """
+
+    def __init__(self, model: LocalModel, native: Any):
+        self._model, self._batch = model._model, native
+
+    def stats(self) -> dict[str, int]:
+        """Requests `waiting`, `reading` their prompts and `running`, state `kept` for others,
+        `nbytes` of all state and its `memory_limit`, and in total `preemptions`,
+        `prompt_tokens`, `cached_tokens` that were not read again and `generated_tokens`."""
+        return dict(self._batch.stats())
+
+    def close(self) -> None:
+        """Take no more requests. Running answers go on."""
+        self._batch.close()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
 
 
 class Session:
@@ -496,14 +562,7 @@ def stream_generate(
 ) -> Iterator[GenerationResponse]:
     """mlx-lm's `stream_generate`: one response per token. `prompt` is text (encoded with
     the tokenizer's special tokens) or token ids."""
-    if not isinstance(model, LocalModel) or not isinstance(tokenizer, Tokenizer):
-        raise TypeError("pass the model and tokenizer from nuvec.lm.load")
-    if sampler is not None and not isinstance(sampler, Sampler):
-        raise TypeError(
-            "sampler must come from make_sampler; custom sampling functions are not supported"
-        )
-    if logits_processors is not None and not isinstance(logits_processors, LogitsProcessors):
-        raise TypeError("logits_processors must come from make_logits_processors")
+    _checked(model, tokenizer, sampler, logits_processors)
     if max_tokens < 1:
         raise ValueError("max_tokens must be at least 1")
     ids = tokenizer.encode(prompt) if isinstance(prompt, str) else [int(t) for t in prompt]
@@ -516,6 +575,101 @@ def stream_generate(
     )
     for response in stream:
         yield GenerationResponse(*response)
+
+
+@dataclass(frozen=True, slots=True)
+class BatchStats:
+    """Of `batch_generate`, as mlx-lm's: tokens, seconds and tokens per second. Prompts read
+    while others generate count as generation time. `peak_memory` is in GB."""
+
+    prompt_tokens: int
+    prompt_tps: float
+    prompt_time: float
+    generation_tokens: int
+    generation_tps: float
+    generation_time: float
+    peak_memory: float
+
+
+@dataclass(frozen=True, slots=True)
+class BatchResponse:
+    """The answers of `batch_generate`, in the order of the prompts."""
+
+    texts: list[str]
+    stats: BatchStats
+    token_ids: list[list[int]] | None = None
+
+
+def batch_generate(
+    model: LocalModel,
+    tokenizer: Tokenizer,
+    prompts: Sequence[Sequence[int]],
+    max_tokens: int | Sequence[int] = 128,
+    verbose: bool = False,
+    return_token_ids: bool = False,
+    *,
+    sampler: Sampler | None = None,
+    logits_processors: LogitsProcessors | None = None,
+    completion_batch_size: int = 32,
+    prefill_step_size: int = 2048,
+) -> BatchResponse:
+    """mlx-lm's `batch_generate`: the answers to prompts of token ids, computed together.
+    `max_tokens` is one limit or one per prompt."""
+    _checked(model, tokenizer, sampler, logits_processors)
+    limits = [max_tokens] * len(prompts) if isinstance(max_tokens, int) else list(max_tokens)
+    if len(limits) != len(prompts):
+        raise ValueError(f"{len(limits)} max_tokens for {len(prompts)} prompts")
+    done = 0
+
+    def finished() -> None:
+        nonlocal done
+        done += 1
+        if verbose:
+            print(f"[batch_generate] Finished processing {done}/{len(prompts)}", end="\r")
+
+    ids, prompt_time, generation_time = model._model.batch_generate(
+        [[int(t) for t in p] for p in prompts],
+        limits,
+        (sampler or Sampler())._native(),
+        (logits_processors or LogitsProcessors())._native(),
+        completion_batch_size,
+        prefill_step_size,
+        finished,
+    )
+    read, made = sum(map(len, prompts)), sum(map(len, ids))
+    stats = BatchStats(
+        read,
+        read / max(prompt_time, 1e-9),
+        prompt_time,
+        made,
+        made / max(generation_time, 1e-9),
+        generation_time,
+        _native.get_peak_memory() / 1e9,
+    )
+    if verbose:
+        print(f"\n[batch_generate] Prompt: {read} tokens, {stats.prompt_tps:.3f} tokens-per-sec")
+        print(
+            f"[batch_generate] Generation: {made} tokens, {stats.generation_tps:.3f} tokens-per-sec"
+        )
+        print(f"[batch_generate] Peak memory: {stats.peak_memory:.3f} GB")
+    texts = [tokenizer.decode(t) for t in ids]
+    return BatchResponse(texts, stats, ids if return_token_ids else None)
+
+
+def _checked(
+    model: LocalModel,
+    tokenizer: Tokenizer,
+    sampler: Sampler | None,
+    logits_processors: LogitsProcessors | None,
+) -> None:
+    if not isinstance(model, LocalModel) or not isinstance(tokenizer, Tokenizer):
+        raise TypeError("pass the model and tokenizer from nuvec.lm.load")
+    if sampler is not None and not isinstance(sampler, Sampler):
+        raise TypeError(
+            "sampler must come from make_sampler; custom sampling functions are not supported"
+        )
+    if logits_processors is not None and not isinstance(logits_processors, LogitsProcessors):
+        raise TypeError("logits_processors must come from make_logits_processors")
 
 
 def generate(

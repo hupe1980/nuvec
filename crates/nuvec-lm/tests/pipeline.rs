@@ -179,7 +179,7 @@ fn serve(model: &Model) -> Vec<Event> {
         if !b.is_busy() {
             break;
         }
-        events.extend(b.step().unwrap());
+        events.extend(b.step());
     }
     events
 }

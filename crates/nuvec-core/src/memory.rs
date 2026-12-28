@@ -24,6 +24,9 @@ pub struct CudaDeviceInfo {
     pub uuid: String,
     /// Total device memory in bytes. This is neither free space nor an admission budget.
     pub total_bytes: u64,
+    /// Whether the GPU shares the system's memory (DGX Spark, Jetson). `total_bytes` is then the
+    /// whole machine's, and other programs need their part.
+    pub integrated: bool,
     /// Bytes no process uses at the time of the call.
     pub free_bytes: u64,
     /// CUDA version supported by the driver, e.g. 13020 for 13.2.
@@ -55,6 +58,7 @@ pub fn cuda_device_info() -> Result<CudaDeviceInfo> {
             compute_capability: info.compute_capability,
             uuid,
             total_bytes: info.total_memory,
+            integrated: info.integrated,
             free_bytes: device.free_memory().map_err(|e| backend(&e))? as u64,
             driver_version: info.driver_version,
             driver_release: nuvec_gpu::cuda::driver_release(),

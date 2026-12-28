@@ -117,57 +117,51 @@ fn first_peak(b: &mut Builder, dtype: DType, h: &str, lowest: &str) -> (String, 
     (peak, present)
 }
 
-/// One warp per query for heads of `width` 64, 128 or 256. The maximum, denominator and score
-/// are the same in all lanes, so a row's bits do not depend on the other rows.
-pub fn attention(dtype: DType, width: usize) -> Kernel {
-    row_attention(dtype, width, false, Keys::Dense)
+/// Keys from which a query's are shared out among several blocks, and those each then takes at
+/// least. One processor cannot take more than a small part of what the memory delivers.
+pub const PART_KEYS: usize = 512;
+
+/// Words that a block of a query in parts leaves for [`merge_attention`]: `width` numerators, the
+/// maximum, the denominator and the number of parts.
+pub const fn part_words(width: usize) -> usize {
+    width + 4
 }
 
-/// One 256-thread block per query. Each group of eight lanes takes every 32nd key. `width` is
-/// 64 or 128.
-pub fn decode_attention(dtype: DType, width: usize) -> Kernel {
-    row_attention(dtype, width, true, Keys::Dense)
+/// One 256-thread block per query for heads of `width` 64, 128 or 256. Each group of eight lanes
+/// takes every 32nd key. A row's bits do not depend on the other rows.
+///
+/// In `parts`, the grid's second dimension shares out the keys, at least [`PART_KEYS`] to each
+/// block, and `dst` receives [`part_words`] of each instead.
+pub fn decode_attention(dtype: DType, width: usize, parts: bool) -> Kernel {
+    row_attention(dtype, width, Keys::Dense, parts)
 }
 
 /// One query for each sequence, whose keys and values are in a cache of its own: the bits of
-/// [`decode_attention`] (heads of 256: [`attention`]) for each sequence alone.
-pub fn step_attention(dtype: DType, width: usize) -> Kernel {
-    row_attention(dtype, width, width <= 128, Keys::Own)
+/// [`decode_attention`] for each sequence alone.
+pub fn step_attention(dtype: DType, width: usize, parts: bool) -> Kernel {
+    row_attention(dtype, width, Keys::Own, parts)
 }
 
-fn row_attention(dtype: DType, width: usize, split: bool, from: Keys) -> Kernel {
+fn row_attention(dtype: DType, width: usize, from: Keys, parts: bool) -> Kernel {
     let own = from == Keys::Own;
-    let kind = match (from, split) {
-        (Keys::Own, _) => "step_attention",
-        (_, true) => "decode_attention",
-        _ => "attention",
+    let kind = match from {
+        Keys::Own => "step_attention",
+        Keys::Dense => "decode_attention",
     };
-    let name = format!("{kind}_{}_{width}", dtype.name());
+    let suffix = if parts { "_parts" } else { "" };
+    let name = format!("{kind}_{}_{width}{suffix}", dtype.name());
     let size = dtype.size();
     // A lane holds `blocks` runs of `run` consecutive features.
-    let (lanes, distances): (usize, &[u32]) = if split {
-        (8, &[4, 2, 1])
-    } else {
-        (32, &[16, 8, 4, 2, 1])
-    };
+    let lanes = 8;
     let run = (width / lanes).min(4);
     let blocks = width / lanes / run;
     let mut b = Builder::default();
     let b = &mut b;
     let (tid, row, lane, group, t) = (b.r(), b.r(), b.r(), b.r(), b.r());
-    let (stop, done) = (b.p(), b.label());
+    let stop = b.p();
     b.i(format!("mov.u32 {tid}, %tid.x"));
     b.i(format!("mov.u32 {row}, %ctaid.x"));
-    b.i(format!("mov.u32 {group}, 0"));
-    if split {
-        b.i(format!("shr.u32 {group}, {tid}, 3"));
-    } else {
-        b.i(format!("shr.u32 {t}, {tid}, 5"));
-        b.i(format!("mad.lo.u32 {row}, {row}, 4, {t}"));
-        let rows = param(b, "rows");
-        b.i(format!("setp.ge.u32 {stop}, {row}, {rows}"));
-        b.i(format!("@{stop} bra {done}"));
-    }
+    b.i(format!("shr.u32 {group}, {tid}, 3"));
     b.i(format!("and.b32 {lane}, {tid}, {}", lanes - 1));
     let [nh, ratio] = ["nh", "group_size"].map(|p| param(b, p));
     let [dst, q] = ["dst", "queries"].map(|p| pointer(b, p));
@@ -199,11 +193,16 @@ fn row_attention(dtype: DType, width: usize, split: bool, from: Keys) -> Kernel 
     b.i(format!("rem.u32 {h}, {head}, {nh}"));
     b.i(format!("mad.lo.u32 {t}, {batch}, {nq}, {position}"));
     b.i(format!("mad.lo.u32 {t}, {t}, {nh}, {h}"));
-    b.i(format!("mul.lo.u32 {t}, {t}, {width}"));
-    if !split {
-        b.i(format!("mad.lo.u32 {t}, {lane}, {run}, {t}"));
-    }
-    let out = b.address(&dst, &t, size);
+    let out = if parts {
+        let (part, of) = (b.r(), b.r());
+        b.i(format!("mov.u32 {part}, %ctaid.y"));
+        b.i(format!("mov.u32 {of}, %nctaid.y"));
+        b.i(format!("mad.lo.u32 {t}, {t}, {of}, {part}"));
+        b.address(&dst, &t, 4 * part_words(width))
+    } else {
+        b.i(format!("mul.lo.u32 {t}, {t}, {width}"));
+        b.address(&dst, &t, size)
+    };
     // The keys end before `nk`; `first` is the first one seen.
     let ([pitch, first, nk], [k, v]) = match own {
         true => {
@@ -222,11 +221,7 @@ fn row_attention(dtype: DType, width: usize, split: bool, from: Keys) -> Kernel 
     // Contiguous query heads share one KV head, also across batch boundaries.
     let of = if own { &h } else { &head };
     b.i(format!("div.u32 {head}, {of}, {ratio}"));
-    b.i(format!("mad.lo.u32 {t}, {head}, {pitch}, {group}"));
-    b.i(format!("mul.lo.u32 {t}, {t}, {width}"));
-    b.i(format!("mad.lo.u32 {t}, {lane}, {run}, {t}"));
-    let start = t.clone();
-    let t = b.r();
+    let start = b.r3("mul.lo.u32", &[&head, &pitch]);
     if !own {
         // A causal query sees the keys up to its own, aligned at the end.
         let causal = param(b, "causal");
@@ -241,32 +236,53 @@ fn row_attention(dtype: DType, width: usize, split: bool, from: Keys) -> Kernel 
         b.i(format!("min.u32 {first}, {nk}, {window}"));
         b.i(format!("sub.u32 {first}, {nk}, {first}"));
     }
-    b.i(format!("mad.lo.u32 {start}, {first}, {width}, {start}"));
+    // The first key of a group, and the keys from each of its keys to the next.
+    let (offset, stride) = if parts {
+        let (part, of) = (b.r(), b.r());
+        b.i(format!("mov.u32 {part}, %ctaid.y"));
+        b.i(format!("mov.u32 {of}, %nctaid.y"));
+        let seen = b.r3("sub.u32", &[&nk, &first]);
+        let blocks = b.r3("add.u32", &[&seen, &(PART_KEYS - 1).to_string()]);
+        let blocks = b.r3("div.u32", &[&blocks, &PART_KEYS.to_string()]);
+        let count = b.r3("min.u32", &[&blocks, &of]);
+        // Fewer keys than another row of the launch has.
+        let (some, none) = (b.label(), b.p());
+        b.i(format!("setp.lt.u32 {none}, {part}, {count}"));
+        b.i(format!("@{none} bra {some}"));
+        b.i("ret");
+        b.at(&some);
+        let words = 4 * part_words(width);
+        b.i(format!("st.global.u32 [{out}+{}], {count}", words - 8));
+        let offset = b.r3("mad.lo.u32", &[&part, "32", &group]);
+        (offset, b.r3("mul.lo.u32", &[&count, "32"]))
+    } else {
+        (group.clone(), "32".into())
+    };
+    b.i(format!("add.u32 {start}, {start}, {first}"));
+    b.i(format!("add.u32 {start}, {start}, {offset}"));
+    b.i(format!("mul.lo.u32 {start}, {start}, {width}"));
+    b.i(format!("mad.lo.u32 {start}, {lane}, {run}, {start}"));
+    let step = b.rd();
+    b.i(format!("mov.u64 {step}, {}", 32 * width * size));
+    if parts {
+        b.i(format!("mul.wide.u32 {step}, {stride}, {}", width * size));
+    }
     let (key, value) = (b.address(&k, &start, size), b.address(&v, &start, size));
     let sums: Vec<String> = query.iter().map(|_| float(b, "0f00000000")).collect();
     let denom = float(b, "0f00000000");
     let (peak, sink) = first_peak(b, dtype, &h, "0fFF800000");
-    if split {
-        // The first group counts it.
-        b.i(format!("setp.eq.and.u32 {sink}, {group}, 0, {sink}"));
-    }
+    // The first group counts it.
+    b.i(format!("setp.eq.and.u32 {sink}, {offset}, 0, {sink}"));
     b.i(format!("@{sink} mov.f32 {denom}, 0f3F800000"));
-    let (mask, stride) = if split {
-        // Groups leave the loop independently on an uneven final step.
-        let mask = b.r();
-        b.i(format!("and.b32 {t}, {tid}, 24"));
-        b.i(format!("shl.b32 {mask}, 255, {t}"));
-        (mask, 32)
-    } else {
-        ("0xffffffff".to_string(), 1)
-    };
+    // Groups leave the loop independently on an uneven final step.
+    let mask = b.r();
+    b.i(format!("and.b32 {t}, {tid}, 24"));
+    b.i(format!("shl.b32 {mask}, 255, {t}"));
     let (j, again, end) = (b.r(), b.label(), b.label());
-    b.i(format!("add.u32 {j}, {group}, {first}"));
-    if split {
-        // A group may have no key.
-        b.i(format!("setp.ge.u32 {stop}, {j}, {nk}"));
-        b.i(format!("@{stop} bra {end}"));
-    }
+    b.i(format!("add.u32 {j}, {offset}, {first}"));
+    // A group may have no key.
+    b.i(format!("setp.ge.u32 {stop}, {j}, {nk}"));
+    b.i(format!("@{stop} bra {end}"));
     b.at(&again);
     let keys = load(b, &key);
     let values = load(b, &value);
@@ -275,7 +291,7 @@ fn row_attention(dtype: DType, width: usize, split: bool, from: Keys) -> Kernel 
     for (q, k) in query.iter().zip(&keys).skip(1) {
         b.i(format!("fma.rn.f32 {score}, {q}, {k}, {score}"));
     }
-    reduce(b, "add.rn.f32", &score, distances, &mask);
+    reduce(b, "add.rn.f32", &score, &[4, 2, 1], &mask);
     // Rescale the previous sums to the new maximum.
     let (next, prior) = (b.f(), b.f());
     b.i(format!("max.NaN.f32 {next}, {peak}, {score}"));
@@ -290,56 +306,41 @@ fn row_attention(dtype: DType, width: usize, split: bool, from: Keys) -> Kernel 
     }
     b.i(format!("mov.f32 {peak}, {next}"));
     for p in [&key, &value] {
-        b.i(format!("add.s64 {p}, {p}, {}", stride * width * size));
+        b.i(format!("add.s64 {p}, {p}, {step}"));
     }
     b.i(format!("add.u32 {j}, {j}, {stride}"));
     b.i(format!("setp.lt.u32 {stop}, {j}, {nk}"));
     b.i(format!("@{stop} bra {again}"));
     b.at(&end);
-    let mut shared = None;
-    if split {
-        shared = Some(format!(
-            ".shared .align 4 .b8 partial[{}];",
-            32 * 4 * (width + 3)
-        ));
-        combine(
-            b,
-            dtype,
-            width,
-            run,
-            &sums,
-            [&peak, &denom],
-            [&tid, &group, &lane],
-            &out,
-        );
-    } else {
-        for f in &sums {
-            b.i(format!("div.rn.f32 {f}, {f}, {denom}"));
-        }
-        for (i, f) in sums.iter().enumerate() {
-            let at = (i / run * lanes * run + i % run) * size;
-            b.store(dtype, &format!("{out}+{at}"), f);
-        }
-    }
-    b.at(&done);
+    let shared = format!(".shared .align 4 .b8 partial[{}];", 32 * 4 * (width + 3));
+    combine(
+        b,
+        (!parts).then_some(dtype),
+        width,
+        run,
+        &sums,
+        [&peak, &denom],
+        [&tid, &group, &lane],
+        &out,
+    );
     b.i("ret");
     let params = match own {
         true => step_params(),
         false => PARAMS.iter().map(|&p| p.into()).collect(),
     };
     Kernel {
-        ptx: std::mem::take(b).finish(&name, &params, shared.as_deref()),
+        ptx: std::mem::take(b).finish(&name, &params, Some(&shared)),
         name,
     }
 }
 
 /// Joins the 32 partial sums of a split query. Each partition has a row of `width` numerators,
 /// its maximum, its denominator and one padding word: the odd row length keeps the transposed
-/// reads in distinct banks.
+/// reads in distinct banks. The results go to `out`, or without a type the sums themselves.
 #[allow(clippy::too_many_arguments)]
 fn combine(
     b: &mut Builder,
-    dtype: DType,
+    dtype: Option<DType>,
     width: usize,
     run: usize,
     sums: &[String],
@@ -385,7 +386,16 @@ fn combine(
     b.i(format!("mad.lo.u32 {at}, {warp}, {}, {at}", 4 * share));
     b.i(format!("setp.eq.u32 {first}, {lane}, 0"));
     b.i(format!("mul.lo.u32 {t}, {warp}, {share}"));
-    let out = b.address(out, &t, dtype.size());
+    let size = dtype.map_or(4, DType::size);
+    if dtype.is_none() {
+        let (zero, skip) = (b.p(), b.label());
+        b.i(format!("setp.ne.u32 {zero}, {tid}, 0"));
+        b.i(format!("@{zero} bra {skip}"));
+        b.i(format!("st.global.f32 [{out}+{}], {top}", 4 * width));
+        b.i(format!("st.global.f32 [{out}+{}], {denom}", 4 * width + 4));
+        b.at(&skip);
+    }
+    let out = b.address(out, &t, size);
     for i in 0..share {
         let f = b.f();
         b.i(format!("ld.shared.f32 {f}, [{at}+{}]", 4 * i));
@@ -393,9 +403,77 @@ fn combine(
         reduce(b, "add.rn.f32", &f, &distances, all);
         let skip = b.label();
         b.i(format!("@!{first} bra {skip}"));
-        b.i(format!("div.rn.f32 {f}, {f}, {denom}"));
-        b.store(dtype, &format!("{out}+{}", i * dtype.size()), &f);
+        if dtype.is_some() {
+            b.i(format!("div.rn.f32 {f}, {f}, {denom}"));
+        }
+        let at = format!("{out}+{}", i * size);
+        b.store(dtype.unwrap_or(DType::F32), &at, &f);
         b.at(&skip);
+    }
+}
+
+/// Joins the parts of queries, `[rows, parts,` [`part_words`]`]`, into `[rows, width]` of `dtype`,
+/// one thread per feature. A query in one part gets the bits of a kernel without parts.
+pub fn merge_attention(dtype: DType, width: usize) -> Kernel {
+    let name = format!("merge_attention_{}_{width}", dtype.name());
+    let mut b = Builder::default();
+    let b = &mut b;
+    let done = b.label();
+    let i = b.thread_index();
+    let [n, parts] = ["count", "parts"].map(|p| param(b, p));
+    let [dst, src] = ["dst", "src"].map(|p| pointer(b, p));
+    let stop = b.p();
+    b.i(format!("setp.ge.u32 {stop}, {i}, {n}"));
+    b.i(format!("@{stop} bra {done}"));
+    let [row, feature] = ["div.u32", "rem.u32"].map(|op| b.r3(op, &[&i, &width.to_string()]));
+    let words = 4 * part_words(width);
+    let first = b.r3("mul.lo.u32", &[&row, &parts]);
+    let first = b.address(&src, &first, words);
+    let of = b.r();
+    b.i(format!("ld.global.u32 {of}, [{first}+{}]", words - 8));
+    let field = b.address(&first, &feature, 4);
+    // Through the parts from the first: `body` gets their address less the first's.
+    let each = |b: &mut Builder, body: &dyn Fn(&mut Builder, &str)| {
+        let (part, at, again, more) = (b.r(), b.rd(), b.label(), b.p());
+        b.i(format!("mov.u32 {part}, 0"));
+        b.i(format!("mov.u64 {at}, 0"));
+        b.at(&again);
+        body(b, &at);
+        b.i(format!("add.s64 {at}, {at}, {words}"));
+        b.i(format!("add.u32 {part}, {part}, 1"));
+        b.i(format!("setp.lt.u32 {more}, {part}, {of}"));
+        b.i(format!("@{more} bra {again}"));
+    };
+    let read = |b: &mut Builder, base: &str, at: &str, word: usize| {
+        let (address, f) = (b.rd(), b.f());
+        b.i(format!("add.s64 {address}, {base}, {at}"));
+        b.i(format!("ld.global.f32 {f}, [{address}+{}]", 4 * word));
+        f
+    };
+    let top = float(b, "0fFF800000");
+    each(b, &|b, at| {
+        let peak = read(b, &first, at, width);
+        b.i(format!("max.NaN.f32 {top}, {top}, {peak}"));
+    });
+    let [sum, denom] = [(); 2].map(|()| float(b, "0f00000000"));
+    each(b, &|b, at| {
+        let (peak, part) = (read(b, &first, at, width), read(b, &first, at, width + 1));
+        let (value, weight) = (read(b, &field, at, 0), b.f());
+        b.i(format!("sub.rn.f32 {weight}, {peak}, {top}"));
+        b.i(format!("ex2.approx.f32 {weight}, {weight}"));
+        b.i(format!("fma.rn.f32 {denom}, {part}, {weight}, {denom}"));
+        b.i(format!("fma.rn.f32 {sum}, {value}, {weight}, {sum}"));
+    });
+    b.i(format!("div.rn.f32 {sum}, {sum}, {denom}"));
+    let out = b.address(&dst, &i, dtype.size());
+    b.store(dtype, &out, &sum);
+    b.at(&done);
+    b.i("ret");
+    let params = ["u64 dst", "u64 src", "u32 count", "u32 parts"];
+    let params = params.map(|p| format!(".param .{p}"));
+    Kernel {
+        ptx: std::mem::take(b).finish(&name, &params, None),
+        name,
     }
 }
 
@@ -488,10 +566,22 @@ pub fn constant(bytes: usize) -> Kernel {
 /// Queries per warp of [`prefill_attention`].
 pub const PREFILL_QUERIES: usize = 16;
 
-/// Online-softmax attention on the tensor cores for heads of 64 or 128 features, with the
-/// arguments of [`attention`] except that `rows` counts warps: one per [`PREFILL_QUERIES`]
-/// queries of a head. Each step reads its keys and values once for all queries of the warp.
-/// Sums stay in f32.
+/// Output features of a warp of [`prefill_attention`], at most: more would not fit a thread's
+/// registers.
+pub const PREFILL_FEATURES: usize = 128;
+
+/// Keys that a warp of [`prefill_attention`] in parts takes at least.
+pub const PREFILL_PART_KEYS: usize = 128;
+
+/// Online-softmax attention on the tensor cores for heads of 64, 128 or, in half types, 256
+/// features, with the arguments of [`decode_attention`] except that `rows` counts warps: one per
+/// [`PREFILL_QUERIES`] queries of a head and [`PREFILL_FEATURES`] features. A block has as many
+/// warps as its launch gives it. Each step reads its keys and values once for all queries of
+/// the warp. Sums stay in f32.
+///
+/// A warp waits for memory most of the time, however many processors are idle. In `parts`, the
+/// grid's second dimension shares out the keys, one stretch of at least [`PREFILL_PART_KEYS`] to
+/// each warp, and `dst` receives [`part_words`] per query and stretch instead.
 ///
 /// F32 takes eight keys per step. Factors round to TF32 (10-bit mantissa), or `split` into a
 /// TF32 value and a remainder: three products in place of one keep at least 21 bits. A 16 × 8 × 8 product
@@ -501,9 +591,13 @@ pub const PREFILL_QUERIES: usize = 16;
 ///
 /// Half types take 16 keys per step. Queries and keys enter the products as stored, and the
 /// two adjacent scores of a lane become one pair of weights of that type.
-pub fn prefill_attention(dtype: DType, width: usize, split: bool) -> Kernel {
+pub fn prefill_attention(dtype: DType, width: usize, split: bool, parts: bool) -> Kernel {
     let half = dtype != DType::F32;
     assert!(!(half && split), "half factors are exact");
+    assert!(half || width <= PREFILL_FEATURES, "too many registers");
+    // Warps that share the features of a tile's output.
+    let shares = width.div_ceil(PREFILL_FEATURES);
+    let share = width / shares;
     let mma = match dtype {
         DType::F16 => "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32",
         DType::BF16 => "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32",
@@ -512,7 +606,8 @@ pub fn prefill_attention(dtype: DType, width: usize, split: bool) -> Kernel {
     // Groups of eight keys per step.
     let groups = if half { 2 } else { 1 };
     let suffix = if split { "_split" } else { "" };
-    let name = format!("prefill_attention_{}_{width}{suffix}", dtype.name());
+    let ends = if parts { "_parts" } else { "" };
+    let name = format!("prefill_attention_{}_{width}{suffix}{ends}", dtype.name());
     let size = dtype.size();
     let mut b = Builder::default();
     let round = |b: &mut Builder, f: &str| {
@@ -524,8 +619,10 @@ pub fn prefill_attention(dtype: DType, width: usize, split: bool) -> Kernel {
     let (stop, loop_top, done) = (b.p(), b.label(), b.label());
     b.i(format!("mov.u32 {idx}, %ctaid.x"));
     b.i(format!("mov.u32 {lane}, %tid.x"));
+    b.i(format!("mov.u32 {u}, %ntid.x"));
+    b.i(format!("shr.u32 {u}, {u}, 5"));
     b.i(format!("shr.u32 {t}, {lane}, 5"));
-    b.i(format!("mad.lo.u32 {idx}, {idx}, 4, {t}"));
+    b.i(format!("mad.lo.u32 {idx}, {idx}, {u}, {t}"));
     b.i(format!("and.b32 {lane}, {lane}, 31"));
     let [warps, nq, nk, nh, ratio, causal, pitch, window] = [
         "rows",
@@ -553,6 +650,11 @@ pub fn prefill_attention(dtype: DType, width: usize, split: bool) -> Kernel {
     let (line, step, tiles, head, tile) = (b.r(), b.r(), b.r(), b.r(), b.r());
     b.i(format!("shr.u32 {line}, {lane}, 2"));
     b.i(format!("and.b32 {step}, {lane}, 3"));
+    // The first feature of the warp's share.
+    let part = b.r();
+    b.i(format!("rem.u32 {part}, {idx}, {shares}"));
+    b.i(format!("mul.lo.u32 {part}, {part}, {share}"));
+    b.i(format!("div.u32 {idx}, {idx}, {shares}"));
     b.i(format!("add.u32 {tiles}, {nq}, {}", PREFILL_QUERIES - 1));
     b.i(format!("div.u32 {tiles}, {tiles}, {PREFILL_QUERIES}"));
     b.i(format!("div.u32 {head}, {idx}, {tiles}"));
@@ -626,7 +728,7 @@ pub fn prefill_attention(dtype: DType, width: usize, split: bool) -> Kernel {
     b.i(format!("mul.lo.u32 {kv}, {kv}, {pitch}"));
     let end = b.r();
     b.i(format!("sub.u32 {end}, {nk}, 1"));
-    let sums: Vec<[String; 4]> = (0..width / 8)
+    let sums: Vec<[String; 4]> = (0..share / 8)
         .map(|_| std::array::from_fn(|_| float(&mut b, "0f00000000")))
         .collect();
     let denoms = [float(&mut b, "0f00000000"), float(&mut b, "0f00000000")];
@@ -636,6 +738,11 @@ pub fn prefill_attention(dtype: DType, width: usize, split: bool) -> Kernel {
     b.i(format!("rem.u32 {h}, {head}, {nh}"));
     let (peak, present) = first_peak(&mut b, dtype, &h, "0fFF7FFFFF");
     b.i(format!("setp.eq.and.u32 {sink}, {step}, 0, {present}"));
+    if parts {
+        // The first stretch counts it.
+        b.i(format!("mov.u32 {t}, %ctaid.y"));
+        b.i(format!("setp.eq.and.u32 {sink}, {t}, 0, {sink}"));
+    }
     let peaks = [0, 1].map(|i| {
         b.i(format!("@{sink} mov.f32 {}, 0f3F800000", denoms[i]));
         float(&mut b, &peak)
@@ -646,6 +753,9 @@ pub fn prefill_attention(dtype: DType, width: usize, split: bool) -> Kernel {
         b.i(format!("add.u32 {t}, {t}, {kv}"));
         b.i(format!("mul.lo.u32 {t}, {t}, {width}"));
         b.i(format!("mad.lo.u32 {t}, {column}, 4, {t}"));
+        if base == v.as_str() {
+            b.i(format!("add.u32 {t}, {t}, {part}"));
+        }
         b.address(base, &t, size)
     };
     // What a lane reads of each group of eight keys, as stored: a key row, and an even and an
@@ -711,9 +821,57 @@ pub fn prefill_attention(dtype: DType, width: usize, split: bool) -> Kernel {
     seen(&mut b, &j, &tile, 1);
     b.i(format!("min.u32 {t}, {j}, {window}"));
     b.i(format!("sub.u32 {j}, {j}, {t}"));
+    // Physical order is [B, L, H, D].
+    let place = |b: &mut Builder, position: &str| {
+        b.i(format!("div.u32 {t}, {head}, {nh}"));
+        b.i(format!("mad.lo.u32 {t}, {t}, {nq}, {position}"));
+        b.i(format!("mad.lo.u32 {t}, {t}, {nh}, {h}"));
+        if parts {
+            let (stretch, of) = (b.r(), b.r());
+            b.i(format!("mov.u32 {stretch}, %ctaid.y"));
+            b.i(format!("mov.u32 {of}, %nctaid.y"));
+            b.i(format!("mad.lo.u32 {t}, {t}, {of}, {stretch}"));
+            return b.address(&dst, &t, 4 * part_words(width));
+        }
+        b.i(format!("mul.lo.u32 {t}, {t}, {width}"));
+        b.address(&dst, &t, size)
+    };
+    // The lane that writes what a row has once.
+    let once = b.p();
+    b.i(format!("setp.eq.u32 {once}, {part}, 0"));
+    b.i(format!("setp.eq.and.u32 {once}, {step}, 0, {once}"));
+    if parts {
+        let (stretch, of) = (b.r(), b.r());
+        b.i(format!("mov.u32 {stretch}, %ctaid.y"));
+        b.i(format!("mov.u32 {of}, %nctaid.y"));
+        let span = b.r3("sub.u32", &[&keys, &j]);
+        let length = b.r3("add.u32", &[&span, &of]);
+        b.i(format!("sub.u32 {length}, {length}, 1"));
+        b.i(format!("div.u32 {length}, {length}, {of}"));
+        b.i(format!("max.u32 {length}, {length}, {PREFILL_PART_KEYS}"));
+        // Whole steps, so that no key counts twice.
+        b.i(format!("add.u32 {length}, {length}, 15"));
+        b.i(format!("and.b32 {length}, {length}, 0xfffffff0"));
+        b.i(format!("mad.lo.u32 {j}, {stretch}, {length}, {j}"));
+        b.i(format!("setp.ge.u32 {stop}, {j}, {keys}"));
+        b.i(format!("@{stop} bra {done}"));
+        let count = b.r3("add.u32", &[&span, &length]);
+        b.i(format!("sub.u32 {count}, {count}, 1"));
+        b.i(format!("div.u32 {count}, {count}, {length}"));
+        b.i(format!("add.u32 {length}, {length}, {j}"));
+        b.i(format!("min.u32 {keys}, {keys}, {length}"));
+        for [position, ..] in &rows {
+            let (first, skip) = (b.p(), b.label());
+            b.i(format!("setp.lt.and.u32 {first}, {position}, {nq}, {once}"));
+            b.i(format!("@!{first} bra {skip}"));
+            let out = place(&mut b, position);
+            b.i(format!("st.global.u32 [{out}+{}], {count}", 4 * width + 8));
+            b.at(&skip);
+        }
+    }
     let keys_read: Vec<Vec<String>> = (0..groups).map(|_| words(&mut b, blocks * size)).collect();
     let values_read: Vec<[Vec<String>; 2]> = (0..groups)
-        .map(|_| [0, 1].map(|_| words(&mut b, blocks / 2 * size)))
+        .map(|_| [0, 1].map(|_| words(&mut b, share / 32 * size)))
         .collect();
     load_keys(&mut b, &j, &keys_read);
     load_values(&mut b, &j, &values_read);
@@ -826,7 +984,7 @@ pub fn prefill_attention(dtype: DType, width: usize, split: bool) -> Kernel {
         let [low, high] = [&pairs[0], &pairs[1]];
         let weights = [&low[0], &low[1], &high[0], &high[1]].map(String::clone);
         // A column of a product takes the same feature of two adjacent values.
-        let values = (0..width / 8)
+        let values = (0..share / 8)
             .map(|i| {
                 [0, 1].map(|group| {
                     let ([even, odd], pair) = (&values_read[group], b.r());
@@ -868,28 +1026,29 @@ pub fn prefill_attention(dtype: DType, width: usize, split: bool) -> Kernel {
     b.i(format!("mov.u32 {j}, {from}"));
     b.i(format!("setp.lt.u32 {stop}, {j}, {keys}"));
     b.i(format!("@{stop} bra {loop_top}"));
-    // Physical order is [B, L, H, D].
-    let batch = b.r();
-    b.i(format!("div.u32 {batch}, {head}, {nh}"));
     for (half, [position, ..]) in rows.iter().enumerate() {
         reduce(&mut b, "add.rn.f32", &denoms[half], &[1, 2], "0xffffffff");
         let skip = b.label();
         b.i(format!("setp.ge.u32 {stop}, {position}, {nq}"));
         b.i(format!("@{stop} bra {skip}"));
-        b.i(format!("mad.lo.u32 {t}, {batch}, {nq}, {position}"));
-        b.i(format!("mad.lo.u32 {t}, {t}, {nh}, {h}"));
-        b.i(format!("mul.lo.u32 {t}, {t}, {width}"));
-        b.i(format!("mad.lo.u32 {t}, {step}, 8, {t}"));
-        let out = b.address(&dst, &t, size);
+        let out = place(&mut b, position);
+        let stored = if parts { DType::F32 } else { dtype };
+        if parts {
+            for (word, f) in [(width, &peaks[half]), (width + 1, &denoms[half])] {
+                b.i(format!("@{once} st.global.f32 [{out}+{}], {f}", 4 * word));
+            }
+        }
+        b.i(format!("mad.lo.u32 {t}, {step}, 8, {part}"));
+        let out = b.address(&out, &t, stored.size());
         for (group, tiles) in sums.chunks(4).enumerate() {
             for odd in 0..2 {
                 let row = [0, 1, 2, 3].map(|i| tiles[i][2 * half + odd].clone());
-                for f in &row {
+                for f in row.iter().filter(|_| !parts) {
                     b.i(format!("div.rn.f32 {f}, {f}, {}", denoms[half]));
                 }
                 for (i, f) in row.iter().enumerate() {
-                    let at = (32 * group + 4 * odd + i) * size;
-                    b.store(dtype, &format!("{out}+{at}"), f);
+                    let at = (32 * group + 4 * odd + i) * stored.size();
+                    b.store(stored, &format!("{out}+{at}"), f);
                 }
             }
         }
@@ -911,34 +1070,32 @@ fn prefill_attention_abi() {
         (DType::F32, 128, true),
         (DType::BF16, 128, false),
         (DType::F16, 128, false),
+        (DType::BF16, 256, false),
+        (DType::F16, 256, false),
     ] {
-        let code = prefill_attention(dtype, width, split).ptx;
+        let code = prefill_attention(dtype, width, split, false).ptx;
         // Bf16 scores 16 keys with 16 features per product, f32 eight with eight. Each
         // product of the values takes eight features.
         let products = if split { 3 } else { 1 };
-        assert_eq!(code.matches("mma.sync").count(), products * width / 4);
+        let share = width.min(PREFILL_FEATURES);
+        let both = (width + share) / 8;
+        assert_eq!(code.matches("mma.sync").count(), products * both);
         // Two query rows, then before and in the loop a key row and two value rows per group
         // of eight keys, four features at a time.
         let groups = if dtype == DType::F32 { 1 } else { 2 };
         assert_eq!(
             code.matches("ld.global.v").count(),
-            width / 8 + 2 * groups * width / 8
+            width / 8 + 2 * groups * both / 2
         );
-        assert_eq!(code.matches("st.global").count(), width / 2);
+        assert_eq!(code.matches("st.global").count(), share / 2);
     }
 }
 
 #[test]
-fn rows_and_split_queries_cover_every_feature() {
+fn split_queries_cover_every_feature() {
     for dtype in [DType::F32, DType::BF16, DType::F16] {
         for width in [64, 128, 256] {
-            let code = attention(dtype, width).ptx;
-            assert_eq!(code.matches("shfl.sync.bfly").count(), 5);
-            assert_eq!(code.matches("st.global").count(), width / 32);
-            assert!(!code.contains("bar.sync"));
-        }
-        for width in [64, 128] {
-            let code = decode_attention(dtype, width).ptx;
+            let code = decode_attention(dtype, width, false).ptx;
             assert!(code.contains(&format!("partial[{}]", 32 * 4 * (width + 3))));
             // One vector load of the query, keys and values per four features.
             assert_eq!(code.matches("ld.global.v").count(), 3 * width / 32);
@@ -954,7 +1111,14 @@ fn a_step_reads_the_tables_of_its_sequences() {
     let dir = std::env::var_os("NUVEC_PTX_DIR");
     let mut kernels = vec![step_write(), constant(512), constant(4096)];
     for dtype in [DType::F32, DType::BF16, DType::F16] {
-        kernels.extend([64, 128, 256].map(|width| step_attention(dtype, width)));
+        for parts in [false, true] {
+            kernels.extend([64, 128, 256].map(|width| step_attention(dtype, width, parts)));
+            kernels.extend([128, 256].map(|width| decode_attention(dtype, width, parts)));
+        }
+        kernels.push(merge_attention(dtype, 256));
+        let width = if dtype == DType::F32 { 128 } else { 256 };
+        let split = dtype == DType::F32;
+        kernels.extend([false, true].map(|parts| prefill_attention(dtype, width, split, parts)));
         kernels.push(super::ptx::decode(dtype, "rotate_pairs"));
     }
     for k in kernels {

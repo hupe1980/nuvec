@@ -1,12 +1,12 @@
 +++
 title = "Run and fine-tune LLMs in Rust"
-description = "Load MLX and Hugging Face checkpoints, stream text, get tool calls and JSON, and train LoRA adapters in Rust on Metal, CUDA and CPU, or with the nuvec command."
+description = "Load MLX and Hugging Face checkpoints, stream text, get tool calls, JSON and embeddings, and train LoRA adapters in Rust on Metal, CUDA and CPU."
 weight = 90
 [extra]
 group = "Libraries"
 +++
 
-`nuvec::lm` (default feature `lm` of the `nuvec` crate) runs mlx-lm's models in Rust on CPU, Metal or CUDA: `LocalModel` for text, `generate` for token IDs, `Batcher` for many requests and `tuner` for LoRA. The `nuvec` command wraps it (`nuvec run`, `nuvec lora`; see [Command line](#command-line)). On Linux it [uses an NVIDIA GPU](#run-a-model-on-cuda) when one is ready.
+`nuvec::lm` (default feature `lm` of the `nuvec` crate) runs mlx-lm's models in Rust on CPU, Metal or CUDA: `LocalModel` for text, `generate` for token IDs, `Batch` for many requests and `tuner` for LoRA. The `nuvec` command wraps it (`nuvec run`, `nuvec lora`; see [Command line](#command-line)). On Linux it [uses an NVIDIA GPU](#run-a-model-on-cuda) when one is ready.
 
 From JavaScript, [run the same models in Node.js](@/docs/javascript.md#how-do-i-run-a-language-model-in-node-js) or [run four-bit Qwen3-0.6B or Qwen3-0.6B-Base on WebGPU](@/docs/javascript.md#run-qwen3-in-a-browser) in the browser. The model list below applies to Rust, Python and Node.js.
 
@@ -80,30 +80,34 @@ In Rust, `nuvec::lm::inspect(source)?` and `inspect_revision` return the same re
 
 Totals cover successfully inspected files. Runtime conversion, KV state and workspaces can change memory use. Inspection is optional. Opening a model does not repeat the inspection.
 
-## How do I rank local passages?
+## How do I search my own texts?
 
-Use the Rust `embed` example from a Nuvec checkout. Download the three original files once. The example verifies this exact [Qwen3-Embedding-0.6B revision](https://huggingface.co/Qwen/Qwen3-Embedding-0.6B/tree/97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3) and runs offline.
+Embed them with an embedding checkpoint. Each text becomes a vector of length 1, and the product of two vectors says how close the texts are. `embed` is on `LocalModel` in Rust and Python and on the model in Node.js.
 
-```sh
-hf download Qwen/Qwen3-Embedding-0.6B config.json tokenizer.json model.safetensors \
-  --revision 97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3 --local-dir ./qwen-embed
+```python
+import nuvec as mx
+
+model, _ = mx.lm.load("mlx-community/Qwen3-Embedding-0.6B-4bit-DWQ")
+passages = ["Gravity pulls objects toward the Earth.", "Beijing is the capital of China."]
+index = model.embed(passages)
+ask = "Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery:"
+scores = index @ model.embed([ask + "What is the capital of China?"])[0]
+print(passages[scores.argmax().item()])
 ```
 
-Put the query on the first line and each passage on its own line. Use `metal` on Apple Silicon or `cpu` for native CPU inference.
+- **Instructions:** Qwen3-Embedding wants an instruction in front of the question and none in front of passages. Checkpoints with a `config_sentence_transformers.json`, such as `Qwen/Qwen3-Embedding-0.6B`, name theirs: pass `prompt="query"`. Many conversions leave that file out; write the instruction into the text as above.
+- **Smaller vectors:** `dimensions` keeps the first features and scales the vector again. Qwen3-Embedding is trained for it from 32 features on.
+- **Many texts:** pass them in one call. Texts of similar length run together. On an M4 Pro, 256 texts of 263 tokens on average take 10 s with the checkpoint above; mlx-embeddings 0.1.0 takes 13 s in batches of 16 sorted by length and 38 s in batches of 32 as they come.
+- **Limits:** a text longer than the model reads is an error, and nothing is cut off. Checkpoints that attend in both directions, pool all tokens or add layers (EmbeddingGemma, ModernBERT) are refused.
+
+In Rust, the [`embed` example](https://github.com/hupe1980/nuvec/blob/main/crates/nuvec/examples/embed.rs) ranks passages:
 
 ```sh
-cargo run --release -p nuvec --example embed -- ./qwen-embed metal <<'TEXT'
-What is the capital of China?
-Gravity pulls objects toward the Earth.
-Beijing is the capital of China.
-TEXT
+hf download Qwen/Qwen3-Embedding-0.6B
+cargo run --release -p nuvec --example embed -- Qwen/Qwen3-Embedding-0.6B \
+  "What is the capital of China?" \
+  "Gravity pulls objects toward the Earth." "Beijing is the capital of China."
 ```
-
-Each output line contains a zero-based passage index and a cosine similarity. Passage `1` ranks first. Larger values mean a closer match. Exact ties keep input order.
-
-The example adds a retrieval instruction to the query only. It embeds each text separately, normalizes the final token's 1,024 features and compares them with the query. Use 1–32 nonblank passages. Each line allows 16 KiB of UTF-8 and 512 tokens including instructions and special tokens. Shorten text that exceeds either limit.
-
-For this model, prefer Metal on Apple Silicon. Metal keeps the original bfloat16 weights. CPU converts them once to float32 for inference. Allow room for the original 1.19 GB snapshot, the 2.38 GB CPU weights during conversion and temporary arrays.
 
 ## Run a model on CUDA
 
@@ -214,7 +218,7 @@ fn main() -> nuvec::Result<()> {
 - **Reasoning:** in answers to messages the model still reasons freely; the grammar applies to what follows. Allow for the reasoning in `max_tokens`.
 - **Cost:** the mask is computed on the CPU while the GPU runs the next forward pass. On an M4 Pro, a JSON schema adds 0.3% to the time per token of Qwen3-8B-4bit and 1.3% to that of Qwen3-0.6B-4bit. A model's first grammar takes up to half a second to read the vocabulary; later ones compile in under a millisecond for small schemas.
 - **Your own loop:** `Constraint::mask` gives the allowed tokens as bits, `accept` takes the chosen one, and a clone continues by itself. `constrain::GrammarCompiler` needs only a tokenizer or a list of token bytes.
-- **Limits:** a constrained request runs without drafts. `Batcher`, `speculative_generate` and `min_tokens` refuse a constraint.
+- **Limits:** a constrained request runs without drafts. `speculative_generate` and `min_tokens` refuse a constraint.
 
 The engine is [llguidance](https://github.com/guidance-ai/llguidance), in Rust as well.
 
@@ -345,7 +349,7 @@ fn main() -> nuvec::Result<()> {
 - **First token:** on an M4 Pro, the second question about a 3,200-token document gets its first token after 0.06 s instead of 6.8 s (Qwen3-8B-4bit).
 - **Prompts stay whole.** Each one is compared with what was read, and the session goes back to where they part, also after you edit or drop messages. Models with recurrent layers or sliding windows go back to one of four checkpoints instead.
 - **Files:** `Session::load(path, model)` continues where `save` stopped. A saved 4,000-token session reaches the first token of the next turn in 63 ms (mlx-lm's prompt cache: 65 ms). A file of another model, quantization or adapter is refused. The file holds the conversation, readable to whoever can open it.
-- **Limits:** a session belongs to one model and answers one request at a time. A `Batcher` takes [contexts](@/docs/serving.md#how-does-a-follow-up-question-start-at-once) instead. An answer can differ in low bits from one that read everything at once, as with mlx-lm's prompt cache.
+- **Limits:** a session belongs to one model and answers one request at a time. [Batches](@/docs/serving.md) take sessions too. An answer can differ in low bits from one that read everything at once, as with mlx-lm's prompt cache.
 
 `nuvec run` keeps a session while you chat. Python and Node.js have `model.session()`.
 
@@ -381,7 +385,7 @@ Rotating keys preserves the cache size. Head dimensions must be multiples of the
 
 See [benchmarks](@/docs/benchmarks.md) for the numbers and [speculative decoding](@/docs/speculative-decoding.md) for going beyond them.
 
-To answer several people at once, [serve many requests](@/docs/serving.md) with a `Batcher`.
+To answer several people at once, [serve many requests](@/docs/serving.md) with a `Batch`.
 
 ## Several Macs: pipeline parallelism
 

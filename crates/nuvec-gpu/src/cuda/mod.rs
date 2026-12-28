@@ -8,6 +8,7 @@ mod device;
 mod driver;
 mod error;
 pub mod kernels;
+pub mod layers;
 mod memory;
 mod queue;
 mod sys;
@@ -20,6 +21,7 @@ pub use nuvec_kernels::cuda::{
     arrays::{Combine, Packing, axpby},
     elementwise,
     gemm::Tile,
+    layers::KEY_FEATURES,
     packed::Format,
     ptx,
 };

@@ -210,7 +210,7 @@ async function generate({ prompt, maxTokens, cancellable }) {
     text += chunk;
     if (chunk) postMessage({ id: active, chunk });
   }
-  const handle = model.start(positions);
+  const handle = await model.start(positions);
   let next;
   try {
     if (input.length > 65) {

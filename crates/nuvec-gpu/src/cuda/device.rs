@@ -56,14 +56,15 @@ pub(crate) enum Program {
     /// Element type, format, rows and steps in flight per warp, whether operands load in vectors,
     /// and which rows.
     Packed(DType, Format, [usize; 2], bool, Reads),
-    /// Storage type and features per head.
-    Attention(DType, usize),
-    DecodeAttention(DType, usize),
-    StepAttention(DType, usize),
+    /// Type, width and whether the keys are shared out in parts.
+    DecodeAttention(DType, usize, bool),
+    StepAttention(DType, usize, bool),
+    MergeAttention(DType, usize),
     StepWrite,
     /// The bytes it carries.
     Constant(usize),
-    PrefillAttention(DType, usize, bool),
+    /// Type, width, whether f32 factors are split and whether the keys are shared out in parts.
+    PrefillAttention(DType, usize, bool, bool),
     /// Half type or TF32, tile and right operand.
     Gemm(DType, gemm::Tile, gemm::Right),
     /// Shape of a full-precision product and whether operands move in vectors of four.
@@ -85,6 +86,8 @@ pub struct DeviceInfo {
     pub total_memory: u64,
     /// Its streaming multiprocessors.
     pub multiprocessors: u32,
+    /// Whether it shares the system's memory, as in DGX Spark and Jetson.
+    pub integrated: bool,
     /// The driver's CUDA version (13020 for 13.2).
     pub driver_version: u32,
 }
@@ -244,6 +247,7 @@ impl Device {
             compute_capability: (major as u32, minor as u32),
             total_memory: total as u64,
             multiprocessors: attribute(sys::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)? as u32,
+            integrated: attribute(sys::CU_DEVICE_ATTRIBUTE_INTEGRATED)? != 0,
             driver_version: version as u32,
         };
         let mut context = std::ptr::null_mut();
@@ -512,15 +516,17 @@ impl Device {
             Program::NormRope(dtype, width, norm) => generated(ptx::norm_rope(dtype, width, norm)),
             Program::Generated(_) => generated(generate()),
             Program::Decode(dtype, entry) => generated(ptx::decode(dtype, entry)),
-            Program::Attention(dtype, width) => generated(ptx::attention(dtype, width)),
-            Program::DecodeAttention(dtype, width) => {
-                generated(ptx::decode_attention(dtype, width))
+            Program::DecodeAttention(dtype, width, parts) => {
+                generated(ptx::decode_attention(dtype, width, parts))
             }
-            Program::StepAttention(dtype, width) => generated(ptx::step_attention(dtype, width)),
+            Program::StepAttention(dtype, width, parts) => {
+                generated(ptx::step_attention(dtype, width, parts))
+            }
+            Program::MergeAttention(dtype, width) => generated(ptx::merge_attention(dtype, width)),
             Program::StepWrite => generated(ptx::step_write()),
             Program::Constant(bytes) => generated(ptx::constant(bytes)),
-            Program::PrefillAttention(dtype, width, split) => {
-                generated(ptx::prefill_attention(dtype, width, split))
+            Program::PrefillAttention(dtype, width, split, parts) => {
+                generated(ptx::prefill_attention(dtype, width, split, parts))
             }
             Program::Gemm(dtype, tile, right) => generated(gemm::gemm(dtype, tile, right)),
             Program::Sgemm(tile, right) => generated(sgemm::tiled(tile, right)),

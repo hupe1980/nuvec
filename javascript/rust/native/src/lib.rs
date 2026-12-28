@@ -303,11 +303,6 @@ fn validate(stages: &[Stage]) -> Result<[usize; 2]> {
             {
                 return Err(invalid());
             }
-            if CUDA && flags & 1 != 0 {
-                return Err(Error::from_reason(
-                    "LayerNorm requires CPU or Metal in Node.js",
-                ));
-            }
             n
         } else {
             k * n

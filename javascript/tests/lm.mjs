@@ -30,6 +30,15 @@ for (const device of gpu ? ["cpu", "gpu"] : ["cpu"]) {
   const model = await load(device === "cpu" ? dir : pathToFileURL(dir), { device });
   assert.deepEqual(model.encode("ab"), [3, 27]);
   assert.equal(model.decode([3, 27]), "ab");
+  const vectors = await model.embed(["ab", "b", "ababab"], { dimensions: 8 });
+  assert.deepEqual(vectors.map(v => [v.constructor, v.length]), Array(3).fill([Float32Array, 8]));
+  const product = (a, b) => a.reduce((sum, x, i) => sum + x * b[i], 0);
+  const [single] = await model.embed(["b"], { dimensions: 8 });
+  assert(Math.abs(product(single, vectors[1]) - 1) < 1e-4);
+  assert.deepEqual(await model.embed([]), []);
+  await assert.rejects(model.embed("ab"), /array/);
+  await assert.rejects(model.embed(["ab"], { prompt: "query" }), /no prompts/);
+  await assert.rejects(model.embed(["ab"], { dimensions: 0 }), /positive/);
   const maxTokens = 12;
   const whole = await model.generate("a", { maxTokens });
   assert.equal(whole.promptTokens, 1);
@@ -107,6 +116,35 @@ for (const device of gpu ? ["cpu", "gpu"] : ["cpu"]) {
   await assert.rejects(model.session(join(dir, "missing")));
   await assert.rejects(model.generate(message, { tools: [{ name: "f" }] }), /takes no tools/);
   assert.throws(() => model.stream("a", { onText() {} }), /loop over stream/);
+  // A batch answers as the model does, more requests at once than there are threads to wait on.
+  const batch = model.batch({ maxBatch: 6 });
+  const prompts = Array.from({ length: 12 }, (_, i) => "ab".repeat(i + 1));
+  const each = { maxTokens, regex: "[ab]{4}" };
+  const alone = [];
+  for (const prompt of prompts) alone.push((await model.generate(prompt, each)).tokens);
+  const together = await Promise.all(prompts.map(prompt => batch.generate(prompt, each)));
+  assert.deepEqual(together.map(a => a.tokens), alone);
+  assert.deepEqual((await batch.generate(message, { maxTokens })).tokens, whole.tokens);
+  for await (const _ of batch.stream("aaaa", { maxTokens: 1000, session })) break;
+  assert(session.tokens >= 4);
+  const stop = new AbortController();
+  await assert.rejects(async () => {
+    for await (const _ of batch.stream("a", { maxTokens: 1000, signal: stop.signal })) stop.abort();
+  }, { name: "AbortError" });
+  await assert.rejects(batch.generate("a", { temperature: -1 }), /temperature/);
+  const { running: left, waiting, generatedTokens } = batch.stats();
+  assert(left <= 1 && waiting === 0 && generatedTokens > 0);
+  const going = batch.stream("a", { maxTokens });
+  await going.next();
+  await batch.close();
+  for await (const _ of going);
+  await assert.rejects(batch.generate("a"), /closed/);
+  const small = model.batch({ maxBatch: 1, maxWaiting: 1 });
+  const many = await Promise.allSettled(Array.from({ length: 9 }, () => small.generate("a", { maxTokens: 200 })));
+  assert(many.some(r => r.reason?.code === "QueueFull") && many.some(r => r.status === "fulfilled"));
+  await small.close();
+  assert.throws(() => model.batch({ max: 1 }), /Unknown option max/);
+  assert.throws(() => model.batch({ maxBatch: 0 }), /max_batch/);
   // Wrong input names what is wrong.
   for (const [options, message] of [
     [{ max_tokens: 3 }, /Unknown option max_tokens/], [{ maxTokens: "3" }, /maxTokens must be a number/],

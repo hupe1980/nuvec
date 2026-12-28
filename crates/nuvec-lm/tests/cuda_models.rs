@@ -35,6 +35,7 @@ const MODELS: &[&str] = &[
     "granite4_dense_f32",
     "lfm2_f32",
     "qwen3_5_f32",
+    "qwen3_5_bf16",
     "qwen4_moe_f32",
 ];
 

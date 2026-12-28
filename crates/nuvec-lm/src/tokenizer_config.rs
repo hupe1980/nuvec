@@ -190,7 +190,7 @@ fn read_text(path: &Path) -> Result<Option<String>> {
     }
 }
 
-fn read_json(path: &Path) -> Result<Option<Json>> {
+pub(crate) fn read_json(path: &Path) -> Result<Option<Json>> {
     read_text(path)?
         .map(|s| {
             json::parse(s.as_bytes()).map_err(|e| Error::Io(format!("{}: {e}", path.display())))

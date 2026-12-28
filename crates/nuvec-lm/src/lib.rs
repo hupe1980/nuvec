@@ -91,6 +91,8 @@ mod inspection;
 pub use inspection::{
     CheckpointReport, Finding, Readiness, Selection, Shard, inspect, inspect_revision,
 };
+mod embed;
+pub use embed::{EmbedOptions, Embeddings};
 mod footprint;
 pub use footprint::{MemoryFootprint, footprint, footprint_with};
 pub mod dflash;
@@ -103,6 +105,8 @@ pub mod output;
 pub mod pipeline;
 pub mod quant;
 pub mod sample;
+mod serve;
+pub use serve::Batch;
 mod session;
 pub use session::Session;
 pub mod speculative;
@@ -119,7 +123,7 @@ pub use text::{Completion, LocalModel, TextGeneration};
 mod tokenizer_config;
 pub mod tuner;
 
-pub use batch::{Batcher, BatcherOptions, Event, RequestId};
+pub use batch::{Batcher, BatcherOptions, BatcherStats, Event, RequestId};
 #[cfg(feature = "chat")]
 pub use chat::{ChatTemplate, RenderOptions};
 pub use config::{
@@ -256,6 +260,16 @@ fn sanitize(
         "gpt_oss" => sanitize_gpt_oss(weights)?,
         "granitemoehybrid" | "lfm2" | "lfm2_moe" => sanitize_granite_lfm2(weights, config)?,
         _ => weights,
+    };
+    // Hugging Face's headless classes (`Qwen3Model`) save without the `model.` prefix, and
+    // without a head, whatever the configuration says.
+    let weights = match weights.contains_key("embed_tokens.weight") {
+        true => {
+            config.tie_word_embeddings = true;
+            let named = weights.into_iter().map(|(k, v)| (format!("model.{k}"), v));
+            named.collect()
+        }
+        false => weights,
     };
     let folded = config.qwen4.is_some() && model::qwen4::zero_centred(&weights);
     let mut weights: BTreeMap<String, Array> = weights

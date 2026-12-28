@@ -10,6 +10,7 @@ const messages = {
   unavailable: "Use a secure browser context with WebGPU enabled.",
   download: "Check the model URLs, their CORS headers and the connection, then load again.",
   storage: "Free browser storage, for example with deleteModel, then load again.",
+  memory: "The GPU ran out of memory. Close other GPU applications, or use a shorter prompt or a smaller maxTokens.",
   limits: "This WebGPU adapter cannot hold the packed embedding table.",
 };
 const failure = code => Object.assign(Error(messages[code] ??
@@ -133,9 +134,9 @@ export async function loadDecoder({ weights, tokenizer, checkpoint, signal, onPr
         Error(`Prompt uses ${promptTokens} tokens. Shorten it to ${maxPromptTokens} or fewer for maxTokens=${maxTokens}.`),
         { code: "context", promptTokens, maxPromptTokens, maxTokens }));
     } else if (data.error !== undefined) {
-      if (data.error !== "context" || call.loading)
-        return dispose(["checkpoint", "adapter", "limits", "unavailable"].includes(data.error) ? data.error : "runtime");
-      if (!call.stopping) call.finish(false, failure("context"));
+      if (!["context", "memory"].includes(data.error) || call.loading)
+        return dispose(["checkpoint", "adapter", "limits", "memory", "unavailable"].includes(data.error) ? data.error : "runtime");
+      if (!call.stopping) call.finish(false, failure(data.error));
     } else if (data.stopped === true && call.stopping) {
       call.finish(false, failure("cancelled"));
     } else if (typeof data.chunk === "string" && !call.loading) {

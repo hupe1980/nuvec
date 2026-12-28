@@ -21,6 +21,8 @@ use nuvec::{Array, Error, OpErrorKind};
 use pyo3::exceptions::{PyIndexError, PyMemoryError, PyOSError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 
+pyo3::import_exception!(queue, Full);
+
 /// The Python exception for an engine error, as MLX raises it: `[op] message`.
 pub(crate) fn error(e: Error) -> PyErr {
     match e {
@@ -37,6 +39,7 @@ pub(crate) fn error(e: Error) -> PyErr {
         Error::InvalidArgument(msg) => PyValueError::new_err(msg),
         Error::OutOfMemory { .. } => PyMemoryError::new_err(e.to_string()),
         Error::Io(msg) => PyOSError::new_err(msg),
+        Error::Busy(msg) => Full::new_err(msg),
         _ => PyRuntimeError::new_err(e.to_string()),
     }
 }
@@ -102,8 +105,8 @@ mod _native {
     #[pymodule_export]
     use crate::runtime::{
         _backend, _cli, _cuda_stats, _current_backend, _device_report, _inspect, _is_evaluated,
-        _lstsq, _metal_allocator, _set_backend, _transform, _validate, AttentionCache, Chunks,
-        Compiled, CustomFunction, Model, Session, Stream,
+        _lstsq, _metal_allocator, _set_backend, _transform, _validate, AttentionCache, Batch,
+        Chunks, Compiled, CustomFunction, Model, Session, Stream,
     };
 
     /// Pseudo-random number generation with explicit keys.

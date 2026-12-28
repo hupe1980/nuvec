@@ -57,11 +57,12 @@ fn configure(s: &TcpStream, timeout: Duration, peer: usize) -> Result<()> {
 
 impl Ring {
     /// Connects rank `rank` of the ring described by `nodes` (the addresses per rank),
-    /// authenticated with `key` when given and then, with `encrypt`, encrypted.
+    /// authenticated with `key` when given and then, with `encrypt`, encrypted. Connecting and
+    /// each transfer have a time limit of their own.
     pub(crate) fn connect(
         nodes: &[Vec<String>],
         rank: usize,
-        timeout: Duration,
+        [connecting, timeout]: [Duration; 2],
         key: Option<&crate::auth::Key>,
         encrypt: bool,
     ) -> Result<Self> {
@@ -78,7 +79,7 @@ impl Ring {
             ));
         }
         let (right, left) = ((rank + 1) % size, (rank + size - 1) % size);
-        let deadline = Instant::now() + timeout;
+        let deadline = Instant::now() + connecting;
         let listeners = nodes[rank]
             .iter()
             .map(|a| {
@@ -110,7 +111,7 @@ impl Ring {
                             }
                             Err(e) => return Err(peer_error(left, "accepting", e)),
                         };
-                        configure(&s, timeout, left)?;
+                        configure(&s, connecting, left)?;
                         let who = format!("rank {left}");
                         let expected = Some(left as u64);
                         match crate::auth::accept(&s, key, encrypt, rank as u64, expected, &who) {
@@ -136,7 +137,7 @@ impl Ring {
                             Err(_) => thread::sleep(Duration::from_millis(20)),
                         }
                     };
-                    configure(&s, timeout, right)?;
+                    configure(&s, connecting, right)?;
                     let who = format!("rank {right}");
                     let keys =
                         crate::auth::connect(&s, key, encrypt, rank as u64, right as u64, &who)?;

@@ -639,12 +639,73 @@ fn generation_follows_the_grammar() {
         };
         let error = generate(&model, &prompt, refused).unwrap_err().to_string();
         assert!(error.contains("min_tokens"), "{error}");
-        let mut batcher =
-            nuvec_lm::Batcher::new(&model, nuvec_lm::BatcherOptions::default()).unwrap();
-        let error = batcher
-            .submit(prompt.to_vec(), options(&regex(20, 25, 6), 50, 0.0))
-            .unwrap_err();
-        assert!(error.to_string().contains("Batcher"), "{error}");
+        // In a batch, next to requests without a grammar and one whose grammar has nothing the
+        // model could write, each gives what it gives alone.
+        let stuck = {
+            let words = (0..vocab).map(|id| vec![b'a' + (id % 26) as u8]).collect();
+            let other = GrammarCompiler::from_vocabulary(words, Specials::default(), &[]).unwrap();
+            let mut constraint = other.compile(&Grammar::Regex("ab".into())).unwrap();
+            constraint.accept(0).unwrap();
+            constraint.accept(1).unwrap();
+            constraint
+        };
+        assert!(stuck.is_done());
+        let exact = |options| GenerateOptions {
+            row_exact: true,
+            ..options
+        };
+        let requests = [
+            options(&regex(20, 25, 6), 50, 0.0),
+            GenerateOptions {
+                max_tokens: 9,
+                ..GenerateOptions::default()
+            },
+            options(&regex(20, 25, 9), 50, 1.0),
+            GenerateOptions {
+                constraint: Some(stuck),
+                ..GenerateOptions::default()
+            },
+            options(&regex(30, 60, 20), 7, 1.0),
+            GenerateOptions {
+                seed: Some(5),
+                max_tokens: 30,
+                sampler: Sampler {
+                    temperature: 0.7,
+                    ..Sampler::default()
+                },
+                ..GenerateOptions::default()
+            },
+        ]
+        .map(exact);
+        let mut batcher = nuvec_lm::Batcher::new(
+            &model,
+            nuvec_lm::BatcherOptions {
+                max_batch: 5,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for options in &requests {
+            batcher.submit(prompt.to_vec(), options.clone()).unwrap();
+        }
+        let mut got = vec![(Vec::new(), None); requests.len()];
+        while batcher.is_busy() {
+            for event in batcher.step() {
+                match event {
+                    nuvec_lm::Event::Token { id, token } => got[id].0.push(token),
+                    nuvec_lm::Event::Finished { id, reason, .. } => got[id].1 = Some(reason),
+                }
+            }
+        }
+        for (i, (options, (ids, reason))) in requests.into_iter().zip(got).enumerate() {
+            let reason = reason.unwrap();
+            if i == 3 {
+                assert!(matches!(reason, FinishReason::Error(_)), "{reason:?}");
+                assert!(ids.is_empty());
+                continue;
+            }
+            assert_eq!((ids, reason), run(options), "request {i}");
+        }
     });
 }
 

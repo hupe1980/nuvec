@@ -18,18 +18,18 @@ use crate::cuda_bounds::{elements, fits};
 const BLOCK: usize = 256;
 
 /// A kernel argument.
-enum Param {
+pub(super) enum Param {
     Pointer(u64),
     Word(u32),
     Words([u32; MAX_DIMS]),
     Double(f64),
 }
 
-fn invalid(what: &str) -> CudaError {
+pub(super) fn invalid(what: &str) -> CudaError {
     CudaError::InvalidArgument(what.into())
 }
 
-fn word(n: usize) -> Result<Param> {
+pub(super) fn word(n: usize) -> Result<Param> {
     u32::try_from(n)
         .map(Param::Word)
         .map_err(|_| invalid("an extent exceeds 2^32"))
@@ -53,7 +53,7 @@ fn shape(s: &[usize]) -> Param {
 }
 
 /// The address of `n` dense elements of `size` bytes from element `offset`.
-fn dense((buffer, offset): (&Buffer, usize), n: usize, size: usize) -> Result<Param> {
+pub(super) fn dense((buffer, offset): (&Buffer, usize), n: usize, size: usize) -> Result<Param> {
     if !fits(buffer.len() / size, offset, n, None) {
         return Err(invalid("a dense operand exceeds its buffer"));
     }
@@ -78,7 +78,7 @@ fn viewed(view: &View<'_>, n: usize, dims: &[usize], size: usize) -> Result<Para
 
 impl Device {
     /// Launches the kernel that `key` identifies and `generate` writes.
-    fn run(
+    pub(super) fn run(
         &'static self,
         key: impl Hash,
         generate: impl FnOnce(&str) -> Kernel,

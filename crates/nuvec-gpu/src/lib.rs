@@ -43,6 +43,8 @@
 
 #[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
 mod cuda_bounds;
+#[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
+mod cuda_cache;
 mod error;
 mod info;
 mod memory;

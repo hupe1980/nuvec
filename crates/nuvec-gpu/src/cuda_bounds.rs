@@ -318,7 +318,18 @@ mod tests {
         for dtype in [DType::F32, DType::F16, DType::BF16] {
             for width in [64, 128, 256] {
                 check(ptx::norm_rope(dtype, width, true), &[1, 2, 14, 15]);
-                check(ptx::step_attention(dtype, width), &[1, 2, 3, 9]);
+                for parts in [false, true] {
+                    check(ptx::step_attention(dtype, width, parts), &[1, 2, 3, 9]);
+                    check(ptx::decode_attention(dtype, width, parts), &[1, 2, 3, 13]);
+                }
+                check(ptx::merge_attention(dtype, width), &[1]);
+                if dtype != DType::F32 || width <= ptx::PREFILL_FEATURES {
+                    for parts in [false, true] {
+                        let split = dtype == DType::F32;
+                        let kernel = ptx::prefill_attention(dtype, width, split, parts);
+                        check(kernel, &[1, 2, 3, 13]);
+                    }
+                }
             }
         }
     }

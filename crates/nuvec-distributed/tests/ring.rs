@@ -598,13 +598,15 @@ fn a_single_process_runs_unchanged() {
     assert!(distributed::send(&x, 1, None).eval().is_err());
 }
 
-/// A rank that never starts: `init` fails naming it, within the timeout.
+/// A rank that never starts: `init` fails naming it, within the time to connect.
 #[test]
 fn a_rank_that_never_starts_fails_init() {
     if std::env::var(CHILD).is_ok() {
         return;
     }
-    let options = nuvec_distributed::Options::default().timeout(Duration::from_secs(1));
+    let options = nuvec_distributed::Options::default()
+        .timeout(Duration::from_secs(600))
+        .connect_timeout(Duration::from_secs(1));
     // Free ports, chosen again when a parallel test takes one between the probe and the bind.
     for _ in 0..5 {
         let ports: Vec<u16> = (0..2)

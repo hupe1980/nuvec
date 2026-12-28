@@ -51,9 +51,12 @@ type AllGather = Arc<dyn Fn(&[u8]) -> Result<Vec<u8>> + Send + Sync>;
 #[derive(Clone)]
 #[non_exhaustive]
 pub struct Options {
-    /// How long connecting and every transfer may wait for a peer before failing with an
-    /// error naming it. Default 30 s (`NUVEC_DISTRIBUTED_TIMEOUT`, in seconds, for `init`).
+    /// How long every transfer may wait for a peer before failing with an error naming it, and
+    /// connecting unless [`Options::connect_timeout`] says otherwise. Default 30 s
+    /// (`NUVEC_DISTRIBUTED_TIMEOUT`, in seconds, for `init`).
     pub timeout: Duration,
+    /// How long connecting may wait for a peer. Default: `timeout`.
+    pub connect_timeout: Option<Duration>,
     side_channel: Option<AllGather>,
     key: crate::auth::Secret,
 }
@@ -62,6 +65,7 @@ impl std::fmt::Debug for Options {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Options")
             .field("timeout", &self.timeout)
+            .field("connect_timeout", &self.connect_timeout)
             .field(
                 "side_channel",
                 &self.side_channel.as_ref().map(|_| "custom"),
@@ -75,6 +79,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             timeout: Duration::from_secs(30),
+            connect_timeout: None,
             side_channel: None,
             key: crate::auth::Secret::default(),
         }
@@ -85,6 +90,12 @@ impl Options {
     /// Sets the timeout.
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    /// Sets how long connecting may wait, where transfers may take longer.
+    pub fn connect_timeout(mut self, timeout: Duration) -> Self {
+        self.connect_timeout = Some(timeout);
         self
     }
 
@@ -145,7 +156,7 @@ fn connect(
                 config.rank(),
                 config.size(),
                 coordinator,
-                options.timeout,
+                options.connect_timeout.unwrap_or(options.timeout),
                 options.key.key()?.as_ref(),
             )?))
         }

@@ -2,6 +2,7 @@
 
 import itertools
 import json
+import queue
 import shutil
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -128,6 +129,64 @@ def test_lm(tmp_path):
     next(running)
     with pytest.raises(ValueError, match="another answer"):
         model.generate("a", session=session)
+
+
+def test_batch(tmp_path):
+    base = Path(__file__).resolve().parents[2] / "crates/nuvec-lm/tests/fixtures/qwen3_f32"
+    for file in ("config.json", "model.safetensors"):
+        shutil.copy(base / file, tmp_path / file)
+    (tmp_path / "tokenizer.json").write_text(
+        '{"pre_tokenizer":{"type":"ByteLevel"},"model":{"type":"BPE","vocab":{"a":3,"b":27,"Ċ":77},"merges":[]}}'
+    )
+    (tmp_path / "chat_template.jinja").write_text(
+        "{% for m in messages %}{{ m.content }}{% endfor %}"
+    )
+    model, tokenizer = nv.lm.load(tmp_path)
+    vectors = model.embed(["ab", "b", "ab" * 9], dimensions=8)
+    assert (vectors.shape, vectors.dtype) == ((3, 8), nv.float32)
+    assert nv.allclose((vectors * vectors).sum(1), nv.ones(3), atol=1e-5)
+    assert nv.allclose(model.embed(["b"], dimensions=8)[0], vectors[1], atol=1e-5)
+    with pytest.raises(TypeError):
+        model.embed("ab")
+    with pytest.raises(ValueError, match="no prompts"):
+        model.embed(["ab"], prompt="query")
+    asks = [[{"role": "user", "content": "ab" * n}] for n in range(1, 9)]
+    alone = [model.generate(a, max_tokens=6, regex="[ab]{4}") for a in asks]
+    with model.batch(max_batch=4) as batch, ThreadPoolExecutor(8) as threads:
+        together = threads.map(lambda a: batch.generate(a, max_tokens=6, regex="[ab]{4}"), asks)
+        for one, other in zip(alone, together, strict=True):
+            assert (one.text, one.finish_reason) == (other.text, other.finish_reason)
+            assert len(one.text) == 4
+        stats = batch.stats()
+        assert stats["running"] == stats["waiting"] == 0
+        assert stats["generated_tokens"] == sum(a.generated_tokens for a in alone)
+        session = model.session()
+        for _ in batch.stream("abab", max_tokens=1000, session=session):
+            break
+        assert session.tokens >= 4
+        with pytest.raises(ValueError, match="min_tokens"):
+            batch.stream("a", max_tokens=1, min_tokens=2)
+        rest = batch.stream("ab", max_tokens=50)
+    assert [c.completion for c in rest][-1].generated_tokens <= 50
+    with pytest.raises(ValueError, match="closed"):
+        batch.generate("a")
+    with model.batch(max_batch=1, max_waiting=1) as small, pytest.raises(queue.Full):
+        _running = [small.stream("a", max_tokens=1000) for _ in range(9)]
+
+    prompts = [tokenizer.encode("ab" * n) for n in (1, 3, 2)]
+    sampler = nv.lm.make_sampler(temp=0)
+    answers = nv.lm.batch_generate(
+        model, tokenizer, prompts, [4, 1, 3], sampler=sampler, return_token_ids=True
+    )
+    for prompt, n, text, ids in zip(
+        prompts, (4, 1, 3), answers.texts, answers.token_ids, strict=True
+    ):
+        steps = nv.lm.stream_generate(model, tokenizer, prompt, n)
+        assert ids == [r.token for r in steps if r.finish_reason != "stop"]
+        assert text == tokenizer.decode(ids)
+    assert answers.stats.prompt_tokens == 12
+    with pytest.raises(ValueError, match="2 max_tokens for 3"):
+        nv.lm.batch_generate(model, tokenizer, prompts, [1, 2])
 
 
 def test_sampling_options(tmp_path):

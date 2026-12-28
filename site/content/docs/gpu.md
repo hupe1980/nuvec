@@ -126,9 +126,9 @@ If a CUDA evaluation fails, discard its outputs. To retry on CPU, rebuild the gr
 
 ### Can I run a quantized decoder on CUDA?
 
-Yes: every [model family](@/docs/llm.md) runs, from Rust ([example](@/docs/llm.md#run-a-model-on-cuda)) and [Python](@/docs/python.md#inspect-and-run-a-local-model), and [`Batcher`](@/docs/serving.md) serves many requests at once. Weights stay packed, activations and the key/value cache keep the checkpoint's half precision, and sums accumulate in float32. The same prompt can produce different text on CPU, Metal and CUDA because their arithmetic differs.
+Yes: every [model family](@/docs/llm.md) runs, from Rust ([example](@/docs/llm.md#run-a-model-on-cuda)) and [Python](@/docs/python.md#inspect-and-run-a-local-model), and [`Batch`](@/docs/serving.md) serves many requests at once. Weights stay packed, activations and the key/value cache keep the checkpoint's half precision, and sums accumulate in float32. The same prompt can produce different text on CPU, Metal and CUDA because their arithmetic differs.
 
-`nuvec::memory::cuda_device_info()?` reports the name, UUID, compute capability, and total and free device bytes for ordinal zero without changing selection. It can initialize the runtime. `driver_release` is the installed NVIDIA release, or `None` if unavailable. The integer `driver_version` is the CUDA API level, for example 13020 for CUDA 13.2. `nv.device_info()` has the same facts in Python.
+`nuvec::memory::cuda_device_info()?` reports the name, UUID, compute capability, and total and free device bytes for ordinal zero without changing selection. It can initialize the runtime. `driver_release` is the installed NVIDIA release, or `None` if unavailable. `integrated` says whether the GPU shares the system's memory, as on DGX Spark and Jetson. The integer `driver_version` is the CUDA API level, for example 13020 for CUDA 13.2. `nv.device_info()` has the same facts in Python.
 
 Fast attention kernels cover heads of 64, 128 and 256 features in float32, float16 and bfloat16: unmasked, or causal with at least as many keys as queries, a sliding window and attention sinks included. They stream the softmax, so no score matrix is stored, and read a [growing cache](@/docs/neural-networks.md#how-do-i-cache-attention-keys-and-values) in place. Mask arrays and other widths run as matrix products and a softmax, which store the scores.
 
@@ -157,7 +157,7 @@ fn project() -> Result<()> {
 
 Run `project()` on CPU for a reference. Use `nuvec::with_stream(nuvec::Device::from_backend("cuda")?, project)?` for the GPU. Sums stay in float32 and are rounded once to the output dtype.
 
-From nine rows, packed products and attention at widths 64 and 128 use the tensor cores. Up to eight rows use kernels whose bits do not depend on the number of rows. See [precision](#which-precision-does-cuda-use) and [Python packing and reuse](@/docs/python.md#reuse-packed-weights).
+From nine rows, packed products and attention over heads of 64, 128 or 256 features use the tensor cores (256 in half types), and attention from two queries over long contexts. Fewer rows have kernels of their own; under `with_row_exact`, the bits of up to eight do not depend on the number of rows. See [precision](#which-precision-does-cuda-use) and [Python packing and reuse](@/docs/python.md#reuse-packed-weights).
 
 ### Does nuvec fuse kernels on CUDA?
 

@@ -5,7 +5,8 @@
 use half::{bf16, f16};
 use nuvec_gpu::cuda::arrays::{self, Axis};
 use nuvec_gpu::cuda::elementwise::Element;
-use nuvec_gpu::cuda::kernels::{self, Attention, View};
+use nuvec_gpu::cuda::kernels::{self, Attention, Stack, View};
+use nuvec_gpu::cuda::layers;
 use nuvec_gpu::cuda::ptx::DType;
 use nuvec_gpu::cuda::{Buffer, Combine, Device, Format, Packing, Tile};
 
@@ -287,6 +288,89 @@ fn check_product(d: &'static Device, m: usize, n: usize, k: usize, repeats: usiz
     }
 }
 
+/// Blocks nobody asks for leave a full cache, and the sizes in use stay.
+#[test]
+fn a_full_cache_serves_the_sizes_in_use() {
+    let Some(d) = device() else { return };
+    const MIB: usize = 1 << 20;
+    d.clear_cache();
+    let old = d.set_cache_limit(64 * MIB);
+    drop([(); 40].map(|()| Buffer::new(d, 3 * MIB).unwrap()));
+    let step = || drop([1, 2, 4, 8].map(|n| Buffer::new(d, n * MIB).unwrap()));
+    (0..20).for_each(|_| step());
+    let before = d.memory().system_allocations;
+    (0..1000).for_each(|_| step());
+    let after = d.memory();
+    d.set_cache_limit(old);
+    assert_eq!(after.system_allocations, before);
+    assert!(after.cache <= 64 * MIB);
+}
+
+fn pair(out: &mut [Buffer]) -> [&mut Buffer; 2] {
+    let [a, b] = out else { panic!("two outputs") };
+    [a, b]
+}
+
+/// Nothing is launched if an operand or output is one element short.
+#[test]
+fn layers_stay_inside_their_buffers() {
+    let Some(d) = device() else { return };
+    let ty = DType::F32;
+    // Runs with all operands whole, and with each a value short.
+    let check = |sizes: &[usize], f: &dyn Fn(&mut [Buffer]) -> bool| {
+        for short in (0..=sizes.len()).rev() {
+            let buffer =
+                |(i, &n): (usize, &usize)| upload(d, ty, &vec![0.5; n - usize::from(i == short)]);
+            let mut all: Vec<Buffer> = sizes.iter().enumerate().map(buffer).collect();
+            assert_eq!(f(&mut all), short == sizes.len(), "operand {short}");
+        }
+    };
+    let of = layers::GatedDelta {
+        dtype: ty,
+        small: [ty; 3],
+        width: 32,
+        wide_gate: true,
+        steps: true,
+    };
+    let dims = layers::DeltaDims {
+        batch: 2,
+        length: 3,
+        heads: [1, 2],
+        values: 5,
+    };
+    let state = 2 * 2 * 5 * 32;
+    let sizes = [60, 3 * state, 192, 192, 60, 384, 12, state];
+    check(&sizes, &|all| {
+        let (out, inputs) = all.split_at_mut(2);
+        let operands = std::array::from_fn(|i| (&inputs[i], 0));
+        layers::gated_delta(d, of, pair(out), operands, dims).is_ok()
+    });
+    check(&[42, 18, 42, 12, 18], &|all| {
+        let (out, inputs) = all.split_at_mut(2);
+        let operands = std::array::from_fn(|i| (&inputs[i], 0));
+        layers::causal_conv(d, ty, true, pair(out), operands, [2, 7, 3, 4]).is_ok()
+    });
+    check(&[15, 15, 5, 1], &|all| {
+        let (out, rest) = all.split_at_mut(1);
+        let scales = [((&rest[1], 0), false), ((&rest[2], 0), true)];
+        layers::layer_norm(d, ty, &mut out[0], (&rest[0], 0), scales, [3, 5], 1e-5).is_ok()
+    });
+    let mut out = [(); 2].map(|()| upload(d, ty, &[0.; 64]));
+    let x = upload(d, ty, &[0.; 64]);
+    for (width, heads) in [
+        (0, [1, 1]),
+        (33, [1, 1]),
+        (512, [1, 1]),
+        (32, [2, 3]),
+        (32, [0, 1]),
+    ] {
+        let of = layers::GatedDelta { width, ..of };
+        let dims = layers::DeltaDims { heads, ..dims };
+        let [y, next] = out.each_mut();
+        assert!(layers::gated_delta(d, of, [y, next], [(&x, 0); 6], dims).is_err());
+    }
+}
+
 /// Nothing is launched on a view, index axis or extent that leaves its buffer.
 #[test]
 fn operands_stay_inside_their_buffers() {
@@ -339,6 +423,23 @@ fn operands_stay_inside_their_buffers() {
     let [codes, scales] = [(&x, 0), (&x, 0)];
     assert!(arrays::unpack(d, packed, &mut out, codes, scales, Some(scales), 32).is_err());
     assert!(arrays::small_products(d, ty, &mut out, codes, codes, [2, 2, 1, 2]).is_err());
+
+    let mut product = |count, steps| {
+        let dims = (1, 1, 2);
+        let stack = Stack { count, steps };
+        kernels::gemm_stack(d, ty, (&mut out, 0), [codes; 2], false, dims, false, stack)
+    };
+    for (count, steps) in [
+        (0, [0; 2]),
+        (3, [2, 0]),
+        (3, [0, 2]),
+        (7, [0; 2]),
+        (usize::MAX, [2; 2]),
+    ] {
+        assert!(product(count, steps).is_err(), "{count} {steps:?}");
+    }
+    product(2, [2, 0]).unwrap();
+    assert_eq!(download(d, ty, &out)[..2], [2., 2.]);
 
     let weight = upload(d, ty, &[2., 3.]);
     let mut short = Buffer::new(d, 15).unwrap();
@@ -592,6 +693,11 @@ fn prefill_attention() {
         (33, 40),
         (40, 129),
         (130, 130),
+        // Keys for several stretches: the last one short, and rows that see none of it.
+        // Few queries with many scores.
+        (8, 1400),
+        (9, 521),
+        (17, 1100),
     ];
     let types = [
         (64, DType::F32),
@@ -599,6 +705,9 @@ fn prefill_attention() {
         (128, DType::BF16),
         (128, DType::F16),
         (64, DType::F16),
+        (256, DType::BF16),
+        (256, DType::F16),
+        (256, DType::F32),
     ];
     for ((width, dtype), (nq, nk)) in types.into_iter().flat_map(|w| shapes.map(|n| (w, n))) {
         // Half types take values on a grid they hold. F32 takes all bits.
@@ -633,6 +742,7 @@ fn prefill_attention() {
             (true, false, Some(1), false),
             (true, false, Some(5), true),
             (true, false, Some(23), false),
+            (true, false, Some(600), true),
         ] {
             let mut out = upload(d, dtype, &vec![-9.; q.len() + 64]);
             let dims = [batch, heads, kv, nq, nk, width];
@@ -651,7 +761,7 @@ fn prefill_attention() {
             let half = dtype != DType::F32;
             let tolerance = if half {
                 6e-3
-            } else if nq < 9 {
+            } else if nq < 9 && nk < 1000 {
                 1e-5
             } else if !tf32 {
                 // Tensor cores truncate: each of a score's 48 sums loses up to 2^-23 of it, all
@@ -898,6 +1008,9 @@ fn split_decode_attention() {
         (128, DType::F32),
         (128, DType::BF16),
         (128, DType::F16),
+        (256, DType::F32),
+        (256, DType::BF16),
+        (256, DType::F16),
     ];
     for ((width, dtype), n) in types.into_iter().flat_map(|w| lengths.map(|n| (w, n))) {
         // Values on the bf16 grid give both types the same reference.

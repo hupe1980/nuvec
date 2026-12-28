@@ -256,7 +256,7 @@ fn append(buffer: &mut Option<Array>, used: i32, new: &Array) {
     *buffer = Some(match buffer.take() {
         Some(b) if end <= b.shape()[2] => b.at((.., .., used..end)).set(new),
         old => {
-            let pad = (end + CACHE_STEP - 1) / CACHE_STEP * CACHE_STEP - end;
+            let pad = roomy(end as usize) as i32 - end;
             grow(old, (0, used), new, pad)
         }
     });

@@ -85,6 +85,8 @@ print(model.generate(messages, enable_thinking=False).text)
 
 `stream` yields the answer as it is generated. Reasoning and [tool calls](https://hupe1980.github.io/nuvec/docs/python/#how-do-i-call-tools-from-python) arrive apart from the text, and a string is completed as it is. `session=model.session()` makes the model read only what is new in a [longer conversation](https://hupe1980.github.io/nuvec/docs/python/#how-do-i-keep-a-conversation-fast), and `schema=` gives [JSON that fits a schema](https://hupe1980.github.io/nuvec/docs/python/#how-do-i-get-json-that-fits-a-schema).
 
-`load` downloads a model once into the Hugging Face cache. `LocalModel(source)` opens a directory or a cached model and never uses the network. mlx-lm's `generate` and `stream_generate` are in `nuvec.lm` too.
+`load` downloads a model once into the Hugging Face cache. `LocalModel(source)` opens a directory or a cached model and never uses the network. mlx-lm's `generate`, `stream_generate` and `batch_generate` are in `nuvec.lm` too.
+
+`model.batch()` answers the [requests of many threads](https://hupe1980.github.io/nuvec/docs/serving/) together, with the model's methods. `model.embed(texts)` gives one vector per text for [search](https://hupe1980.github.io/nuvec/docs/llm/#how-do-i-search-my-own-texts).
 
 [Python guide](https://hupe1980.github.io/nuvec/docs/python/) · [Chronos-2 forecasting](https://hupe1980.github.io/nuvec/docs/forecasting/) · [Source and issues](https://github.com/hupe1980/nuvec)

@@ -1,38 +1,123 @@
 +++
-title = "Serve many LLM requests: continuous batching in Rust"
-description = "How to serve several people from one local LLM in Rust: continuous batching with a memory limit, follow-up questions that start at once, and your own scheduler."
+title = "Serve many LLM requests: continuous batching in Rust, Python and Node.js"
+description = "Serve several people from one local LLM in Rust, Python or Node.js: continuous batching with shared prompts, JSON schemas, tool calls and a memory limit."
 weight = 95
 [extra]
 group = "Libraries"
 +++
 
-`Batcher` decodes many requests in one forward pass per step, and new ones join while others run. It takes every [supported model](@/docs/llm.md#which-models-are-supported) on Metal and CUDA. nuvec contains no HTTP server; connect the batcher to yours.
+A batch answers many requests with one forward pass per step, and new ones join while others run. It has the methods of a model, so chat templates, reasoning, tool calls, schemas and sessions work the same. It takes every [supported model](@/docs/llm.md#which-models-are-supported) on Metal and CUDA. nuvec contains no HTTP server; connect the batch to yours.
 
 ## How do I serve several requests at once?
 
-Submit token IDs, then call `step` until nothing is left. Each step returns the new tokens and the requests that finished.
+Make one batch and call it from any number of threads or tasks.
+
+```python
+from concurrent.futures import ThreadPoolExecutor
+import nuvec as nv
+
+model = nv.lm.LocalModel("mlx-community/Qwen3-8B-4bit")
+questions = ["What is a monad?", "Who was Ada Lovelace?", "Why is the sky blue?"]
+with model.batch(max_batch=8) as batch, ThreadPoolExecutor(8) as threads:
+    asks = [[{"role": "user", "content": q}] for q in questions]
+    for answer in threads.map(batch.generate, asks):
+        print(answer.text)
+```
+
+```js
+import { load } from "nuvec/lm";
+
+const model = await load("mlx-community/Qwen3-8B-4bit");
+const batch = model.batch({ maxBatch: 8 });
+const questions = ["What is a monad?", "Who was Ada Lovelace?", "Why is the sky blue?"];
+const answers = await Promise.all(questions.map(content => batch.generate([{ role: "user", content }])));
+for (const { text } of answers) console.log(text);
+await batch.close();
+```
+
+```rust,no_run
+use nuvec::lm::{Batch, BatcherOptions, LocalModel, chat::message};
+use std::sync::Arc;
+
+fn main() -> nuvec::Result<()> {
+    let model = Arc::new(LocalModel::open("mlx-community/Qwen3-8B-4bit")?);
+    let options = BatcherOptions { max_batch: 8, ..Default::default() };
+    let batch = Batch::new(model, options)?;
+    std::thread::scope(|threads| {
+        for question in ["What is a monad?", "Who was Ada Lovelace?"] {
+            let batch = &batch;
+            threads.spawn(move || {
+                let messages = [message("user", question)];
+                match batch.chat(&messages, Default::default(), Default::default()) {
+                    Ok(answer) => println!("{}", answer.output.text),
+                    Err(e) => eprintln!("{e}"),
+                }
+            });
+        }
+    });
+    Ok(())
+}
+```
+
+- **Streams:** `stream` (Rust: `stream_chat`, `stream_text`) yields text, reasoning and tool calls of its own request as they come. In async Rust, poll it with `std::future::poll_fn(|cx| stream.poll_next(cx))`.
+- **Cancelling:** leaving the loop over a stream, or dropping it, cancels the request and frees its memory and session.
+- **Errors:** a wrong request fails at the call and disturbs no other one.
+- **Too many requests:** `max_waiting` requests wait at most. The next one gets `Error::Busy` in Rust, `queue.Full` in Python and `code` `"QueueFull"` in Node.js, which a server answers with status 503.
+- **Metrics:** `stats()` counts waiting, reading and running requests, the bytes of their state, and prompt, cached and generated tokens.
+
+For a fixed list of prompts, Python has mlx-lm's `nv.lm.batch_generate(model, tokenizer, prompts, max_tokens)`.
+
+## What happens when a long prompt arrives?
+
+The others go on. A prompt is read a few layers at a time between their tokens, for about as long as a token takes. Turns alternate between the oldest prompt and the one with the least left, so short questions pass long documents and none waits forever.
+
+On an M4 Pro with Qwen3-8B-4bit, a running answer gets a token every 52 ms while a prompt of 8,000 tokens is read beside it (19 ms without). That prompt takes 30 s to its first token instead of 18 s.
+
+## Are shared prompts read once?
+
+Yes. A request that starts like another one, running or finished, goes on from a copy of its state. This covers system prompts, tool definitions, documents and earlier turns, without any setting. With 2,000 shared tokens, the second request gets its first token after 0.1 s instead of 4 s (Qwen3-8B-4bit, M4 Pro). `cached_tokens` says how much was not read again.
+
+The state of the last `shared_prefixes` finished requests is kept as long as nobody needs the memory. To keep one conversation for certain, give it a [session](@/docs/llm.md#how-do-i-keep-a-conversation-fast).
+
+If your clients must not find out what others have sent, set `shared_prefixes` to 0: how fast an answer starts tells whether its prompt was known.
+
+## How do I limit the memory?
+
+| Option | Default | Meaning |
+|---|---|---|
+| `max_batch` | 32 | Requests that run at once |
+| `max_waiting` | 1,024 | Requests that wait |
+| `shared_prefixes` | 16 | Finished requests whose state is kept for others |
+| `memory` | 90% of what is free once the model is loaded | Bytes for all state: keys, values, recurrent states and the room they grow by |
+
+Node.js spells them `maxBatch`, `maxWaiting`, `sharedPrefixes` and `memory`. Rust also has `memory_fraction`, and `micro_batches` for a [pipelined model](@/docs/llm.md#several-macs-pipeline-parallelism).
+
+At the limit, kept state goes first. Then the newest request goes back to the queue and is read again later, with the tokens it has produced. One that no longer fits even alone ends with an error (`FinishReason::CacheFull`).
+
+## Does batching change the answers?
+
+It can change a request's low bits, and so now and then a token, as with mlx-lm's `BatchGenerator`: matrix products choose their kernel by the number of rows. In Rust, `GenerateOptions::row_exact` gives a request exactly the tokens it gets alone. While it is queued or running, every step runs row-exact, which costs throughput, and it shares no prompts.
+
+A batch does not draft with a prediction head, as a single request may.
+
+## How do I step a batch myself?
+
+`Batcher` is the loop below `Batch`, for a program that owns its thread. It takes token IDs and the same options.
 
 ```rust,no_run
 use nuvec::lm::{Batcher, BatcherOptions, Event, GenerateOptions, load};
 
 fn main() -> nuvec::Result<()> {
     let (model, _tokenizer) = load("mlx-community/Qwen3-0.6B-4bit")?;
-    let prompts: Vec<Vec<u32>> = vec![vec![9707, 11], vec![785, 6722, 315]];
-    let mut batcher = Batcher::new(
-        &model,
-        BatcherOptions {
-            max_batch: 8,
-            ..Default::default()
-        },
-    )?;
-    for prompt in prompts {
+    let mut batcher = Batcher::new(&model, BatcherOptions::default())?;
+    for prompt in [vec![9707, 11], vec![785, 6722, 315]] {
         batcher.submit(prompt, GenerateOptions::default())?;
     }
     while batcher.is_busy() {
-        for event in batcher.step()? {
+        for event in batcher.step() {
             match event {
-                Event::Token { id, token } => { /* stream it */ }
-                Event::Finished { id, reason } => { /* done */ }
+                Event::Token { id, token } => println!("{id}: {token}"),
+                Event::Finished { id, reason, .. } => println!("{id}: {reason:?}"),
             }
         }
     }
@@ -40,52 +125,11 @@ fn main() -> nuvec::Result<()> {
 }
 ```
 
-Each request ends as it would alone: at an end-of-sequence token, a stop or its `max_tokens`. Each can have its own sampler, stops and [quantized cache](@/docs/llm.md#quantized-kv-caches).
-
-- `submit` rejects empty prompts, prompts that could never fit and invalid options.
-- `cancel(id)` ends a waiting or running request at the next step, with `FinishReason::Cancelled`.
-- A request that fails finishes with `Error`, which holds the `nuvec::Error` (`is_oom()` tells out-of-memory apart). The others go on.
-
-## How do I limit the memory?
-
-`BatcherOptions` holds the limits:
-
-| Option | Default | Meaning |
-|---|---|---|
-| `max_batch` | 32 | Requests decoded together at most |
-| `memory` | from `memory_fraction` | Bytes for the state of all running requests: keys, values, recurrent states and the room caches grow by |
-| `memory_fraction` | 0.9 | Share of the memory left once the model is loaded |
-| `micro_batches` | one per stage | Steps in flight on a [pipelined model](@/docs/llm.md#several-macs-pipeline-parallelism) |
-
-`memory_limit()` and `nbytes()` give the limit and what is in use. At the limit, the newest request goes back to the queue and is read again later, with the tokens it has produced. A request that no longer fits even alone finishes with `CacheFull`.
-
-## How does a follow-up question start at once?
-
-`take(id)` gives a finished request's `Context`: the tokens it has read and the state after them. `submit_from(context, prompt, options)` goes on from it, so only the tokens after their shared start are read.
-
-```rust,no_run
-use nuvec::lm::{Batcher, GenerateOptions, RequestId};
-
-fn follow_up(
-    batcher: &mut Batcher<'_>,
-    finished: RequestId,
-    conversation: Vec<u32>, // every token so far and the new question
-) -> nuvec::Result<RequestId> {
-    let options = GenerateOptions::default();
-    match batcher.take(finished) {
-        Some(context) => batcher.submit_from(context, conversation, options),
-        None => batcher.submit(conversation, options),
-    }
-}
-```
-
-## Does batching change the answers?
-
-It can change a request's low bits, and so now and then a token, as with mlx-lm's `BatchGenerator`: matrix products choose their kernel by the number of rows. Set `GenerateOptions::row_exact` for a request that must give exactly the tokens it gives alone. While it is queued or running, every step runs row-exact, which costs throughput.
+`cancel(id)` ends a request at the next step. One that fails finishes with `FinishReason::Error`, which holds the `nuvec::Error`; the others go on. A model split over several machines needs a `Batcher` on each, with the same requests between the same steps.
 
 ## How do I write my own scheduler?
 
-`Batcher` decides which request runs next. If your program decides, give each conversation a `Context`: the tokens a model has read and its state after them.
+A batch decides which request runs next. If your program decides, give each conversation a `Context`: the tokens a model has read and its state after them.
 
 ```rust,no_run
 use nuvec::lm::{Context, Hidden, Model};

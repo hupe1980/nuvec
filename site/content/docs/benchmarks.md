@@ -21,6 +21,17 @@ On an NVIDIA A40, nuvec 0.29.0 and mlx-lm 0.32.2 on MLX 0.33.0 with four-bit che
 | Qwen3-8B | 128 | 53.3 | 68.3 | 9.5 | 10.4 |
 | Qwen3-8B | 512 | 119.3 | 195.4 | 9.9 | 10.8 |
 
+Long conversations on an NVIDIA RTX 3090 Ti, nuvec 0.31.0 against the same mlx-lm, the better of two runs of 512 tokens, in tokens per second:
+
+| Model | Prompt tokens | Prompt: nuvec | mlx-lm | Decoding: nuvec | mlx-lm |
+|---|---:|---:|---:|---:|---:|
+| Qwen3-8B | 512 | 3,699 | 2,776 | 140 | 114 |
+| Qwen3-8B | 8,192 | 4,102 | 3,936 | 110 | 100 |
+| Qwen3-8B | 16,384 | 3,573 | 3,371 | 89 | 86 |
+| Qwen3.5-4B | 512 | 5,762 | 394 | 205 | 91 |
+| Qwen3.5-4B | 8,192 | 6,602 | 352 | 183 | 87 |
+| Qwen3.5-4B | 16,384 | 6,167 | 348 | 165 | 81 |
+
 To compare on your own GPU, alternate the two commands:
 
 ```sh

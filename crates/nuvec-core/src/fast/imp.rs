@@ -334,6 +334,10 @@ impl FastOp {
                     && caches.iter().all(small)
                     && on_gpu(x.dtype(), x.size())
             }
+            Self::CausalConv { .. } => {
+                x.dims()[1] + inputs[1].dims()[1] - 1 <= CAUSAL_CONV_WINDOW
+                    && on_gpu(x.dtype(), x.size())
+            }
             _ => on_gpu(x.dtype(), x.size()),
         }
     }
@@ -348,8 +352,16 @@ impl FastOp {
         }
         let last = x.shape.last().copied().unwrap_or(1);
         match self {
-            Self::RmsNorm { .. } | Self::AddRmsNorm { .. } => {
-                inputs.iter().all(|a| a.dtype == x.dtype)
+            Self::RmsNorm { .. }
+            | Self::AddRmsNorm { .. }
+            | Self::LayerNorm { .. }
+            | Self::CausalConv { .. } => inputs.iter().all(|a| a.dtype == x.dtype),
+            // `q, k, v` of one type, and gates, write strengths and states of any.
+            Self::GatedDelta { .. } => {
+                last.is_multiple_of(32)
+                    && last <= nuvec_gpu::cuda::KEY_FEATURES
+                    && inputs[1..3].iter().all(|a| a.dtype == x.dtype)
+                    && inputs[3..].iter().all(|a| float(a.dtype))
             }
             Self::Softmax { .. } => last <= 1024,
             Self::MoeRoute { .. } | Self::WeightedSum => true,
@@ -2664,7 +2676,7 @@ pub(crate) fn causal_conv1d(
     let inputs = vec![x.clone(), w.clone(), state.clone()];
     let op = FastOp::CausalConv { silu };
     let same = w.dtype() == x.dtype() && state.dtype() == x.dtype();
-    let mut out = if same && xs[1] + ws[1] - 1 <= CAUSAL_CONV_WINDOW {
+    let mut out = if same {
         record_or_fallback(op, inputs)?
     } else {
         op.fallback(&inputs)?
@@ -3876,14 +3888,14 @@ fn gated_delta_op(
         beta.clone(),
         state.clone(),
     ];
-    let kernel = on_gpu(q.dtype(), q.size())
+    let op = FastOp::GatedDelta { steps };
+    let kernel = op.has_kernel(&inputs)
         && q.dtype() == k.dtype()
         && q.dtype() == v.dtype()
         && dk % 32 == 0
         && [g, beta, state]
             .iter()
             .all(|a| matches!(a.dtype(), DType::F16 | DType::BF16 | DType::F32));
-    let op = FastOp::GatedDelta { steps };
     let mut out = if kernel {
         Array::from_op(Primitive::Fast(op), inputs)?
     } else {

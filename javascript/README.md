@@ -46,8 +46,10 @@ for await (const { text } of model.stream(messages, { maxTokens: 512 })) process
 - **Tools:** pass JSON schemas as `tools`. Each call arrives whole as a piece's `toolCall`, and `generate` lists them in `toolCalls`. Append the answer's `message` and a `{ role: "tool", content }` per call to continue.
 - **Structured output:** `schema` makes the text JSON that fits a JSON schema, and `regex` or `grammar` (Lark) constrain it likewise. `toolChoice: "required"`, or a tool's name, makes the model call with arguments that fit; `strict: true` holds the calls it makes on its own to their schemas. Reasoning stays free. [Grammars, cost and limits](https://hupe1980.github.io/nuvec/docs/llm/#how-do-i-get-output-that-fits-a-schema)
 - **Conversations:** a session keeps what the model has read, so that each turn runs only its new part. Create one with `const session = await model.session()` and pass it as `{ session }` with the whole conversation. `cachedTokens` counts what was reused, `session.save(file)` writes it, and `model.session(file)` reads it back.
+- **Several requests:** `model.batch()` has the same methods and runs what comes at the same time together; prompts that start alike are read once. `await batch.close()` ends it. [Memory, limits and metrics](https://hupe1980.github.io/nuvec/docs/serving/)
+- **Embeddings:** `await model.embed(texts)` gives one `Float32Array` of length 1 per text, with an embedding checkpoint. [Instructions and limits](https://hupe1980.github.io/nuvec/docs/llm/#how-do-i-search-my-own-texts)
 - **Options:** `temperature`, `topP`, `topK`, `minP`, penalties, `logitBias`, `seed` and `stop` mean what they do in mlx-lm. The default is the most likely token. An unknown option is an error.
-- **Stopping:** leave the loop or pass an `AbortSignal` as `signal`. Work runs off the main thread, and one model serves several streams at once. `model.dispose()` releases the weights after running streams end.
+- **Stopping:** leave the loop or pass an `AbortSignal` as `signal`. Work runs off the main thread. `model.dispose()` releases the weights after running streams end.
 
 ## Stream a completion in the browser
 

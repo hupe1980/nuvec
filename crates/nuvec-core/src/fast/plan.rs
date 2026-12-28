@@ -527,7 +527,16 @@ pub(crate) fn plan(key: &RouteKey) -> Result<Plan> {
             ];
             let causal = key.mask == MaskKind::Causal;
             let covered = causal || key.mask == MaskKind::None && key.window.is_none();
-            if covered && cuda_kernel(key.dtype, shapes, causal) {
+            // A thread has too few registers for the tensor cores' halves of a float32 head this
+            // wide, and the kernel for a few queries reads all keys for each.
+            let wide = key.dtype == DType::F32 && key.d > 128 && key.lq > 8;
+            if wide && key.cap.is_none() {
+                return plan(&RouteKey {
+                    cap: Some(WIDE_SCORES),
+                    ..*key
+                });
+            }
+            if covered && !wide && cuda_kernel(key.dtype, shapes, causal) {
                 return Ok(Plan {
                     route: Route::Tiled,
                     scratch: 0,
@@ -611,6 +620,10 @@ pub(crate) fn plan(key: &RouteKey) -> Result<Plan> {
     Ok(composed(rows, true))
 }
 
+/// Most bytes of scores at once of composed float32 attention over wide heads on CUDA.
+#[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
+const WIDE_SCORES: usize = 256 << 20;
+
 /// Whether CUDA's attention kernels take `(q, k, v)` of these shapes, without a mask or causal.
 #[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
 pub(crate) fn cuda_kernel<S: AsRef<[usize]> + ?Sized>(
@@ -690,6 +703,26 @@ fn cuda_attention_plan() {
     ] {
         let route = plan(&composed).unwrap().route;
         assert_eq!(route, Route::Composed { rows: 53 });
+    }
+    let wide = RouteKey {
+        d: 256,
+        dv: 256,
+        lq: 512,
+        lk: 8192,
+        mask: MaskKind::Causal,
+        ..key
+    };
+    let p = plan(&wide).unwrap();
+    assert!(matches!(p.route, Route::Composed { rows } if rows < 512));
+    assert!(p.max_intermediate <= WIDE_SCORES);
+    for kernel in [
+        RouteKey { lq: 8, ..wide },
+        RouteKey {
+            dtype: DType::BF16,
+            ..wide
+        },
+    ] {
+        assert_eq!(plan(&kernel).unwrap().route, Route::Tiled);
     }
     let windowed = RouteKey {
         sinks: true,

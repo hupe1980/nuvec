@@ -618,6 +618,19 @@ impl Model {
         })
     }
 
+    fn embed(
+        &self,
+        py: Python<'_>,
+        texts: Vec<String>,
+        prompt: Option<String>,
+        dimensions: Option<usize>,
+    ) -> PyResult<crate::array::PyArr> {
+        let options = nuvec::lm::EmbedOptions { prompt, dimensions };
+        py.detach(|| self.0.embed(&texts, &options))
+            .map(|e| e.vectors.into())
+            .map_err(error)
+    }
+
     fn decode(&self, py: Python<'_>, ids: Vec<u32>) -> String {
         py.detach(|| self.0.tokenizer().decode(&ids))
     }
@@ -722,9 +735,10 @@ impl Model {
 
     /// Starts answering `messages` (JSON) with the template's variables `template` (a JSON
     /// object), or completing `prompt` ([`Chunks`]). `constraint` is a kind of grammar and its
-    /// text: `schema`, `regex` or `grammar`, or `tools` and the tool choice.
+    /// text: `schema`, `regex` or `grammar`, or `tools` and the tool choice. `batch`: where to
+    /// run it, together with others.
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (prompt, messages, template, max_tokens, min_tokens, sampler, penalties, seed, stops, constraint, session))]
+    #[pyo3(signature = (prompt, messages, template, max_tokens, min_tokens, sampler, penalties, seed, stops, constraint, session, batch=None))]
     fn chunks(
         &self,
         py: Python<'_>,
@@ -739,6 +753,7 @@ impl Model {
         stops: Vec<String>,
         constraint: Option<(String, String)>,
         session: Option<&Session>,
+        batch: Option<&Batch>,
     ) -> PyResult<Chunks> {
         use nuvec::io::json::{Json, parse};
         use nuvec::lm::Grammar;
@@ -746,6 +761,7 @@ impl Model {
         (options.max_tokens, options.min_tokens, options.seed) = (max_tokens, min_tokens, seed);
         options.session = session.map(|s| s.checked(&self.0)).transpose()?;
         options.validate().map_err(error)?;
+        let batch = batch.map(Batch::open).transpose()?;
         py.detach(|| {
             options.stop = nuvec::lm::Stop::strings(self.0.tokenizer(), stops)?;
             let grammar = match &constraint {
@@ -761,11 +777,12 @@ impl Model {
                 options.constraint = Some(self.0.constraint(&grammar)?);
             }
             if let Some(prompt) = prompt {
-                return self.0.stream_text(prompt, options).map(|text| {
-                    let parser =
-                        OutputParser::new(OutputFormat::default(), Specials::default(), &[]);
-                    text.parsed(parser).into_owned()
-                });
+                let text = match &batch {
+                    Some(batch) => batch.stream_text(prompt, options),
+                    None => self.0.stream_text(prompt, options),
+                };
+                let plain = OutputParser::new(OutputFormat::default(), Specials::default(), &[]);
+                return text.map(|text| text.parsed(plain).into_owned());
             }
             let Json::Array(messages) = parse(messages.as_bytes())? else {
                 return Err(Error::InvalidArgument("messages must be a list".into()));
@@ -787,9 +804,13 @@ impl Model {
                     };
                 }
             }
-            self.0
-                .stream_chat(&messages, render, options)
-                .map(|chat| chat.into_owned())
+            match &batch {
+                Some(batch) => batch.stream_chat(&messages, render, options),
+                None => self
+                    .0
+                    .stream_chat(&messages, render, options)
+                    .map(|c| c.into_owned()),
+            }
         })
         .map(|stream| {
             Chunks(std::sync::Mutex::new((
@@ -798,6 +819,142 @@ impl Model {
             )))
         })
         .map_err(error)
+    }
+
+    /// A batch for requests from any thread; `None` for a default.
+    #[pyo3(signature = (max_batch, max_waiting, shared_prefixes, memory))]
+    fn batch(
+        &self,
+        py: Python<'_>,
+        max_batch: Option<usize>,
+        max_waiting: Option<usize>,
+        shared_prefixes: Option<usize>,
+        memory: Option<usize>,
+    ) -> PyResult<Batch> {
+        let default = nuvec::lm::BatcherOptions::default();
+        let options = nuvec::lm::BatcherOptions {
+            max_batch: max_batch.unwrap_or(default.max_batch),
+            max_waiting: max_waiting.unwrap_or(default.max_waiting),
+            shared_prefixes: shared_prefixes.unwrap_or(default.shared_prefixes),
+            memory,
+            ..default
+        };
+        py.detach(|| nuvec::lm::Batch::new(self.0.clone(), options))
+            .map(|batch| Batch(std::sync::Mutex::new(Some(batch))))
+            .map_err(error)
+    }
+
+    /// The tokens after each of `prompts`, whose limits are `max_tokens`, with the seconds until
+    /// the first token and after it. `finished` is called after each prompt.
+    #[allow(clippy::too_many_arguments)]
+    fn batch_generate(
+        &self,
+        py: Python<'_>,
+        prompts: Vec<Vec<u32>>,
+        max_tokens: Vec<usize>,
+        sampler: SamplerArgs,
+        penalties: PenaltyArgs,
+        max_batch: usize,
+        prefill_step: usize,
+        finished: Bound<'_, PyAny>,
+    ) -> PyResult<(Vec<Vec<u32>>, f64, f64)> {
+        use nuvec::lm::{Batcher, BatcherOptions, Event, FinishReason};
+        let mut options = sampling(sampler, penalties);
+        options.prefill_step = prefill_step;
+        let sizes = BatcherOptions {
+            max_batch,
+            max_waiting: prompts.len().max(1),
+            ..Default::default()
+        };
+        let mut tokens = vec![Vec::new(); prompts.len()];
+        let start = std::time::Instant::now();
+        let mut first = None;
+        let mut batcher = Batcher::new(self.0.model(), sizes).map_err(error)?;
+        for (prompt, max_tokens) in std::iter::zip(prompts, max_tokens) {
+            let options = nuvec::lm::GenerateOptions {
+                max_tokens,
+                ..options.clone()
+            };
+            batcher.submit(prompt, options).map_err(error)?;
+        }
+        while batcher.is_busy() {
+            py.check_signals()?;
+            for event in py.detach(|| batcher.step()) {
+                match event {
+                    // Ids count from 0.
+                    Event::Token { id, token } => {
+                        first.get_or_insert_with(|| start.elapsed());
+                        tokens[id].push(token);
+                    }
+                    Event::Finished { reason, .. } => match reason {
+                        FinishReason::Error(e) => return Err(error(e)),
+                        FinishReason::CacheFull => {
+                            let message =
+                                "batch_generate: a prompt and its answer outgrew the memory";
+                            return Err(pyo3::exceptions::PyMemoryError::new_err(message));
+                        }
+                        _ => drop(finished.call0()?),
+                    },
+                }
+            }
+        }
+        let all = start.elapsed();
+        let first = first.unwrap_or(all);
+        Ok((tokens, first.as_secs_f64(), (all - first).as_secs_f64()))
+    }
+}
+
+/// Answers requests from any thread together.
+#[pyclass(frozen, name = "_Batch", module = "nuvec")]
+pub(crate) struct Batch(std::sync::Mutex<Option<nuvec::lm::Batch>>);
+
+impl Batch {
+    fn open(&self) -> PyResult<nuvec::lm::Batch> {
+        let batch = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let closed = || PyValueError::new_err("the batch was closed");
+        batch.clone().ok_or_else(closed)
+    }
+}
+
+#[pymethods]
+impl Batch {
+    /// Takes no more requests; those it has go on.
+    fn close(&self, py: Python<'_>) {
+        let batch = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        py.detach(|| drop(batch));
+    }
+
+    fn stats(&self) -> PyResult<std::collections::BTreeMap<&'static str, usize>> {
+        let s = self.open()?.stats();
+        Ok([
+            ("waiting", s.waiting),
+            ("reading", s.reading),
+            ("running", s.running),
+            ("kept", s.kept),
+            ("nbytes", s.nbytes),
+            ("memory_limit", s.memory_limit),
+            ("preemptions", s.preemptions),
+            ("prompt_tokens", s.prompt_tokens),
+            ("cached_tokens", s.cached_tokens),
+            ("generated_tokens", s.generated_tokens),
+        ]
+        .into())
+    }
+}
+
+/// Wakes the thread that made it.
+struct Unpark(std::thread::Thread);
+
+impl std::task::Wake for Unpark {
+    fn wake(self: std::sync::Arc<Self>) {
+        self.0.unpark();
     }
 }
 
@@ -884,51 +1041,66 @@ impl Chunks {
         py: Python<'_>,
     ) -> PyResult<Option<(String, String, Option<Call>, Option<End>)>> {
         use nuvec::lm::{FinishReason, OutputEvent};
-        py.check_signals()?;
-        py.detach(|| {
-            let mut state = self
-                .0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let (running, output) = &mut *state;
-            let Some(mut stream) = running.take() else {
-                return Ok(None);
-            };
-            let (mut text, mut reasoning, mut call) = (String::new(), String::new(), None);
-            for event in stream.by_ref() {
-                let event = event?;
-                output.push(event.clone());
-                match event {
-                    OutputEvent::Text(s) => text = s,
-                    OutputEvent::Reasoning(s) => reasoning = s,
-                    OutputEvent::CallEnd { call: c, .. } => {
-                        call = Some((c.id, c.name, c.arguments, c.valid));
+        use std::task::{Context, Poll};
+        let waker = std::sync::Arc::new(Unpark(std::thread::current())).into();
+        loop {
+            // Between waits, Ctrl-C comes through.
+            py.check_signals()?;
+            let next = py.detach(|| {
+                let mut state = self
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let (running, output) = &mut *state;
+                let Some(mut stream) = running.take() else {
+                    return Ok(Poll::Ready(None));
+                };
+                let (mut text, mut reasoning, mut call) = (String::new(), String::new(), None);
+                loop {
+                    let event = match stream.poll_next(&mut Context::from_waker(&waker)) {
+                        Poll::Ready(Some(event)) => event?,
+                        Poll::Ready(None) => break,
+                        Poll::Pending => {
+                            *running = Some(stream);
+                            return Ok(Poll::Pending);
+                        }
+                    };
+                    output.push(event.clone());
+                    match event {
+                        OutputEvent::Text(s) => text = s,
+                        OutputEvent::Reasoning(s) => reasoning = s,
+                        OutputEvent::CallEnd { call: c, .. } => {
+                            call = Some((c.id, c.name, c.arguments, c.valid));
+                        }
+                        _ => continue,
                     }
-                    _ => continue,
+                    *running = Some(stream);
+                    return Ok(Poll::Ready(Some((text, reasoning, call, None))));
                 }
-                *running = Some(stream);
-                return Ok(Some((text, reasoning, call, None)));
+                let generation = stream.generation();
+                let reason = match generation.finish_reason() {
+                    Some(FinishReason::Length) => "length",
+                    Some(FinishReason::EndOfSequence) => "eos",
+                    Some(FinishReason::Stop(_)) => "stop",
+                    Some(FinishReason::Error(e)) => return Err(e.clone()),
+                    _ => return Err(Error::Backend("incomplete generation".into())),
+                };
+                let end = (
+                    generation.prompt_tokens(),
+                    generation.cached_tokens(),
+                    generation.generated_tokens(),
+                    reason,
+                    generation.first_token_time().map(|d| d.as_secs_f64()),
+                    generation.first_text_time().map(|d| d.as_secs_f64()),
+                    output.message().to_string(),
+                );
+                Ok(Poll::Ready(Some((text, reasoning, call, Some(end)))))
+            });
+            if let Poll::Ready(chunk) = next.map_err(error)? {
+                return Ok(chunk);
             }
-            let generation = stream.generation();
-            let reason = match generation.finish_reason() {
-                Some(FinishReason::Length) => "length",
-                Some(FinishReason::EndOfSequence) => "eos",
-                Some(FinishReason::Stop(_)) => "stop",
-                Some(FinishReason::Error(e)) => return Err(e.clone()),
-                _ => return Err(Error::Backend("incomplete generation".into())),
-            };
-            let end = (
-                generation.prompt_tokens(),
-                generation.cached_tokens(),
-                generation.generated_tokens(),
-                reason,
-                generation.first_token_time().map(|d| d.as_secs_f64()),
-                generation.first_text_time().map(|d| d.as_secs_f64()),
-                output.message().to_string(),
-            );
-            Ok(Some((text, reasoning, call, Some(end))))
-        })
-        .map_err(error)
+            py.detach(|| std::thread::park_timeout(std::time::Duration::from_millis(100)));
+        }
     }
 }
 

@@ -40,7 +40,7 @@ link = "benchmarks"
 
 [[questions]]
 question = "Can one local model serve several users at once?"
-answer = "Yes. In Rust, `Batcher` decodes many requests together, keeps them within a memory limit and lets a follow-up question continue from what was read before. It runs every supported language model on Metal and CUDA."
+answer = "Yes. `model.batch()` in Python and Node.js, or `Batch` in Rust, answers many requests together within a memory limit. Prompts that start alike are read once, and each request can have its own tools, JSON schema and session."
 page = "serving.md"
 link = "Serve many requests"
 
@@ -49,6 +49,13 @@ question = "Can a local model return JSON or call tools?"
 answer = "Yes. Give a JSON schema, a regular expression or a grammar and the output fits it. Tool calls and reasoning come apart from the text, from Rust, Python and Node.js."
 page = "llm.md"
 anchor = "#how-do-i-get-output-that-fits-a-schema"
+link = "See an example"
+
+[[questions]]
+question = "Can I create embeddings and search my own texts locally?"
+answer = "Yes. Load a Qwen3-Embedding checkpoint and call `model.embed(texts)` in Rust, Python or Node.js. Each text becomes one vector, and the product of two vectors says how close the texts are."
+page = "llm.md"
+anchor = "#how-do-i-search-my-own-texts"
 link = "See an example"
 
 [[questions]]

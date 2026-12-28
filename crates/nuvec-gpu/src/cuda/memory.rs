@@ -4,7 +4,6 @@
 //! ones are waited for; a read waits for the work that wrote its block. A freed block is reused
 //! at once: the queue runs its new uses after the old ones. The driver manages page migration.
 
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use super::device::Device;
@@ -12,6 +11,7 @@ use super::error::{CudaError, Result};
 use super::queue::Queue;
 use super::sys::{self, Driver};
 use crate::MemoryStats;
+use crate::cuda_cache::Cache;
 
 const PAGE: usize = 16 << 10;
 /// The GPU's large pages.
@@ -19,7 +19,7 @@ const LARGE_PAGE: usize = 2 << 20;
 
 #[derive(Default)]
 struct State {
-    free: HashMap<usize, Vec<sys::CUdeviceptr>>,
+    free: Cache,
     // At most one idle block whose first four bytes are known to be zero.
     zero: Option<sys::CUdeviceptr>,
     stats: MemoryStats,
@@ -98,14 +98,11 @@ impl Pool {
                 free: Some(free),
             });
         }
-        let (ptr, new) = match s.free.get_mut(&size).and_then(Vec::pop) {
-            Some(p) => {
-                s.stats.cache -= size;
-                (p, false)
-            }
+        let (ptr, new) = match s.free.take(size) {
+            Some(p) => (p, false),
             None => {
                 let remaining = s.stats.memory_limit - s.stats.active - size;
-                let excess = s.stats.cache.saturating_sub(remaining);
+                let excess = s.free.bytes().saturating_sub(remaining);
                 if excess > 0 {
                     self.release(&mut s, excess);
                 }
@@ -150,46 +147,41 @@ impl Pool {
             s.zero = Some(ptr);
         }
         s.stats.active -= size;
-        s.stats.cache += size;
-        s.free.entry(size).or_default().push(ptr);
+        s.free.put(ptr, size);
         let limit = s
             .stats
             .cache_limit
             .min(s.stats.memory_limit.saturating_sub(s.stats.active));
-        let excess = s.stats.cache.saturating_sub(limit);
+        let excess = s.free.bytes().saturating_sub(limit);
         if excess > 0 {
             self.release(&mut s, excess);
         }
     }
 
-    /// Frees cached blocks, the largest first, until `bytes` are released.
+    /// Gives cached blocks back to the driver: at least `bytes`, those unused longest.
     fn release(&self, s: &mut State, bytes: usize) {
-        // Submitted work may still use cached blocks.
+        let blocks = s.free.evict(bytes);
+        if blocks.is_empty() {
+            return;
+        }
+        // Submitted work may still use them.
         self.queue.flush();
         // SAFETY: `lock` made the context current; waiting has no other precondition.
         unsafe { (self.driver.cuCtxSynchronize)() };
-        let mut freed = 0;
-        let mut sizes: Vec<usize> = s.free.keys().copied().collect();
-        sizes.sort_unstable_by(|a, b| b.cmp(a));
-        for size in sizes {
-            while freed < bytes {
-                let Some(p) = s.free.get_mut(&size).and_then(Vec::pop) else {
-                    break;
-                };
-                if s.zero == Some(p) {
-                    s.zero = None;
-                }
-                self.queue.disowns(p);
-                // SAFETY: a block this pool allocated, not in use (it is in the cache).
-                unsafe { (self.driver.cuMemFree_v2)(p) };
-                s.stats.cache -= size;
-                freed += size;
+        for p in blocks {
+            if s.zero == Some(p) {
+                s.zero = None;
             }
+            self.queue.disowns(p);
+            // SAFETY: a block this pool allocated, not in use (it was in the cache).
+            unsafe { (self.driver.cuMemFree_v2)(p) };
         }
     }
 
     pub(crate) fn stats(&self) -> MemoryStats {
-        let mut stats = self.lock().stats;
+        let s = self.lock();
+        let mut stats = s.stats;
+        stats.cache = s.free.bytes();
         // Checkpoints are copied to the device, never mapped.
         stats.active_with_mapped = stats.active;
         stats.peak_with_mapped = stats.peak;
@@ -199,10 +191,8 @@ impl Pool {
     pub(crate) fn set_memory_limit(&self, bytes: usize) -> usize {
         let mut s = self.lock();
         let old = std::mem::replace(&mut s.stats.memory_limit, bytes);
-        let excess = s
-            .stats
-            .cache
-            .saturating_sub(bytes.saturating_sub(s.stats.active));
+        let room = bytes.saturating_sub(s.stats.active);
+        let excess = s.free.bytes().saturating_sub(room);
         if excess > 0 {
             self.release(&mut s, excess);
         }
@@ -212,8 +202,8 @@ impl Pool {
     pub(crate) fn set_cache_limit(&self, bytes: usize) -> usize {
         let mut s = self.lock();
         let old = std::mem::replace(&mut s.stats.cache_limit, bytes);
-        if s.stats.cache > bytes {
-            let excess = s.stats.cache - bytes;
+        let excess = s.free.bytes().saturating_sub(bytes);
+        if excess > 0 {
             self.release(&mut s, excess);
         }
         old

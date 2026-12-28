@@ -341,6 +341,7 @@ pub(crate) fn device_info<'py>(
         info.set_item("compute_capability_minor", minor)?;
         info.set_item("total_memory", gpu.total_bytes)?;
         info.set_item("free_memory", gpu.free_bytes)?;
+        info.set_item("integrated", gpu.integrated)?;
         return Ok(info);
     }
     {

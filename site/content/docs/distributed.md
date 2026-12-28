@@ -84,7 +84,7 @@ Reductions add the ranks' values in rank order (the mesh) or once per chunk owne
 
 ## Failures and re-forming
 
-A peer that never starts, exits or loses its link fails every pending operation with an error naming its rank within the timeout (`NUVEC_DISTRIBUTED_TIMEOUT`, in seconds, default 30). That includes a peer that stops answering without closing its connections, as a Mac that sleeps or loses its cable mid-transfer, on the CPU and GPU streams alike. The group then refuses further work with that first error. Nothing hangs or panics.
+A peer that never starts, exits or loses its link fails every pending operation with an error naming its rank within the timeout (`NUVEC_DISTRIBUTED_TIMEOUT`, in seconds, default 30). That includes a peer that stops answering without closing its connections, as a Mac that sleeps or loses its cable mid-transfer, on the CPU and GPU streams alike. `Options::connect_timeout` gives connecting a limit of its own, for a start that fails early beside long transfers. The group then refuses further work with that first error. Nothing hangs or panics.
 
 - **Finding a lost peer while idle:** `group.health()` checks every connection without running a collective or sending data. A peer whose process ended is reported at once, naming its rank. Every connection uses TCP keepalive, so a Mac that went to sleep or lost its cable is reported within about 15 s.
 - **Re-forming in the same process:** `group.close()` releases a group's connections, after which its operations fail. A new group over the remaining Macs then forms with `init_with`, or with `init` from a new hostfile: `init` never returns a failed or closed group.

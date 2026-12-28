@@ -50,10 +50,12 @@ pub use backend::{Backend, init_backend, is_available};
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct Options {
-    /// How long connecting and every transfer may wait for a peer before failing with an
-    /// error naming it. Default 30 s (`NUVEC_DISTRIBUTED_TIMEOUT`, in seconds, for
-    /// [`init`]).
+    /// How long every transfer may wait for a peer before failing with an error naming it, and
+    /// connecting unless [`Options::connect_timeout`] says otherwise. Default 30 s
+    /// (`NUVEC_DISTRIBUTED_TIMEOUT`, in seconds, for [`init`]).
     pub timeout: Duration,
+    /// How long connecting may wait for a peer. Default: `timeout`.
+    pub connect_timeout: Option<Duration>,
     key: auth::Secret,
     encrypt: Option<bool>,
 }
@@ -62,6 +64,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             timeout: Duration::from_secs(30),
+            connect_timeout: None,
             key: auth::Secret::default(),
             encrypt: None,
         }
@@ -72,6 +75,12 @@ impl Options {
     /// Sets the timeout.
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    /// Sets how long connecting may wait, where transfers may take longer.
+    pub fn connect_timeout(mut self, timeout: Duration) -> Self {
+        self.connect_timeout = Some(timeout);
         self
     }
 
@@ -116,6 +125,8 @@ pub fn init_with(nodes: &[Vec<String>], rank: usize, options: &Options) -> Resul
         ));
     }
     let encrypt = key.is_some() && options.encrypt != Some(false);
-    let ring = ring::Ring::connect(nodes, rank, options.timeout, key.as_ref(), encrypt)?;
+    let connect = options.connect_timeout.unwrap_or(options.timeout);
+    let timeouts = [connect, options.timeout];
+    let ring = ring::Ring::connect(nodes, rank, timeouts, key.as_ref(), encrypt)?;
     Ok(Group::new(Arc::new(ring)))
 }

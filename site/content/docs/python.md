@@ -328,7 +328,7 @@ print(np.allclose(fit.coefficients, [1, 2]), fit.rank)  # True 2
 
 ## Generate text as with mlx-lm
 
-`nuvec.lm` has mlx-lm's `load`, `generate`, `stream_generate`, `make_sampler` and `make_logits_processors`. `load` takes a local directory or a Hub id, downloaded into the Hugging Face cache.
+`nuvec.lm` has mlx-lm's `load`, `generate`, `stream_generate`, `batch_generate`, `make_sampler` and `make_logits_processors`. `load` takes a local directory or a Hub id, downloaded into the Hugging Face cache.
 
 ```python
 from nuvec.lm import load, make_logits_processors, make_sampler, stream_generate
@@ -399,6 +399,26 @@ session.save("monads.safetensors")  # model.session("monads.safetensors") goes o
 ```
 
 [What a session keeps, and its limits](@/docs/llm.md#how-do-i-keep-a-conversation-fast)
+
+### How do I answer several requests at once?
+
+`model.batch()` has the methods of the model and runs the requests of all threads together:
+
+```python
+from concurrent.futures import ThreadPoolExecutor
+
+import nuvec as nv
+
+model = nv.lm.LocalModel("mlx-community/Qwen3-8B-4bit")
+with model.batch() as batch, ThreadPoolExecutor(8) as threads:
+    asks = [[{"role": "user", "content": q}] for q in ("Why is the sky blue?", "What is rain?")]
+    for answer in threads.map(batch.generate, asks):
+        print(answer.text)
+```
+
+Web frameworks run a plain `def` handler on a thread of its own, which can loop over `batch.stream(messages)`. [Shared prompts, memory and limits](@/docs/serving.md)
+
+`model.embed(texts)` gives one vector per text with an [embedding checkpoint](@/docs/llm.md#how-do-i-search-my-own-texts).
 
 ### How do I call tools from Python?
 

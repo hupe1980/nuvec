@@ -22,7 +22,7 @@
       "softwareVersion": "{{ config.extra.version }}",
       "applicationCategory": "DeveloperApplication",
       "operatingSystem": ["macOS", "Linux"],
-      "keywords": ["machine learning", "MLX", "Rust", "autodiff", "LLM inference", "speech recognition", "Whisper", "Metal", "CUDA", "WebGPU", "WebAssembly"],
+      "keywords": ["machine learning", "MLX", "Rust", "autodiff", "LLM inference", "embeddings", "continuous batching", "speech recognition", "Whisper", "Metal", "CUDA", "WebGPU", "WebAssembly"],
       "description": {{ config.description | json_encode | safe }},
       "url": "{{ config.base_url }}/",
       "codeRepository": "{{ config.extra.repo }}",
@@ -98,6 +98,14 @@
       <a class="card card-link" href="{{ get_url(path='@/docs/javascript.md') }}#how-do-i-run-a-language-model-in-node-js">
         <h3>Stream text in Node.js</h3>
         <p><code>nuvec/lm</code> loads a model and yields its answer as it is generated, on Metal, CUDA or the CPU.</p>
+      </a>
+      <a class="card card-link" href="{{ get_url(path='@/docs/serving.md') }}">
+        <h3>Answer many requests at once</h3>
+        <p><code>model.batch()</code> runs the requests of all threads together and reads shared prompts once. Each has its own tools and JSON schema.</p>
+      </a>
+      <a class="card card-link" href="{{ get_url(path='@/docs/llm.md') }}#how-do-i-search-my-own-texts">
+        <h3>Search your own texts</h3>
+        <p><code>model.embed(texts)</code> turns texts into vectors with Qwen3-Embedding, in Rust, Python and Node.js.</p>
       </a>
     </div>
     <p><a class="link-arrow" href="{{ get_url(path='@/docs/architecture.md') }}">Explore the Rust engine</a></p>

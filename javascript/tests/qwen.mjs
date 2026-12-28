@@ -9,6 +9,37 @@ async function rejects(fn, code) {
   throw Error("expected " + code);
 }
 
+// Load the package's worker with `patch` run first in its scope.
+async function patched(patch, run) {
+  const Original = globalThis.Worker;
+  globalThis.Worker = class extends Original {
+    constructor(url, options) {
+      const source = `import ${JSON.stringify(String(url))};\n${patch}`;
+      super(URL.createObjectURL(new Blob([source], { type: "text/javascript" })), options);
+    }
+  };
+  try { return await run(); } finally { globalThis.Worker = Original; }
+}
+
+// Without shader-f16 the same kernels store float32 and give the same tokens.
+const withoutHalf = `
+  const { get } = Object.getOwnPropertyDescriptor(GPUAdapter.prototype, "features");
+  Object.defineProperty(GPUAdapter.prototype, "features", { get() {
+    return new Set([...get.call(this)].filter(name => name !== "shader-f16"));
+  } });`;
+// The second request finds no memory for its cache.
+const withoutMemory = `
+  const { pushErrorScope, popErrorScope } = GPUDevice.prototype;
+  let requests = 0;
+  GPUDevice.prototype.pushErrorScope = function (filter) {
+    requests += filter === "out-of-memory";
+    pushErrorScope.call(this, filter);
+  };
+  GPUDevice.prototype.popErrorScope = async function () {
+    const error = await popErrorScope.call(this);
+    return requests === 2 ? new GPUOutOfMemoryError("test") : error;
+  };`;
+
 export async function trial() {
   const blob = async path => (await fetch(path)).blob();
   const weights = await blob("model.safetensors");
@@ -46,6 +77,16 @@ export async function trial() {
     if (done.finishReason !== "eos" || done.promptTokens !== 5 || done.text || done.tokens.length)
       throw Error("immediate EOS");
   } finally { early.dispose(); }
+  const starved = await patched(withoutMemory, () => loadDecoder(files));
+  try {
+    const answer = () => starved.generate("Hello", { maxTokens: 1 });
+    await answer();
+    await rejects(answer, "memory");
+    if ((await answer()).tokens[0] !== expected.Hello[0]) throw Error("memory");
+  } finally { starved.dispose(); }
+  const wide = await patched(withoutHalf, () => loadDecoder(files));
+  const full = [];
+  try { await references(wide, expected, full); } finally { wide.dispose(); }
   const begin = performance.now();
   const model = await loadDecoder(files);
   const load = performance.now() - begin;
@@ -78,25 +119,7 @@ export async function trial() {
     if (check.finishReason !== "length" || check.promptTokens !== 5 ||
         check.text !== " Paris" || String(check.tokens) !== "12095") throw Error("decode");
     const lengths = [];
-    for (const [length, ids] of Object.entries(expected)) {
-      if (!/^\d+$/.test(length)) continue;
-      const n = Number(length);
-      const prompt = "314159265358979".repeat(300).slice(0, n - 5) + " The capital of France is";
-      const t = performance.now();
-      let first, streamed = "";
-      const result = await model.generate(prompt, {
-        maxTokens: ids.length,
-        onText(chunk) {
-          if (!chunk) throw Error("empty chunk");
-          first ??= performance.now() - t;
-          streamed += chunk;
-        },
-      });
-      if (result.promptTokens !== n || result.finishReason !== "length" ||
-          String(result.tokens) !== String(ids) || streamed !== result.text)
-        throw Error("prefix mismatch at " + n + " tokens: " + result.tokens);
-      lengths.push([n, first, performance.now() - t]);
-    }
+    await references(model, expected, lengths);
     await rejects(() => model.generate("1".repeat(4096), { maxTokens: 2 }), "context");
     // Reuse the model after the largest cache and a rejected request.
     const repeat = await model.generate("Hello");
@@ -130,8 +153,31 @@ export async function trial() {
     await rejects(() => loadDecoder({ checkpoint, weights: damaged, tokenizer }), "checkpoint");
     const intact = await model.generate("Hello", { maxTokens: 1 });
     if (intact.tokens[0] !== expected.Hello[0]) throw Error("failed open affected live model");
-    return { load, samples, lengths, resident: model.residentBytes, stored: await storage(checkpoint, weights, expected) };
+    return { load, samples, lengths, full, resident: model.residentBytes, stored: await storage(checkpoint, weights, expected) };
   } finally { model.dispose(); }
+}
+
+// Greedy tokens of the Rust runtime at each prompt length.
+async function references(model, expected, times) {
+  for (const [length, ids] of Object.entries(expected)) {
+    if (!/^\d+$/.test(length)) continue;
+    const n = Number(length);
+    const prompt = "314159265358979".repeat(300).slice(0, n - 5) + " The capital of France is";
+    const t = performance.now();
+    let first, streamed = "";
+    const result = await model.generate(prompt, {
+      maxTokens: ids.length,
+      onText(chunk) {
+        if (!chunk) throw Error("empty chunk");
+        first ??= performance.now() - t;
+        streamed += chunk;
+      },
+    });
+    if (result.promptTokens !== n || result.finishReason !== "length" ||
+        String(result.tokens) !== String(ids) || streamed !== result.text)
+      throw Error("prefix mismatch at " + n + " tokens: " + result.tokens);
+    times.push([n, first, performance.now() - t]);
+  }
 }
 
 // Files given by URL are downloaded once, survive damage and can be deleted.

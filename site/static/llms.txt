@@ -1,6 +1,6 @@
 # nuvec
 
-> Nuvec reimplements Apple MLX in pure Rust, with no bindings to MLX or any C/C++ library. It provides lazy arrays, autodiff (grad, vjp, jvp, vmap), graph compilation, neural networks, optimizers, local LLM inference and speech recognition. Rust and Python run on CPU, Metal (Apple Silicon, macOS 15+) and CUDA (Linux, NVIDIA driver 535+, no toolkit). The JavaScript package runs on Wasm and WebGPU in browsers and natively in Node.js. Licensed MIT OR Apache-2.0.
+> Nuvec reimplements Apple MLX in pure Rust, with no bindings to MLX or any C/C++ library. It provides lazy arrays, autodiff (grad, vjp, jvp, vmap), graph compilation, neural networks, optimizers, local LLM inference, embeddings and speech recognition. Rust and Python run on CPU, Metal (Apple Silicon, macOS 15+) and CUDA (Linux, NVIDIA driver 535+, no toolkit). The JavaScript package runs on Wasm and WebGPU in browsers and natively in Node.js. Licensed MIT OR Apache-2.0.
 
 - Rust: `cargo add nuvec` (one crate; includes `nn`, `optimizers`, `lm` and `speech`)
 - Python: `pip install nuvec` (CPython 3.11+; follows `mlx.core`'s API)
@@ -30,8 +30,8 @@
 ## Libraries
 
 - [Neural networks](https://hupe1980.github.io/nuvec/docs/neural-networks/)
-- [LLM inference and fine-tuning](https://hupe1980.github.io/nuvec/docs/llm/): supported models, chat, tool calls, JSON output, sessions, LoRA, command line
-- [Serve many LLM requests](https://hupe1980.github.io/nuvec/docs/serving/): continuous batching, memory limit, follow-up questions, own scheduler
+- [LLM inference and fine-tuning](https://hupe1980.github.io/nuvec/docs/llm/): supported models, chat, tool calls, JSON output, sessions, embeddings, LoRA, command line
+- [Serve many LLM requests](https://hupe1980.github.io/nuvec/docs/serving/): continuous batching in Rust, Python and Node.js, shared prompts, memory limit, metrics, own scheduler
 - [Speech recognition](https://hupe1980.github.io/nuvec/docs/speech/): Parakeet-TDT and Whisper with word times, log-mel features
 - [Speculative decoding](https://hupe1980.github.io/nuvec/docs/speculative-decoding/)
 - [Training data and checkpoints](https://hupe1980.github.io/nuvec/docs/io/): Safetensors, GGUF, NumPy files

@@ -60,13 +60,11 @@ class Session {
   }
 }
 
-class LanguageModel {
-  #model;
-  constructor(model) {
-    this.#model = model;
-  }
-  async session(file) {
-    return new Session(await this.#model.session(file === undefined ? undefined : path(file, "file")));
+/** What a model and a batch have in common: `open` starts a request and gives its next chunks. */
+class Answers {
+  #open;
+  constructor(open) {
+    this.#open = open;
   }
   stream(prompt, options = {}) {
     if (options.onText) throw new TypeError("onText belongs to generate(); loop over stream() instead");
@@ -76,18 +74,18 @@ class LanguageModel {
     const { signal } = options;
     const request = parse(prompt, options);
     signal?.throwIfAborted();
-    const stream = await this.#model.start(...request);
+    const { next, close } = await this.#open(request, signal);
     try {
       for (;;) {
         signal?.throwIfAborted();
-        const chunk = await stream.next();
+        const chunk = await next();
         signal?.throwIfAborted();
         if (chunk.message) chunk.message = JSON.parse(chunk.message);
         yield chunk;
         if (chunk.finishReason) return;
       }
     } finally {
-      await stream.close();
+      await close();
     }
   }
   async generate(prompt, options = {}) {
@@ -102,6 +100,34 @@ class LanguageModel {
     }
     return { ...last, text, reasoning, toolCalls, tokens };
   }
+}
+
+class LanguageModel extends Answers {
+  #model;
+  constructor(model) {
+    super(async request => {
+      const stream = await model.start(...request);
+      return { next: () => stream.next(), close: () => stream.close() };
+    });
+    this.#model = model;
+  }
+  async session(file) {
+    return new Session(await this.#model.session(file === undefined ? undefined : path(file, "file")));
+  }
+  batch(options = {}) {
+    for (const [name, value] of Object.entries(options)) {
+      if (!["maxBatch", "maxWaiting", "sharedPrefixes", "memory"].includes(name)) throw new TypeError(`Unknown option ${name}`);
+      if (value !== undefined && typeof value !== "number") throw new TypeError(`${name} must be a number`);
+    }
+    return new Batch(this.#model.batch(options));
+  }
+  async embed(texts, { prompt, dimensions } = {}) {
+    if (!Array.isArray(texts)) throw new TypeError("embed takes an array of texts");
+    if (dimensions !== undefined && !(Number.isInteger(dimensions) && dimensions > 0)) {
+      throw new TypeError("dimensions must be a positive integer");
+    }
+    return this.#model.embed(texts, prompt, dimensions);
+  }
   encode(text) {
     return this.#model.encode(text);
   }
@@ -110,6 +136,39 @@ class LanguageModel {
   }
   dispose() {
     this.#model.dispose();
+  }
+}
+
+class Batch extends Answers {
+  #batch;
+  constructor(batch) {
+    super(async ([input, options, session], signal) => {
+      let wake;
+      const ready = () => wake?.();
+      const stream = await batch.start(input, options, session, ready);
+      signal?.addEventListener("abort", ready);
+      return {
+        async next() {
+          for (;;) {
+            const chunk = stream.poll();
+            if (chunk) return chunk;
+            await new Promise(resolve => { wake = resolve; });
+            signal?.throwIfAborted();
+          }
+        },
+        close() {
+          signal?.removeEventListener("abort", ready);
+          return stream.close();
+        },
+      };
+    });
+    this.#batch = batch;
+  }
+  stats() {
+    return this.#batch.stats();
+  }
+  close() {
+    return this.#batch.close();
   }
 }
 

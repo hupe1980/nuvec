@@ -76,6 +76,17 @@ name = "Continuous batching"
 link = "@/docs/serving.md"
 "Rust Metal" = ["crates/nuvec-lm/tests/batcher.rs::four_requests_yield_the_tokens_of_each_alone"]
 "Rust CUDA" = ["crates/nuvec-lm/tests/batcher.rs::four_requests_yield_the_tokens_of_each_alone"]
+"Python" = ["python/tests/test_runtime.py::test_batch"]
+"Node.js" = ["javascript/tests/lm.mjs"]
+
+[[row]]
+name = "Text embeddings"
+link = "@/docs/llm.md#how-do-i-search-my-own-texts"
+"Rust CPU" = ["crates/nuvec-lm/tests/embed.rs::rows_together_are_the_rows_alone"]
+"Rust Metal" = ["crates/nuvec-lm/tests/embed.rs::vectors_on_the_gpu_are_those_of_the_cpu"]
+"Rust CUDA" = ["crates/nuvec-lm/tests/embed.rs::vectors_on_the_gpu_are_those_of_the_cpu"]
+"Python" = ["python/tests/test_runtime.py::test_batch"]
+"Node.js" = ["javascript/tests/lm.mjs"]
 
 [[row]]
 name = "Sharing arrays with NumPy and DLPack"

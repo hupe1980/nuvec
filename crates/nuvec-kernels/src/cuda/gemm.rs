@@ -125,6 +125,33 @@ impl Tile {
     }
 }
 
+/// The parameters that [`Builder::of_stack`] reads.
+pub(super) const STACK: [&str; 3] = ["stripes", "step_x", "step_y"];
+
+impl Builder {
+    /// Moves the pointers to the output and the factors on to the block's product of a stack, and
+    /// sets `stripe` to its stripe of that product. Each product has `stripes` layers of the
+    /// grid. The factors are `step_x` and `step_y` elements apart, the outputs dense.
+    pub(super) fn of_stack(
+        &mut self,
+        stripe: &str,
+        [dst, x, y]: [&str; 3],
+        [m, n]: [&str; 2],
+        size: usize,
+    ) {
+        let [stripes, step_x, step_y] = STACK.map(|w| self.word(w));
+        let z = self.r3("mov.u32", &["%ctaid.z"]);
+        let item = self.r3("div.u32", &[&z, &stripes]);
+        self.i(format!("rem.u32 {stripe}, {z}, {stripes}"));
+        let step = self.r3("mul.lo.u32", &[m, n]);
+        for (pointer, step) in [(dst, &step), (x, &step_x), (y, &step_y)] {
+            let at = self.r3("mul.lo.u32", &[&item, step]);
+            let bytes = self.rd3("mul.wide.u32", &[&at, &size.to_string()]);
+            self.i(format!("add.s64 {pointer}, {pointer}, {bytes}"));
+        }
+    }
+}
+
 /// The right operand of a [`gemm`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Right {
@@ -151,7 +178,10 @@ pub enum Right {
 /// ahead of the products. `ldmatrix` then hands every lane its part of a fragment. Elements
 /// outside the matrices are zero.
 ///
-/// Parameters: `(dst, x, y, rows, cols, depth)`, and for packed weights
+/// Of a stack of products, each has its own layers of the grid's third dimension.
+///
+/// Parameters: `(dst, x, y, rows, cols, depth, stripes, step_x, step_y)`, the last three as in
+/// `Builder::of_stack`, and for packed weights
 /// `(dst, x, codes, scales, biases, rows, cols, depth)`.
 pub fn gemm(dtype: DType, tile: Tile, right: Right) -> Kernel {
     let packed = match right {
@@ -203,7 +233,10 @@ pub fn gemm(dtype: DType, tile: Tile, right: Right) -> Kernel {
     });
     let (row0, col0) = (b.r(), b.r());
     b.i(format!("mov.u32 {col0}, %ctaid.x"));
-    b.i(format!("mov.u32 {t}, %ctaid.z"));
+    match packed {
+        Some(_) => b.i(format!("mov.u32 {t}, %ctaid.z")),
+        None => b.of_stack(&t, [&dst, &x, &y], [&m, &n], size),
+    }
     b.i(format!("mov.u32 {u}, %nctaid.x"));
     b.i(format!("mad.lo.u32 {col0}, {t}, {u}, {col0}"));
     b.i(format!("mul.lo.u32 {col0}, {col0}, {bn}"));
@@ -629,7 +662,13 @@ pub fn gemm(dtype: DType, tile: Tile, right: Right) -> Kernel {
         None => &["dst", "x", "y"],
     };
     let operands = operands.iter().map(|p| format!(".param .u64 {p}"));
-    let sizes = ["rows", "cols", "depth"].map(|p| format!(".param .u32 {p}"));
+    let stack = if packed.is_some() {
+        &[][..]
+    } else {
+        &STACK[..]
+    };
+    let sizes = ["rows", "cols", "depth"].iter().chain(stack);
+    let sizes = sizes.map(|p| format!(".param .u32 {p}"));
     let params: Vec<String> = operands.chain(sizes).collect();
     let staged = format!(".shared .align 16 .b8 staged[{}];", stages * stage);
     Kernel {
@@ -940,6 +979,20 @@ fn blocks_stage_their_operands_once() {
             assert_eq!(turned.matches("cp.async.cg").count(), 3 * chunks / 128);
             assert_eq!(turned.matches("mma.sync").count(), products);
             assert!(!turned.contains(".trans"));
+        }
+    }
+    // `NUVEC_PTX_DIR` takes one kernel of each kind for an assembler.
+    if let Some(dir) = std::env::var_os("NUVEC_PTX_DIR") {
+        let rights = [true, false].map(|chunked| Right::Dense { chunked });
+        let mut kernels = vec![super::sgemm::VECTOR.clone()];
+        for right in [rights[0], rights[1], Right::Transposed] {
+            let (half, full) = (Tile::new(DType::BF16, 64, 64, 1), Tile::exact(64, 64, 84));
+            kernels.push(gemm(DType::BF16, half, right));
+            kernels.push(super::sgemm::tiled(full, right));
+        }
+        for k in kernels {
+            let path = std::path::Path::new(&dir).join(format!("{}.ptx", k.name));
+            std::fs::write(path, k.ptx).unwrap();
         }
     }
     assert_eq!(Tile::new(DType::BF16, 4096, 4096, 84).block, [128, 128]);

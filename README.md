@@ -116,7 +116,7 @@ Fit the same dense layer in [Rust](https://hupe1980.github.io/nuvec/docs/neural-
 
 [Transcribe speech](https://hupe1980.github.io/nuvec/docs/speech/) with Parakeet-TDT or Whisper: text, segments and word times from Rust, Python, Node.js or `nuvec transcribe meeting.wav`.
 
-[Rank local passages with Qwen3 embeddings](https://hupe1980.github.io/nuvec/docs/llm/#how-do-i-rank-local-passages) on CPU or Metal. The Rust [example](crates/nuvec/examples/embed.rs) reads the original checkpoint and returns passage indices and cosine scores.
+[Search your own texts](https://hupe1980.github.io/nuvec/docs/llm/#how-do-i-search-my-own-texts) with Qwen3-Embedding: `model.embed(texts)` in Rust, Python and Node.js.
 
 On CPU, [four-bit projections](https://hupe1980.github.io/nuvec/docs/quantization/) can decode a single float32 or bfloat16 row directly from packed weights. On NVIDIA, [every model family runs](https://hupe1980.github.io/nuvec/docs/llm/#run-a-model-on-cuda) on the GPU by default.
 
@@ -160,7 +160,7 @@ Run `python -m nuvec` or call `nuvec::device_report()` in Rust. [Choose a device
 | `cuda` | yes | [NVIDIA GPUs](https://hupe1980.github.io/nuvec/docs/gpu/#does-nuvec-support-cuda) on Linux |
 | `jaccl` | | [RDMA over Thunderbolt 5](https://hupe1980.github.io/nuvec/docs/distributed/) between Macs |
 
-To [serve many requests](https://hupe1980.github.io/nuvec/docs/serving/) from one model, use `Batcher` on Metal or CUDA.
+To [serve many requests](https://hupe1980.github.io/nuvec/docs/serving/) from one model, make a `Batch` (`model.batch()` in Python and Node.js). It has the model's methods, runs the requests of all threads together and reads shared prompts once.
 
 ### Reuse packed weights
 

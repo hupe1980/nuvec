@@ -14,6 +14,8 @@ use nuvec_kernels::cuda::{
 };
 
 const BLOCK: u32 = 256;
+/// Blocks of a grid along its third dimension, at most.
+const MOST_LAYERS: u32 = 65_535;
 
 /// A view of a buffer.
 #[derive(Debug, Clone, Copy)]
@@ -138,6 +140,8 @@ pub struct Attention<'a> {
     /// Whether many f32 queries round their factors to eleven bits. Otherwise they are split in
     /// two, which keeps at least 21.
     pub tf32: bool,
+    /// Whether a few queries have the bits each has alone.
+    pub row_exact: bool,
 }
 
 impl<'a> Attention<'a> {
@@ -154,12 +158,13 @@ impl<'a> Attention<'a> {
             sinks: None,
             scale: 1.,
             tf32: false,
+            row_exact: false,
         }
     }
 }
 
-/// Softmax attention into physical `[batch, queries, heads, width]`. Many queries take the
-/// tensor cores. Up to eight have the bits each has alone.
+/// Softmax attention into physical `[batch, queries, heads, width]`. Many scores take the
+/// tensor cores. With `row_exact`, up to eight queries have the bits each has alone.
 pub fn attention(
     device: &'static Device,
     dtype: DType,
@@ -202,18 +207,57 @@ pub fn attention(
     let mut total = count(rows(heads, queries)?)?;
     let mut pitch = count(pitch)?;
     let (mut nq, mut nk) = (count(queries)?, count(keys)?);
-    let (program, blocks, threads) = if width <= 128 && queries < TENSOR_ROWS {
-        (Program::DecodeAttention(dtype, width), total, 256)
-    } else if width <= 128 {
-        total = nh * count(batch * queries.div_ceil(ptx::PREFILL_QUERIES))?;
-        (
-            Program::PrefillAttention(dtype, width, dtype == DType::F32 && !op.tf32),
-            total.div_ceil(4),
-            128,
-        )
+    let tensor = dtype != DType::F32 || width <= ptx::PREFILL_FEATURES;
+    // Scores from which two queries or more are faster there.
+    let scores = if dtype == DType::F32 {
+        1 << 17
     } else {
-        (Program::Attention(dtype, width), total.div_ceil(4), 128)
+        1 << 15
     };
+    let pays = !op.row_exact && queries > 1 && total as usize * seen >= scores;
+    let few = !(tensor && (pays || queries >= TENSOR_ROWS));
+    let processors = device.info().multiprocessors as usize;
+    let (parts, warps) = if few {
+        // A query of one sequence alone has a row per head.
+        let sharing = match op.row_exact {
+            true => heads,
+            false => total as usize,
+        };
+        (parts(device, seen, sharing), 8)
+    } else {
+        let tiles = batch * queries.div_ceil(ptx::PREFILL_QUERIES);
+        total = nh * count(tiles * width.div_ceil(ptx::PREFILL_FEATURES))?;
+        // Up to four warps for each processor, eight if that leaves them many keys: joining
+        // the parts takes time too.
+        let read = keys.min(seen + ptx::PREFILL_QUERIES);
+        let stretches = |each: usize, least: usize| {
+            (each * processors / total as usize).min(read.div_ceil(least))
+        };
+        let parts = match op.row_exact {
+            true => 1,
+            false => stretches(4, ptx::PREFILL_PART_KEYS)
+                .max(stretches(8, 4 * ptx::PREFILL_PART_KEYS))
+                .max(1),
+        };
+        (
+            parts,
+            (total as usize * parts).div_ceil(processors).clamp(1, 4),
+        )
+    };
+    let mut sums = None;
+    if parts > 1 {
+        let scratch = part_sums(device, rows(heads, queries)?, parts, width)?;
+        dst = sums.insert(scratch).device_ptr();
+    }
+    let split = dtype == DType::F32 && !op.tf32;
+    let (program, blocks) = match few {
+        true => (Program::DecodeAttention(dtype, width, parts > 1), total),
+        false => (
+            Program::PrefillAttention(dtype, width, split, parts > 1),
+            total.div_ceil(warps as u32),
+        ),
+    };
+    let threads = 32 * warps as u32;
     let f = device.function(program)?;
     let mut scale = op.scale;
     let mut args = [
@@ -232,7 +276,47 @@ pub fn attention(
         (&raw mut window).cast(),
         (&raw mut sinks).cast(),
     ];
-    device.launch(&f, (blocks, 1, 1), threads, &mut args)
+    device.launch(&f, (blocks, count(parts)?, 1), threads, &mut args)?;
+    match &sums {
+        Some(sums) => merge_parts(device, dtype, (out, 0), sums, asked, parts, width),
+        None => Ok(()),
+    }
+}
+
+/// Blocks that share the keys of a query which sees `seen`, so that `rows` queries fill the
+/// processors.
+fn parts(device: &Device, seen: usize, rows: usize) -> usize {
+    let blocks = device.info().multiprocessors as usize;
+    let most = blocks.div_ceil(rows.max(1));
+    seen.div_ceil(ptx::PART_KEYS).clamp(1, most.max(1))
+}
+
+/// Room for what the `parts` of `rows` queries leave.
+fn part_sums(device: &'static Device, rows: usize, parts: usize, width: usize) -> Result<Buffer> {
+    let words = bounded(bounded(rows, parts)?, ptx::part_words(width))?;
+    Buffer::new(device, 4 * words)
+}
+
+/// Joins the parts of queries into `n` elements of `out`.
+fn merge_parts(
+    device: &'static Device,
+    dtype: DType,
+    (out, first): (&mut Buffer, usize),
+    sums: &Buffer,
+    n: usize,
+    parts: usize,
+    width: usize,
+) -> Result<()> {
+    let f = device.function(Program::MergeAttention(dtype, width))?;
+    let mut dst = dense_ptr((&*out, first), n, dtype.size())?;
+    let (mut src, mut n, mut parts) = (sums.device_ptr(), count(n)?, count(parts)?);
+    let mut args = [
+        (&raw mut dst).cast(),
+        (&raw mut src).cast(),
+        (&raw mut n).cast(),
+        (&raw mut parts).cast(),
+    ];
+    device.launch(&f, (n.div_ceil(BLOCK), 1, 1), BLOCK, &mut args)
 }
 
 /// A sequence's keys and values `[1, KV heads, pitch, width]`, and the positions its next query
@@ -326,7 +410,7 @@ pub fn step_write(
 }
 
 /// One query `[sequences, heads, width]` per sequence over the keys and values of its own cache,
-/// with the bits of [`attention`] for that sequence alone.
+/// with the bits of [`attention`] for that sequence alone if `row_exact`.
 #[allow(clippy::too_many_arguments)]
 pub fn step_attention(
     device: &'static Device,
@@ -337,6 +421,7 @@ pub fn step_attention(
     [heads, kv_heads, width]: [usize; 3],
     mut scale: f32,
     sinks: Option<(&Buffer, usize)>,
+    row_exact: bool,
 ) -> Result<()> {
     if !matches!(width, 64 | 128 | 256) || kv_heads == 0 || !heads.is_multiple_of(kv_heads) {
         return Err(CudaError::InvalidArgument(
@@ -346,7 +431,6 @@ pub fn step_attention(
     let row = bounded(heads, width)?;
     let mut sinks = sinks.map_or(Ok(0), |s| dense_ptr(s, heads, dtype.size()))?;
     let (mut nh, mut ratio) = (count(heads)?, count(heads / kv_heads)?);
-    let f = device.function(Program::StepAttention(dtype, width))?;
     for (i, caches) in caches.chunks(ptx::STEP_SEQUENCES).enumerate() {
         let ([mut keys, mut values], mut spans) =
             step_tables(caches, kv_heads * width, dtype.size())?;
@@ -360,14 +444,19 @@ pub fn step_attention(
             ));
         }
         let mut rows = count(caches.len() * heads)?;
-        let (blocks, threads) = match width {
-            256 => (rows.div_ceil(4), 128),
-            _ => (rows, 256),
-        };
+        let seen = caches.iter().map(|c| c.span[1] + 1 - c.span[0]).max();
+        let sharing = if row_exact { 1 } else { caches.len() };
+        let parts = parts(device, seen.unwrap_or(1), sharing * heads);
+        let mut sums = None;
+        if parts > 1 {
+            let scratch = part_sums(device, caches.len() * heads, parts, width)?;
+            dst = sums.insert(scratch).device_ptr();
+        }
+        let f = device.function(Program::StepAttention(dtype, width, parts > 1))?;
         device.launch(
             &f,
-            (blocks, 1, 1),
-            threads,
+            (rows, count(parts)?, 1),
+            256,
             &mut [
                 (&raw mut dst).cast(),
                 (&raw mut q).cast(),
@@ -381,6 +470,9 @@ pub fn step_attention(
                 (&raw mut sinks).cast(),
             ],
         )?;
+        if let Some(sums) = &sums {
+            merge_parts(device, dtype, (&mut *out, first), sums, n, parts, width)?;
+        }
     }
     Ok(())
 }
@@ -718,30 +810,74 @@ pub fn gemm(
     device: &'static Device,
     dtype: DType,
     out: (&mut Buffer, usize),
+    factors: [(&Buffer, usize); 2],
+    transposed: bool,
+    dims: (usize, usize, usize),
+    tf32: bool,
+) -> Result<()> {
+    let one = Stack {
+        count: 1,
+        steps: [0; 2],
+    };
+    gemm_stack(device, dtype, out, factors, transposed, dims, tf32, one)
+}
+
+/// The products of a [`gemm_stack`].
+#[derive(Debug, Clone, Copy)]
+pub struct Stack {
+    /// How many.
+    pub count: usize,
+    /// Elements from each `x` to the next, and from each `y`; zero for one that all share.
+    pub steps: [usize; 2],
+}
+
+/// [`gemm`] for each of a stack of factors, with the outputs one after the other: the bits of
+/// each product alone.
+#[allow(clippy::too_many_arguments)]
+pub fn gemm_stack(
+    device: &'static Device,
+    dtype: DType,
+    out: (&mut Buffer, usize),
     [x, y]: [(&Buffer, usize); 2],
     transposed: bool,
     (m, n, k): (usize, usize, usize),
     tf32: bool,
+    stack: Stack,
 ) -> Result<()> {
     if transposed && !takes_transposed(dtype, [x, y], (m, n, k), tf32) {
         return Err(CudaError::InvalidArgument("gemm: transposed factor".into()));
     }
-    let mut z = dense_ptr((&*out.0, out.1), bounded(m, n)?, dtype.size())?;
-    let mut a = dense_ptr(x, bounded(m, k)?, dtype.size())?;
-    let mut b = dense_ptr(y, bounded(k, n)?, dtype.size())?;
-    let aligned = a.is_multiple_of(16) && b.is_multiple_of(16);
+    let Stack {
+        count: items,
+        steps,
+    } = stack;
+    let all = |one: usize, step: usize| -> Result<usize> {
+        let before = items.checked_sub(1).and_then(|n| n.checked_mul(step));
+        let end = before.and_then(|n| n.checked_add(one));
+        bounded(end.unwrap_or(0), 1)
+    };
+    let (rows_out, rows_x, rows_y) = (bounded(m, n)?, bounded(m, k)?, bounded(k, n)?);
+    let z = dense_ptr((&*out.0, out.1), all(rows_out, rows_out)?, dtype.size())?;
+    let a = dense_ptr(x, all(rows_x, steps[0])?, dtype.size())?;
+    let b = dense_ptr(y, all(rows_y, steps[1])?, dtype.size())?;
+    let strides = [rows_out, steps[0], steps[1]].map(|n| (n * dtype.size()) as u64);
+    let aligned = [a, b, strides[1], strides[2]]
+        .iter()
+        .all(|n| n.is_multiple_of(16));
     let full = dtype == DType::F32 && !(tf32 && m >= TENSOR_ROWS);
     let info = device.info();
+    // A stack fills the processors as one large product does.
+    let processors = info.multiprocessors.div_ceil(count(items)?);
     let vector = sgemm::vector_blocks(m, n, k, info.compute_capability)
         .filter(|_| full && aligned && !transposed);
-    let (program, grid, threads) = if let Some((across, rows)) = vector {
+    let (program, [across, down, stripes], threads) = if let Some((across, rows)) = vector {
         let kernel = &*sgemm::VECTOR;
         let program = Program::Static(Code(&kernel.ptx), &kernel.name);
-        (program, (across, rows, 1), 32)
+        (program, [across, rows, 1], 32)
     } else {
         let tile = match full {
-            true => gemm::Tile::exact(m, n, info.multiprocessors),
-            false => gemm::Tile::new(dtype, m, n, info.multiprocessors),
+            true => gemm::Tile::exact(m, n, processors),
+            false => gemm::Tile::new(dtype, m, n, processors),
         };
         let chunk = 16 / dtype.size();
         let right = match transposed {
@@ -755,25 +891,44 @@ pub fn gemm(
             false => Program::Gemm(dtype, tile, right),
         };
         let [across, down, stripes] = tile.grid(m, n);
-        (
-            program,
-            (count(across)?, count(down)?, count(stripes)?),
-            count(tile.threads())?,
-        )
+        let grid = [count(across)?, count(down)?, count(stripes)?];
+        (program, grid, count(tile.threads())?)
     };
     let function = device.function(program)?;
     let [mut rows, mut cols, mut depth] = [count(m)?, count(n)?, count(k)?];
-    let mut args = [
-        (&raw mut z).cast(),
-        (&raw mut a).cast(),
-        (&raw mut b).cast(),
-        (&raw mut rows).cast(),
-        (&raw mut cols).cast(),
-        (&raw mut depth).cast(),
-    ];
-    if vector.is_some() {
-        // This kernel takes columns, depth and rows.
-        args[3..].rotate_left(1);
+    let [mut step_x, mut step_y] = [count(steps[0])?, count(steps[1])?];
+    let mut stripes = stripes;
+    let most = (MOST_LAYERS / stripes).max(1) as usize;
+    for first in (0..items).step_by(most) {
+        let layers = count(most.min(items - first))? * stripes;
+        let [mut z, mut a, mut b] =
+            [(z, strides[0]), (a, strides[1]), (b, strides[2])].map(|(p, s)| p + first as u64 * s);
+        let mut args = [
+            (&raw mut z).cast(),
+            (&raw mut a).cast(),
+            (&raw mut b).cast(),
+            (&raw mut rows).cast(),
+            (&raw mut cols).cast(),
+            (&raw mut depth).cast(),
+            (&raw mut stripes).cast(),
+            (&raw mut step_x).cast(),
+            (&raw mut step_y).cast(),
+        ];
+        let used = match vector {
+            // This kernel takes columns, depth and rows, and has one stripe.
+            Some(_) => {
+                args[3..6].rotate_left(1);
+                args[6..].rotate_left(1);
+                8
+            }
+            None => 9,
+        };
+        device.launch(
+            &function,
+            (across, down, layers),
+            threads,
+            &mut args[..used],
+        )?;
     }
-    device.launch(&function, grid, threads, &mut args)
+    Ok(())
 }

@@ -704,6 +704,7 @@ mod spec_063 {
             const _: fn(&[Vec<String>], usize, &Options) -> Result<Group> = distributed::init_with;
             let _: Options = Options::default()
                 .timeout(std::time::Duration::from_secs(1))
+                .connect_timeout(std::time::Duration::from_secs(1))
                 .key("a secret of sixteen bytes");
             const _: fn(bool, Backend) -> Result<Group> = distributed::init_backend;
             const _: fn(Backend) -> bool = distributed::is_available;
@@ -728,6 +729,7 @@ mod spec_063 {
             const _: fn() -> Result<Option<Config>> = Config::from_env;
             let _: Options = Options::default()
                 .timeout(std::time::Duration::from_secs(1))
+                .connect_timeout(std::time::Duration::from_secs(1))
                 .side_channel(|d: &[u8]| Ok(d.to_vec()))
                 .key("a secret of sixteen bytes");
             const _: fn(&Config, &Options) -> Result<Group> = jaccl::init_with;
@@ -837,7 +839,9 @@ mod spec_063 {
             AdapterConfig, LoraParams, linear_to_lora_layers, load_adapters, save_adapters,
         };
         use nuvec::lm::model::Projection;
-        use nuvec::lm::{Batcher, Model, Split, Stage, load_model_pipelined};
+        use nuvec::lm::{
+            Batcher, BatcherStats, Model, Split, Stage, TextGeneration, load_model_pipelined,
+        };
 
         use super::*;
 
@@ -872,10 +876,42 @@ mod spec_063 {
             Ok(())
         }
 
+        /// One batch for every thread, with the methods of its model.
+        fn batches(model: std::sync::Arc<nuvec::lm::LocalModel>) -> Result<()> {
+            use nuvec::lm::{Batch, BatcherOptions, ChatGeneration, GenerateOptions};
+            use std::task::{Context, Poll};
+            let batch: Batch = Batch::new(model, BatcherOptions::default())?;
+            let options = GenerateOptions::default;
+            let mut text: TextGeneration<'static> = batch.stream_text("a", options())?;
+            let _: fn(&mut TextGeneration<'_>, &mut Context<'_>) -> Poll<Option<Result<String>>> =
+                |t, cx| t.poll_next(cx);
+            let _ = text.next();
+            let chat: Result<ChatGeneration<'static>> =
+                batch.stream_chat(&[], Default::default(), options());
+            let _ = chat.is_err_and(|e| matches!(e, nuvec::Error::Busy(_)));
+            let _ = batch.chat(&[], Default::default(), options())?.output;
+            let _ = batch.generate_text("a", options())?.text;
+            let _ = batch.stream_ids(&[1], options())?;
+            let _: (&nuvec::lm::LocalModel, BatcherStats) = (batch.model(), batch.clone().stats());
+            Ok(())
+        }
+
+        /// One vector per text.
+        fn embeddings(m: &nuvec::lm::LocalModel) -> Result<(Array, usize)> {
+            use nuvec::lm::{EmbedOptions, Embeddings};
+            let options = EmbedOptions {
+                prompt: Some("query".into()),
+                dimensions: Some(256),
+            };
+            let Embeddings { vectors, tokens } = m.embed(&["a"], &options)?;
+            m.embed(&[String::new()], &options)?;
+            Ok((vectors, tokens))
+        }
+
         /// Generation controls and batcher options.
         fn controls(m: &Model, t: &nuvec::lm::Tokenizer) -> Result<()> {
             use nuvec::lm::{
-                BatcherOptions, Context, FinishReason, GenerateOptions, Stop, Stopped, TextStream,
+                BatcherOptions, FinishReason, GenerateOptions, Stop, Stopped, TextStream,
             };
             let stop: Stop = Stop::strings(t, ["\n\n"])?.with_tokens([7]);
             let _: (&[u32], bool) = (stop.stop_tokens(), stop.is_empty());
@@ -907,14 +943,16 @@ mod spec_063 {
             let b = BatcherOptions {
                 memory: Some(1 << 30),
                 max_batch: 8,
+                max_waiting: 64,
+                shared_prefixes: 0,
                 micro_batches: None,
                 memory_fraction: 0.9,
             };
             b.validate()?;
             let mut b: Batcher<'_> = Batcher::new(m, b)?;
-            let id = b.submit_from(Context::new(m), vec![1], GenerateOptions::default())?;
-            let _: Option<Context> = b.take(id);
-            let _: usize = b.nbytes().max(b.memory_limit());
+            let id = b.submit(vec![1], GenerateOptions::default())?;
+            let _: bool = b.cancel(id);
+            let _: BatcherStats = b.stats();
             let _: usize = m.kv_bytes_per_position();
             let _ = (
                 nuvec::lm::stop::MAX_STOP_STRINGS,

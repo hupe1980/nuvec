@@ -51,8 +51,10 @@ for await (const { text } of model.stream(messages, { maxTokens: 512 })) process
 - **Tools:** pass JSON schemas as `tools`. Each call arrives whole as a piece's `toolCall`, and `generate` lists them in `toolCalls`, whatever format the model writes. Append the answer's `message` and a `{ role: "tool", content }` per call to continue. `valid` says that the arguments are a complete JSON object; check them against your schema.
 - **Structured output:** `schema` makes the text JSON that fits a JSON schema, and `regex` or `grammar` (Lark) constrain it likewise. `toolChoice: "required"`, or a tool's name, makes the model call with arguments that fit; `strict: true` holds the calls it makes on its own to their schemas. Reasoning stays free. [Grammars, cost and limits](@/docs/llm.md#how-do-i-get-output-that-fits-a-schema)
 - **Conversations:** a session keeps what the model has read, so that each turn runs only its new part. Create one with `const session = await model.session()` and pass it as `{ session }` with the whole conversation. `cachedTokens` counts what was reused, `session.save(file)` writes it, and `model.session(file)` reads it back.
+- **Several requests:** `model.batch()` has the same methods and runs what comes at the same time together; prompts that start alike are read once. `await batch.close()` ends it. [Memory, limits and metrics](@/docs/serving.md)
+- **Embeddings:** `await model.embed(texts)` gives one `Float32Array` of length 1 per text, with an embedding checkpoint. [Instructions and limits](@/docs/llm.md#how-do-i-search-my-own-texts)
 - **Options:** `temperature`, `topP`, `topK`, `minP`, penalties, `logitBias`, `seed` and `stop` mean what they do in mlx-lm. The default is the most likely token and at most 2,048 of them. An unknown option is an error.
-- **Stopping:** leave the loop or pass an `AbortSignal` as `signal`. Work runs off the main thread, and one model serves several streams at once. `model.dispose()` releases the weights after running streams end.
+- **Stopping:** leave the loop or pass an `AbortSignal` as `signal`. Work runs off the main thread. `model.dispose()` releases the weights after running streams end.
 
 On an M4 Pro, Node.js decodes Qwen3-0.6B-4bit at 410 tokens per second and Qwen3-8B-4bit at 52, as fast as Rust (409 and 52); mlx-lm 0.32.2 reaches 379 and 52. These are medians of eight runs of 256 tokens after a 64-token prompt.
 
@@ -100,17 +102,17 @@ Keep the model for later prompts. The worker streams the weights in 16 MiB chunk
 
 ### How fast is it?
 
-Qwen3-0.6B with four-bit weights in Chrome 159 on an M4 Pro, median milliseconds of 7 alternating runs, next to WebLLM 0.2.89 (`Qwen3-0.6B-q4f16_1-MLC`) in the same page:
+Qwen3-0.6B with four-bit weights in Chrome 159 on an M4 Pro, next to WebLLM 0.2.89 (`Qwen3-0.6B-q4f16_1-MLC`) and Transformers.js 4.3.2 (`onnx-community/Qwen3-0.6B-ONNX`, `q4f16`) in the same page. Milliseconds until the first token and for each one after it, medians of 5 alternating runs:
 
-| Prompt tokens | First token, Nuvec | First token, WebLLM | Each token, Nuvec | Each token, WebLLM |
-|---|---|---|---|---|
-| 5 | 10.3 | 19.9 | 5.1 | 8.0 |
-| 137 | 46.6 | 47.4 | 5.5 | 8.8 |
-| 522 | 155 | 182 | 6.4 | 11.3 |
-| 1,501 | 484 | 720 | 8.4 | 17.8 |
-| 3,008 | 1,190 | 2,047 | 11.1 | 27.8 |
+| Prompt tokens | Nuvec, first | WebLLM, first | Transformers.js, first | Nuvec, each | WebLLM, each | Transformers.js, each |
+|---|---|---|---|---|---|---|
+| 5 | 14.7 | 20.5 | 30.4 | 5.0 | 7.9 | 6.9 |
+| 137 | 44.0 | 47.9 | 85.4 | 5.4 | 8.5 | 7.8 |
+| 522 | 159 | 193 | 265 | 6.6 | 11.2 | 9.6 |
+| 1,501 | 476 | 732 | 804 | 8.2 | 17.4 | 12.0 |
+| 3,008 | 1,197 | 1,962 | not finished | 10.9 | 27.6 | not finished |
 
-Prompts run in steps of 256 tokens. Devices with `shader-f16` hold the cache and the weights being multiplied in half precision; sums stay in float32. To repeat the comparison from a source checkout, run `just bench-browser PACKAGE SNAPSHOT`.
+The decoder's tests pass in Chrome 159 and Safari 27.2, with and without `shader-f16`. Prompts run in steps of 256 tokens. Devices with `shader-f16` hold the cache and the weights being multiplied in half precision; sums stay in float32. To repeat the comparison from a source checkout, run `just bench-browser PACKAGE SNAPSHOT`.
 
 ### Which checkpoints work?
 
@@ -136,7 +138,7 @@ Check `result.finishReason`: `"length"` means the answer used all `maxTokens` an
 
 ### How long can a prompt be?
 
-Up to 32,768 UTF-8 bytes, and `promptTokens + maxTokens - 1 ≤ 4,096`. The key/value cache is allocated for the request's length. `maxTokens` defaults to 16. A token overflow rejects with `code: "context"` plus `promptTokens`, `maxPromptTokens` and `maxTokens`; shorten the prompt by at least `promptTokens - maxPromptTokens` tokens and retry with the same model. The byte check runs first.
+Up to 32,768 UTF-8 bytes, and `promptTokens + maxTokens - 1 ≤ 4,096`. The key/value cache is allocated for the request's length. `maxTokens` defaults to 16. A token overflow rejects with `code: "context"` plus `promptTokens`, `maxPromptTokens` and `maxTokens`; shorten the prompt by at least `promptTokens - maxPromptTokens` tokens and retry with the same model. The byte check runs first. A request whose cache does not fit in GPU memory rejects with `code: "memory"`, and the model stays loaded.
 
 ### How do I stop generation and try another prompt?
 
@@ -338,7 +340,7 @@ const output = await y.eval({ device: "gpu" });
 
 For saved parameters, use `new nv.nn.LayerNorm(weight, bias, eps)` or `new nv.nn.RMSNorm(weight, eps)`. Weight and bias are optional per-feature vectors; `eps` defaults to `1e-5`.
 
-CPU, WebGPU and Node Metal run both layers; Node CUDA runs RMSNorm only. On GPU, `eps` must be a positive normal float32. WebGPU dispatches one workgroup per row, so split batches with more rows than the adapter allows.
+Both run on the CPU, WebGPU, Metal and CUDA. On GPU, `eps` must be a positive normal float32. WebGPU dispatches one workgroup per row, so split batches with more rows than the adapter allows.
 
 ## How do I avoid downloading the CPU runtime for WebGPU?
 

@@ -179,7 +179,10 @@ fn capacity(window: Option<usize>, context: usize, step: usize) -> usize {
         if end - start > cap || excess {
             let from = keep.map_or(start, |k| prev.saturating_sub(k).max(start));
             let n = prev - from + l;
-            cap = n.div_ceil(STEP) * STEP + if keep.is_some() { STEP } else { 0 };
+            cap = match keep {
+                Some(_) => n.next_multiple_of(STEP) + STEP,
+                None => crate::model::roomy(n),
+            };
             start = from;
             peak = peak.max(cap);
         }
@@ -542,7 +545,8 @@ mod tests {
     #[test]
     fn capacity_grows_in_steps_and_windows_stay_bounded() {
         assert_eq!(capacity(None, 4096, 2048), 4096);
-        assert_eq!(capacity(None, 4097, 2048), 4352);
+        assert_eq!(capacity(None, 4097, 2048), 4608);
+        assert_eq!(capacity(None, 16_385, 2048), 18_432);
         assert_eq!(capacity(None, 1, 2048), 256);
         let window = capacity(Some(128), 100_000, 2048);
         assert!(window <= 127 + STEP + 2048 + 2 * STEP, "{window}");

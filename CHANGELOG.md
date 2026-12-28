@@ -6,6 +6,30 @@ All notable changes to nuvec are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Batches that do what a single request does. `Batch` in Rust and `model.batch()` in Python and Node.js have the methods of `LocalModel`: they answer the requests of all threads and tasks together, each with its own chat template, tool calls, schema and session. A schema costs a batch of eight about nothing. `poll_next` reads an answer from async Rust.
+- A batch reads prompts that start alike once: the second request with the same 2,000 tokens starts after 0.1 s instead of 4 s (Qwen3-8B-4bit, M4 Pro). `BatcherOptions::shared_prefixes` bounds or stops it.
+- A batch reads long prompts between the tokens of the others, a few layers at a time. Beside a prompt of 8,000 tokens, Qwen3-8B-4bit goes on with a token every 52 ms (19 ms alone) on an M4 Pro.
+- `BatcherOptions::max_waiting` bounds the queue, with `Error::Busy` when it is full, and `Batcher::stats` counts requests, bytes and tokens.
+- Python has mlx-lm's `batch_generate`.
+- `embed` on `LocalModel` in Rust and Python and on Node.js models: one vector per text with Qwen3-Embedding, from the original checkpoint or a conversion. 256 texts take 10 s on an M4 Pro, 13 s with mlx-embeddings at its best batch size.
+- `just bench-browser` compares with Transformers.js too: Qwen3-0.6B decodes 1.4 times as fast as with it and 1.6 to 2.5 times as fast as with WebLLM (Chrome, M4 Pro).
+- In the browser, a request whose cache does not fit in GPU memory rejects with `code: "memory"`, and the model stays loaded.
+- `CudaDeviceInfo::integrated`, and `integrated` in Python's `device_info()`: whether the GPU shares the system's memory, as on DGX Spark and Jetson.
+- `distributed::Options::connect_timeout` and `jaccl::Options::connect_timeout`: a time limit for connecting, apart from that of transfers.
+- `LayerNorm` runs on CUDA in Node.js.
+
+### Changed
+
+- **Breaking:** a `Batcher` takes sessions, which replace `take` and `submit_from`, and shares prompts by itself. `stats()` replaces `running()`, `preemptions()`, `memory_limit()` and `nbytes()`, `step()` returns the events without a `Result`, and `Event::Finished` has `cached_tokens`.
+- CUDA has kernels for `gated_delta`, `gated_delta_steps`, `causal_conv1d` and `layer_norm`. Qwen3.5-4B-4bit reads a prompt of 2,048 tokens 18 times as fast as before and decodes 2.7 times as fast (RTX 3090).
+- On CUDA, attention spreads its keys over idle processors, and long contexts take the tensor cores from two queries on. After 16,384 tokens, Qwen3-8B-4bit decodes 1.4 times as fast, and eight bf16 queries over 8,192 keys take a third of the time or less (RTX 3090). Under `row_exact` the split does not depend on the other rows.
+- Attention caches grow by up to an eighth of their length instead of 256 positions, and a prompt read in chunks allocates its cache once.
+- On CUDA, attention over heads of 256 features uses the kernels of 64 and 128: up to eight queries in every type, more in half types.
+- On CUDA, a stack of matrix products is one launch, whatever the size of its matrices.
+- When CUDA's cache exceeds its limit, the blocks unused longest leave, at least a quarter at once. A cache full of blocks nobody asks for no longer makes every step wait for the GPU.
+
 ## [0.30.0] - 2026-12-26
 
 ### Added

@@ -404,7 +404,8 @@ async function openGPU(backend, gpu = navigator.gpu, notifyLoss = true, features
     if (notifyLoss && (reason === "lost" || reason === "gpu_error"))
       postMessage({ error: reason });
   });
-  device.onuncapturederror = () => retire("gpu_error");
+  device.onuncapturederror = ({ error }) =>
+    retire(!notifyLoss && error instanceof GPUOutOfMemoryError ? "memory" : "gpu_error");
   function ready() {
     if (reason) throw fail(reason);
   }
@@ -782,4 +783,4 @@ self.onmessage = async ({ data: { id, op, layers, x, cache, slot } }) => {
   }
 };
 
-export { affineCode, fail, input, normCode, openGPU, reduceCode };
+export { affineCode, fail, normCode, openGPU, reduceCode };

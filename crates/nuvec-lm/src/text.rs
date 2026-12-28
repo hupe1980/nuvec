@@ -6,6 +6,7 @@ use crate::{
 };
 use nuvec::{Error, Result};
 use std::sync::Arc;
+use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
 
 /// Whether the model calls a tool ([`LocalModel::tool_calls`]).
@@ -37,6 +38,7 @@ impl<'a> From<&'a str> for ToolChoice<'a> {
 pub struct LocalModel {
     model: Model,
     tokenizer: Arc<Tokenizer>,
+    pub(crate) recipe: Result<crate::embed::Recipe>,
     #[cfg(feature = "chat")]
     template: Result<Option<crate::ChatTemplate>>,
     #[cfg(feature = "chat")]
@@ -64,6 +66,7 @@ impl LocalModel {
         }
         let tokenizer = Tokenizer::from_dir(&dir)?;
         let config = crate::TokenizerConfig::from_dir(&dir);
+        let recipe = crate::embed::Recipe::from_dir(&dir);
         let mut model = crate::load_model(dir)?;
         if let Ok(config) = &config {
             crate::stop_at_eos(&mut model, &tokenizer, config);
@@ -89,6 +92,7 @@ impl LocalModel {
         });
         Ok(Self {
             model,
+            recipe,
             #[cfg(feature = "chat")]
             specials: Arc::new(Specials::of(&tokenizer)),
             tokenizer: Arc::new(tokenizer),
@@ -202,8 +206,24 @@ impl LocalModel {
         &self,
         messages: &[nuvec_io::json::Json],
         render: crate::RenderOptions,
-        #[cfg_attr(not(feature = "constrain"), expect(unused_mut))] mut options: GenerateOptions,
+        mut options: GenerateOptions,
     ) -> Result<ChatGeneration<'_>> {
+        let shared = options.session.is_some();
+        let chat = self.prepare_chat(messages, render, &mut options, shared)?;
+        if let (Some(session), Some(mark)) = (&options.session, chat.mark) {
+            session.mark(mark);
+        }
+        Ok(self.stream_ids(&chat.ids, options)?.parsed(chat.parser))
+    }
+    /// What answers a conversation. `shared`: whether a later prompt may go on from this one.
+    #[cfg(feature = "chat")]
+    pub(crate) fn prepare_chat(
+        &self,
+        messages: &[nuvec_io::json::Json],
+        render: crate::RenderOptions,
+        options: &mut GenerateOptions,
+        shared: bool,
+    ) -> Result<PreparedChat> {
         let template = self.required_template()?;
         let render = crate::chat::mlx_lm_options(
             &self.tokenizer,
@@ -216,25 +236,23 @@ impl LocalModel {
             ));
         }
         let ids = template.encode(&self.tokenizer, messages, &render)?;
-        if let Some(session) = &options.session
-            && !self.model.rewinds_freely()
-        {
+        let mut mark = None;
+        if shared && !self.model.rewinds_freely() {
             // The next prompt has this answer where this one asks for it, so the two part here.
             let open = render.clone().generation_prompt(false);
             let before = template.encode(&self.tokenizer, messages, &open)?;
             let shared = std::iter::zip(&before, &ids).take_while(|(a, b)| a == b);
-            session.mark(shared.count());
+            mark = Some(shared.count());
         }
         let parser = self.output_parser(&ids, tools.unwrap_or(&[]));
         #[cfg(feature = "constrain")]
         if let Some(constraint) = options.constraint.take() {
-            options.constraint = Some(self.format.free_reasoning(
-                constraint,
-                &ids,
-                &self.tokenizer,
-            ));
+            let tokenizer = &self.tokenizer;
+            options.constraint = Some(self.format.free_reasoning(constraint, &ids, tokenizer));
         }
-        Ok(self.stream_ids(&ids, options)?.parsed(parser))
+        #[cfg(not(feature = "constrain"))]
+        let _ = options;
+        Ok(PreparedChat { ids, parser, mark })
     }
     /// A parser for the answer to the prompt `ids`, which may already have opened the
     /// reasoning. `tools` are those the prompt declares.
@@ -251,18 +269,7 @@ impl LocalModel {
         render: crate::RenderOptions,
         options: GenerateOptions,
     ) -> Result<ChatCompletion> {
-        let mut stream = self.stream_chat(messages, render, options)?;
-        let mut output = Output::default();
-        for event in stream.by_ref() {
-            output.push(event?);
-        }
-        Ok(ChatCompletion {
-            output,
-            prompt_tokens: stream.text.prompt_tokens,
-            cached_tokens: stream.text.cached_tokens(),
-            generated_tokens: stream.text.ids.len(),
-            finish_reason: stream.text.take_reason()?,
-        })
+        self.stream_chat(messages, render, options)?.collect_all()
     }
     /// Complete `prompt` as it is, in nonempty UTF-8 fragments. Drop the iterator to
     /// abandon the request.
@@ -280,45 +287,75 @@ impl LocalModel {
         ids: &[u32],
         mut options: GenerateOptions,
     ) -> Result<TextGeneration<'_>> {
+        let text = self.prepare_text(ids.len(), &mut options);
+        Ok(text.with(self.model.generate(ids, options)?))
+    }
+    /// The text of an answer to `prompt_tokens` tokens, with the defaults that depend on the
+    /// tokenizer in `options`.
+    pub(crate) fn prepare_text(
+        &self,
+        prompt_tokens: usize,
+        options: &mut GenerateOptions,
+    ) -> PreparedText {
         let sampler = &mut options.sampler;
         if sampler.xtc_probability > 0.0 && sampler.xtc_special_tokens.is_empty() {
             sampler.xtc_special_tokens = self.tokenizer.encode_text("\n");
             let eos = &self.model.config.eos_token_ids;
             sampler.xtc_special_tokens.extend(eos);
         }
-        let decoder = TextStream::shared(self.tokenizer.clone(), &options);
-        let start = Instant::now();
-        let tokens = self.model.generate(ids, options)?;
-        Ok(TextGeneration {
-            tokens,
-            decoder,
-            prompt_tokens: ids.len(),
-            ids: Vec::new(),
-            done: false,
-            reason: None,
-            start,
-            first: None,
-            last: None,
-            first_text: None,
-        })
+        PreparedText {
+            decoder: TextStream::shared(self.tokenizer.clone(), options),
+            prompt_tokens,
+            start: Instant::now(),
+        }
     }
     /// Collect exactly the fragments emitted by [Self::stream_text].
     pub fn generate_text(&self, prompt: &str, options: GenerateOptions) -> Result<Completion> {
-        let mut stream = self.stream_text(prompt, options)?;
-        let mut text = String::new();
-        for part in stream.by_ref() {
-            text.push_str(&part?);
-        }
-        let finish_reason = stream.take_reason()?;
-        Ok(Completion {
-            text,
-            prompt_tokens: stream.prompt_tokens,
-            cached_tokens: stream.cached_tokens(),
-            generated_tokens: stream.ids.len(),
-            finish_reason,
-        })
+        self.stream_text(prompt, options)?.collect_all()
     }
 }
+
+/// A conversation ready to be answered.
+#[cfg(feature = "chat")]
+pub(crate) struct PreparedChat {
+    pub(crate) ids: Vec<u32>,
+    pub(crate) parser: OutputParser,
+    /// Where a later prompt will probably part from this one, if the model must know.
+    pub(crate) mark: Option<usize>,
+}
+
+/// A [`TextGeneration`] that needs its tokens.
+pub(crate) struct PreparedText {
+    decoder: TextStream<'static>,
+    prompt_tokens: usize,
+    start: Instant,
+}
+
+impl PreparedText {
+    pub(crate) fn with(self, tokens: TokenGeneration<'_>) -> TextGeneration<'_> {
+        TextGeneration {
+            tokens,
+            decoder: self.decoder,
+            prompt_tokens: self.prompt_tokens,
+            ids: Vec::new(),
+            done: false,
+            reason: None,
+            start: self.start,
+            first: None,
+            last: None,
+            first_text: None,
+        }
+    }
+}
+
+/// What a poll without a context gave.
+pub(crate) fn waited<T>(poll: Poll<T>) -> T {
+    match poll {
+        Poll::Ready(value) => value,
+        Poll::Pending => unreachable!("waits without a context"),
+    }
+}
+
 /// Collected answer and token-level termination details.
 #[derive(Debug)]
 pub struct Completion {
@@ -326,7 +363,7 @@ pub struct Completion {
     pub text: String,
     /// Number of input IDs, including any chat formatting.
     pub prompt_tokens: usize,
-    /// How many of them a session had read before.
+    /// How many of them had been read before, by a session or for others in a batch.
     pub cached_tokens: usize,
     /// Count of token IDs yielded by the underlying generator.
     pub generated_tokens: usize,
@@ -346,14 +383,17 @@ pub struct TextGeneration<'a> {
     last: Option<Duration>,
     first_text: Option<Duration>,
 }
+/// A token and the text it made visible.
+type Part = (Option<u32>, String);
+
 impl<'a> TextGeneration<'a> {
     /// The next token and the text it made visible; `None` as the token for the text held
-    /// back until the end.
-    fn advance(&mut self) -> Option<Result<(Option<u32>, String)>> {
+    /// back until the end. Waits for it without `cx`.
+    fn advance(&mut self, cx: Option<&mut Context<'_>>) -> Poll<Option<Result<Part>>> {
         if self.done {
-            return None;
+            return Poll::Ready(None);
         }
-        let part = match self.tokens.next() {
+        let part = match ready!(self.tokens.advance(cx)) {
             Some(Ok(id)) => {
                 let now = self.start.elapsed();
                 self.first.get_or_insert(now);
@@ -363,7 +403,7 @@ impl<'a> TextGeneration<'a> {
             }
             Some(Err(e)) => {
                 self.done = true;
-                return Some(Err(e));
+                return Poll::Ready(Some(Err(e)));
             }
             None => {
                 self.done = true;
@@ -374,7 +414,34 @@ impl<'a> TextGeneration<'a> {
         if !part.1.is_empty() {
             self.first_text.get_or_insert_with(|| self.start.elapsed());
         }
-        Some(Ok(part))
+        Poll::Ready(Some(Ok(part)))
+    }
+
+    /// The next fragment, for async code: `Pending` while another thread computes it, which
+    /// then wakes `cx`. Only the answers of a [`Batch`](crate::Batch) are; every other one is
+    /// computed here, as by [`next`](Iterator::next).
+    pub fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<String>>> {
+        self.fragment(Some(cx))
+    }
+
+    fn fragment(&mut self, mut cx: Option<&mut Context<'_>>) -> Poll<Option<Result<String>>> {
+        loop {
+            match ready!(self.advance(cx.as_deref_mut())) {
+                Some(Ok((_, text))) if text.is_empty() => {}
+                part => return Poll::Ready(part.map(|p| p.map(|(_, text)| text))),
+            }
+        }
+    }
+
+    pub(crate) fn collect_all(mut self) -> Result<Completion> {
+        let text = self.by_ref().collect::<Result<String>>()?;
+        Ok(Completion {
+            text,
+            prompt_tokens: self.prompt_tokens,
+            cached_tokens: self.cached_tokens(),
+            generated_tokens: self.ids.len(),
+            finish_reason: self.take_reason()?,
+        })
     }
 
     fn take_reason(&mut self) -> Result<FinishReason> {
@@ -398,7 +465,7 @@ impl<'a> TextGeneration<'a> {
         self.prompt_tokens
     }
 
-    /// How many of the prompt's IDs a session had read before.
+    /// How many of the prompt's IDs had been read before, by a session or for others in a batch.
     pub fn cached_tokens(&self) -> usize {
         self.tokens.cached_tokens()
     }
@@ -465,12 +532,7 @@ impl<'a> TextGeneration<'a> {
 impl Iterator for TextGeneration<'_> {
     type Item = Result<String>;
     fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            match self.advance()? {
-                Ok((_, text)) if text.is_empty() => {}
-                part => return Some(part.map(|(_, text)| text)),
-            }
-        }
+        waited(self.fragment(None))
     }
 }
 impl std::iter::FusedIterator for TextGeneration<'_> {}
@@ -488,6 +550,45 @@ impl ChatGeneration<'_> {
     pub fn generation(&self) -> &TextGeneration<'_> {
         &self.text
     }
+    /// The next part, for async code: [`TextGeneration::poll_next`].
+    pub fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<OutputEvent>>> {
+        self.event(Some(cx))
+    }
+
+    fn event(&mut self, mut cx: Option<&mut Context<'_>>) -> Poll<Option<Result<OutputEvent>>> {
+        loop {
+            if let Some(event) = self.ready.pop_front() {
+                return Poll::Ready(Some(Ok(event)));
+            }
+            let (id, text) = match ready!(self.text.advance(cx.as_deref_mut())) {
+                Some(Ok(part)) => part,
+                Some(Err(e)) => return Poll::Ready(Some(Err(e))),
+                None => return Poll::Ready(None),
+            };
+            let held = self.text.decoder.held();
+            // Text released at the end belongs to no token.
+            let id_or_none = id.unwrap_or(u32::MAX);
+            self.ready.extend(self.parser.push(id_or_none, &text, held));
+            if let (None, Some(reason)) = (id, &self.text.reason) {
+                self.ready.extend(self.parser.finish(reason));
+            }
+        }
+    }
+
+    pub(crate) fn collect_all(mut self) -> Result<ChatCompletion> {
+        let mut output = Output::default();
+        for event in self.by_ref() {
+            output.push(event?);
+        }
+        Ok(ChatCompletion {
+            output,
+            prompt_tokens: self.text.prompt_tokens,
+            cached_tokens: self.text.cached_tokens(),
+            generated_tokens: self.text.ids.len(),
+            finish_reason: self.text.take_reason()?,
+        })
+    }
+
     /// See [`TextGeneration::into_owned`].
     pub fn into_owned(self) -> ChatGeneration<'static> {
         ChatGeneration {
@@ -501,22 +602,7 @@ impl ChatGeneration<'_> {
 impl Iterator for ChatGeneration<'_> {
     type Item = Result<OutputEvent>;
     fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            if let Some(event) = self.ready.pop_front() {
-                return Some(Ok(event));
-            }
-            let (id, text) = match self.text.advance()? {
-                Ok(part) => part,
-                Err(e) => return Some(Err(e)),
-            };
-            let held = self.text.decoder.held();
-            // Text released at the end belongs to no token.
-            self.ready
-                .extend(self.parser.push(id.unwrap_or(u32::MAX), &text, held));
-            if let (None, Some(reason)) = (id, &self.text.reason) {
-                self.ready.extend(self.parser.finish(reason));
-            }
-        }
+        waited(self.event(None))
     }
 }
 #[cfg(feature = "chat")]
@@ -530,7 +616,7 @@ pub struct ChatCompletion {
     pub output: Output,
     /// Number of input IDs.
     pub prompt_tokens: usize,
-    /// How many of them a session had read before.
+    /// How many of them had been read before, by a session or for others in a batch.
     pub cached_tokens: usize,
     /// Count of token IDs generated.
     pub generated_tokens: usize,

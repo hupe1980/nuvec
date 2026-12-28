@@ -115,7 +115,7 @@ fn main() -> nuvec::Result<()> {
         let (mut tokens, mut started) = (0usize, None);
         let mut first = std::collections::HashSet::new();
         while batcher.is_busy() {
-            for event in batcher.step()? {
+            for event in batcher.step() {
                 if let Event::Token { id, .. } = event {
                     tokens += 1;
                     if first.insert(id) && first.len() == n {

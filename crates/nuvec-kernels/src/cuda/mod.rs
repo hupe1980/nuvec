@@ -5,6 +5,7 @@ pub mod arrays;
 mod attention;
 pub mod elementwise;
 pub mod gemm;
+pub mod layers;
 pub mod packed;
 pub mod ptx;
 pub mod sgemm;

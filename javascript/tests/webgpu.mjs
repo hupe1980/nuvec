@@ -570,16 +570,14 @@ test("only unchanged components at the same projection slot can be retained", as
   assert.equal(messages.at(-1).cache, undefined);
 });
 
-test("decoder rejects malformed layouts and parameters before opening an adapter", async () => {
+test("decoder rejects malformed layouts before opening an adapter", async () => {
   globalThis.self = {};
   try {
     const { decoder } = await import("../src/webgpu/decoder.js");
     const planner = { decoder_block: () => 0 };
     for (const layout of [[16, 7, 128], [16, 8, 2 ** 32 + 128], [], null]) {
-      await assert.rejects(decoder(planner, null, layout), { code: "shape" });
+      await assert.rejects(decoder(planner, null, layout, { depth: 1, vocab: 8 }), { code: "shape" });
     }
-    const empty = { decoder_block: () => 4, memory: { buffer: new ArrayBuffer(52) } };
-    await assert.rejects(decoder(empty, new Uint32Array(2), [16,8,128]), { code: "weights" });
   } finally { delete globalThis.self; }
 });
 

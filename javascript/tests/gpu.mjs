@@ -5,7 +5,7 @@ export async function checkGpu(nv, backend = "webgpu") {
   const full = backend !== "cuda";
   if (!full) tolerance = 4e-3;
   await checkProbabilities(nv);
-  await checkNorms(nv, full);
+  await checkNorms(nv);
   if (full) {
     await checkAttention(nv);
     await checkProjections(nv);
@@ -49,7 +49,7 @@ async function checkProbabilities(nv) {
   });
 }
 
-async function checkNorms(nv, metalOrBrowser) {
+async function checkNorms(nv) {
   let maxError = 0;
   await nv.withDevice("gpu", async (device) => {
     for (const n of [1, 3, 63, 64, 65, 257, 1025]) {
@@ -64,7 +64,7 @@ async function checkNorms(nv, metalOrBrowser) {
       const bias = Float32Array.from({ length: n }, (_, i) => (i % 3) - 1);
       const w = nv.array(scale),
         b = nv.array(bias);
-      for (const center of metalOrBrowser ? [true, false] : [false]) {
+      for (const center of [true, false]) {
         for (const eps of [1e-5, 0.125]) {
           const layer = center
             ? new nv.nn.LayerNorm(w, b, eps)
@@ -108,12 +108,9 @@ async function checkNorms(nv, metalOrBrowser) {
         ]),
       ),
       y.matmul([[2], [-1]]),
+      new nv.nn.LayerNorm(undefined, [1, 2]).forward(x),
+      new nv.nn.LayerNorm().forward(y).relu(),
     ];
-    if (metalOrBrowser)
-      controls.push(
-        new nv.nn.LayerNorm(undefined, [1, 2]).forward(x),
-        new nv.nn.LayerNorm().forward(y).relu(),
-      );
     for (const expr of controls) {
       const reference = expr.evalSync();
       const actual = await expr.eval({ device });

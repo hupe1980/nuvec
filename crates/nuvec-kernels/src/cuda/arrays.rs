@@ -54,14 +54,14 @@ impl Combine {
     }
 }
 
-fn kernel(b: Builder, name: &str, params: &[String], shared: Option<&str>) -> Kernel {
+pub(super) fn kernel(b: Builder, name: &str, params: &[String], shared: Option<&str>) -> Kernel {
     Kernel {
         ptx: b.finish(name, params, shared),
         name: name.into(),
     }
 }
 
-fn params(pointers: &[&str], words: &[&str]) -> Vec<String> {
+pub(super) fn params(pointers: &[&str], words: &[&str]) -> Vec<String> {
     let pointers = pointers.iter().map(|p| format!(".param .u64 {p}"));
     let words = words.iter().map(|p| format!(".param .u32 {p}"));
     pointers.chain(words).collect()
@@ -74,7 +74,7 @@ fn slot(ty: Element) -> (&'static str, usize) {
 }
 
 impl Builder {
-    fn constant(&mut self, ty: Element, literal: &str) -> Value {
+    pub(super) fn constant(&mut self, ty: Element, literal: &str) -> Value {
         let reg = match ty.register() {
             "f32" => self.f3("mov.f32", &[literal]),
             "u64" | "s64" => self.rd3("mov.b64", &[literal]),
@@ -84,7 +84,7 @@ impl Builder {
     }
 
     /// `to = from` for registers of one type.
-    fn assign(&mut self, to: &Value, from: &Value) {
+    pub(super) fn assign(&mut self, to: &Value, from: &Value) {
         let class = match to.ty.register() {
             "f32" => "f32",
             "u64" | "s64" => "b64",
@@ -98,7 +98,7 @@ impl Builder {
     }
 
     /// Leaves the block past `end`.
-    fn stop(&mut self, i: &str, end: &str, done: &str) {
+    pub(super) fn stop(&mut self, i: &str, end: &str, done: &str) {
         let outside = self.test("ge.u32", i, end);
         self.i(format!("@{outside} bra {done}"));
     }
@@ -164,7 +164,7 @@ pub fn reduce(name: &str, how: Combine, from: Element, to: Element) -> Kernel {
 
 impl Builder {
     /// Folds the block's `total`s into lane 0's, by halves through `partial`.
-    fn gather_block(
+    pub(super) fn gather_block(
         &mut self,
         total: &Value,
         lane: &str,

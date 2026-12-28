@@ -7,12 +7,14 @@
 
 use std::borrow::Cow;
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::task::Poll;
 
 use nuvec::{Array, DeviceKind, Result, async_eval, default_stream, eval};
 
 use crate::context::Context;
 use crate::model::{KvCache, KvQuant, Model};
 use crate::sample::{Penalties, Sampler};
+use crate::serve::Ticket;
 use crate::session::Session;
 use crate::speculative::{self, DraftPolicy, MtpDrafter, SpeculativeGeneration, SpeculativeStats};
 use crate::stop::{Stop, StopState, Stopped};
@@ -52,14 +54,13 @@ pub struct GenerateOptions {
     /// drafts with it.
     pub row_exact: bool,
     /// What the output must look like ([`crate::LocalModel::constraint`]); anything by
-    /// default. Generation ends once it is complete. [`generate()`] and [`Model::generate`]
-    /// apply it, the latter without drafts; a [`crate::Batcher`], speculative decoding, a
-    /// pipeline stage and [`GenerateOptions::min_tokens`] refuse it.
+    /// default. Generation ends once it is complete. [`Model::generate`] does not draft with
+    /// it; speculative decoding, a pipeline stage and [`GenerateOptions::min_tokens`] refuse
+    /// it.
     #[cfg(feature = "constrain")]
     pub constraint: Option<crate::Constraint>,
     /// What the model has read of this conversation before, so that it reads only what is new;
-    /// nothing by default. [`generate()`] and [`Model::generate`] use it, the latter without
-    /// drafts; what refuses a constraint refuses a session.
+    /// nothing by default. A pipeline stage refuses it.
     pub session: Option<Session>,
 }
 
@@ -475,6 +476,8 @@ enum Tokens<'a> {
     Plain(Box<Generation<'a>>),
     /// Holds its own handle to the model.
     Drafted(Box<SpeculativeGeneration<'static, MtpDrafter>>),
+    /// Computed by a batch's thread.
+    Batched(Ticket),
 }
 
 impl Model {
@@ -511,11 +514,28 @@ impl Model {
 }
 
 impl TokenGeneration<'_> {
+    pub(crate) fn batched(ticket: Ticket) -> Self {
+        Self(Tokens::Batched(ticket))
+    }
+
+    /// The next token. Waits for it without `cx`.
+    pub(crate) fn advance(
+        &mut self,
+        cx: Option<&mut std::task::Context<'_>>,
+    ) -> Poll<Option<Result<u32>>> {
+        match &mut self.0 {
+            Tokens::Plain(g) => Poll::Ready(g.next()),
+            Tokens::Drafted(g) => Poll::Ready(g.next()),
+            Tokens::Batched(t) => t.advance(cx),
+        }
+    }
+
     /// Why the generation ended, once it has (the iterator returned its last item).
     pub fn finish_reason(&self) -> Option<&FinishReason> {
         match &self.0 {
             Tokens::Plain(g) => g.finish_reason(),
             Tokens::Drafted(g) => g.finish_reason(),
+            Tokens::Batched(t) => t.finish_reason(),
         }
     }
 
@@ -524,13 +544,14 @@ impl TokenGeneration<'_> {
         match &self.0 {
             Tokens::Plain(g) => g.cached_tokens(),
             Tokens::Drafted(g) => g.cached_tokens(),
+            Tokens::Batched(t) => t.cached_tokens(),
         }
     }
 
     /// The draft counts, if this generation drafts.
     pub fn draft_stats(&self) -> Option<SpeculativeStats> {
         match &self.0 {
-            Tokens::Plain(_) => None,
+            Tokens::Plain(_) | Tokens::Batched(_) => None,
             Tokens::Drafted(g) => Some(g.stats()),
         }
     }
@@ -540,6 +561,7 @@ impl TokenGeneration<'_> {
         TokenGeneration(match self.0 {
             Tokens::Plain(g) => Tokens::Plain(Box::new(g.into_owned())),
             Tokens::Drafted(g) => Tokens::Drafted(g),
+            Tokens::Batched(t) => Tokens::Batched(t),
         })
     }
 }
@@ -548,10 +570,7 @@ impl Iterator for TokenGeneration<'_> {
     type Item = Result<u32>;
 
     fn next(&mut self) -> Option<Result<u32>> {
-        match &mut self.0 {
-            Tokens::Plain(g) => g.next(),
-            Tokens::Drafted(g) => g.next(),
-        }
+        crate::text::waited(self.advance(None))
     }
 }
 
@@ -579,6 +598,7 @@ fn prompt_logits(
         true => 1,
         false => (prompt.len() - 1) % step + 1,
     };
+    cache.iter_mut().for_each(|c| c.expect(prompt.len()));
     let (rest, end) = prompt.split_at(prompt.len() - end);
     prefill(model, cache, rest, step)?;
     let end = Array::from_slice(end, [1, end.len() as i32]);
@@ -613,6 +633,7 @@ pub(crate) fn prefill_rows(
     }
     let b = i32::try_from(rows.len())
         .map_err(|_| nuvec::Error::InvalidArgument("prefill: too many sequences".into()))?;
+    cache.iter_mut().for_each(|c| c.expect(len));
     let mut start = 0;
     while start < len {
         let n = (len - start).min(step.max(1));
@@ -750,21 +771,14 @@ impl Generation<'_> {
     /// [`Self::sample`] among the tokens the constraint allows next, if there is one.
     fn choose(&mut self, logits: &Array) -> Result<Array> {
         #[cfg(feature = "constrain")]
-        if let Some(constraint) = &mut self.options.constraint
-            && !constraint.is_free()
-        {
-            let mask = constraint.mask()?;
-            let vocab = logits.shape().last().map_or(0, |&v| v as u32);
-            let allowed: Vec<bool> = (0..vocab).map(|id| mask.allows(id)).collect();
-            if !allowed.contains(&true) {
-                return Err(nuvec::Error::InvalidArgument(
-                    "constraint: the model has no token to go on with".into(),
-                ));
+        if let Some(constraint) = &mut self.options.constraint {
+            let vocab = logits.size() as i32;
+            if let Some(allowed) = constraint.allowed(vocab as usize)? {
+                let allowed = Array::from_slice(&allowed, [1, 1, vocab]);
+                let logits = logits.reshape([1, 1, -1]);
+                let none = Array::from(f32::NEG_INFINITY).astype(logits.dtype());
+                return self.sample(&nuvec::ops::where_(&allowed, &logits, &none));
             }
-            let allowed = Array::from_slice(&allowed, [1, 1, vocab as i32]);
-            let logits = logits.reshape([1, 1, -1]);
-            let none = Array::from(f32::NEG_INFINITY).astype(logits.dtype());
-            return self.sample(&nuvec::ops::where_(&allowed, &logits, &none));
         }
         self.sample(logits)
     }
@@ -972,6 +986,24 @@ mod tests {
     use std::cell::Cell;
 
     use super::Wired;
+
+    /// A prompt read in chunks allocates its keys and values once, with room for a token, and
+    /// so does the next one read after it.
+    #[test]
+    fn a_prompt_in_chunks_allocates_once() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/qwen3_f32");
+        let model = crate::load_model(std::path::Path::new(dir)).unwrap();
+        nuvec::with_stream(nuvec::Device::cpu(), || {
+            let mut context = crate::Context::new(&model);
+            for (read, capacity) in [(512, 768), (700, 1280)] {
+                let tokens: Vec<u32> = (0..read).map(|t| t % 50 + 1).collect();
+                context.read(&model, &tokens, 100).unwrap();
+                for state in context.cache.iter().flat_map(|c| c.state()) {
+                    assert_eq!(state.shape()[2], capacity);
+                }
+            }
+        });
+    }
 
     #[test]
     fn cpu_stream_leaves_wired_limit_alone() {

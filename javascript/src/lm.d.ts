@@ -22,7 +22,7 @@ export interface Chunk {
   /** IDs generated since the chunk before. */
   tokens: number[];
   promptTokens: number;
-  /** Prompt tokens that the session had read before. */
+  /** Prompt tokens that had been read before, by the session or in the batch. */
   cachedTokens: number;
   /** Prompt tokens read per second, up to the first token. */
   promptTps: number;
@@ -111,17 +111,69 @@ export interface Session {
   save(file: string | URL): Promise<void>;
 }
 
-/** A model in Node.js, on the GPU or the CPU. */
-export interface LanguageModel {
+/** What a model and a {@link Batch} answer. */
+export interface Answers {
   /** Yields the answer as it is generated. Leaving the loop ends the generation. */
   stream(prompt: Prompt, options?: GenerateOptions): AsyncGenerator<Chunk, void, void>;
   /** `onText` receives each piece of text. */
   generate(prompt: Prompt, options?: GenerateOptions & { onText?: (text: string) => void }): Promise<Answer>;
+}
+
+export interface BatchOptions {
+  /** Requests that run at once. Default 32. */
+  maxBatch?: number;
+  /** Requests that wait. One more rejects with `code` "QueueFull". Default 1024. */
+  maxWaiting?: number;
+  /**
+   * How many finished requests keep what they have read for others that start alike. Default 16.
+   * 0 keeps requests from learning, by how fast they are, what others have sent.
+   */
+  sharedPrefixes?: number;
+  /** Bytes that the state of all requests may take. Default: 90% of what is free. */
+  memory?: number;
+}
+
+/** Answers many requests together. */
+export interface Batch extends Answers {
+  stats(): {
+    waiting: number;
+    /** Requests whose prompts are being read. */
+    reading: number;
+    running: number;
+    /** Finished requests whose state is kept for others. */
+    kept: number;
+    /** Bytes of all state. */
+    nbytes: number;
+    memoryLimit: number;
+    /** Since the batch was made, as all below. */
+    preemptions: number;
+    promptTokens: number;
+    cachedTokens: number;
+    generatedTokens: number;
+  };
+  /** Take no more requests. Running answers go on. */
+  close(): Promise<void>;
+}
+
+/** A model in Node.js, on the GPU or the CPU. */
+export interface LanguageModel extends Answers {
+  /** Answers requests that come at the same time together, with this model's methods. */
+  batch(options?: BatchOptions): Batch;
   /** An empty session, or the one that {@link Session.save} wrote. */
   session(file?: string | URL): Promise<Session>;
+  /**
+   * One vector of length 1 per text, from an embedding checkpoint. The dot product of two is
+   * their cosine similarity.
+   */
+  embed(texts: string[], options?: {
+    /** The checkpoint's name for the instruction in front of every text, often "query" for questions. */
+    prompt?: string;
+    /** Keep the first features only, of a model trained for it. */
+    dimensions?: number;
+  }): Promise<Float32Array[]>;
   encode(text: string): number[];
   decode(tokens: number[]): string;
-  /** Release the weights. Running generations finish first. */
+  /** Release the weights. Running generations finish first, and batches have to be closed. */
   dispose(): void;
 }
 
@@ -146,6 +198,7 @@ export interface Decoder {
    * Start a greedy completion with a fresh history. Reuse the model after
    * cancellation rejects with "cancelled". Reload after a timeout.
    * Token overflow reports "context", promptTokens, maxPromptTokens and maxTokens.
+   * "memory" means the GPU cannot hold the request's cache. The model stays usable.
    */
   generate(prompt: string, options?: {
     maxTokens?: number;

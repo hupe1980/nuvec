@@ -2,10 +2,11 @@
 use std::fmt::Write;
 use std::sync::LazyLock;
 
-use super::gemm::{Right, Tile};
+use super::gemm::{Right, STACK, Tile};
 use super::ptx::{Builder, Kernel};
 
-/// Grid X counts groups of 32 columns. Grid Y selects independent rows.
+/// Grid X counts groups of 32 columns, grid Y selects independent rows and grid Z the product
+/// of a stack.
 /// The measured limits also keep every flat matrix index below 2²².
 pub fn vector_blocks(m: usize, n: usize, k: usize, cc: (u32, u32)) -> Option<(u32, u32)> {
     ((1..=4).contains(&m)
@@ -26,11 +27,12 @@ pub static VECTOR: LazyLock<Kernel> = LazyLock::new(|| {
 .address_size 64
 .visible .entry {name}(
     .param .u64 out_ptr, .param .u64 a_ptr, .param .u64 b_ptr,
-    .param .u32 cols, .param .u32 depth, .param .u32 rows
+    .param .u32 cols, .param .u32 depth, .param .u32 rows,
+    .param .u32 step_x, .param .u32 step_y
 )
 .reqntid 32, 1, 1
 {{
-    .reg .u32 col, k, n, idx, row;
+    .reg .u32 col, k, n, idx, row, item, step;
     .reg .u64 x, y, z, offset;
     .reg .pred more;
     .reg .f32 a<32>, b<32>, c;
@@ -40,10 +42,19 @@ pub static VECTOR: LazyLock<Kernel> = LazyLock::new(|| {
     ld.param.u64 y, [b_ptr];
     ld.param.u64 z, [out_ptr];
     mov.u32 row, %ctaid.y;
-    mul.lo.u32 idx, row, k;
+    mov.u32 item, %ctaid.z;
+    ld.param.u32 step, [step_x];
+    mul.lo.u32 idx, item, step;
+    mad.lo.u32 idx, row, k, idx;
     mul.wide.u32 offset, idx, 4;
     add.u64 x, x, offset;
-    mul.lo.u32 idx, row, n;
+    ld.param.u32 step, [step_y];
+    mul.lo.u32 idx, item, step;
+    mul.wide.u32 offset, idx, 4;
+    add.u64 y, y, offset;
+    ld.param.u32 step, [rows];
+    mad.lo.u32 idx, item, step, row;
+    mul.lo.u32 idx, idx, n;
     mul.wide.u32 offset, idx, 4;
     add.u64 z, z, offset;
     mov.u32 idx, %tid.x;
@@ -179,7 +190,7 @@ pub fn tiled(tile: Tile, right: Right) -> Kernel {
     });
     let (row0, col0) = (b.r(), b.r());
     b.i(format!("mov.u32 {col0}, %ctaid.x"));
-    b.i(format!("mov.u32 {t}, %ctaid.z"));
+    b.of_stack(&t, [&dst, &x, &y], [&m, &n], 4);
     b.i(format!("mov.u32 {u}, %nctaid.x"));
     b.i(format!("mad.lo.u32 {col0}, {t}, {u}, {col0}"));
     b.i(format!("mul.lo.u32 {col0}, {col0}, {bn}"));
@@ -434,6 +445,8 @@ pub fn tiled(tile: Tile, right: Right) -> Kernel {
         ".param .u32 depth",
     ]
     .map(String::from);
+    let stack = STACK.map(|p| format!(".param .u32 {p}"));
+    let params = [&params[..], &stack].concat();
     let staged = format!(".shared .align 16 .b8 staged[{}];", stages * stage);
     Kernel {
         ptx: b.finish(&name, &params, Some(&staged)),

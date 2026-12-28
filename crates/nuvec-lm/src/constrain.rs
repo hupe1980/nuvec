@@ -439,9 +439,23 @@ impl Constraint {
         }
     }
 
-    /// Whether any token may come next.
-    pub(crate) fn is_free(&self) -> bool {
-        matches!(self.phase, Phase::Free(_))
+    /// The [mask](Self::mask) over the logits of `vocab` tokens; `None` if any may come next.
+    pub(crate) fn allowed(&mut self, vocab: usize) -> Result<Option<Vec<bool>>> {
+        if matches!(self.phase, Phase::Free(_)) {
+            return Ok(None);
+        }
+        let mask = self.mask()?;
+        let mut allowed = vec![false; vocab];
+        for (some, &word) in allowed.chunks_mut(32).zip(mask.words()) {
+            if word != 0 {
+                let bits = some.iter_mut().enumerate();
+                bits.for_each(|(i, a)| *a = word >> i & 1 == 1);
+            }
+        }
+        match allowed.contains(&true) {
+            true => Ok(Some(allowed)),
+            false => Err(invalid("the model has no token to go on with")),
+        }
     }
 
     /// Whether the grammar is [`Grammar::ToolCalls`].

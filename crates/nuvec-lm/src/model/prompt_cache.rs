@@ -7,7 +7,7 @@ use std::path::Path;
 
 use nuvec::{Array, DType, Result};
 
-use super::{CACHE_STEP, KvCache, KvQuant, Model};
+use super::{KvCache, KvQuant, Model, roomy};
 
 fn invalid(msg: String) -> nuvec::Error {
     nuvec::Error::InvalidArgument(format!("prompt cache: {msg}"))
@@ -162,9 +162,9 @@ pub fn load_prompt_cache(
     let tensor = |key: String| file.tensor(&key);
     let shape = |key: &str| file.info(key).map_or(&[][..], |t| &t.shape);
     // Attention state, read to where the next tokens have room.
-    let roomy = |key: &str| {
-        let (n, step) = (shape(key).get(2).copied().unwrap_or(0), CACHE_STEP as usize);
-        file.tensor_with_room(key, (2, (n / step + 1) * step))
+    let with_room = |key: &str| {
+        let n = shape(key).get(2).copied().unwrap_or(0);
+        file.tensor_with_room(key, (2, roomy(n + 1)))
     };
     let scalar = |key: String| -> Result<i32> {
         let a = tensor(key.clone())?;
@@ -210,7 +210,7 @@ pub fn load_prompt_cache(
                 let parts = [format!("{i}.0"), format!("{i}.1")];
                 let read = |key: &String| match shape(key).contains(&0) {
                     true => Ok(None),
-                    false => roomy(key).map(Some),
+                    false => with_room(key).map(Some),
                 };
                 let n = match parts.each_ref().map(|key| shape(key).contains(&0)) {
                     [false, false] => positions(i, &parts)?,
@@ -240,7 +240,7 @@ pub fn load_prompt_cache(
                 // mlx-lm's `_temporal_order` (no kept positions).
                 let order = |key: &String| -> Result<Array> {
                     if idx == n {
-                        return roomy(key);
+                        return with_room(key);
                     }
                     let a = file.tensor(key)?;
                     Ok(if idx < offset {
@@ -265,7 +265,7 @@ pub fn load_prompt_cache(
                 let parts = [0, 1].map(|side| [0, 1, 2].map(|j| format!("{i}.{side}.{j}")));
                 let n = positions(i, &parts.concat())?;
                 let triple = |[a, b, c]: &[String; 3]| -> Result<[Array; 3]> {
-                    Ok([roomy(a)?, roomy(b)?, roomy(c)?])
+                    Ok([with_room(a)?, with_room(b)?, with_room(c)?])
                 };
                 let quant = KvQuant {
                     bits: scalar(format!("{i}.4"))?,

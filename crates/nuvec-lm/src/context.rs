@@ -143,6 +143,7 @@ impl Context {
     pub fn read(&mut self, model: &Model, tokens: &[u32], step: usize) -> Result<()> {
         self.check(model, tokens)?;
         self.settle();
+        self.cache.iter_mut().for_each(|c| c.expect(tokens.len()));
         for chunk in tokens.chunks(step.max(1)) {
             if let Err(e) = crate::generate::prefill(model, &mut self.cache, chunk, step) {
                 self.clear();
@@ -159,6 +160,7 @@ impl Context {
         let Some((last, rest)) = tokens.split_last() else {
             return Err(invalid("logits need a token"));
         };
+        self.cache.iter_mut().for_each(|c| c.expect(tokens.len()));
         let tail = rest.len() % step.max(1);
         let (rest, tail) = rest.split_at(rest.len() - tail);
         self.read(model, rest, step)?;

@@ -348,9 +348,9 @@ impl Rope {
 const HEADS_FIRST: [i32; 4] = [0, 2, 1, 3];
 
 /// One layer's cache. Attention layers keep keys and values, `[B, kv_heads, capacity,
-/// head_dim]`, as mlx-lm's `KVCache`: the capacity grows in steps of 256 positions and
-/// each step's keys and values are written into it (in place), so buffers keep their
-/// size between growths. Gated DeltaNet layers keep the convolution's last inputs and the
+/// head_dim]`, as mlx-lm's `KVCache`: the capacity grows in steps of 256 positions or up to
+/// an eighth of its length, and each step's keys and values are written into it (in place),
+/// so buffers keep their size between growths. Gated DeltaNet layers keep the convolution's last inputs and the
 /// recurrent state instead, as mlx-lm's `ArraysCache`.
 ///
 /// A sliding-window layer (window `W`) keeps only what later queries read: when its
@@ -372,6 +372,8 @@ pub struct KvCache {
     recurrent: Option<Array>,
     /// Positions cached.
     offset: i32,
+    /// Positions the prompt being read will reach ([`KvCache::expect`]).
+    expected: i32,
     /// Whether recurrent and convolution layers keep every step's state
     /// ([`KvCache::keep_steps`]).
     keep_steps: bool,
@@ -593,8 +595,19 @@ impl Kv {
     }
 }
 
-/// Positions added to a cache's capacity at a time.
+/// Positions added to a cache's capacity at a time, at least.
 const CACHE_STEP: i32 = 256;
+
+/// The capacity of a cache that has to hold `n` positions: whole steps of 256, or of up to an
+/// eighth of `n`, so that a long cache is seldom copied.
+pub(crate) const fn roomy(n: usize) -> usize {
+    let eighth = match (n / 8).checked_ilog2() {
+        Some(log) => 1 << log,
+        None => 1,
+    };
+    let least = CACHE_STEP as usize;
+    n.next_multiple_of(if eighth > least { eighth } else { least })
+}
 
 /// Positions a sliding-window cache keeps beyond its window, for [`KvCache::trim`].
 const WINDOW_SLACK: i32 = 256;
@@ -797,8 +810,15 @@ impl KvCache {
         self.window.map(|w| w - 1 + WINDOW_SLACK)
     }
 
+    /// Makes the next growth leave room for a prompt of `l` more positions and the token after
+    /// it, so that a prompt read in chunks allocates once.
+    pub(crate) fn expect(&mut self, l: usize) {
+        let end = self.offset + i32::try_from(l + 1).unwrap_or(0);
+        self.expected = self.expected.max(end);
+    }
+
     /// Where a growth of `l` positions starts and the zeros after them. Grown by whole steps
-    /// (mlx-lm's rule), written in one concatenation: the kept positions, the new ones, then
+    /// ([`roomy`]), written in one concatenation: the kept positions, the new ones, then
     /// zeros up to the step (no copy of the grown cache to update it). A window drops what no
     /// later query reads and keeps a step of room, so it compacts once per step.
     fn growth(&self, l: i32) -> (i32, i32) {
@@ -806,16 +826,18 @@ impl KvCache {
         let keep = self.keep();
         let from = keep.map_or(start, |keep| (prev - keep).max(start));
         let n = prev - from + l;
-        // Avoid zero-filling a full 256-token slab on short CUDA requests.
-        // Double the first buffers, then resume fixed-step growth.
-        if keep.is_none() && n < CACHE_STEP && nuvec::default_stream().device.backend() == "cuda" {
-            return (from, (n.max(32) as u32).next_power_of_two() as i32 - n);
+        if keep.is_some() {
+            return (
+                from,
+                (n + CACHE_STEP - 1) / CACHE_STEP * CACHE_STEP - n + CACHE_STEP,
+            );
         }
-        let room = if keep.is_some() { CACHE_STEP } else { 0 };
-        (
-            from,
-            (n + CACHE_STEP - 1) / CACHE_STEP * CACHE_STEP - n + room,
-        )
+        let all = n.max(self.expected - from);
+        // Short requests on CUDA do without the zeros of a whole step.
+        if all < CACHE_STEP && nuvec::default_stream().device.backend() == "cuda" {
+            return (from, (all.max(32) as u32).next_power_of_two() as i32 - n);
+        }
+        (from, roomy(all as usize) as i32 - n)
     }
 
     /// The view attention reads after a write of positions `prev..end`: the last `W − 1 + L`
@@ -1036,6 +1058,7 @@ impl KvCache {
             conv: row(&self.conv),
             recurrent: row(&self.recurrent),
             offset: self.offset,
+            expected: self.expected,
             keep_steps: false,
             steps: None,
             uncached: self.uncached,
@@ -3723,7 +3746,7 @@ impl Model {
 
     /// What the output head reads of final hidden states: Qwen 4's mix of them, else they.
     #[track_caller]
-    fn head_input(&self, hidden: &Array) -> Array {
+    pub(crate) fn head_input(&self, hidden: &Array) -> Array {
         match self.config.qwen4 {
             Some(_) => qwen4::mixed(self, hidden),
             None => hidden.clone(),

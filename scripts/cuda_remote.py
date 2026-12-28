@@ -184,6 +184,8 @@ def up(
                     "minMemoryInGb": 16,
                     "ports": "22/tcp",
                     "supportPublicIp": True,
+                    # MLX's CUDA wheel and the sanitizer need this driver.
+                    "allowedCudaVersions": ["13.0", "13.1", "13.2"],
                     "env": [
                         {"key": "PUBLIC_KEY", "value": pub},
                         {"key": "NUVEC_START", "value": script},
@@ -195,7 +197,8 @@ def up(
         pod = (r.get("data") or {}).get("podFindAndDeployOnDemand")
         if pod:
             break
-        errors.append(f"{g}: deployment refused")
+        reason = next((e.get("message") for e in r.get("errors") or []), None)
+        errors.append(f"{g}: {str(reason or 'deployment refused')[:200]}")
     if not pod:
         sys.exit("no pod available:\n  " + "\n  ".join(errors))
     if not pod.get("id"):

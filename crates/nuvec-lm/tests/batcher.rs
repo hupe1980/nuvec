@@ -1,6 +1,6 @@
 //! The serving batcher never loses, starves or corrupts a request: one-token
 //! prompts, prompts that can never fit, requests that outgrow the memory, preemption,
-//! cancellation, and contexts handed over and back. On the tiny fixture models of `tests/lm.rs`; skipped
+//! cancellation, sessions and shared starts. On the tiny fixture models of `tests/lm.rs`; skipped
 //! without a Metal or CUDA device.
 
 #![cfg(any(target_os = "macos", target_os = "linux"))]
@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use nuvec::{Array, Device, Stream, set_default_stream};
 use nuvec_lm::{
     Batcher, BatcherOptions, Context, Event, FinishReason, GenerateOptions, KvQuant, Model,
-    generate, generate_from, load_model,
+    Session, generate, load_model,
 };
 
 fn gpu() -> bool {
@@ -92,7 +92,7 @@ fn run(
         if !batcher.is_busy() {
             return (tokens, finished);
         }
-        for event in batcher.step().unwrap() {
+        for event in batcher.step() {
             match event {
                 Event::Token { id, token } => {
                     assert!(
@@ -101,7 +101,7 @@ fn run(
                     );
                     tokens[id].push(token);
                 }
-                Event::Finished { id, reason } => {
+                Event::Finished { id, reason, .. } => {
                     assert!(finished[id].is_none(), "request {id} finished twice");
                     finished[id] = Some(reason);
                 }
@@ -224,7 +224,6 @@ fn unfittable_prompts_are_rejected_and_outgrown_requests_finish() {
     assert_eq!(finished[1], Some(FinishReason::CacheFull));
     // One more than it has read: the last is not in the cache.
     assert_eq!(tokens[1], solo(&model, &cycled(240), 17));
-    assert_eq!(batcher.take(1).unwrap().len(), 256);
     assert!(!batcher.is_busy());
 }
 
@@ -243,20 +242,21 @@ fn memory_is_kept_and_preempted_requests_go_on() {
     }
     let (mut tokens, mut most) = (vec![Vec::new(); 4], 0);
     for _ in 0..4000 {
-        for event in batcher.step().unwrap() {
+        for event in batcher.step() {
             match event {
                 Event::Token { id, token } => tokens[id].push(token),
                 Event::Finished { reason, .. } => assert_eq!(reason, FinishReason::Length),
             }
         }
-        assert!(batcher.nbytes() <= batcher.memory_limit());
-        most = most.max(batcher.running());
+        let stats = batcher.stats();
+        assert!(stats.nbytes <= stats.memory_limit);
+        most = most.max(stats.running);
         if !batcher.is_busy() {
             break;
         }
     }
     assert_eq!(most, 3, "as many as fit");
-    assert!(batcher.preemptions() > 0);
+    assert!(batcher.stats().preemptions > 0);
     for (i, tokens) in tokens.iter().enumerate() {
         assert_eq!(tokens, &solo(&model, &prompt[i..], 560), "request {i}");
     }
@@ -277,22 +277,23 @@ fn cancelled_requests_finish_and_free_their_memory() {
     let kept = batcher.submit(prompt[2..6].to_vec(), greedy(6)).unwrap();
     let waiting = batcher.submit(prompt[1..4].to_vec(), greedy(4)).unwrap();
     let mut tokens = vec![Vec::new(); 4];
-    for event in batcher.step().unwrap() {
+    for event in batcher.step() {
         if let Event::Token { id, token } = event {
             tokens[id].push(token);
         }
     }
-    assert_eq!(batcher.running(), 2);
+    assert_eq!(batcher.stats().running, 2);
     assert!(batcher.cancel(running));
     assert!(batcher.cancel(waiting));
     assert!(!batcher.cancel(running), "already cancelled");
     assert!(!batcher.cancel(99), "unknown");
-    let events = batcher.step().unwrap();
+    let events = batcher.step();
     for id in [running, waiting] {
         assert!(
             events.contains(&Event::Finished {
                 id,
-                reason: FinishReason::Cancelled
+                reason: FinishReason::Cancelled,
+                cached_tokens: 0
             }),
             "{events:?}"
         );
@@ -308,8 +309,6 @@ fn cancelled_requests_finish_and_free_their_memory() {
             tokens[id].push(token);
         }
     }
-    assert!(batcher.take(waiting).is_some_and(|c| c.is_empty()));
-    assert_eq!(batcher.take(running).unwrap().tokens()[..5], prompt[..5]);
     // Its memory is back: another request runs next to the remaining one.
     let big = batcher
         .submit(prompt.iter().cycle().take(20).copied().collect(), greedy(2))
@@ -326,50 +325,73 @@ fn cancelled_requests_finish_and_free_their_memory() {
     assert!(!batcher.cancel(kept), "finished");
 }
 
-/// What a finished request has read serves the next one with the same start: every kind of
-/// layer gives the tokens of `generate_from` with that context.
+/// A session goes on from what its last request has read, whatever ended that, and is busy in
+/// between: every kind of layer gives the tokens of `generate` with that session.
 #[test]
-fn a_finished_request_hands_its_context_to_the_next() {
+fn a_session_goes_on_in_the_batch() {
     if !gpu() {
         return;
     }
     for name in ["qwen3_f32", "gpt_oss_f32", "qwen3_5_f32", "lfm2_f32"] {
         let (model, prompt) = fixture(name);
+        let with = |session: &Session, max| GenerateOptions {
+            session: Some(session.clone()),
+            ..greedy(max)
+        };
         let mut batcher = Batcher::new(&model, BatcherOptions::default()).unwrap();
-        let first = batcher.submit(prompt.clone(), greedy(6)).unwrap();
-        let other = batcher.submit(prompt[2..].to_vec(), greedy(30)).unwrap();
-        while !batcher
-            .step()
-            .unwrap()
-            .iter()
-            .any(|e| matches!(e, Event::Finished { id, .. } if *id == first))
-        {}
-        let context = batcher.take(first).expect("finished in this step");
-        assert!(batcher.take(first).is_none(), "{name}: once");
-        assert!(batcher.take(other).is_none(), "{name}: still running");
-        assert!(
-            context.len() >= prompt.len() + 5,
-            "{name}: {}",
-            context.len()
-        );
-        let mut longer = context.tokens().to_vec();
+        let session = Session::new();
+        let first = batcher.submit(prompt.clone(), with(&session, 6)).unwrap();
+        assert!(batcher.submit(prompt.clone(), with(&session, 6)).is_err());
+        batcher.submit(prompt[2..].to_vec(), greedy(30)).unwrap();
+        let (tokens, _) = run(&mut batcher, 2, 100);
+        assert_eq!(tokens[first], solo(&model, &prompt, 6), "{name}");
+        let read = session.context().unwrap().expect("given back");
+        assert_eq!(read.len(), prompt.len() + 5, "{name}");
+        let mut longer = read.tokens().to_vec();
         longer.extend(&prompt[..4]);
-        let mut g = generate_from(&model, context.clone(), &longer, greedy(8)).unwrap();
+        let alone = Session::from_context(read.clone());
+        let mut g = generate(&model, &longer, with(&alone, 8)).unwrap();
         let want: Vec<u32> = g.by_ref().collect::<nuvec::Result<_>>().unwrap();
-        assert_eq!(g.cached_tokens(), context.len(), "{name}");
+        assert_eq!(g.cached_tokens(), read.len(), "{name}");
         drop(g);
-        let next = batcher.submit_from(context, longer, greedy(8)).unwrap();
-        let (tokens, finished) = run(&mut batcher, 3, 100);
-        assert_eq!(tokens[next], want, "{name}");
-        assert_eq!(finished[other], Some(FinishReason::Length), "{name}");
+        let next = batcher.submit(longer, with(&session, 8)).unwrap();
+        let mut tokens = Vec::new();
+        while batcher.is_busy() {
+            for event in batcher.step() {
+                match event {
+                    Event::Token { token, .. } => tokens.push(token),
+                    Event::Finished { cached_tokens, .. } => assert_eq!(cached_tokens, read.len()),
+                }
+            }
+        }
+        assert_eq!(tokens, want, "{name}");
+        // Cancelled, dropped with the batcher or refused: the session has its state again.
+        let id = batcher.submit(prompt.clone(), with(&session, 8)).unwrap();
+        assert_eq!(id, next + 1);
+        batcher.step();
+        assert!(session.context().is_err(), "{name}: busy");
+        batcher.cancel(id);
+        batcher.step();
+        let read = session.context().unwrap().unwrap();
+        assert_eq!(read.tokens()[..prompt.len()], prompt, "{name}");
+        batcher.submit(prompt.clone(), with(&session, 8)).unwrap();
+        batcher.step();
+        drop(batcher);
+        assert!(session.context().unwrap().is_some(), "{name}");
     }
     // A context of another model is refused.
     let (model, prompt) = fixture("qwen3_f32");
     let (hybrid, _) = fixture("qwen3_5_f32");
     let mut foreign = Context::new(&hybrid);
     foreign.read(&hybrid, &prompt[..3], 64).unwrap();
+    let foreign = Session::from_context(foreign);
     let mut batcher = Batcher::new(&model, BatcherOptions::default()).unwrap();
-    assert!(batcher.submit_from(foreign, prompt, greedy(1)).is_err());
+    let options = GenerateOptions {
+        session: Some(foreign.clone()),
+        ..greedy(1)
+    };
+    assert!(batcher.submit(prompt, options).is_err());
+    assert_eq!(foreign.context().unwrap().unwrap().len(), 3);
 }
 
 /// A context that goes on from a short shared start counts with all the room it has.
@@ -383,18 +405,208 @@ fn a_long_context_with_a_short_shared_start_counts_whole() {
     let mut context = Context::new(&model);
     context.read(&model, &long, 2048).unwrap();
     let other = [&prompt[..4], &[1, 2, 3]].concat();
+    let options = GenerateOptions {
+        session: Some(Session::from_context(context)),
+        ..greedy(4)
+    };
     let mut batcher = with_memory(&model, 512, 2);
-    assert!(
-        batcher
-            .submit_from(context.clone(), other.clone(), greedy(4))
-            .is_err()
-    );
+    assert!(batcher.submit(other.clone(), options.clone()).is_err());
     let mut batcher = with_memory(&model, 768, 2);
-    batcher
-        .submit_from(context, other.clone(), greedy(4))
-        .unwrap();
+    batcher.submit(other.clone(), options).unwrap();
     let (tokens, _) = run(&mut batcher, 1, 20);
     assert_eq!(tokens[0], solo(&model, &other, 4));
+}
+
+/// Steps until idle: each request's tokens and how many of its prompt tokens were read before.
+fn reused(batcher: &mut Batcher<'_>, tokens: &mut [Vec<u32>]) -> Vec<usize> {
+    let mut cached = vec![0; tokens.len()];
+    while batcher.is_busy() {
+        for event in batcher.step() {
+            match event {
+                Event::Token { id, token } => tokens[id].push(token),
+                Event::Finished {
+                    id,
+                    reason,
+                    cached_tokens,
+                } => {
+                    assert_eq!(reason, FinishReason::Length);
+                    cached[id] = cached_tokens;
+                }
+            }
+        }
+        let stats = batcher.stats();
+        assert!(stats.nbytes <= stats.memory_limit);
+    }
+    cached
+}
+
+/// Requests go on from what a kept, a running or a half-read one has read, and give the tokens
+/// they give from nothing; not those that are row-exact, and none with sharing off.
+#[test]
+fn shared_starts_are_read_once() {
+    if !gpu() {
+        return;
+    }
+    let free = |max_tokens| GenerateOptions {
+        max_tokens,
+        // Several chunks per prompt.
+        prefill_step: 40,
+        ..Default::default()
+    };
+    for name in [
+        "qwen3_f32",
+        "gpt_oss_f32",
+        "gemma3_f32",
+        "qwen3_5_f32",
+        "lfm2_f32",
+        "granite4_moe_f32",
+        "qwen4_moe_f32",
+    ] {
+        let (mut model, prompt) = fixture(name);
+        model.config.eos_token_ids.clear();
+        let start: Vec<u32> = prompt.iter().cycle().take(150).copied().collect();
+        let asks: Vec<Vec<u32>> = (0..5u32)
+            .map(|i| [&start[..], &[i + 1, 7, i + 3]].concat())
+            .collect();
+        let want: Vec<Vec<u32>> = asks
+            .iter()
+            .map(|p| {
+                let g = generate(&model, p, free(12)).unwrap();
+                g.collect::<nuvec::Result<_>>().unwrap()
+            })
+            .collect();
+        for shared_prefixes in [16, 1, 0] {
+            let options = BatcherOptions {
+                shared_prefixes,
+                ..Default::default()
+            };
+            let mut batcher = Batcher::new(&model, options).unwrap();
+            // Three at once: the first reads, the others wait for it. One more while they
+            // run, and one when all have finished.
+            let mut tokens = vec![Vec::new(); 4];
+            for p in &asks[..3] {
+                batcher.submit(p.clone(), free(12)).unwrap();
+            }
+            while tokens[0].len() < 3 {
+                for event in batcher.step() {
+                    if let Event::Token { id, token } = event {
+                        tokens[id].push(token);
+                    }
+                }
+            }
+            batcher.submit(asks[3].clone(), free(12)).unwrap();
+            let mut cached = reused(&mut batcher, &mut tokens);
+            batcher.submit(asks[4].clone(), free(12)).unwrap();
+            tokens.push(Vec::new());
+            cached.push(reused(&mut batcher, &mut tokens)[4]);
+            assert_eq!(tokens, want, "{name}");
+            let shared = if shared_prefixes == 0 { 0 } else { 150 };
+            assert_eq!(cached[0], 0, "{name}");
+            for (i, &c) in cached.iter().enumerate().skip(1) {
+                // The last one shares at least the start.
+                assert_eq!(c, shared, "{name}: request {i}, {shared_prefixes} kept");
+            }
+            let stats = batcher.stats();
+            assert!(stats.kept <= shared_prefixes, "{name}: {stats:?}");
+            assert_eq!(stats.cached_tokens, cached.iter().sum::<usize>());
+            assert_eq!(stats.generated_tokens, 5 * 12);
+        }
+        // A row-exact request takes nothing from others.
+        let mut batcher = Batcher::new(&model, BatcherOptions::default()).unwrap();
+        batcher.submit(asks[0].clone(), free(4)).unwrap();
+        batcher.submit(asks[1].clone(), greedy(4)).unwrap();
+        let mut tokens = vec![Vec::new(); 2];
+        assert_eq!(reused(&mut batcher, &mut tokens), [0, 0], "{name}");
+    }
+}
+
+/// Kept state makes room: requests that fill the memory run as if there were none.
+#[test]
+fn kept_state_gives_way() {
+    if !gpu() {
+        return;
+    }
+    let (model, prompt) = fixture("qwen3_f32");
+    let cycled = |from: usize, n| prompt.iter().cycle().skip(from).take(n).copied().collect();
+    let mut batcher = with_memory(&model, 3 * 512, 4);
+    let options = || GenerateOptions {
+        max_tokens: 4,
+        ..Default::default()
+    };
+    for i in 0..6 {
+        batcher.submit(cycled(i, 60), options()).unwrap();
+    }
+    let mut tokens = vec![Vec::new(); 7];
+    reused(&mut batcher, &mut tokens);
+    assert!(batcher.stats().kept > 0);
+    batcher.submit(cycled(0, 1100), options()).unwrap();
+    reused(&mut batcher, &mut tokens);
+    assert_eq!(tokens[6], solo(&model, &cycled(0, 1100), 4));
+    assert_eq!(batcher.stats().preemptions, 0);
+}
+
+/// While a long prompt is read, a running request goes on, a short prompt passes, and a
+/// cancelled one ends at the next step.
+#[test]
+fn a_long_prompt_holds_nobody_up() {
+    if !gpu() {
+        return;
+    }
+    let (model, prompt) = fixture("qwen3_f32");
+    let long = |n: usize| -> Vec<u32> { prompt.iter().cycle().skip(1).take(n).copied().collect() };
+    let mut batcher = Batcher::new(&model, BatcherOptions::default()).unwrap();
+    let running = batcher.submit(prompt.clone(), greedy(400)).unwrap();
+    batcher.step();
+    let whole = batcher.submit(long(20_000), greedy(4)).unwrap();
+    let short = batcher.submit(prompt[3..7].to_vec(), greedy(4)).unwrap();
+    let mut order = Vec::new();
+    let mut beside = 0;
+    while !order.contains(&whole) {
+        let read = batcher.stats().reading > 0;
+        for event in batcher.step() {
+            match event {
+                Event::Token { id, .. } => beside += usize::from(id == running && read),
+                Event::Finished { id, .. } => order.push(id),
+            }
+        }
+    }
+    assert!(beside > 3, "{beside} tokens beside the prompt");
+    assert_eq!(order[0], short, "{order:?}");
+    let doomed = batcher.submit(long(20_000), greedy(4)).unwrap();
+    batcher.step();
+    assert!(batcher.cancel(doomed));
+    let events = batcher.step();
+    let ended = |e: &Event| matches!(e, Event::Finished { id, .. } if *id == doomed);
+    assert!(events.iter().any(ended), "{events:?}");
+}
+
+/// The queue holds as many as it may, and refuses more with an error of its own kind.
+#[test]
+fn a_full_queue_refuses() {
+    if !gpu() {
+        return;
+    }
+    let (model, prompt) = fixture("qwen3_f32");
+    let options = BatcherOptions {
+        max_waiting: 2,
+        ..Default::default()
+    };
+    let mut batcher = Batcher::new(&model, options).unwrap();
+    for _ in 0..2 {
+        batcher.submit(prompt.clone(), greedy(4)).unwrap();
+    }
+    let session = Session::new();
+    let more = GenerateOptions {
+        session: Some(session.clone()),
+        ..greedy(4)
+    };
+    let refused = batcher.submit(prompt.clone(), more.clone()).unwrap_err();
+    assert!(matches!(refused, nuvec::Error::Busy(_)), "{refused}");
+    assert!(session.context().is_ok(), "not taken");
+    batcher.step();
+    batcher.submit(prompt.clone(), more).unwrap();
+    let (tokens, _) = run(&mut batcher, 3, 100);
+    assert_eq!(tokens[2], solo(&model, &prompt, 4));
 }
 
 /// Requests with quantized caches, from the first step or once they are longer, run next to
@@ -464,5 +676,30 @@ fn a_request_ending_with_a_step_in_flight_emits_nothing_more() {
         assert_eq!(finished[0], Some(FinishReason::EndOfSequence), "{name}");
         let other = solo(&model, &prompt[1..7], 8);
         assert_eq!(tokens[1], other, "{name}");
+    }
+}
+
+/// Prompts read as one batch give way between layers: a step returns soon, one of them can be
+/// cancelled, and the others give the tokens they give alone.
+#[test]
+fn prompts_read_together_can_be_cancelled() {
+    if !gpu() {
+        return;
+    }
+    let (model, _) = fixture("qwen2_q4");
+    let prompts: Vec<Vec<u32>> = (0..4)
+        .map(|i| (0..400).map(|j| (i * 37 + j * 11) % 120).collect())
+        .collect();
+    let mut batcher = Batcher::new(&model, BatcherOptions::default()).unwrap();
+    for prompt in &prompts {
+        batcher.submit(prompt.clone(), greedy(5)).unwrap();
+    }
+    assert!(batcher.cancel(1));
+    let (tokens, finished) = run(&mut batcher, 4, 100);
+    for (i, prompt) in prompts.iter().enumerate() {
+        match i {
+            1 => assert_eq!(finished[i], Some(FinishReason::Cancelled)),
+            _ => assert_eq!(tokens[i], solo(&model, prompt, 5), "request {i}"),
+        }
     }
 }

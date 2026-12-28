@@ -918,13 +918,13 @@ fn batcher_serves_each_request_its_solo_tokens() {
         let mut finished = vec![None; requests.len()];
         let mut most = 0;
         while batcher.is_busy() {
-            for event in batcher.step().unwrap() {
+            for event in batcher.step() {
                 match event {
                     Event::Token { id, token } => got[id].push(token),
-                    Event::Finished { id, reason } => finished[id] = Some(reason),
+                    Event::Finished { id, reason, .. } => finished[id] = Some(reason),
                 }
             }
-            most = most.max(batcher.running());
+            most = most.max(batcher.stats().running);
         }
         assert!(most <= 3, "{name}: batch limit");
         for (i, (p, max)) in requests.iter().enumerate() {
@@ -989,7 +989,7 @@ fn batched_prefill_gives_each_request_its_solo_tokens() {
         }
         let mut got: Vec<Vec<u32>> = vec![Vec::new(); prompts.len()];
         while batcher.is_busy() {
-            for event in batcher.step().unwrap() {
+            for event in batcher.step() {
                 if let Event::Token { id, token } = event {
                     got[id].push(token);
                 }
@@ -1055,7 +1055,7 @@ fn seeded_sampling_is_reproducible_alone_and_batched() {
     }
     let mut got: Vec<Vec<u32>> = vec![Vec::new(); requests.len()];
     while batcher.is_busy() {
-        for event in batcher.step().unwrap() {
+        for event in batcher.step() {
             if let Event::Token { id, token } = event {
                 got[id].push(token);
             }
@@ -2100,7 +2100,7 @@ fn generation_stops_at_either_files_end_of_sequence_ids() {
         batcher.submit(prompt.clone(), exact).unwrap();
         let (mut got, mut reason) = (Vec::new(), None);
         while batcher.is_busy() {
-            for event in batcher.step().unwrap() {
+            for event in batcher.step() {
                 match event {
                     Event::Token { token, .. } => got.push(token),
                     Event::Finished { reason: r, .. } => reason = Some(r),
@@ -3554,8 +3554,8 @@ fn kv_quant_refusals() {
     assert!(ids.is_err(), "head dimension 16");
     let mut batcher = Batcher::new(&model, BatcherOptions::default()).unwrap();
     let bad = batcher.submit(prompt.clone(), options(8, 32)).unwrap();
-    let events = batcher.step().unwrap();
-    let failed = |e: &Event| matches!(e, Event::Finished { id, reason: FinishReason::Error(_) } if *id == bad);
+    let events = batcher.step();
+    let failed = |e: &Event| matches!(e, Event::Finished { id, reason: FinishReason::Error(_), .. } if *id == bad);
     assert!(events.iter().any(failed), "{events:?}");
 }
 

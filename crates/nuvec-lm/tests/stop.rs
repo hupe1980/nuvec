@@ -152,10 +152,10 @@ fn batched(
     let mut tokens = vec![Vec::new(); requests.len()];
     let mut reasons = vec![None; requests.len()];
     while b.is_busy() {
-        for e in b.step().unwrap() {
+        for e in b.step() {
             match e {
                 Event::Token { id, token } => tokens[id].push(token),
-                Event::Finished { id, reason } => reasons[id] = Some(reason),
+                Event::Finished { id, reason, .. } => reasons[id] = Some(reason),
             }
         }
     }
@@ -167,7 +167,7 @@ fn batched(
             reason: r.expect("finished"),
         })
         .collect();
-    (runs, b.preemptions())
+    (runs, b.stats().preemptions)
 }
 
 /// The run of every path, checked equal.

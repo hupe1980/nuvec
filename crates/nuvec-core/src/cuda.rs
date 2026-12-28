@@ -6,6 +6,7 @@ use nuvec_gpu::cuda::{
     arrays::{self as launch, Axis},
     elementwise::{Arg, Binary, Element, Step, Unary},
     kernels::{self, View},
+    layers,
     ptx::DType as Ty,
 };
 use smallvec::SmallVec;
@@ -467,6 +468,9 @@ fn moved_last(rank: usize, axes: &[usize]) -> SmallVec<[usize; 4]> {
     order
 }
 
+/// Multiplications up to which each element of a product is a thread of its own.
+const SMALL_PRODUCT: usize = 1 << 14;
+
 /// The matrix product of stacks of matrices, dense in `out`.
 fn matmul(
     d: &'static Device,
@@ -484,17 +488,19 @@ fn matmul(
         return fill(d, dtype, out, count * m * n, 0.);
     }
     let tf32 = crate::tf32() && !crate::row_exact();
-    let gemm = |out: (&mut Buffer, usize), x: At<'_>, y: At<'_>, turned: bool, m: usize| {
-        kernels::gemm(d, ty, out, [x, y], turned, (m, n, k), tf32).map_err(error)
+    let gemm = |out: &mut Buffer, [x, y]: [At<'_>; 2], turned, m: usize, stack| {
+        let dims = (m, n, k);
+        kernels::gemm_stack(d, ty, (out, 0), [x, y], turned, dims, tf32, stack).map_err(error)
     };
+    let stack = |count, steps| kernels::Stack { count, steps };
     // One right side for all: the stack is one tall matrix.
     if y.repeats() {
         let x = x.dense(d)?;
         let (y, turned) = y.matrix().right(d, x.at(), count * m, tf32)?;
-        return gemm((out, 0), x.at(), y.at(), turned, count * m);
+        return gemm(out, [x.at(), y.at()], turned, count * m, stack(1, [0; 2]));
     }
-    // Below this many multiplications a launch each would cost more than the products.
-    if m * n * k < 1 << 18 {
+    // A tile of a larger kernel would mostly be empty.
+    if m * n * k <= SMALL_PRODUCT {
         let (x, y) = (x.dense(d)?, y.dense(d)?);
         return launch::small_products(d, ty, out, x.at(), y.at(), [count, m, n, k]).map_err(error);
     }
@@ -503,12 +509,13 @@ fn matmul(
         false => (x.dense(d)?, m * k),
     };
     let (y, turned) = y.right(d, x.at(), m, tf32)?;
-    let ((x, first), (y, start)) = (x.at(), y.at());
-    for i in 0..count {
-        let (a, b) = ((x, first + i * step), (y, start + i * k * n));
-        gemm((out, i * m * n), a, b, turned, m)?;
-    }
-    Ok(())
+    gemm(
+        out,
+        [x.at(), y.at()],
+        turned,
+        m,
+        stack(count, [step, k * n]),
+    )
 }
 
 /// Writes the update of a `SliceUpdate` into `result`, which holds the base.
@@ -917,6 +924,7 @@ pub(crate) fn attention_step(
         [heads, kv_heads, width],
         f32::from_bits(*scale),
         sinks.as_ref().map(Dense::at),
+        crate::row_exact(),
     )
     .map_err(error)?;
     drop(held);
@@ -987,6 +995,48 @@ fn packed(
     let dims = [out.size / n, n, k];
     let tf32 = crate::tf32() && !row_exact && !crate::row_exact();
     kernels::packed(d, result, &product, float(out.dtype)?, dims, tf32).map_err(error)
+}
+
+/// Whether a kernel takes `op` with these operands.
+fn takes(op: &FastOp, inputs: &[Operand<'_>]) -> bool {
+    let metas: SmallVec<[&Output; 8]> = inputs.iter().map(|(m, _)| *m).collect();
+    op.on_cuda(&metas)
+}
+
+/// [`FastOp::GatedDelta`] of `(q, k, v, g, beta, state)`.
+fn gated_delta(
+    d: &'static Device,
+    steps: bool,
+    inputs: &[Operand<'_>],
+    outputs: &[Output],
+) -> Result<Vec<Data>> {
+    let (q, v) = (inputs[0].0, inputs[2].0);
+    let of = layers::GatedDelta {
+        dtype: float(q.dtype)?,
+        small: [
+            float(inputs[3].0.dtype)?,
+            float(inputs[4].0.dtype)?,
+            float(inputs[5].0.dtype)?,
+        ],
+        width: q.shape[3],
+        wide_gate: inputs[3].0.shape.len() == 4,
+        steps,
+    };
+    let dims = layers::DeltaDims {
+        batch: q.shape[0],
+        length: q.shape[1],
+        heads: [q.shape[2], v.shape[2]],
+        values: v.shape[3],
+    };
+    let [mut y, mut next] = [
+        allocate(d, outputs[0].dtype, outputs[0].size)?,
+        allocate(d, outputs[1].dtype, outputs[1].size)?,
+    ];
+    let dense = inputs.iter().map(|&x| Strided::new(x)?.dense(d));
+    let dense = dense.collect::<Result<Vec<_>>>()?;
+    let operands = std::array::from_fn(|i| dense[i].at());
+    layers::gated_delta(d, of, [&mut y, &mut next], operands, dims).map_err(error)?;
+    Ok(vec![published(y), published(next)])
 }
 
 /// The kernels of fused operations. False if none takes `op`.
@@ -1069,6 +1119,7 @@ fn fast(
                 sinks: sinks.as_ref().map(Dense::at),
                 scale: f32::from_bits(*scale),
                 tf32: crate::tf32() && !crate::row_exact(),
+                row_exact: crate::row_exact(),
                 ..kernels::Attention::new([q.at(), k.at(), v.at()], [b, hq, hkv, lq, lk, width])
             };
             kernels::attention(d, float(out.dtype)?, result, &op)
@@ -1119,6 +1170,21 @@ fn fast(
                 (out.size / len, len),
                 f32::from_bits(*eps),
                 None,
+            )
+        }
+        FastOp::LayerNorm { eps } => {
+            let dense = |i: usize| Strided::new(inputs[i])?.dense(d);
+            let (x, w, b) = (dense(0)?, dense(1)?, dense(2)?);
+            let one = |i: usize| metas[i].size == 1;
+            let len = out.shape[out.shape.len() - 1];
+            layers::layer_norm(
+                d,
+                float(out.dtype)?,
+                result,
+                x.at(),
+                [(w.at(), one(1)), (b.at(), one(2))],
+                [out.size / len, len],
+                f32::from_bits(*eps),
             )
         }
         _ => return Ok(false),
@@ -1173,6 +1239,25 @@ pub(crate) fn compute(
             launch::top_values(d, ty, [&mut indices, &mut values], x.at(), dims, *normalize)
                 .map_err(error)?;
             return Ok(vec![published(indices), published(values)]);
+        }
+        Primitive::Fast(op @ FastOp::GatedDelta { steps }) if takes(op, inputs) => {
+            return gated_delta(d, *steps, inputs, outputs);
+        }
+        Primitive::Fast(op @ FastOp::CausalConv { silu }) if takes(op, inputs) => {
+            let [mut y, mut next] = [
+                allocate(d, out.dtype, out.size)?,
+                allocate(d, out.dtype, outputs[1].size)?,
+            ];
+            let dense = |i: usize| Strided::new(inputs[i])?.dense(d);
+            let (x, w, state) = (dense(0)?, dense(1)?, dense(2)?);
+            let taps = inputs[1].0.shape[1];
+            let &[b, l, c] = out.shape.as_slice() else {
+                return Err(Error::Backend("a convolution has three axes".into()));
+            };
+            let (ty, targets) = (float(out.dtype)?, [&mut y, &mut next]);
+            let operands = [x.at(), w.at(), state.at()];
+            layers::causal_conv(d, ty, *silu, targets, operands, [b, l, c, taps]).map_err(error)?;
+            return Ok(vec![published(y), published(next)]);
         }
         Primitive::Fast(FastOp::AddRmsNorm { eps }) if float(out.dtype).is_ok() => {
             let dense = |i: usize| Strided::new(inputs[i])?.dense(d);
