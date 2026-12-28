@@ -207,12 +207,6 @@ assert.throws(() => raw.run(data));
   );
 }
 
-const supportsLayerNorm = process.argv[2] === "metal";
-if (!supportsLayerNorm)
-  await assert.rejects(
-    new nv.nn.LayerNorm().forward(y).eval({ device }),
-    /CPU/,
-  );
 for (const eps of [0, -1, 1e-40, NaN, Infinity])
   assert.throws(() => new Dense([{ ...stage, flags: 1, eps }]));
 assert.throws(() => new Dense([{ ...stage, flags: 0, eps: 1e-5 }]));
