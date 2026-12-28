@@ -103,17 +103,14 @@ fn a_pending_consumer_keeps_the_output_until_it_runs() {
         let t = if device == Device::cpu() { 64 } else { 2048 };
         with_stream(device, || {
             let xs = inputs(t);
+            let want = delta(&xs).0.sum(..).item::<f32>().unwrap();
             let before = active();
             let (y, s) = delta(&xs);
             let total = y.sum(..);
-            let want = y.to_vec::<f32>().unwrap().iter().sum::<f32>();
+            y.eval().unwrap();
             drop(y);
             s.eval().unwrap();
-            let got = total.item::<f32>().unwrap();
-            assert!(
-                (got - want).abs() <= 1e-3 * want.abs().max(1.0),
-                "{device:?}"
-            );
+            assert_eq!(total.item::<f32>().unwrap(), want, "{device:?}");
             drop(total);
             let held = active() - before;
             assert!(
