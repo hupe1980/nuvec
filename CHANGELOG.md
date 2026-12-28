@@ -6,6 +6,8 @@ All notable changes to nuvec are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.31.0] - 2026-12-28
+
 ### Added
 
 - Batches that do what a single request does. `Batch` in Rust and `model.batch()` in Python and Node.js have the methods of `LocalModel`: they answer the requests of all threads and tasks together, each with its own chat template, tool calls, schema and session. A schema costs a batch of eight about nothing. `poll_next` reads an answer from async Rust.
@@ -1272,7 +1274,8 @@ The first release: MLX's programming model in pure Rust, with an LLM runtime at 
 - Decode at 0.97–1.04× and prefill at a geometric mean of 1.04× of mlx-lm 0.32.2 across
   seven models on an Apple M4 Pro (`just bench-parity`).
 
-[Unreleased]: https://github.com/hupe1980/nuvec/compare/v0.30.0...HEAD
+[Unreleased]: https://github.com/hupe1980/nuvec/compare/v0.31.0...HEAD
+[0.31.0]: https://github.com/hupe1980/nuvec/compare/v0.30.0...v0.31.0
 [0.30.0]: https://github.com/hupe1980/nuvec/compare/v0.29.0...v0.30.0
 [0.29.0]: https://github.com/hupe1980/nuvec/compare/v0.28.0...v0.29.0
 [0.28.0]: https://github.com/hupe1980/nuvec/compare/v0.27.0...v0.28.0
