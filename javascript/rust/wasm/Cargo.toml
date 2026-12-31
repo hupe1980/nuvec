@@ -1,7 +1,7 @@
 [workspace]
 [package]
 name = "nuvec-wasm"
-version = "0.31.0"
+version = "0.32.0"
 edition = "2024"
 publish = false
 [lib]

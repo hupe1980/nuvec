@@ -6,6 +6,8 @@ All notable changes to nuvec are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.32.0] - 2026-12-31
+
 ### Added
 
 - `score` on `LocalModel` in Rust and Python and on Node.js models: the logits of given answers after each prompt, for reranking with Qwen3-Reranker, classification and multiple choice. Ten prompts of about 95 tokens take 88 ms on an M4 Pro, 211 ms with a context each. `Model::next_logits` takes token IDs, `LocalModel::chat_ids` gives a conversation's prompt, and the `rerank` example uses both.
@@ -1283,7 +1285,8 @@ The first release: MLX's programming model in pure Rust, with an LLM runtime at 
 - Decode at 0.97–1.04× and prefill at a geometric mean of 1.04× of mlx-lm 0.32.2 across
   seven models on an Apple M4 Pro (`just bench-parity`).
 
-[Unreleased]: https://github.com/hupe1980/nuvec/compare/v0.31.0...HEAD
+[Unreleased]: https://github.com/hupe1980/nuvec/compare/v0.32.0...HEAD
+[0.32.0]: https://github.com/hupe1980/nuvec/compare/v0.31.0...v0.32.0
 [0.31.0]: https://github.com/hupe1980/nuvec/compare/v0.30.0...v0.31.0
 [0.30.0]: https://github.com/hupe1980/nuvec/compare/v0.29.0...v0.30.0
 [0.29.0]: https://github.com/hupe1980/nuvec/compare/v0.28.0...v0.29.0
