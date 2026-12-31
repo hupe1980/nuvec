@@ -22,7 +22,7 @@
       "softwareVersion": "{{ config.extra.version }}",
       "applicationCategory": "DeveloperApplication",
       "operatingSystem": ["macOS", "Linux"],
-      "keywords": ["machine learning", "MLX", "Rust", "autodiff", "LLM inference", "embeddings", "continuous batching", "speech recognition", "Whisper", "Metal", "CUDA", "WebGPU", "WebAssembly"],
+      "keywords": ["machine learning", "MLX", "Rust", "autodiff", "LLM inference", "embeddings", "reranking", "continuous batching", "speech recognition", "Whisper", "Metal", "CUDA", "WebGPU", "WebAssembly"],
       "description": {{ config.description | json_encode | safe }},
       "url": "{{ config.base_url }}/",
       "codeRepository": "{{ config.extra.repo }}",
@@ -105,7 +105,7 @@
       </a>
       <a class="card card-link" href="{{ get_url(path='@/docs/llm.md') }}#how-do-i-search-my-own-texts">
         <h3>Search your own texts</h3>
-        <p><code>model.embed(texts)</code> turns texts into vectors with Qwen3-Embedding, in Rust, Python and Node.js.</p>
+        <p><code>model.embed(texts)</code> turns texts into vectors, and <code>model.score(prompts, answers)</code> reranks what a search found, in Rust, Python and Node.js.</p>
       </a>
     </div>
     <p><a class="link-arrow" href="{{ get_url(path='@/docs/architecture.md') }}">Explore the Rust engine</a></p>

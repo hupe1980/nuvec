@@ -418,7 +418,7 @@ with model.batch() as batch, ThreadPoolExecutor(8) as threads:
 
 Web frameworks run a plain `def` handler on a thread of its own, which can loop over `batch.stream(messages)`. [Shared prompts, memory and limits](@/docs/serving.md)
 
-`model.embed(texts)` gives one vector per text with an [embedding checkpoint](@/docs/llm.md#how-do-i-search-my-own-texts).
+`model.embed(texts)` gives one vector per text with an [embedding checkpoint](@/docs/llm.md#how-do-i-search-my-own-texts). `model.score(prompts, answers)` says how strongly a model expects each answer next, to [rerank](@/docs/llm.md#how-do-i-rerank-passages) or [classify](@/docs/llm.md#how-do-i-classify-text-with-a-language-model).
 
 ### How do I call tools from Python?
 

@@ -150,6 +150,21 @@ def test_batch(tmp_path):
         model.embed("ab")
     with pytest.raises(ValueError, match="no prompts"):
         model.embed(["ab"], prompt="query")
+    messages = [{"role": "user", "content": "ab"}]
+    scores = model.score(["ab", messages, [3, 27], "b"], ["a", "b"])
+    assert (scores.shape, scores.dtype) == ((4, 2), nv.float32)
+    assert nv.allclose(scores[:3], scores[:1], atol=1e-5)
+    for one, rows in [("ab", scores[:1]), ("b", scores[3:])]:
+        first = model.generate(one, max_tokens=1, regex="[ab]").text
+        assert first == "ab"[int(rows.argmax().item())]
+    exact = nv.lm.LocalModel(tmp_path, float32=True)
+    assert nv.allclose(exact.score(["ab"], ["a", "b"]), scores[:1], atol=1e-5)
+    with pytest.raises(TypeError, match="list of prompts"):
+        model.score("ab", ["a"])
+    with pytest.raises(ValueError, match="2 tokens"):
+        model.score(["ab"], ["ab"])
+    with pytest.raises(ValueError, match="0 tokens"):
+        model.score([[]], ["a"])
     asks = [[{"role": "user", "content": "ab" * n}] for n in range(1, 9)]
     alone = [model.generate(a, max_tokens=6, regex="[ab]{4}") for a in asks]
     with model.batch(max_batch=4) as batch, ThreadPoolExecutor(8) as threads:

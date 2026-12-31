@@ -105,6 +105,7 @@ pub mod output;
 pub mod pipeline;
 pub mod quant;
 pub mod sample;
+mod score;
 mod serve;
 pub use serve::Batch;
 mod session;

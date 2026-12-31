@@ -59,6 +59,13 @@ anchor = "#how-do-i-search-my-own-texts"
 link = "See an example"
 
 [[questions]]
+question = "Can I run a reranker locally?"
+answer = "Yes. Load Qwen3-Reranker and call `model.score(prompts, [\"yes\", \"no\"])` in Rust, Python or Node.js. It scores many passages in one call without generating text. The same method classifies text with any chat model."
+page = "llm.md"
+anchor = "#how-do-i-rerank-passages"
+link = "See an example"
+
+[[questions]]
 question = "How do I reuse attention keys and values?"
 answer = "Create one attention cache per layer. Process the prompt once, then append only new tokens. Rust, Python and JavaScript support cached attention."
 page = "neural-networks.md"

@@ -39,6 +39,8 @@ pub struct LocalModel {
     model: Model,
     tokenizer: Arc<Tokenizer>,
     pub(crate) recipe: Result<crate::embed::Recipe>,
+    /// The tokens it reads at most.
+    pub(crate) longest: usize,
     #[cfg(feature = "chat")]
     template: Result<Option<crate::ChatTemplate>>,
     #[cfg(feature = "chat")]
@@ -67,7 +69,9 @@ impl LocalModel {
         let tokenizer = Tokenizer::from_dir(&dir)?;
         let config = crate::TokenizerConfig::from_dir(&dir);
         let recipe = crate::embed::Recipe::from_dir(&dir);
-        let mut model = crate::load_model(dir)?;
+        // The loader names what is wrong with a configuration best.
+        let mut model = crate::load_model(&dir)?;
+        let longest = crate::embed::longest(&dir)?;
         if let Ok(config) = &config {
             crate::stop_at_eos(&mut model, &tokenizer, config);
         }
@@ -93,6 +97,7 @@ impl LocalModel {
         Ok(Self {
             model,
             recipe,
+            longest,
             #[cfg(feature = "chat")]
             specials: Arc::new(Specials::of(&tokenizer)),
             tokenizer: Arc::new(tokenizer),
@@ -214,6 +219,19 @@ impl LocalModel {
             session.mark(mark);
         }
         Ok(self.stream_ids(&chat.ids, options)?.parsed(chat.parser))
+    }
+    /// The prompt that asks for the answer to `messages`, for [`score`](Self::score) and
+    /// [`stream_ids`](Self::stream_ids). What a message says cannot spell a control token.
+    #[cfg(feature = "chat")]
+    pub fn chat_ids(
+        &self,
+        messages: &[nuvec_io::json::Json],
+        render: crate::RenderOptions,
+    ) -> Result<Vec<u32>> {
+        let render = render.generation_prompt(true).continue_final_message(false);
+        let render = crate::chat::mlx_lm_options(&self.tokenizer, render);
+        self.required_template()?
+            .encode(&self.tokenizer, messages, &render)
     }
     /// What answers a conversation. `shared`: whether a later prompt may go on from this one.
     #[cfg(feature = "chat")]

@@ -116,7 +116,7 @@ Fit the same dense layer in [Rust](https://hupe1980.github.io/nuvec/docs/neural-
 
 [Transcribe speech](https://hupe1980.github.io/nuvec/docs/speech/) with Parakeet-TDT or Whisper: text, segments and word times from Rust, Python, Node.js or `nuvec transcribe meeting.wav`.
 
-[Search your own texts](https://hupe1980.github.io/nuvec/docs/llm/#how-do-i-search-my-own-texts) with Qwen3-Embedding: `model.embed(texts)` in Rust, Python and Node.js.
+[Search your own texts](https://hupe1980.github.io/nuvec/docs/llm/#how-do-i-search-my-own-texts) with Qwen3-Embedding: `model.embed(texts)` in Rust, Python and Node.js. `model.score(prompts, answers)` [reranks](https://hupe1980.github.io/nuvec/docs/llm/#how-do-i-rerank-passages) what you found, or [classifies](https://hupe1980.github.io/nuvec/docs/llm/#how-do-i-classify-text-with-a-language-model) texts, without generating.
 
 On CPU, [four-bit projections](https://hupe1980.github.io/nuvec/docs/quantization/) can decode a single float32 or bfloat16 row directly from packed weights. On NVIDIA, [every model family runs](https://hupe1980.github.io/nuvec/docs/llm/#run-a-model-on-cuda) on the GPU by default.
 

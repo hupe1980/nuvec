@@ -171,6 +171,15 @@ export interface LanguageModel extends Answers {
     /** Keep the first features only, of a model trained for it. */
     dimensions?: number;
   }): Promise<Float32Array[]>;
+  /**
+   * How strongly the model expects each answer next after each prompt, without generating:
+   * logits, one array per prompt in the order of `answers`. An answer is one token, such as
+   * "yes" or "A".
+   */
+  score(prompts: Prompt[], answers: string[], options?: {
+    /** Variables of the messages' chat template. */
+    template?: Record<string, unknown>;
+  }): Promise<Float32Array[]>;
   encode(text: string): number[];
   decode(tokens: number[]): string;
   /** Release the weights. Running generations finish first, and batches have to be closed. */
@@ -186,6 +195,11 @@ export function load(source: string | URL, options?: {
   revision?: string;
   /** Default: the GPU if there is one, otherwise the CPU. */
   device?: "cpu" | "gpu";
+  /**
+   * Compute in float32 instead of the checkpoint's bfloat16: slower, but scores and
+   * embeddings then hardly depend on what runs together. Default: false.
+   */
+  float32?: boolean;
   /** Bytes downloaded so far, of all files. Not called for a directory or a cached model. */
   onProgress?: (progress: { loaded: number; total: number }) => void;
 }): Promise<LanguageModel>;

@@ -87,6 +87,6 @@ print(model.generate(messages, enable_thinking=False).text)
 
 `load` downloads a model once into the Hugging Face cache. `LocalModel(source)` opens a directory or a cached model and never uses the network. mlx-lm's `generate`, `stream_generate` and `batch_generate` are in `nuvec.lm` too.
 
-`model.batch()` answers the [requests of many threads](https://hupe1980.github.io/nuvec/docs/serving/) together, with the model's methods. `model.embed(texts)` gives one vector per text for [search](https://hupe1980.github.io/nuvec/docs/llm/#how-do-i-search-my-own-texts).
+`model.batch()` answers the [requests of many threads](https://hupe1980.github.io/nuvec/docs/serving/) together, with the model's methods. `model.embed(texts)` gives one vector per text for [search](https://hupe1980.github.io/nuvec/docs/llm/#how-do-i-search-my-own-texts), and `model.score(prompts, answers)` [reranks](https://hupe1980.github.io/nuvec/docs/llm/#how-do-i-rerank-passages) or [classifies](https://hupe1980.github.io/nuvec/docs/llm/#how-do-i-classify-text-with-a-language-model) without generating.
 
 [Python guide](https://hupe1980.github.io/nuvec/docs/python/) · [Chronos-2 forecasting](https://hupe1980.github.io/nuvec/docs/forecasting/) · [Source and issues](https://github.com/hupe1980/nuvec)

@@ -5,8 +5,8 @@ build-backend = "maturin"
 [project]
 name = "nuvec"
 dynamic = ["version", "readme"]
-description = "The MLX Python API in pure Rust: lazy arrays, automatic differentiation, neural networks, LLM inference, embeddings and speech recognition on Apple Metal, CUDA and CPU"
-keywords = ["mlx", "mlx-lm", "apple-silicon", "metal", "cuda", "autodiff", "arrays", "machine-learning", "llm", "embeddings", "speech-recognition", "whisper"]
+description = "The MLX Python API in pure Rust: lazy arrays, automatic differentiation, neural networks, LLM inference, embeddings, reranking and speech recognition on Apple Metal, CUDA and CPU"
+keywords = ["mlx", "mlx-lm", "apple-silicon", "metal", "cuda", "autodiff", "arrays", "machine-learning", "llm", "embeddings", "reranking", "speech-recognition", "whisper"]
 requires-python = ">=3.11"
 dependencies = []
 license = "MIT OR Apache-2.0"

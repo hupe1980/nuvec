@@ -6,7 +6,10 @@ for file in LICENSE-APACHE LICENSE-MIT THIRD_PARTY_NOTICES; do
     cmp "$file" "python/licenses/$file"
 done
 env_dir="$PWD/target/python-check"
-uv venv --clear --python "${PYTHON:-3.11}" "$env_dir"
+python=3.11
+# uv may otherwise choose an installed Intel build.
+[[ $(uname -sm) != "Darwin arm64" ]] || python=cpython-3.11-macos-aarch64
+uv venv --clear --python "${PYTHON:-$python}" "$env_dir"
 bin="$env_dir/bin"
 uv pip install --python "$bin/python" "maturin>=1.16,<2" "numpy>=1.26" pytest mypy ruff \
     "ml-dtypes>=0.5; python_version == '3.11'"

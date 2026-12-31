@@ -89,6 +89,15 @@ link = "@/docs/llm.md#how-do-i-search-my-own-texts"
 "Node.js" = ["javascript/tests/lm.mjs"]
 
 [[row]]
+name = "Reranking and classification"
+link = "@/docs/llm.md#how-do-i-rerank-passages"
+"Rust CPU" = ["crates/nuvec-lm/tests/score.rs::rows_together_are_the_rows_alone"]
+"Rust Metal" = ["crates/nuvec-lm/tests/score.rs::rows_together_are_the_rows_alone"]
+"Rust CUDA" = ["crates/nuvec-lm/tests/score.rs::rows_together_are_the_rows_alone"]
+"Python" = ["python/tests/test_runtime.py::test_batch"]
+"Node.js" = ["javascript/tests/lm.mjs"]
+
+[[row]]
 name = "Sharing arrays with NumPy and DLPack"
 link = "@/docs/python.md#share-arrays-with-pytorch-jax-and-other-libraries"
 "Python" = ["python/tests/test_interop.py::test_numpy_shares_every_layout"]

@@ -48,6 +48,7 @@ for await (const { text } of model.stream(messages, { maxTokens: 512 })) process
 - **Conversations:** a session keeps what the model has read, so that each turn runs only its new part. Create one with `const session = await model.session()` and pass it as `{ session }` with the whole conversation. `cachedTokens` counts what was reused, `session.save(file)` writes it, and `model.session(file)` reads it back.
 - **Several requests:** `model.batch()` has the same methods and runs what comes at the same time together; prompts that start alike are read once. `await batch.close()` ends it. [Memory, limits and metrics](https://hupe1980.github.io/nuvec/docs/serving/)
 - **Embeddings:** `await model.embed(texts)` gives one `Float32Array` of length 1 per text, with an embedding checkpoint. [Instructions and limits](https://hupe1980.github.io/nuvec/docs/llm/#how-do-i-search-my-own-texts)
+- **Reranking and classification:** `await model.score(prompts, ["yes", "no"])` gives one `Float32Array` per prompt: how strongly the model expects each answer next. [Prompts and batches](https://hupe1980.github.io/nuvec/docs/llm/#how-do-i-rerank-passages)
 - **Options:** `temperature`, `topP`, `topK`, `minP`, penalties, `logitBias`, `seed` and `stop` mean what they do in mlx-lm. The default is the most likely token. An unknown option is an error.
 - **Stopping:** leave the loop or pass an `AbortSignal` as `signal`. Work runs off the main thread. `model.dispose()` releases the weights after running streams end.
 

@@ -1,6 +1,6 @@
 +++
 title = "Run and fine-tune LLMs in Rust"
-description = "Load MLX and Hugging Face checkpoints, stream text, get tool calls, JSON and embeddings, and train LoRA adapters in Rust on Metal, CUDA and CPU."
+description = "Load MLX and Hugging Face checkpoints, stream text, get tool calls, JSON, embeddings and reranking, and train LoRA adapters in Rust on Metal, CUDA and CPU."
 weight = 90
 [extra]
 group = "Libraries"
@@ -108,6 +108,46 @@ cargo run --release -p nuvec --example embed -- Qwen/Qwen3-Embedding-0.6B \
   "What is the capital of China?" \
   "Gravity pulls objects toward the Earth." "Beijing is the capital of China."
 ```
+
+## How do I rerank passages?
+
+Search finds candidates; a reranker such as Qwen3-Reranker reads each one together with the question. `score` gives the logits of its two answers, "yes" and "no", for all passages in one call:
+
+```python
+import nuvec as mx
+
+model, _ = mx.lm.load("Qwen/Qwen3-Reranker-0.6B")
+question = "What is the capital of China?"
+passages = ["Gravity pulls objects toward the Earth.", "Beijing is the capital of China."]
+prompts = [
+    [{"role": "query", "content": question}, {"role": "document", "content": p}]
+    for p in passages
+]
+relevance = mx.softmax(model.score(prompts, ["yes", "no"]), axis=-1)[:, 0]
+print(passages[relevance.argmax().item()])
+```
+
+The checkpoint's chat template writes the prompt; a `system` message in front replaces its instruction. The text of a message cannot spell a control token. The [`rerank` example](https://github.com/hupe1980/nuvec/blob/main/crates/nuvec/examples/rerank.rs) does the same in Rust.
+
+## How do I classify text with a language model?
+
+Ask a chat model and `score` the possible answers instead of generating one. Every answer gets a number, so nothing has to be parsed, and the share of the best one says how sure the model is.
+
+```python
+import nuvec as mx
+
+model, _ = mx.lm.load("mlx-community/Qwen3-8B-4bit")
+task = "Is this message A) a complaint, B) a question or C) praise? Answer with one letter.\n\n"
+messages = ["Where is my invoice?", "The new release is great!"]
+prompts = [[{"role": "user", "content": task + m}] for m in messages]
+shares = mx.softmax(model.score(prompts, ["A", "B", "C"], enable_thinking=False), axis=-1)
+print(["ABC"[i] for i in shares.argmax(axis=-1).tolist()])
+```
+
+- **Answers** are one token each; any other is an error. Single letters and short common words are one token in most vocabularies.
+- **Prompts** are messages, text or token IDs. Pass all in one call: prompts of similar length run together, and what all of them begin with is read once. On an M4 Pro, ten rerank prompts of about 95 tokens take 88 ms with Qwen3-Reranker-0.6B in 4 bits, and 211 ms one after another.
+- **Same scores in every batch:** in bfloat16, rounding makes a score depend on the prompts beside it, by up to about 0.3, as in mlx-lm. That can swap passages that are almost equally good. `load(..., float32=True)` computes in float32: the difference falls below 0.001, for about a quarter more time.
+- **Where:** `LocalModel::score` in Rust, with `chat_ids` for messages and `model_mut().to_float32()`; `await model.score(prompts, answers)` and `load(source, { float32: true })` in Node.js.
 
 ## Run a model on CUDA
 

@@ -223,7 +223,7 @@ class _Model:
     """
     A local language model checkpoint.
     """
-    def __new__(cls, /, path: str) -> _Model: ...
+    def __new__(cls, /, path: str, float32: bool) -> _Model: ...
     def batch(self, /, max_batch: SupportsIndex | None, max_waiting: SupportsIndex | None, shared_prefixes: SupportsIndex | None, memory: SupportsIndex | None) -> _Batch:
         """
         A batch for requests from any thread; `None` for a default.
@@ -238,6 +238,11 @@ class _Model:
         The chat template applied to `messages` (JSON), with extra template variables
         (`kwargs`, a JSON object).
         """
+    def chat_ids(self, /, messages: str, template: str) -> list[int]:
+        """
+        The prompt that asks for the answer to `messages` (JSON), with the template's
+        variables `template` (a JSON object).
+        """
     def chunks(self, /, prompt: str | None, messages: str, template: str, max_tokens: SupportsIndex, min_tokens: SupportsIndex, sampler: tuple[SupportsFloat | SupportsIndex, SupportsFloat | SupportsIndex, SupportsFloat | SupportsIndex, SupportsIndex, SupportsIndex, SupportsFloat | SupportsIndex, SupportsFloat | SupportsIndex, SupportsGetItem[int, SupportsIndex]], penalties: tuple[SupportsGetItem[int, tuple[SupportsIndex, SupportsFloat | SupportsIndex]], SupportsFloat | SupportsIndex, SupportsIndex, SupportsFloat | SupportsIndex, SupportsIndex, SupportsFloat | SupportsIndex, SupportsIndex], seed: SupportsIndex | None, stops: SupportsGetItem[int, str], constraint: tuple[str, str] | None, session: _Session | None, batch: _Batch | None = None) -> _Chunks:
         """
         Starts answering `messages` (JSON) with the template's variables `template` (a JSON
@@ -251,10 +256,11 @@ class _Model:
     @property
     def eos_token_ids(self, /) -> list[int]: ...
     @staticmethod
-    def load(source: str, revision: str | None = None) -> _Model:
+    def load(source: str, revision: str | None, float32: bool) -> _Model:
         """
         A local directory, or a Hub id downloaded into the Hugging Face cache.
         """
+    def score(self, /, prompts: SupportsGetItem[int, SupportsGetItem[int, SupportsIndex]], answers: SupportsGetItem[int, str]) -> array: ...
     def stream(self, /, ids: SupportsGetItem[int, SupportsIndex], max_tokens: SupportsIndex, sampler: tuple[SupportsFloat | SupportsIndex, SupportsFloat | SupportsIndex, SupportsFloat | SupportsIndex, SupportsIndex, SupportsIndex, SupportsFloat | SupportsIndex, SupportsFloat | SupportsIndex, SupportsGetItem[int, SupportsIndex]], penalties: tuple[SupportsGetItem[int, tuple[SupportsIndex, SupportsFloat | SupportsIndex]], SupportsFloat | SupportsIndex, SupportsIndex, SupportsFloat | SupportsIndex, SupportsIndex, SupportsFloat | SupportsIndex, SupportsIndex], seed: SupportsIndex | None) -> _Stream:
         """
         Starts generating after `ids`, one response per token ([`Stream`]).

@@ -21,6 +21,7 @@ Every cell is backed by at least one test in the repository. The Python wheel in
 | [Text generation](@/docs/llm.md) | Yes | Yes | Yes | Yes | Yes | Qwen3-0.6B-4bit |
 | [Continuous batching](@/docs/serving.md) | — | Yes | Yes | Yes | Yes | — |
 | [Text embeddings](@/docs/llm.md#how-do-i-search-my-own-texts) | Yes | Yes | Yes | Yes | Yes | — |
+| [Reranking and classification](@/docs/llm.md#how-do-i-rerank-passages) | Yes | Yes | Yes | Yes | Yes | — |
 | [Sharing arrays with NumPy and DLPack](@/docs/python.md#share-arrays-with-pytorch-jax-and-other-libraries) | — | — | — | Yes | — | — |
 | [Fourier transforms](@/docs/arrays.md#fourier-transforms) | Yes | Yes | Spectrograms; others on the CPU | Yes | — | — |
 | [Speech recognition (Parakeet-TDT)](@/docs/speech.md) | Yes | Yes | Yes | Yes | Yes | — |

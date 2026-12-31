@@ -6,6 +6,15 @@ All notable changes to nuvec are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `score` on `LocalModel` in Rust and Python and on Node.js models: the logits of given answers after each prompt, for reranking with Qwen3-Reranker, classification and multiple choice. Ten prompts of about 95 tokens take 88 ms on an M4 Pro, 211 ms with a context each. `Model::next_logits` takes token IDs, `LocalModel::chat_ids` gives a conversation's prompt, and the `rerank` example uses both.
+- `Model::to_float32`, `load(..., float32=True)` in Python and `load(source, { float32: true })` in Node.js: scores and embeddings that hardly depend on what runs together.
+
+### Changed
+
+- `embed` reads what all texts begin with, such as an instruction, once.
+
 ## [0.31.0] - 2026-12-28
 
 ### Added

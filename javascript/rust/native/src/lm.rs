@@ -43,17 +43,20 @@ pub fn load_model(
     source: String,
     revision: Option<String>,
     device: Option<String>,
+    float32: Option<bool>,
     progress: Option<OnProgress>,
 ) -> AsyncTask<Load> {
     AsyncTask::new(Load {
         source: Source::new(source, revision, progress),
         device,
+        float32: float32 == Some(true),
     })
 }
 
 pub struct Load {
     source: Source,
     device: Option<String>,
+    float32: bool,
 }
 
 impl Task for Load {
@@ -63,8 +66,11 @@ impl Task for Load {
     fn compute(&mut self) -> Result<Model> {
         let device = choose(self.device.as_deref())?;
         with_stream(device, || {
-            let model = LocalModel::open(self.source.fetch()?);
-            Ok((Arc::new(model.map_err(error)?), device))
+            let mut model = LocalModel::open(self.source.fetch()?).map_err(error)?;
+            if self.float32 {
+                model.model_mut().to_float32().map_err(error)?;
+            }
+            Ok((Arc::new(model), device))
         })
     }
 
@@ -212,19 +218,48 @@ impl Options {
     }
 }
 
+fn read(json: &Option<String>) -> Result<Json> {
+    parse(json.as_deref().unwrap_or("null").as_bytes()).map_err(error)
+}
+
 impl Input {
+    /// The token ids of a prompt that is not messages.
+    fn given(&self, model: &LocalModel) -> Option<Result<Vec<u32>>> {
+        match (&self.tokens, &self.text) {
+            (Some(ids), _) => Some(ids.iter().map(|&id| token("A token id", id)).collect()),
+            (_, Some(text)) => Some(Ok(model.tokenizer().encode(text))),
+            _ => None,
+        }
+    }
+
+    fn messages(&self) -> Result<Vec<Json>> {
+        match read(&self.messages)? {
+            Json::Array(messages) => Ok(messages),
+            _ => Err(error("The prompt must be text, messages or token ids")),
+        }
+    }
+
+    /// The token ids of any prompt.
+    fn ids(&self, model: &LocalModel) -> Result<Vec<u32>> {
+        if let Some(ids) = self.given(model) {
+            return ids;
+        }
+        let mut render = RenderOptions::new();
+        if let Json::Object(variables) = read(&self.template)? {
+            for (name, value) in variables {
+                render = render.arg(name, value);
+            }
+        }
+        model.chat_ids(&self.messages()?, render).map_err(error)
+    }
+
     fn start(
         &self,
         model: &LocalModel,
         batch: Option<&Shared>,
         mut options: GenerateOptions,
     ) -> Result<ChatGeneration<'static>> {
-        let ids: Option<Result<Vec<u32>>> = match (&self.tokens, &self.text) {
-            (Some(ids), _) => Some(ids.iter().map(|&id| token("A token id", id)).collect()),
-            (_, Some(text)) => Some(Ok(model.tokenizer().encode(text))),
-            _ => None,
-        };
-        if let Some(ids) = ids {
+        if let Some(ids) = self.given(model) {
             let parser = OutputParser::new(OutputFormat::default(), Specials::default(), &[]);
             let text = match batch {
                 Some(batch) => batch.stream_ids(&ids?, options),
@@ -232,12 +267,7 @@ impl Input {
             };
             return Ok(text.map_err(refused)?.parsed(parser).into_owned());
         }
-        let read = |json: &Option<String>| {
-            parse(json.as_deref().unwrap_or("null").as_bytes()).map_err(error)
-        };
-        let Json::Array(messages) = read(&self.messages)? else {
-            return Err(error("The prompt must be text, messages or token ids"));
-        };
+        let messages = self.messages()?;
         let mut render = RenderOptions::new();
         if let Json::Object(variables) = read(&self.template)? {
             for (name, value) in variables {
@@ -346,6 +376,16 @@ impl LanguageModel {
             model: self.model()?,
             texts,
             options,
+        }))
+    }
+
+    /// The logits of each answer after each prompt.
+    #[napi]
+    pub fn score(&self, prompts: Vec<Input>, answers: Vec<String>) -> Result<AsyncTask<Score>> {
+        Ok(AsyncTask::new(Score {
+            model: self.model()?,
+            prompts,
+            answers,
         }))
     }
 
@@ -524,6 +564,31 @@ impl Task for Embed {
         let vectors: Vec<f32> = vectors.map_err(error)?;
         let width = vectors.len() / self.texts.len().max(1);
         Ok(vectors.chunks(width.max(1)).map(<[f32]>::to_vec).collect())
+    }
+
+    fn resolve(&mut self, _: Env, rows: Self::Output) -> Result<Self::JsValue> {
+        Ok(rows.into_iter().map(Float32Array::new).collect())
+    }
+}
+
+pub struct Score {
+    model: Model,
+    prompts: Vec<Input>,
+    answers: Vec<String>,
+}
+
+impl Task for Score {
+    type Output = Vec<Vec<f32>>;
+    type JsValue = Vec<Float32Array>;
+
+    fn compute(&mut self) -> Result<Self::Output> {
+        let (model, device) = &self.model;
+        let prompts: Result<Vec<_>> = self.prompts.iter().map(|p| p.ids(model)).collect();
+        let prompts = prompts?;
+        let scores = with_stream(*device, || model.score(&prompts, &self.answers)?.to_vec());
+        let scores: Vec<f32> = scores.map_err(error)?;
+        let rows = scores.chunks(self.answers.len().max(1));
+        Ok(rows.map(<[f32]>::to_vec).collect())
     }
 
     fn resolve(&mut self, _: Env, rows: Self::Output) -> Result<Self::JsValue> {

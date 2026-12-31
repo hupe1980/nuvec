@@ -583,30 +583,44 @@ fn sampling(sampler: SamplerArgs, penalties: PenaltyArgs) -> nuvec::lm::Generate
     options
 }
 
+impl Model {
+    fn opened(mut model: nuvec::lm::LocalModel, float32: bool) -> nuvec::Result<Self> {
+        if float32 {
+            model.model_mut().to_float32()?;
+        }
+        Ok(Self(model.into()))
+    }
+}
+
 #[pymethods]
 impl Model {
     #[new]
-    fn new(py: Python<'_>, path: &str) -> PyResult<Self> {
-        py.detach(|| nuvec::lm::LocalModel::open(path))
-            .map(|m| Self(m.into()))
+    fn new(py: Python<'_>, path: &str, float32: bool) -> PyResult<Self> {
+        py.detach(|| Self::opened(nuvec::lm::LocalModel::open(path)?, float32))
             .map_err(error)
     }
 
     /// A local directory, or a Hub id downloaded into the Hugging Face cache.
     #[staticmethod]
-    #[pyo3(signature = (source, revision=None))]
-    fn load(py: Python<'_>, source: &str, revision: Option<String>) -> PyResult<Self> {
+    fn load(
+        py: Python<'_>,
+        source: &str,
+        revision: Option<String>,
+        float32: bool,
+    ) -> PyResult<Self> {
         py.detach(|| {
             if std::path::Path::new(source).is_dir() {
-                return nuvec::lm::LocalModel::open(source);
+                return Self::opened(nuvec::lm::LocalModel::open(source)?, float32);
             }
             let mut options = nuvec::lm::hub::Options::default();
             if let Some(revision) = revision {
                 options.revision = revision;
             }
-            nuvec::lm::LocalModel::from_hub_with(source, &options)
+            Self::opened(
+                nuvec::lm::LocalModel::from_hub_with(source, &options)?,
+                float32,
+            )
         })
-        .map(|m| Self(m.into()))
         .map_err(error)
     }
 
@@ -628,6 +642,36 @@ impl Model {
         let options = nuvec::lm::EmbedOptions { prompt, dimensions };
         py.detach(|| self.0.embed(&texts, &options))
             .map(|e| e.vectors.into())
+            .map_err(error)
+    }
+
+    /// The prompt that asks for the answer to `messages` (JSON), with the template's
+    /// variables `template` (a JSON object).
+    fn chat_ids(&self, py: Python<'_>, messages: &str, template: &str) -> PyResult<Vec<u32>> {
+        use nuvec::io::json::{Json, parse};
+        py.detach(|| {
+            let Json::Array(messages) = parse(messages.as_bytes())? else {
+                return Err(Error::InvalidArgument("messages must be a list".into()));
+            };
+            let mut render = nuvec::lm::RenderOptions::new();
+            if let Json::Object(args) = parse(template.as_bytes())? {
+                for (name, value) in args {
+                    render = render.arg(name, value);
+                }
+            }
+            self.0.chat_ids(&messages, render)
+        })
+        .map_err(error)
+    }
+
+    fn score(
+        &self,
+        py: Python<'_>,
+        prompts: Vec<Vec<u32>>,
+        answers: Vec<String>,
+    ) -> PyResult<crate::array::PyArr> {
+        py.detach(|| self.0.score(&prompts, &answers))
+            .map(Into::into)
             .map_err(error)
     }
 

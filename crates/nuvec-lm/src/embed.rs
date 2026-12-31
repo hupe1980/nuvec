@@ -2,12 +2,9 @@
 
 use crate::tokenizer_config::read_json;
 use crate::{LocalModel, Model};
-use nuvec::{Array, DType, Error, Result, async_eval, ops};
+use nuvec::{Array, DType, Error, Result, ops};
 use nuvec_io::json::Json;
 use std::{collections::BTreeMap, path::Path};
-
-/// The tokens that run in one pass, padding included. Larger passes were no faster.
-const GROUP: usize = 2048;
 
 /// How [`LocalModel::embed`] makes its vectors.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -36,7 +33,18 @@ pub struct Embeddings {
 pub(crate) struct Recipe {
     prompts: BTreeMap<String, String>,
     default: Option<String>,
-    longest: usize,
+}
+
+/// The tokens a checkpoint's model reads at most.
+pub(crate) fn longest(dir: &Path) -> Result<usize> {
+    let config = read_json(&dir.join("config.json"))?.unwrap_or(Json::Null);
+    let positions = config
+        .get("text_config")
+        .unwrap_or(&config)
+        .get("max_position_embeddings");
+    Ok(positions
+        .and_then(Json::as_f64)
+        .map_or(usize::MAX, |n| n as usize))
 }
 
 fn unsupported(what: impl std::fmt::Display) -> Error {
@@ -97,10 +105,6 @@ impl Recipe {
                 .and_then(|s| s.get("default_prompt_name"))
                 .and_then(Json::as_str)
                 .map(str::to_owned),
-            longest: text
-                .get("max_position_embeddings")
-                .and_then(Json::as_f64)
-                .map_or(usize::MAX, |n| n as usize),
         })
     }
 
@@ -136,13 +140,7 @@ impl LocalModel {
             let ids = self
                 .tokenizer()
                 .encode(&format!("{prompt}{}", text.as_ref()));
-            if ids.is_empty() || ids.len() > recipe.longest {
-                return Err(Error::InvalidArgument(format!(
-                    "text {i} has {} tokens; the model reads 1 to {}",
-                    ids.len(),
-                    recipe.longest
-                )));
-            }
+            self.fits(&format!("text {i}"), ids.len())?;
             rows.push(ids);
         }
         Ok(Embeddings {
@@ -155,11 +153,6 @@ impl LocalModel {
 impl Model {
     /// The unit vectors of token rows, in their order.
     fn embed_rows(&self, rows: &[Vec<u32>], dimensions: Option<usize>) -> Result<Array> {
-        if self.stage().is_some() {
-            return Err(Error::InvalidArgument(
-                "a pipelined model does not embed".into(),
-            ));
-        }
         let width = self.config.hidden_size;
         let kept = dimensions.unwrap_or(width);
         if !(1..=width).contains(&kept) {
@@ -170,47 +163,10 @@ impl Model {
         if rows.is_empty() {
             return ops::zeros([0, kept], DType::F32).check();
         }
-        let mut order: Vec<usize> = (0..rows.len()).collect();
-        order.sort_by_key(|&i| std::cmp::Reverse(rows[i].len()));
-        let mut groups: Vec<Array> = Vec::new();
-        let mut rest = &order[..];
-        while let Some(&first) = rest.first() {
-            let longest = rows[first].len();
-            let (group, later) = rest.split_at((GROUP / longest).clamp(1, rest.len()));
-            rest = later;
-            // No token sees a later one, so the padding needs no mask.
-            let mut ids = vec![0u32; group.len() * longest];
-            let mut last = Vec::with_capacity(group.len());
-            for (row, (&i, ids)) in group.iter().zip(ids.chunks_mut(longest)).enumerate() {
-                ids[..rows[i].len()].copy_from_slice(&rows[i]);
-                last.push((row * longest + rows[i].len() - 1) as u32);
-            }
-            let ids = Array::from_slice(&ids, [group.len(), longest]);
-            let hidden = self.head_input(&self.forward_hidden_uncached(&ids));
-            let states = ops::take(
-                &hidden.reshape([-1, width as i32]),
-                &Array::from_slice(&last, [last.len()]),
-                0,
-            );
-            let states = states.i((.., ..kept as i32)).astype(DType::F32);
-            let vectors = &states / states.square().sum_keepdims(-1).sqrt();
-            async_eval(&vectors)?;
-            // One group runs while the next is prepared.
-            if let Some(before) = groups.last() {
-                before.eval()?;
-            }
-            groups.push(vectors);
-        }
-        let mut place = vec![0u32; rows.len()];
-        for (at, &i) in order.iter().enumerate() {
-            place[i] = at as u32;
-        }
-        let vectors = ops::take(
-            &ops::concatenate(&groups, 0),
-            &Array::from_slice(&place, [place.len()]),
-            0,
-        );
-        vectors.eval()?;
-        Ok(vectors)
+        self.after_rows(rows, |hidden| {
+            let states = self.head_input(hidden).i((.., .., ..kept as i32));
+            let states = states.astype(DType::F32);
+            &states / states.square().sum_keepdims(-1).sqrt()
+        })
     }
 }

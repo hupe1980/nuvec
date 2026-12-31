@@ -1072,6 +1072,35 @@ impl KvCache {
         }
     }
 
+    /// The cache of `rows` sequences that all begin with this one's. Kept steps, Qwen 4's
+    /// index and n-grams are not carried.
+    pub(crate) fn repeated(&self, rows: usize) -> KvCache {
+        let all = |a: &Array| {
+            let mut shape = a.shape().to_vec();
+            shape[0] = rows as i32;
+            ops::broadcast_to(a, shape)
+        };
+        let each = |a: &Option<Array>| a.as_ref().map(all);
+        KvCache {
+            keys: each(&self.keys),
+            values: each(&self.values),
+            conv: each(&self.conv),
+            recurrent: each(&self.recurrent),
+            qkeys: self.qkeys.as_ref().map(|t| t.each_ref().map(all)),
+            qvalues: self.qvalues.as_ref().map(|t| t.each_ref().map(all)),
+            steps: None,
+            tree: None,
+            index: None,
+            ngram: None,
+            ..self.clone()
+        }
+    }
+
+    /// Keeps no keys and values from now on: the next forward is the only one.
+    pub(crate) fn forget(&mut self) {
+        self.uncached = true;
+    }
+
     /// Whether [`trim`](Self::trim) can go back to the state after `at` positions.
     pub(crate) fn reaches(&self, at: usize) -> bool {
         let at = i32::try_from(at).unwrap_or(i32::MAX);
@@ -3758,9 +3787,7 @@ impl Model {
     #[track_caller]
     pub fn forward_hidden_uncached(&self, tokens: &Array) -> Array {
         let mut cache = self.new_cache();
-        for c in &mut cache {
-            c.uncached = true;
-        }
+        cache.iter_mut().for_each(KvCache::forget);
         self.forward_hidden(tokens, &mut cache).1
     }
 

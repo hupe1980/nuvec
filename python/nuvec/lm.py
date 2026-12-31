@@ -260,10 +260,14 @@ class _Answers:
 
 
 class LocalModel(_Answers):
-    """Load one local directory or cached repository ID for repeated requests."""
+    """Load one local directory or cached repository ID for repeated requests.
 
-    def __init__(self, source: str | os.PathLike[str]):
-        self._model = _native._Model(os.fspath(source))
+    `float32=True` computes in float32 instead of the checkpoint's bfloat16: slower, but
+    `score` and `embed` then hardly depend on what runs together.
+    """
+
+    def __init__(self, source: str | os.PathLike[str], *, float32: bool = False):
+        self._model = _native._Model(os.fspath(source), float32)
 
     @classmethod
     def _wrap(cls, native: Any) -> LocalModel:
@@ -288,6 +292,33 @@ class LocalModel(_Answers):
         """
         vectors: _native.array = self._model.embed(texts, prompt, dimensions)
         return vectors
+
+    def score(
+        self,
+        prompts: Sequence[str | Sequence[dict[str, Any]] | Sequence[int]],
+        answers: Sequence[str],
+        **template: Any,
+    ) -> _native.array:
+        """How strongly the model expects each of `answers` next after each prompt, without
+        generating: float32 logits, one row per prompt. The `softmax` of a row gives the
+        answers' shares.
+
+        A prompt is text, messages or token ids; an answer is one token, such as "yes" or
+        "A". Further keyword arguments are variables of the messages' chat template.
+        """
+        if isinstance(prompts, str) or isinstance(answers, str):
+            raise TypeError("score takes a list of prompts and a list of answers")
+        variables = json.dumps(template)
+        rows = []
+        for prompt in prompts:
+            if isinstance(prompt, str):
+                rows.append(self._model.encode(prompt, True))
+            elif len(prompt) and isinstance(prompt[0], dict):
+                rows.append(self._model.chat_ids(json.dumps(list(prompt)), variables))
+            else:
+                rows.append(list(prompt))
+        scores: _native.array = self._model.score(rows, list(answers))
+        return scores
 
     def batch(
         self,
@@ -542,11 +573,15 @@ class GenerationResponse:
 
 
 def load(
-    path_or_hf_repo: str | os.PathLike[str], revision: str | None = None
+    path_or_hf_repo: str | os.PathLike[str],
+    revision: str | None = None,
+    *,
+    float32: bool = False,
 ) -> tuple[LocalModel, Tokenizer]:
     """mlx-lm's `load`: a local directory, or a Hub id downloaded into the Hugging Face
-    cache (`HF_TOKEN`, `HF_HUB_OFFLINE` apply)."""
-    model = LocalModel._wrap(_native._Model.load(os.fspath(path_or_hf_repo), revision))
+    cache (`HF_TOKEN`, `HF_HUB_OFFLINE` apply). `float32`: as `LocalModel`'s."""
+    native = _native._Model.load(os.fspath(path_or_hf_repo), revision, float32)
+    model = LocalModel._wrap(native)
     return model, Tokenizer(model)
 
 

@@ -7,6 +7,13 @@ const reals = ["temperature", "topP", "minP", "xtcProbability", "xtcThreshold",
 const known = new Set([...counts, ...reals, "xtcSpecialTokens", "logitBias", "stop", "tools", "toolChoice", "strict",
   "schema", "regex", "grammar", "template", "session", "signal", "onText"]);
 
+function inputOf(prompt, template) {
+  if (typeof prompt === "string") return { text: prompt };
+  if (!Array.isArray(prompt)) throw new TypeError("The prompt must be text, messages or token ids");
+  if (prompt.length === 0 || typeof prompt[0] === "number") return { tokens: prompt };
+  return { messages: JSON.stringify(prompt), template: JSON.stringify(template) };
+}
+
 function parse(prompt, {
   tools, toolChoice = "auto", strict = false, schema, regex, grammar, template, session, stop, logitBias, signal, onText, ...options
 }) {
@@ -28,11 +35,7 @@ function parse(prompt, {
   if (schema !== undefined) options.schema = JSON.stringify(schema);
   if (regex !== undefined) options.regex = typeof regex === "string" ? regex : regex.source;
   if (grammar !== undefined) options.grammar = grammar;
-  let input;
-  if (typeof prompt === "string") input = { text: prompt };
-  else if (!Array.isArray(prompt)) throw new TypeError("The prompt must be text, messages or token ids");
-  else if (typeof prompt[0] === "number") input = { tokens: prompt };
-  else input = { messages: JSON.stringify(prompt), template: JSON.stringify({ ...template, tools }) };
+  const input = inputOf(prompt, { ...template, tools });
   if ((tools || template) && !input.messages) {
     throw new TypeError(`${tools ? "tools" : "template"} needs messages as the prompt`);
   }
@@ -128,6 +131,12 @@ class LanguageModel extends Answers {
     }
     return this.#model.embed(texts, prompt, dimensions);
   }
+  async score(prompts, answers, { template = {} } = {}) {
+    if (!Array.isArray(prompts) || !Array.isArray(answers)) {
+      throw new TypeError("score takes an array of prompts and an array of answers");
+    }
+    return this.#model.score(prompts.map(prompt => inputOf(prompt, template)), answers);
+  }
   encode(text) {
     return this.#model.encode(text);
   }
@@ -172,7 +181,7 @@ class Batch extends Answers {
   }
 }
 
-export async function load(source, { revision, device, onProgress } = {}) {
+export async function load(source, { revision, device, float32, onProgress } = {}) {
   const from = path(source, "source"), { loadModel } = binding(unavailable);
-  return new LanguageModel(await loading(report => loadModel(from, revision, device, report), onProgress));
+  return new LanguageModel(await loading(report => loadModel(from, revision, device, float32, report), onProgress));
 }
