@@ -1934,14 +1934,13 @@ mod metal {
                     quant,
                     transpose,
                     rows,
-                    row_exact,
                 } => {
                     let (group_size, bits) = quant.checked("quantized_matmul")?;
                     if quant.mode == crate::QuantMode::Affine {
                         self.quantized_matmul(
                             operands,
                             out,
-                            (group_size, bits, *transpose, *row_exact),
+                            (group_size, bits, *transpose),
                             &mut buffer,
                         )?
                     } else {
@@ -1949,7 +1948,7 @@ mod metal {
                             operands,
                             out,
                             *quant,
-                            (*transpose, *rows, *row_exact),
+                            (*transpose, *rows),
                             &mut buffer,
                         )?
                     }
@@ -6574,7 +6573,7 @@ mod metal {
             operands: &[Operand<'_>],
             out: &Output,
             quant: crate::Quant,
-            (transpose, vector_rows, built_exact): (bool, bool, bool),
+            (transpose, vector_rows): (bool, bool),
             buffer: &mut Buffer,
         ) -> Result<()> {
             let (group_size, bits) = quant.checked("quantized_matmul")?;
@@ -6648,9 +6647,9 @@ mod metal {
                 return self.dispatch_groups(&name, &args, [m, n.div_ceil(8), 1], [32, 2, 1]);
             }
             let quad = k == 128 || k == 64;
-            // Row-exact (built or evaluated inside `with_row_exact`): matrix-vector products
+            // Row-exact (`with_row_exact`): matrix-vector products
             // up to `rows` rows; else MLX's routing, with `qmv_wide` from 2 rows.
-            let exact = built_exact || crate::row_exact();
+            let exact = crate::row_exact();
             // The rows that choose the kernel, as on the affine path.
             let item = if exact && flat && nd >= 3 {
                 x.shape[nd - 2]
@@ -7186,7 +7185,7 @@ mod metal {
             &mut self,
             operands: &[Operand<'_>],
             out: &Output,
-            (group_size, bits, transpose, built_exact): (usize, usize, bool, bool),
+            (group_size, bits, transpose): (usize, usize, bool),
             buffer: &mut Buffer,
         ) -> Result<()> {
             let x = self.packed(operands[0], false)?;
@@ -7204,10 +7203,10 @@ mod metal {
                 .map(|d| d.info())
                 .ok_or(Error::UnsupportedDevice(Device::gpu(0)))?;
             let (generation, class) = (info.generation.unwrap_or(0), info.class.unwrap_or('g'));
-            // Row-exact (built or evaluated inside `with_row_exact`): matrix-vector products
+            // Row-exact (`with_row_exact`): matrix-vector products
             // up to `ROW_INDEPENDENT_ROWS` rows; else MLX's limits (4 untransposed), and
             // `qmv_wide` from 2 rows on GPUs from generation 15.
-            let exact = built_exact || crate::row_exact();
+            let exact = crate::row_exact();
             let rows = crate::ROW_INDEPENDENT_ROWS + 1;
             let limit = match (transpose, exact) {
                 (true, true) => qmv_batch_limit(k, n, generation, class).max(rows),

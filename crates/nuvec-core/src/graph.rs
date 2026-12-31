@@ -115,6 +115,11 @@ pub fn primitive(a: &Array) -> Option<Primitive> {
     }
 }
 
+/// Whether the operation that produces `a` was recorded inside [`crate::with_row_exact`].
+pub fn row_exact(a: &Array) -> bool {
+    a.node.row_exact
+}
+
 /// Per-dimension steps of `a`'s layout, in elements.
 pub fn strides(a: &Array) -> &[isize] {
     &a.out().strides

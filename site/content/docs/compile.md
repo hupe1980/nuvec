@@ -6,7 +6,7 @@ weight = 40
 group = "Core"
 +++
 
-`compile` (MLX's `mx.compile`) speeds up a function you call repeatedly: the first call traces it, later calls with the same input signature replay the simplified graph, and on a GPU element-wise chains fuse into one kernel. The signature includes tree paths, node kinds, static fields, shapes and dtypes.
+`compile` (MLX's `mx.compile`) speeds up a function you call repeatedly: the first call traces it, later calls with the same input signature replay the simplified graph, and on a GPU element-wise chains fuse into one kernel. The signature includes tree paths, node kinds, static fields, shapes, dtypes, the default stream and `with_row_exact`.
 
 The compiler removes redundant views and conversions, merges equal scalar constants and computes repeated expressions once.
 

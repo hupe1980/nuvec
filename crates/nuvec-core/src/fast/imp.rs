@@ -1363,7 +1363,6 @@ impl FastOp {
                             quant: *quant,
                             transpose: *transpose,
                             rows: false,
-                            row_exact: crate::row_exact(),
                         };
                         let columns = product.quantized_columns(w, &inputs[2..], *quant)?;
                         // Affine kernels take the scales' dtype. Floating-point modes take

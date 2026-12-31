@@ -62,6 +62,17 @@ pub(super) enum Trim {
     All,
 }
 
+impl Trim {
+    /// `value` without the white space at its end that belongs to the format.
+    fn end(self, value: &str) -> &str {
+        match self {
+            Self::None => value,
+            Self::Line => value.strip_suffix('\n').unwrap_or(value),
+            Self::All => value.trim_end(),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct Tags {
     /// Opens a function; empty if the section's marker already did.
@@ -471,6 +482,8 @@ struct Param {
     text: String,
     /// Offset in the stream up to which no end was found.
     seen: usize,
+    /// Offset of a closing tag that is the last thing read, so far.
+    closing: Option<usize>,
 }
 
 /// Reads the calls between a format's markers.
@@ -598,9 +611,12 @@ impl Calls {
         }
         if complete && matches!(self.layout.shape, Shape::Tagged(_)) {
             self.close_params();
-        } else if let Stage::Param(param) = std::mem::take(&mut self.stage) {
+        } else if let Stage::Param(mut param) = std::mem::take(&mut self.stage) {
             let rest = hb.as_str().to_owned();
-            if let (true, Some(call)) = (param.streams, &mut self.call) {
+            if let (Some(at), Shape::Tagged(tags)) = (param.closing, self.layout.shape) {
+                self.last_piece(&mut param, tags.trim.end(&rest[..at - hb.offset()]));
+                self.end_param(tags, param);
+            } else if let (true, Some(call)) = (param.streams, &mut self.call) {
                 push_escaped(&mut call.args, &rest);
             }
         }
@@ -1202,16 +1218,7 @@ impl Calls {
         }
         if let Some((n, after)) = end {
             let value = hb.take(n);
-            let value = match tags.trim {
-                Trim::None => value,
-                Trim::Line => value.strip_suffix('\n').unwrap_or(value),
-                Trim::All => value.trim_end(),
-            };
-            if param.streams {
-                self.push_escaped(value);
-            } else {
-                param.text.push_str(value);
-            }
+            self.last_piece(param, tags.trim.end(value));
             hb.skip(after - n);
             return Step::Again;
         }
@@ -1224,21 +1231,27 @@ impl Calls {
             safe = safe.min(i);
         }
         let s = &hb.as_str()[..safe];
-        safe = match tags.trim {
-            Trim::None => safe,
-            Trim::Line => s.strip_suffix('\n').unwrap_or(s).len(),
-            Trim::All => s.trim_end().len(),
-        };
+        safe = tags.trim.end(s).len();
         let mut seen = open.unwrap_or(len.saturating_sub(reach)).max(safe);
         while !hb.as_str().is_char_boundary(seen) {
             seen -= 1;
         }
         param.seen = hb.offset() + seen;
+        param.closing = open.map(|i| hb.offset() + i);
         if param.streams {
             let chunk = hb.take(safe).to_owned();
             self.push_escaped(&chunk);
         }
         Step::More
+    }
+
+    /// Adds the end of a value.
+    fn last_piece(&mut self, param: &mut Param, value: &str) {
+        if param.streams {
+            self.push_escaped(value);
+        } else {
+            param.text.push_str(value);
+        }
     }
 
     fn end_param(&mut self, tags: &'static Tags, param: Param) {

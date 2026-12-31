@@ -901,6 +901,57 @@ mod hardware {
         });
     }
 
+    /// Recorded inside the mode, attention, a step and a rounded product are exact when they are
+    /// evaluated outside.
+    #[test]
+    fn the_mode_stays_with_what_was_recorded_in_it() {
+        use nuvec_core::{DType, fast, with_row_exact};
+        run(|| {
+            let mut differ = [0; 2];
+            for (d, n) in [(128, 300), (256, 700), (128, 3000), (64, 3000)] {
+                for dtype in [DType::F32, DType::BF16] {
+                    let name = format!("{dtype:?} {d} {n}");
+                    let attend = || {
+                        let q = wave(&[1, 4, 8, d], 0.71, dtype);
+                        let [k, v] = [0.37, 0.53].map(|f| wave(&[1, 2, n, d], f, dtype));
+                        let options = fast::AttentionOptions::causal();
+                        fast::scaled_dot_product_attention(&q, &k, &v, 0.1, &options)
+                    };
+                    let step = || {
+                        let q = wave(&[16, 4, 1, d], 0.71, dtype);
+                        let cache = [0.37, 0.53].map(|f| wave(&[1, 2, n, d], f, dtype));
+                        let spans = vec![0..=n as usize - 1; 16];
+                        let caches = vec![cache; 16];
+                        fast::attention_step(&q, None, caches, &spans, 0.1, None).0
+                    };
+                    let forms: [&dyn Fn() -> Array; 2] = [&attend, &step];
+                    for (form, differ) in forms.iter().zip(&mut differ) {
+                        let exact = with_row_exact(|| floats(&form()));
+                        let recorded = with_row_exact(form);
+                        assert!(floats(&recorded) == exact, "{name}: recorded inside");
+                        let outside = form();
+                        assert!(
+                            with_row_exact(|| floats(&outside)) == exact,
+                            "{name}: evaluated inside"
+                        );
+                        *differ += usize::from(floats(&form()) != exact);
+                    }
+                }
+            }
+            assert!(
+                differ[0] > 0 && differ[1] > 0,
+                "no form differs: {differ:?}"
+            );
+            let small = 1. + f32::EPSILON;
+            let x = Array::from_slice(&[small; 16], [16, 1]);
+            let ones = Array::from_slice(&[1f32; 16], [1, 16]);
+            nuvec_core::set_tf32(true);
+            let product = with_row_exact(|| x.matmul(&ones)).to_vec::<f32>();
+            nuvec_core::set_tf32(false);
+            assert_eq!(product.unwrap(), [small; 256]);
+        });
+    }
+
     /// With `row_exact`, sequences with caches of their own step together with the bits each has alone: two
     /// launches for up to 32, in place unless something else holds a cache.
     #[test]

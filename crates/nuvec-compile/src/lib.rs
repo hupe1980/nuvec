@@ -254,7 +254,7 @@ impl Options {
 
 /// Returns `f` compiled: a function with the same results that traces `f` once per input
 /// structure (the [`TreeDef`]: paths, leaf kinds, trainable bits, enum variants, mode flags
-/// and static fields), leaf dtypes and shapes, and default stream, and replays the
+/// and static fields), leaf dtypes and shapes, default stream and row-exact mode, and replays the
 /// simplified graph on later calls. GPUs also fuse eligible element-wise chains.
 ///
 /// `f` takes a tree (an array, a tuple, a struct) and returns one, directly or as a
@@ -336,7 +336,7 @@ where
 }
 
 /// [`compile`] over positional arrays: traces once per input signature (dtypes and
-/// shapes) and default stream.
+/// shapes), default stream and row-exact mode.
 ///
 /// ```
 /// use nuvec_compile::compile_flat;
@@ -559,11 +559,12 @@ impl<T> Cache<T> {
     }
 }
 
-/// What a traced graph depends on: the inputs' structures, dtypes and shapes and the
-/// stream.
+/// What a traced graph depends on: the inputs' structures, dtypes and shapes, the stream and
+/// the row-exact mode.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct Key {
     stream: Stream,
+    row_exact: bool,
     defs: Vec<TreeDef>,
     /// Dtype and shape per input (`Ok`), or dtype and rank for a shapeless input (`Err`).
     inputs: Vec<(DType, std::result::Result<Vec<usize>, usize>)>,
@@ -575,6 +576,7 @@ impl Key {
         let from = shapeless.unwrap_or(inputs.len());
         Self {
             stream: default_stream(),
+            row_exact: nuvec_core::row_exact(),
             defs,
             inputs: inputs
                 .iter()
@@ -604,6 +606,8 @@ enum Ref {
 #[derive(Debug, Clone)]
 struct Step {
     primitive: Primitive,
+    /// Recorded inside `with_row_exact`.
+    row_exact: bool,
     inputs: Vec<Ref>,
     /// Dtype and shape of each output.
     outputs: Vec<(DType, Vec<usize>)>,
@@ -679,7 +683,11 @@ impl Tape {
             } else {
                 let args: SmallVec<[Array; 2]> =
                     step.inputs.iter().map(|r| get(r, &values)).collect();
-                graph::append_primitive(step.primitive.clone(), args, &mut values)?;
+                let append = || graph::append_primitive(step.primitive.clone(), args, &mut values);
+                match step.row_exact {
+                    true => nuvec_core::with_row_exact(append)?,
+                    false => append()?,
+                }
             }
         }
         Ok(self.outputs.iter().map(|r| get(r, &values)).collect())
@@ -1010,6 +1018,8 @@ impl Tape {
                     };
                     steps.push(Step {
                         primitive: Primitive::Compiled(f),
+                        // Element-wise: the mode changes nothing.
+                        row_exact: false,
                         inputs: external.iter().map(|&r| remap(r, &index)).collect(),
                         outputs: outs
                             .iter()
@@ -1022,6 +1032,7 @@ impl Tape {
                     let s = &self.steps[k];
                     Step {
                         primitive: s.primitive.clone(),
+                        row_exact: s.row_exact,
                         inputs: s.inputs.iter().map(|&r| remap(r, &index)).collect(),
                         outputs: s.outputs.clone(),
                     }
@@ -1043,8 +1054,8 @@ struct Builder {
     /// Constant scalars by value, for merging.
     scalars: HashMap<(DType, Vec<usize>, u64), usize>,
     steps: Vec<Step>,
-    /// Steps by primitive and inputs, for common-subexpression elimination.
-    seen: HashMap<(Primitive, Vec<Ref>), usize>,
+    /// Steps by primitive, mode and inputs, for common-subexpression elimination.
+    seen: HashMap<(Primitive, bool, Vec<Ref>), usize>,
 }
 
 impl Builder {
@@ -1124,21 +1135,26 @@ impl Builder {
         }
         // A collective is never merged with an identical one: each call communicates (two
         // equal `recv`s receive two messages).
+        let row_exact = graph::row_exact(a);
         let merged = match effect(&primitive) {
             true => None,
-            false => self.seen.get(&(primitive.clone(), args.clone())).copied(),
+            false => self
+                .seen
+                .get(&(primitive.clone(), row_exact, args.clone()))
+                .copied(),
         };
         let k = match merged {
             Some(k) => k,
             None => {
                 self.steps.push(Step {
                     primitive: primitive.clone(),
+                    row_exact,
                     inputs: args.clone(),
                     outputs: siblings.iter().map(|s| (s.dtype(), dims(s))).collect(),
                 });
                 let k = self.steps.len() - 1;
                 if !effect(&primitive) {
-                    self.seen.insert((primitive, args), k);
+                    self.seen.insert((primitive, row_exact, args), k);
                 }
                 k
             }

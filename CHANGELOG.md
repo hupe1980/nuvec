@@ -6,6 +6,16 @@ All notable changes to nuvec are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking:** `Primitive::QuantizedMatmul` has no `row_exact` field. `graph::row_exact` tells whether an array was recorded inside `with_row_exact`.
+
+### Fixed
+
+- Everything recorded inside `with_row_exact` is row-exact wherever it is evaluated: attention and gathered products on CUDA too, not only quantized products.
+- The mode a compiled function is called in decides, not the one it was traced in: traced outside `with_row_exact` and called inside, it was not row-exact.
+- A tool call cut off after a parameter's closing tag no longer has that tag in its arguments.
+
 ## [0.32.0] - 2026-12-31
 
 ### Added

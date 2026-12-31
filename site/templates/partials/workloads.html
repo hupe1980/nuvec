@@ -49,13 +49,13 @@
         </div>
         <div data-answer="bf16-cpu">
           <h3>CPU · bfloat16 rounding</h3>
-          <p>Requires <a href="{{ get_url(path='@/docs/python.md') }}#how-do-i-use-bfloat16-in-python">nuvec[bf16]</a>. Checks rounding ties and subnormals.</p>
+          <p>Requires <a href="{{ get_url(path='@/docs/python.md') }}#move-data-to-and-from-numpy">nuvec[bf16]</a>. Checks rounding ties and subnormals.</p>
           <code>python -m nuvec --check cpu --workload bf16</code>
           <p>Look for <samp>cpu BF16 cast passed</samp>.</p>
         </div>
         <div data-answer="bf16-metal">
           <h3>Metal · bfloat16 rounding</h3>
-          <p>Requires <a href="{{ get_url(path='@/docs/python.md') }}#how-do-i-use-bfloat16-in-python">nuvec[bf16]</a>. Checks rounding ties and subnormals.</p>
+          <p>Requires <a href="{{ get_url(path='@/docs/python.md') }}#move-data-to-and-from-numpy">nuvec[bf16]</a>. Checks rounding ties and subnormals.</p>
           <code>python -m nuvec --check metal --workload bf16</code>
           <p>Look for <samp>metal BF16 cast passed</samp>.</p>
         </div>

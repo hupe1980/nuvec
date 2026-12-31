@@ -46,6 +46,9 @@ pub(crate) struct Node {
     /// Whether the node is a failed array: an operation rejected its arguments, or one of
     /// its inputs had failed, when it was recorded (see [`Array::is_failed`]).
     pub(crate) failed: bool,
+    /// Whether the node was recorded inside [`crate::with_row_exact`], and so is evaluated in
+    /// that mode anywhere.
+    pub(crate) row_exact: bool,
 }
 
 /// Metadata and (once evaluated) data of one node output.
@@ -538,6 +541,7 @@ impl Array {
             state: Mutex::new(State::Done),
             evaluated: AtomicBool::new(true),
             failed: false,
+            row_exact: false,
         }))
     }
 
@@ -557,6 +561,7 @@ impl Array {
             state: Mutex::new(State::Done),
             evaluated: AtomicBool::new(true),
             failed: true,
+            row_exact: false,
         })
     }
 
@@ -720,6 +725,7 @@ impl Array {
             state: Mutex::new(State::Pending { primitive, inputs }),
             evaluated: AtomicBool::new(false),
             failed: false,
+            row_exact: crate::row_exact(),
         });
         Ok((0..count).map(move |output| Self::handle(node.clone(), output)))
     }

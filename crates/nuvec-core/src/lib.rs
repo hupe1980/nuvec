@@ -178,32 +178,45 @@ pub mod prelude {
 
 /// Products with at most this many rows give each row the bits of the same row's
 /// one-row product: dense matrix products in float32, float16 and bfloat16 always, and
-/// quantized and gathered (mixture-of-experts) products built or evaluated under
+/// quantized and gathered (mixture-of-experts) products recorded or evaluated under
 /// [`with_row_exact`]. See the `nuvec` crate's "Determinism" section.
 pub const ROW_INDEPENDENT_ROWS: usize = 8;
 
 thread_local! {
-    /// Whether products built or evaluated on this thread keep rows independent
+    /// Whether operations recorded or evaluated on this thread keep rows independent
     /// ([`with_row_exact`]).
     static ROW_EXACT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Runs `f` with row-exact products on this thread: quantized and gathered products of up
-/// to [`ROW_INDEPENDENT_ROWS`] rows (tokens, for gathers) built or evaluated inside give
-/// each row the bits of its one-row product (a product built inside keeps that wherever
-/// it is evaluated), through one matrix-vector product per row or nuvec's few-row kernels
-/// with the same arithmetic (each weight read once for two rows). Outside it they route as MLX does, whose multi-vector kernels are faster from 3
-/// rows on but give a row other bits than its one-row product. Speculative verification
+/// Runs `f` with row-exact operations on this thread: quantized and gathered products and
+/// attention of up to [`ROW_INDEPENDENT_ROWS`] rows (tokens, for gathers) give each row the
+/// bits it has alone. An operation is row-exact if it is recorded inside, wherever it is
+/// evaluated, or evaluated inside.
+///
+/// The products take one matrix-vector product per row, or few-row kernels with the same
+/// arithmetic. Outside, they route as MLX does, whose multi-vector kernels are faster from 3
+/// rows on but give a row other bits than its one-row product. Attention changes on CUDA only,
+/// where it otherwise shares out a row's keys by the number of rows. Speculative verification
 /// runs in this mode, and so can batched serving that must equal each request run alone.
 pub fn with_row_exact<R>(f: impl FnOnce() -> R) -> R {
-    struct Restore(bool);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            ROW_EXACT.with(|r| r.set(self.0));
-        }
-    }
-    let _restore = Restore(ROW_EXACT.with(|r| r.replace(true)));
+    let _mode = RowExact::enter(true);
     f()
+}
+
+/// Holds the thread's row-exact mode; dropping it restores the mode before.
+pub(crate) struct RowExact(bool);
+
+impl RowExact {
+    /// Row-exact if `on`, else as before.
+    pub(crate) fn enter(on: bool) -> Self {
+        Self(ROW_EXACT.with(|r| r.replace(r.get() || on)))
+    }
+}
+
+impl Drop for RowExact {
+    fn drop(&mut self) {
+        ROW_EXACT.with(|r| r.set(self.0));
+    }
 }
 
 static TF32: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -221,7 +234,7 @@ pub fn tf32() -> bool {
     TF32.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Whether products evaluated or built on this thread are row-exact
+/// Whether operations recorded or evaluated on this thread are row-exact
 /// ([`with_row_exact`]).
 pub fn row_exact() -> bool {
     ROW_EXACT.with(std::cell::Cell::get)

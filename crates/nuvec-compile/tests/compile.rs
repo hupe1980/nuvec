@@ -683,3 +683,39 @@ fn check_derivatives() -> Result<()> {
     assert_eq!((info.hits, info.misses, info.evictions), (2, 6, 4));
     Ok(())
 }
+
+/// The mode of a call decides, not the mode of the trace, and a part traced inside the mode
+/// stays exact.
+#[test]
+fn row_exact_calls_of_compiled_functions() {
+    use nuvec_core::{Quant, random, with_row_exact};
+    if !gpu() {
+        return;
+    }
+    let normal =
+        |shape: [i32; 2], seed| random::normal(shape, DType::BF16, 0.0, 1.0, &random::key(seed));
+    let bits = |a: &Array| a.astype(DType::F32).to_vec::<f32>().unwrap();
+    let mut differ = 0;
+    for seed in 0..20 {
+        let wq = normal([256, 1024], seed).quantize(Quant::affine(32, 4));
+        let x = normal([3, 1024], seed + 1000);
+        let product = |x: &Array| x.quantized_matmul(&wq, true);
+        let fast = bits(&product(&x));
+        let exact = bits(&with_row_exact(|| product(&x)));
+        differ += usize::from(fast != exact);
+        let f = compile_flat(|xs: &[Array]| Ok(vec![product(&xs[0])]));
+        let call = || f(std::slice::from_ref(&x)).unwrap().remove(0);
+        assert_eq!(bits(&call()), fast, "seed {seed}: traced outside");
+        assert_eq!(bits(&with_row_exact(call)), exact, "seed {seed}: inside");
+        assert_eq!(bits(&call()), fast, "seed {seed}: outside again");
+        let both = compile_flat(|xs: &[Array]| {
+            Ok(vec![product(&xs[0]), with_row_exact(|| product(&xs[0]))])
+        });
+        for _ in 0..2 {
+            let out = both(std::slice::from_ref(&x)).unwrap();
+            assert_eq!(bits(&out[0]), fast, "seed {seed}: the part outside");
+            assert_eq!(bits(&out[1]), exact, "seed {seed}: the part inside");
+        }
+    }
+    assert!(differ > 0, "the modes never differ here");
+}

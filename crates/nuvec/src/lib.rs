@@ -114,16 +114,16 @@
 //! - **Row independence:** a product with at most [`ROW_INDEPENDENT_ROWS`] rows gives each
 //!   row the bits of the same row's one-row product: dense matrix products (float32,
 //!   float16, bfloat16; a multi-row matrix-vector kernel that reads the weights once)
-//!   always, and quantized and gathered (mixture-of-experts) products built or evaluated
+//!   always, and quantized and gathered (mixture-of-experts) products recorded or evaluated
 //!   under [`with_row_exact`] (every mode, bit width and group size, sorted or unsorted
-//!   indices, up to `ROW_INDEPENDENT_ROWS` tokens of up to 8 experts each); a step built
+//!   indices, up to `ROW_INDEPENDENT_ROWS` tokens of up to 8 experts each); a step recorded
 //!   inside may be evaluated outside. Otherwise quantized and gathered products route as
 //!   MLX's do: from 2 rows, multi-vector kernels that read the weights once give a row other
 //!   low bits than its one-row product. The row-wise operations of a decode step are
 //!   row-independent always: `rms_norm`, `add_rms_norm`, `rope` and `norm_rope` with
-//!   per-row offsets, element-wise operations, vector attention over equal key lengths,
-//!   and `gated_delta`. The same
-//!   rules hold on the CPU, there for products of up to 16 rows.
+//!   per-row offsets, element-wise operations, vector attention over equal key lengths
+//!   (on CUDA under [`with_row_exact`]), and `gated_delta`. The same rules hold on the CPU,
+//!   there for products of up to 16 rows.
 //! - **Batch items of quantized products:** under [`with_row_exact`], a quantized product
 //!   over `[B, L, K]` (tiled, `L` above the matrix-vector limit) gives each item the bits of
 //!   its product alone (`[1, L, K]`): the split-K partitions are counted per item, so
@@ -132,11 +132,11 @@
 //! - **Speculative verification (the serial rule):** attention with 2 to 8 causal query
 //!   rows gives each row the bits of the one-query call over its causal key prefix
 //!   ([`fast::scaled_dot_product_attention`]); in float32 at head sizes 192 and 256, for at
-//!   most `32 / gqa` rows (more compose). The CPU's composed attention keeps the rule (a
-//!   key prefix padded by masked keys reduces to the same bits). With
-//!   [`speculative::accept_greedy`] and [`fast::gated_delta_steps_with`], run under
-//!   [`with_row_exact`], a verification step decodes exactly the tokens serial decoding
-//!   would.
+//!   most `32 / gqa` rows (more compose). On CUDA it needs [`with_row_exact`]. The CPU's
+//!   composed attention keeps the rule (a key prefix padded by masked keys reduces to the
+//!   same bits). With [`speculative::accept_greedy`] and [`fast::gated_delta_steps_with`],
+//!   run under [`with_row_exact`], a verification step decodes exactly the tokens serial
+//!   decoding would.
 //! - **Sliding windows:** a vector-kernel attention row with a window gives the bits of
 //!   the unmasked one-query call over exactly its window's keys, however
 //!   the cache holds them (a `Batcher` serves window models' row-exact requests their solo

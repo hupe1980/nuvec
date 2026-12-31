@@ -315,6 +315,7 @@ fn evaluate(node: &Arc<Node>, gpu: &mut GpuEval) {
     };
     #[cfg(test)]
     counter::inc();
+    let _mode = crate::RowExact::enter(node.row_exact);
     let result = match &primitive {
         #[cfg(all(feature = "cuda", target_os = "linux"))]
         Primitive::Fast(op @ crate::fast::imp::FastOp::AttentionStep { writes, sinks, .. })
@@ -1134,10 +1135,7 @@ fn cpu(primitive: &Primitive, operands: &[Operand<'_>]) -> Result<Vec<Data>> {
             })
         }
         Primitive::QuantizedMatmul {
-            quant,
-            transpose,
-            row_exact,
-            ..
+            quant, transpose, ..
         } => {
             let (group_size, bits) = quant.checked("quantized_matmul")?;
             new(kernels::quantized_matmul(
@@ -1146,7 +1144,7 @@ fn cpu(primitive: &Primitive, operands: &[Operand<'_>]) -> Result<Vec<Data>> {
                 group_size,
                 bits,
                 *transpose,
-                *row_exact || crate::row_exact(),
+                crate::row_exact(),
             )?)
         }
         Primitive::SliceUpdate { .. } => new(kernels::slice_update(

@@ -951,7 +951,6 @@ fn packed(
     inputs: &[Operand<'_>],
     indices: Option<[Operand<'_>; 2]>,
     out: &Output,
-    row_exact: bool,
 ) -> Result<()> {
     let format = crate::quantized::cuda_format(quant)
         .ok_or_else(|| Error::Backend("CUDA: no kernel for this format".into()))?;
@@ -993,7 +992,7 @@ fn packed(
         }),
     };
     let dims = [out.size / n, n, k];
-    let tf32 = crate::tf32() && !row_exact && !crate::row_exact();
+    let tf32 = crate::tf32() && !crate::row_exact();
     kernels::packed(d, result, &product, float(out.dtype)?, dims, tf32).map_err(error)
 }
 
@@ -1127,15 +1126,7 @@ fn fast(
         FastOp::GatherQmm { quant, .. } => {
             let weights = 3 + usize::from(quant.mode == QuantMode::Affine);
             let indices = [inputs[weights], inputs[weights + 1]];
-            packed(
-                d,
-                result,
-                *quant,
-                &inputs[..weights],
-                Some(indices),
-                out,
-                false,
-            )?;
+            packed(d, result, *quant, &inputs[..weights], Some(indices), out)?;
             Ok(())
         }
         FastOp::Softmax { .. } => {
@@ -1417,9 +1408,7 @@ fn write(
             )
             .map_err(error)
         }
-        Primitive::QuantizedMatmul {
-            row_exact, quant, ..
-        } => packed(d, result, *quant, inputs, None, out, *row_exact),
+        Primitive::QuantizedMatmul { quant, .. } => packed(d, result, *quant, inputs, None, out),
         Primitive::Dequantize { quant, dtype } => {
             let packing = match quant.mode {
                 QuantMode::Affine => Packing::Affine(quant.bits as u32),

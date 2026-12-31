@@ -309,6 +309,19 @@ fn calls_that_are_broken_or_cut_are_not_valid() {
         parse(&agent(ToolFormat::QwenXml), out, &FinishReason::Length),
         want
     );
+    // A value with its closing tag has ended, though the call has not.
+    for rest in ["", "\n", "\n</func"] {
+        for end in [EOS, FinishReason::Length] {
+            let make = agent(ToolFormat::QwenXml);
+            let head = "<tool_call>\n<function=edit>\n<parameter=";
+            let out = format!("{head}path>\na.rs\n</parameter>{rest}");
+            let want = call(0, "edit", r#"{"path": "a.rs""#, false);
+            assert_eq!(parse(&make, &out, &end), want);
+            let out = format!("{head}line>\n3\n</parameter>{rest}");
+            let want = call(0, "edit", r#"{"line": 3"#, false);
+            assert_eq!(parse(&make, &out, &end), want);
+        }
+    }
 }
 
 fn xml(name: &str, params: &[(&str, &str)]) -> String {

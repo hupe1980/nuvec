@@ -683,6 +683,41 @@ mod built_inside {
         }
     }
 
+    /// Gathered products of several rows, on both devices: the CPU makes its product only when
+    /// it evaluates.
+    #[test]
+    fn gathered_rows_are_exact_wherever_evaluated() {
+        each_device(|device| {
+            let (k, n, experts) = (512, 256, 4);
+            for quant in quants() {
+                for seed in 0..5 {
+                    let wq = normal(&[experts, n, k], seed).quantize(quant);
+                    let x = normal(&[2, 4, k], seed + 1000);
+                    let ids = Array::from_slice(&[1u32, 3], [2]);
+                    let product =
+                        |x: &Array| ops::gather_qmm(x, &wq, None, Some(&ids), GatherQmm::default());
+                    let built = with_row_exact(|| product(&x));
+                    built.eval().unwrap();
+                    let outside = product(&x);
+                    with_row_exact(|| outside.eval().unwrap());
+                    for r in 0..4 {
+                        let one = with_row_exact(|| {
+                            let one = product(&x.i((.., r..r + 1)));
+                            one.eval().unwrap();
+                            one
+                        });
+                        for (y, place) in [(&built, "built"), (&outside, "evaluated")] {
+                            assert!(
+                                bits(&y.i((.., r..r + 1))) == bits(&one),
+                                "{device:?} {quant:?} seed {seed}: row {r} {place} inside differs"
+                            );
+                        }
+                    }
+                }
+            }
+        });
+    }
+
     /// Verify the three deployed chain widths when rows come from a non-contiguous view.
     #[test]
     fn exact_chains_read_strided_inputs() {
