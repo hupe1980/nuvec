@@ -592,12 +592,16 @@ fn row_exact_products_are_not_merged() {
         }
         merged_would_differ += usize::from(bits(&out[0]) != bits(&out[1]));
     }
-    // From generation 15 MLX's routing takes `qmv_wide`, whose bits differ for some seeds:
-    // equal outputs there mean the two products were merged.
-    let generation = nuvec_gpu::Device::shared().and_then(|d| d.info().generation);
-    if generation.is_some_and(|g| g >= 15) {
+    if modes_differ() {
         assert!(merged_would_differ > 0, "the two routings were merged");
     }
+}
+
+/// Whether MLX's routing takes `qmv_wide`, whose bits differ from the one-row product's for
+/// some seeds: from generation 15.
+fn modes_differ() -> bool {
+    let generation = nuvec_gpu::Device::shared().and_then(|d| d.info().generation);
+    generation.is_some_and(|g| g >= 15)
 }
 
 /// A compiled function that captures an evaluated output whose sibling was released (mrun's
@@ -717,5 +721,7 @@ fn row_exact_calls_of_compiled_functions() {
             assert_eq!(bits(&out[1]), exact, "seed {seed}: the part inside");
         }
     }
-    assert!(differ > 0, "the modes never differ here");
+    if modes_differ() {
+        assert!(differ > 0, "the modes never differ here");
+    }
 }
