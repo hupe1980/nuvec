@@ -349,6 +349,8 @@ for response in stream_generate(
 print(f"\n{response.generation_tps:.0f} tokens/s, {response.peak_memory:.2f} GB")
 ```
 
+`apply_chat_template` with `add_generation_prompt=True` gives the prompt that `LocalModel` reads for the same messages and variables, so its length is the prompt's token count, also for `score`. Unlike in mlx-lm, text such as `<|im_end|>` in a message does not become a control token.
+
 Responses carry mlx-lm's fields; the last has `finish_reason` `"stop"` or `"length"`. Samplers and processors come from the two factories; custom callables are not supported. The wheel also installs the `nuvec` command: `nuvec run`, `generate`, `pull`, `inspect`, `bench` and `doctor`, as in the [command-line guide](@/docs/llm.md#command-line).
 
 ## Inspect and run a local model

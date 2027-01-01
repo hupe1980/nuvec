@@ -17,6 +17,8 @@ All notable changes to nuvec are documented here. The format follows
 - Everything recorded inside `with_row_exact` is row-exact wherever it is evaluated: attention and gathered products on CUDA too, not only quantized products.
 - The mode a compiled function is called in decides, not the one it was traced in: traced outside `with_row_exact` and called inside, it was not row-exact.
 - A tool call cut off after a parameter's closing tag no longer has that tag in its arguments.
+- Python's `tokenizer.apply_chat_template` gives the ids that the model reads for the same messages: `<|im_end|>` in a message stays text. mlx-lm makes it a control token; for that, encode the text of `tokenize=False`.
+- `tools` and `documents` given as template variables reach the template: in Python's `apply_chat_template` and `score`, in Node.js' `score` and in Rust's `RenderOptions::arg`.
 
 ## [0.32.0] - 2026-12-31
 

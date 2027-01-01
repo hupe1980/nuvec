@@ -590,6 +590,41 @@ impl Model {
         }
         Ok(Self(model.into()))
     }
+
+    /// The chat template, with what it is applied to: `messages` and its variables, in JSON.
+    fn conversation(
+        &self,
+        messages: &str,
+        add_generation_prompt: bool,
+        continue_final_message: bool,
+        variables: &str,
+    ) -> nuvec::Result<(
+        &nuvec::lm::ChatTemplate,
+        Vec<nuvec::io::json::Json>,
+        nuvec::lm::RenderOptions,
+    )> {
+        use nuvec::io::json::{Json, parse};
+        let template = self.0.template()?.ok_or_else(|| {
+            Error::InvalidArgument(
+                "this checkpoint has no chat template; pass the prompt as text, or add \
+                 chat_template.jinja to the model directory"
+                    .into(),
+            )
+        })?;
+        let Json::Array(messages) = parse(messages.as_bytes())? else {
+            return Err(Error::InvalidArgument("messages must be a list".into()));
+        };
+        let mut options = nuvec::lm::RenderOptions::new()
+            .generation_prompt(add_generation_prompt)
+            .continue_final_message(continue_final_message);
+        if let Json::Object(variables) = parse(variables.as_bytes())? {
+            for (name, value) in variables {
+                options = options.arg(name, value);
+            }
+        }
+        let options = nuvec::lm::chat::mlx_lm_options(self.0.tokenizer(), options);
+        Ok((template, messages, options))
+    }
 }
 
 #[pymethods]
@@ -645,21 +680,25 @@ impl Model {
             .map_err(error)
     }
 
-    /// The prompt that asks for the answer to `messages` (JSON), with the template's
-    /// variables `template` (a JSON object).
-    fn chat_ids(&self, py: Python<'_>, messages: &str, template: &str) -> PyResult<Vec<u32>> {
-        use nuvec::io::json::{Json, parse};
+    /// The token ids of `messages` (JSON) in the chat template, with its variables `template`
+    /// (a JSON object). What a message says cannot spell a control token.
+    #[pyo3(signature = (messages, template, add_generation_prompt = true, continue_final_message = false))]
+    fn chat_ids(
+        &self,
+        py: Python<'_>,
+        messages: &str,
+        template: &str,
+        add_generation_prompt: bool,
+        continue_final_message: bool,
+    ) -> PyResult<Vec<u32>> {
         py.detach(|| {
-            let Json::Array(messages) = parse(messages.as_bytes())? else {
-                return Err(Error::InvalidArgument("messages must be a list".into()));
-            };
-            let mut render = nuvec::lm::RenderOptions::new();
-            if let Json::Object(args) = parse(template.as_bytes())? {
-                for (name, value) in args {
-                    render = render.arg(name, value);
-                }
-            }
-            self.0.chat_ids(&messages, render)
+            let (chat, messages, options) = self.conversation(
+                messages,
+                add_generation_prompt,
+                continue_final_message,
+                template,
+            )?;
+            chat.encode(self.0.tokenizer(), &messages, &options)
         })
         .map_err(error)
     }
@@ -689,30 +728,14 @@ impl Model {
         continue_final_message: bool,
         kwargs: &str,
     ) -> PyResult<String> {
-        use nuvec::io::json::{Json, parse};
         py.detach(|| {
-            let template = self.0.template()?.ok_or_else(|| {
-                Error::InvalidArgument(
-                    "this checkpoint has no chat template; pass the prompt as text, or add \
-                     chat_template.jinja to the model directory"
-                        .into(),
-                )
-            })?;
-            let Json::Array(messages) = parse(messages.as_bytes())? else {
-                return Err(Error::InvalidArgument("messages must be a list".into()));
-            };
-            let mut options = nuvec::lm::RenderOptions::new()
-                .generation_prompt(add_generation_prompt)
-                .continue_final_message(continue_final_message);
-            if let Json::Object(args) = parse(kwargs.as_bytes())? {
-                for (name, value) in args {
-                    options = options.arg(name, value);
-                }
-            }
-            template.render(
-                &messages,
-                &nuvec::lm::chat::mlx_lm_options(self.0.tokenizer(), options),
-            )
+            let (chat, messages, options) = self.conversation(
+                messages,
+                add_generation_prompt,
+                continue_final_message,
+                kwargs,
+            )?;
+            chat.render(&messages, &options)
         })
         .map_err(error)
     }

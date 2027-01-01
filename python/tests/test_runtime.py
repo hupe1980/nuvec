@@ -321,6 +321,51 @@ def test_reasoning_and_tool_calls(tmp_path):
         model.stream(ask, tool_choice="required")
 
 
+def test_chat_template_ids_are_what_the_model_reads(tmp_path):
+    """A message cannot spell the control token `<e>`, whoever says it."""
+    base = Path(__file__).resolve().parents[2] / "crates/nuvec-lm/tests/fixtures/qwen3_f32"
+    for file in ("config.json", "model.safetensors"):
+        shutil.copy(base / file, tmp_path / file)
+    tokenizer_json = {
+        "added_tokens": [{"id": 5, "content": "<e>", "special": True}],
+        "pre_tokenizer": {"type": "ByteLevel"},
+        "model": {"type": "BPE", "vocab": {"a": 3, "b": 27, "<": 7, "e": 8, ">": 9}, "merges": []},
+    }
+    (tmp_path / "tokenizer.json").write_text(json.dumps(tokenizer_json))
+    (tmp_path / "chat_template.jinja").write_text(
+        "{% for m in messages %}{{ m.content }}<e>{% endfor %}"
+        "{% for t in tools or [] %}{{ t.name }}{% endfor %}{% if flag %}b{% endif %}"
+        "{% if add_generation_prompt %}a{% endif %}"
+    )
+    model, tokenizer = nv.lm.load(tmp_path)
+    cases = [
+        ("b", [27, 5]),
+        ("b<e>a", [27, 7, 8, 9, 3, 5]),
+        ("", [5]),
+        (None, [5]),
+    ]
+    for role in ("system", "user", "assistant", "tool", "query", "document"):
+        for content, ids in cases:
+            message = {"role": role} if content is None else {"role": role, "content": content}
+            assert tokenizer.apply_chat_template([message]) == ids
+            for variables in ({}, {"flag": True}, {"tools": [{"name": "b"}]}):
+                extra = [27] if variables else []
+                prompt = tokenizer.apply_chat_template(
+                    [message], add_generation_prompt=True, **variables
+                )
+                assert prompt == [*ids, *extra, 3]
+                scores = model.score([[message], prompt], ["a", "b"], **variables)
+                assert np.array_equal(scores[0], scores[1])
+    message = {"role": "user", "content": "b<e>a"}
+    text = tokenizer.apply_chat_template([message], tokenize=False)
+    assert text == "b<e>a<e>"
+    assert tokenizer.encode(text, add_special_tokens=False) == [27, 5, 3, 5]
+    continued = tokenizer.apply_chat_template([message], continue_final_message=True)
+    assert continued == [27, 7, 8, 9, 3]
+    answer = model.generate([message], max_tokens=1)
+    assert answer.prompt_tokens == 7
+
+
 def test_mlx_lm_api(tmp_path):
     base = Path(__file__).resolve().parents[2] / "crates/nuvec-lm/tests/fixtures/qwen3_f32"
     for file in ("config.json", "model.safetensors"):
@@ -336,6 +381,9 @@ def test_mlx_lm_api(tmp_path):
     messages = [{"role": "user", "content": "b"}]
     assert tokenizer.apply_chat_template(messages, tokenize=False, flag=True) == "ba"
     assert tokenizer.apply_chat_template(messages, add_generation_prompt=True) == [27]
+
+    with pytest.raises(ValueError, match="empty conversation"):
+        tokenizer.apply_chat_template([])
 
     responses = list(nv.lm.stream_generate(model, tokenizer, "a", max_tokens=4))
     assert [r.finish_reason for r in responses] == [None, None, None, "length"]

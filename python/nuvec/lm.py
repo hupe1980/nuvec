@@ -467,14 +467,22 @@ class Tokenizer:
     ) -> list[int] | str:
         """Render `messages` with the checkpoint's template: ids, or text with
         `tokenize=False`. Extra keyword arguments are template variables
-        (`enable_thinking=False`, `tools=[...]`)."""
-        text = self._model.chat(
-            json.dumps(list(messages)),
-            add_generation_prompt,
-            continue_final_message,
-            json.dumps(kwargs),
+        (`enable_thinking=False`, `tools=[...]`).
+
+        With `add_generation_prompt=True` the ids are the prompt that `LocalModel` reads for
+        these messages: `<|im_end|>` in a message is text there. Encoding the rendered text
+        makes it a control token.
+        """
+        conversation, variables = json.dumps(list(messages)), json.dumps(kwargs)
+        if tokenize:
+            return list(
+                self._model.chat_ids(
+                    conversation, variables, add_generation_prompt, continue_final_message
+                )
+            )
+        return str(
+            self._model.chat(conversation, add_generation_prompt, continue_final_message, variables)
         )
-        return self.encode(text, add_special_tokens=False) if tokenize else str(text)
 
 
 @dataclass(frozen=True, slots=True)

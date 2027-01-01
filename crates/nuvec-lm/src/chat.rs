@@ -135,9 +135,19 @@ impl RenderOptions {
         self
     }
 
-    /// Adds (or replaces) a template argument.
+    /// Adds (or replaces) a template argument. `tools` and `documents` set the fields of that
+    /// name.
     pub fn arg(mut self, name: impl Into<String>, value: Json) -> Self {
         let name = name.into();
+        let field = match name.as_str() {
+            "tools" => Some(&mut self.tools),
+            "documents" => Some(&mut self.documents),
+            _ => None,
+        };
+        if let Some(field) = field {
+            *field = (!matches!(value, Json::Null)).then_some(value);
+            return self;
+        }
         match self.args.iter_mut().find(|(n, _)| *n == name) {
             Some((_, v)) => *v = value,
             None => self.args.push((name, value)),
@@ -852,6 +862,9 @@ mod tests {
             t.render(&m, &RenderOptions::new().tools(tools)).unwrap(),
             "T"
         );
+        let named = |value: &[u8]| RenderOptions::new().arg("tools", json::parse(value).unwrap());
+        assert_eq!(t.render(&m, &named(b"[]")).unwrap(), "T");
+        assert_eq!(t.render(&m, &named(b"null")).unwrap(), "D<s>");
         assert_eq!(
             t.render(&m, &RenderOptions::new().template("tool_use"))
                 .unwrap(),

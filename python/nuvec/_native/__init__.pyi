@@ -238,10 +238,10 @@ class _Model:
         The chat template applied to `messages` (JSON), with extra template variables
         (`kwargs`, a JSON object).
         """
-    def chat_ids(self, /, messages: str, template: str) -> list[int]:
+    def chat_ids(self, /, messages: str, template: str, add_generation_prompt: bool = True, continue_final_message: bool = False) -> list[int]:
         """
-        The prompt that asks for the answer to `messages` (JSON), with the template's
-        variables `template` (a JSON object).
+        The token ids of `messages` (JSON) in the chat template, with its variables `template`
+        (a JSON object). What a message says cannot spell a control token.
         """
     def chunks(self, /, prompt: str | None, messages: str, template: str, max_tokens: SupportsIndex, min_tokens: SupportsIndex, sampler: tuple[SupportsFloat | SupportsIndex, SupportsFloat | SupportsIndex, SupportsFloat | SupportsIndex, SupportsIndex, SupportsIndex, SupportsFloat | SupportsIndex, SupportsFloat | SupportsIndex, SupportsGetItem[int, SupportsIndex]], penalties: tuple[SupportsGetItem[int, tuple[SupportsIndex, SupportsFloat | SupportsIndex]], SupportsFloat | SupportsIndex, SupportsIndex, SupportsFloat | SupportsIndex, SupportsIndex, SupportsFloat | SupportsIndex, SupportsIndex], seed: SupportsIndex | None, stops: SupportsGetItem[int, str], constraint: tuple[str, str] | None, session: _Session | None, batch: _Batch | None = None) -> _Chunks:
         """
