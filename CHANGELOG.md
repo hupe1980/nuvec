@@ -6,6 +6,8 @@ All notable changes to nuvec are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.33.0] - 2027-01-01
+
 ### Changed
 
 - **Breaking:** `Primitive::QuantizedMatmul` has no `row_exact` field. `graph::row_exact` tells whether an array was recorded inside `with_row_exact`.
@@ -1295,7 +1297,8 @@ The first release: MLX's programming model in pure Rust, with an LLM runtime at 
 - Decode at 0.97–1.04× and prefill at a geometric mean of 1.04× of mlx-lm 0.32.2 across
   seven models on an Apple M4 Pro (`just bench-parity`).
 
-[Unreleased]: https://github.com/hupe1980/nuvec/compare/v0.32.0...HEAD
+[Unreleased]: https://github.com/hupe1980/nuvec/compare/v0.33.0...HEAD
+[0.33.0]: https://github.com/hupe1980/nuvec/compare/v0.32.0...v0.33.0
 [0.32.0]: https://github.com/hupe1980/nuvec/compare/v0.31.0...v0.32.0
 [0.31.0]: https://github.com/hupe1980/nuvec/compare/v0.30.0...v0.31.0
 [0.30.0]: https://github.com/hupe1980/nuvec/compare/v0.29.0...v0.30.0
