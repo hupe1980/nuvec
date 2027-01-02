@@ -462,7 +462,7 @@ mx.array([1]).foo
 mx.array([1]).numpy()
 mx.array([1.]).to("cpu")
 mx.nn ## `nuvec.nn` is imported with nuvec
-mx.__version__
+isinstance(mx.__version__, str)
 mx.distributed.is_available()
 m=nn.Linear(2,2);;f"{sum(v.size for _,v in ut.tree_flatten(m.parameters()))/1e6:.3f}M"
 x=mx.array(0.0);;[exec("x=x+1",globals()) for _ in range(1)];;x
