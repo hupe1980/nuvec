@@ -141,7 +141,7 @@ pub use custom::{
 };
 pub use device::{
     BackendStatus, Device, DeviceKind, DeviceReport, Stream, default_device, default_stream,
-    device_report, set_default_stream, with_stream,
+    device_report, processor_name, set_default_stream, with_stream,
 };
 pub use dtype::{Category, Complex64, DType, Element, at_least_float, bf16, f16, promote_types};
 pub use error::{Error, OpErrorKind, Result};

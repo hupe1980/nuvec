@@ -202,13 +202,15 @@ impl DeviceReport {
     }
 }
 
+pub use nuvec_gpu::processor_name;
+
 /// Reports CPU, Metal and CUDA in that order. May initialize the shared Metal
 /// device or a compiled CUDA array backend. Never creates arrays or changes the stream.
 ///
 /// ```
-/// let [cpu, _, cuda] = nuvec_core::device_report();
-/// assert_eq!(cpu.status.code(), "ready");
-/// assert!(!cuda.selected);
+/// let report = nuvec_core::device_report();
+/// assert_eq!(report[0].status.code(), "ready");
+/// assert_eq!(report.iter().filter(|device| device.selected).count(), 1);
 /// ```
 pub fn device_report() -> [DeviceReport; 3] {
     [

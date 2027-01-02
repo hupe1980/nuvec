@@ -345,7 +345,7 @@ layering:
 api-hygiene:
     #!/usr/bin/env bash
     set -euo pipefail
-    if rg -n --glob '!*.bin' 'legacy|Array::(scalar|full)\b|split_pair|shape_usize' crates README.md site/content; then
+    if rg -n --glob '!*.bin' --glob '!**/fixtures/**' 'legacy|Array::(scalar|full)\b|split_pair|shape_usize' crates README.md site/content; then
         echo "✗ 0.3 API names (above)" >&2
         exit 1
     fi

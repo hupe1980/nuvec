@@ -194,8 +194,8 @@ pub use nuvec_core::{
     ScanOptions, ScatterReduce, Scheduled, Step, Stepped, Stream, VarOptions, Vmap, array,
     async_eval, at_least_float, bf16, checkpoint, checkpoint_flat, custom_function,
     custom_function_flat, default_device, default_stream, device_report, eval, f16, grad,
-    grad_flat, jvp, jvp_flat, promote_types, schedule, set_default_stream, value_and_grad,
-    value_and_grad_flat, vjp, vjp_flat, vmap, vmap_flat, with_stream,
+    grad_flat, jvp, jvp_flat, processor_name, promote_types, schedule, set_default_stream,
+    value_and_grad, value_and_grad_flat, vjp, vjp_flat, vmap, vmap_flat, with_stream,
 };
 pub use nuvec_core::{
     ROW_INDEPENDENT_ROWS, fast, fft, graph, linalg, ops, random, row_exact, set_tf32, speculative,

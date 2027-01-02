@@ -277,9 +277,15 @@ fn cancelled_requests_finish_and_free_their_memory() {
     let kept = batcher.submit(prompt[2..6].to_vec(), greedy(6)).unwrap();
     let waiting = batcher.submit(prompt[1..4].to_vec(), greedy(4)).unwrap();
     let mut tokens = vec![Vec::new(); 4];
-    for event in batcher.step() {
-        if let Event::Token { id, token } = event {
-            tokens[id].push(token);
+    // A step reads prompts for a limited time, and a GPU's first one compiles its kernels.
+    for _ in 0..100 {
+        for event in batcher.step() {
+            if let Event::Token { id, token } = event {
+                tokens[id].push(token);
+            }
+        }
+        if batcher.stats().running == 2 {
+            break;
         }
     }
     assert_eq!(batcher.stats().running, 2);

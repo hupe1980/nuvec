@@ -210,3 +210,32 @@ pub fn physical_memory() -> u64 {
         })
         .unwrap_or(0)
 }
+
+/// The processor's name as the system gives it, such as `Apple M4 Pro`: `sysctl` on macOS,
+/// the first model in `/proc/cpuinfo` on Linux. `None` where neither says.
+pub fn processor_name() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut name = [0_u8; 256];
+        let mut len = name.len();
+        // SAFETY: the key ends in NUL, `name` has `len` writable bytes, and the call sets
+        // `len` to the bytes it wrote.
+        let code = unsafe {
+            libc::sysctlbyname(
+                c"machdep.cpu.brand_string".as_ptr(),
+                name.as_mut_ptr().cast(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        let name = std::ffi::CStr::from_bytes_until_nul(&name).ok()?;
+        (code == 0).then(|| name.to_string_lossy().into_owned())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let text = std::fs::read_to_string("/proc/cpuinfo").ok()?;
+        let line = text.lines().find(|l| l.starts_with("model name"))?;
+        Some(line.split_once(':')?.1.trim().to_owned())
+    }
+}

@@ -18,6 +18,7 @@ All notable changes to nuvec are documented here. The format follows
 - `linalg::lu` and `lu_factor` of rectangular matrices.
 - `mx.distributed` in Python over the TCP ring, with MLX's sharded layers, `average_gradients` and `fully_shard`.
 - Complex arrays take the trigonometric and hyperbolic functions and their inverses, `exp`, `log`, `log1p`, `pow`, `sqrt`, `sign`, `logaddexp`, and comparisons, with gradients.
+- `processor_name`: the CPU's name.
 - `code()` on `FinishReason`, `Readiness` and `Selection`: the names that the command line, Python and Node.js print.
 
 ### Changed
@@ -51,6 +52,7 @@ All notable changes to nuvec are documented here. The format follows
 - `linalg::pinv` of an empty matrix, and a safetensors file with an axis of 2³¹ or more.
 - An axis given twice is a `ValueError` in Python.
 - `flatten` takes axes beyond the first and the last one as those, as MLX does.
+- `device_info` of the CPU names the processor in Python, also where the GPU has another name, as in a virtual machine.
 - `imag` of numbers with an infinite part, and gradients through views between float32 and complex64.
 - `nuvec run` says so if the model was still reasoning when its tokens ran out.
 - `rope` with a negative offset on Metal, `addmm` with `beta=0` and a NaN in `c`, `split` at negative positions, and the singular vectors of empty matrices.
