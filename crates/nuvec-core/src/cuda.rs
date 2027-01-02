@@ -365,6 +365,7 @@ fn unary(op: UnaryOp) -> Step {
         U::Ceil => Unary::Ceil,
         U::Round => Unary::Round,
         U::BitwiseInvert => Unary::BitwiseInvert,
+        U::Imag => unreachable!("complex arrays run on the CPU"),
     })
 }
 
