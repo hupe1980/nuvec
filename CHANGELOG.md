@@ -6,6 +6,8 @@ All notable changes to nuvec are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.34.0] - 2027-01-02
+
 ### Added
 
 - `SequenceClassifier` in `nuvec::lm` and Python's `nuvec.lm`: BERT and DeBERTa-v3 cross-encoders that rank passages or tell whether a claim follows from a text. It takes a tokenizer's padded arrays and gives raw logits, within 0.0001 of the checkpoints' ONNX exports.
@@ -1358,7 +1360,8 @@ The first release: MLX's programming model in pure Rust, with an LLM runtime at 
 - Decode at 0.97–1.04× and prefill at a geometric mean of 1.04× of mlx-lm 0.32.2 across
   seven models on an Apple M4 Pro (`just bench-parity`).
 
-[Unreleased]: https://github.com/hupe1980/nuvec/compare/v0.33.0...HEAD
+[Unreleased]: https://github.com/hupe1980/nuvec/compare/v0.34.0...HEAD
+[0.34.0]: https://github.com/hupe1980/nuvec/compare/v0.33.0...v0.34.0
 [0.33.0]: https://github.com/hupe1980/nuvec/compare/v0.32.0...v0.33.0
 [0.32.0]: https://github.com/hupe1980/nuvec/compare/v0.31.0...v0.32.0
 [0.31.0]: https://github.com/hupe1980/nuvec/compare/v0.30.0...v0.31.0
