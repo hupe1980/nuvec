@@ -234,3 +234,22 @@ fn drops_racing_evaluation_release_the_output() {
         });
     }
 }
+
+/// Thread-locals are destroyed last first: the array outlives those that the GPU work made.
+#[test]
+fn an_array_in_a_thread_local_is_released_with_the_thread() {
+    thread_local!(static HELD: std::cell::RefCell<Vec<Array>> = const { std::cell::RefCell::new(Vec::new()) });
+    let _turn = serial();
+    for device in devices() {
+        let held = std::thread::spawn(move || {
+            HELD.with_borrow_mut(|held| {
+                set_default_stream(Stream::default_for(device));
+                random::seed(1);
+                let x = random::normal([64], DType::F32, 0.0, 1.0, None).add(1.0);
+                x.eval().unwrap();
+                held.push(x);
+            });
+        });
+        held.join().unwrap();
+    }
+}

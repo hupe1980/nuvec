@@ -113,9 +113,8 @@ pub fn apply_xtc(
 /// A compiled draw: `(key, logits, 1 / temperature)` to the token.
 type Compiled = Box<dyn Fn(&(Array, Array, Array)) -> Result<Array> + Send + Sync>;
 
-/// A token drawn from `logits / temperature` (MLX's `random.categorical`, Gumbel-max), with
-/// the next key of this thread's sequence. Compiled, as mlx-lm's `categorical_sampling`:
-/// the noise, the scaling and the sum run as one kernel before the argmax.
+/// A token drawn from `logits / temperature` (MLX's `random.categorical`), with the next
+/// key of this thread's sequence. Compiled, as mlx-lm's `categorical_sampling`.
 pub fn categorical(logits: &Array, temperature: f32) -> Result<Array> {
     categorical_with(logits, temperature, None)
 }
@@ -125,15 +124,12 @@ pub fn categorical_with(logits: &Array, temperature: f32, key: Option<&Array>) -
     static DRAW: LazyLock<Compiled> = LazyLock::new(|| {
         Box::new(nuvec_compile::compile(
             |(key, logits, inverse): &(Array, Array, Array)| {
-                let u = random::uniform(1e-30, 1.0, logits.shape(), DType::F32, key);
-                let gumbel = u.log().negative().log().negative();
-                let scaled = logits.astype(DType::F32).multiply(inverse);
-                scaled.add(&gumbel).argmax(-1)
+                random::categorical(&logits.multiply(inverse), -1, key).check()
             },
         ))
     });
-    // `1 / temperature` rounded to float32 once, as the weak scalar it replaces.
-    let inverse = Array::from((1.0 / f64::from(temperature)) as f32);
+    // `1 / temperature` in the logits' dtype, as the weak scalar it replaces.
+    let inverse = Array::from((1.0 / f64::from(temperature)) as f32).astype(logits.dtype());
     let key = match key {
         Some(k) => k.clone(),
         None => random::next_key(),
@@ -254,8 +250,8 @@ impl Sampler {
     /// The distribution [`Sampler::sample`] draws from, `[..., vocab]` float32: the
     /// filters (top-p, min-p, XTC, top-k, in mlx-lm's order; XTC's coins are drawn), then the softmax at the
     /// temperature (a one-hot argmax at temperature 0). Speculative decoding verifies
-    /// against it.
-    pub fn probabilities(&self, logprobs: &Array) -> Result<Array> {
+    /// against it. XTC's coins come from `xtc_key` (without, from this thread's sequence).
+    pub fn probabilities(&self, logprobs: &Array, xtc_key: Option<&Array>) -> Result<Array> {
         self.validate()?;
         let vocab = logprobs.shape().last().copied().unwrap_or(0);
         if self.temperature == 0.0 {
@@ -265,7 +261,7 @@ impl Sampler {
                 .astype(DType::F32)
                 .check();
         }
-        let lp = self.filter(logprobs, None)?;
+        let lp = self.filter(logprobs, xtc_key)?;
         let inverse = (1.0 / f64::from(self.temperature)) as f32;
         nuvec::ops::softmax(&lp.astype(DType::F32).multiply(inverse), -1).check()
     }

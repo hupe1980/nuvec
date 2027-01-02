@@ -3,11 +3,10 @@
 
 use std::path::Path;
 
-use objc2::rc::autoreleasepool;
 use objc2_foundation::{NSString, NSURL};
 use objc2_metal::{MTLCaptureDescriptor, MTLCaptureDestination, MTLCaptureManager};
 
-use super::Device;
+use super::{Device, autoreleasepool};
 use crate::{GpuError, Result};
 
 impl Device {
@@ -28,7 +27,7 @@ impl Device {
                 path.display()
             )));
         }
-        autoreleasepool(|_| {
+        autoreleasepool(|| {
             // SAFETY: the shared manager is a process-wide singleton, valid for the call.
             let manager = unsafe { MTLCaptureManager::sharedCaptureManager() };
             if !manager.supportsDestination(MTLCaptureDestination::GPUTraceDocument) {
@@ -51,7 +50,7 @@ impl Device {
 
     /// Stops the running capture, writing its document (nothing if none runs).
     pub fn stop_capture(&self) {
-        autoreleasepool(|_| {
+        autoreleasepool(|| {
             // SAFETY: as in `start_capture`.
             let manager = unsafe { MTLCaptureManager::sharedCaptureManager() };
             if manager.isCapturing() {

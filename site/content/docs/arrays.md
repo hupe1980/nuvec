@@ -82,7 +82,7 @@ NUVEC_REQUIRE_CPU_PROFILE=1 cargo test --locked --release -p nuvec-core \
   --test elementwise cpu::qualified_cpu_ledger -- --exact
 ```
 
-For half-precision sigmoid and log-add-exp, arrays of at least 512 elements can initialize a lookup table. Using both operations can retain up to 192 KiB per dtype. [Activation timings](../../experiments/cpu-activations-m4-pro.json)
+For half-precision sigmoid and log-add-exp, arrays of at least 512 elements can initialize a lookup table. Using both operations can retain up to 192 KiB per dtype.
 
 ## Views
 
@@ -118,7 +118,7 @@ assert_eq!(x.to_vec::<i32>().unwrap(), [0, 2, 3, 10, 15, 16]);
 
 `take`, `take_along_axis`, `put_along_axis`, `scatter_add_along_axis`, `scatter_along_axis` (with a `ScatterReduce`), `split`, `split_at` and the free functions `ops::concatenate` and `ops::stack` cover the rest of indexing and joining.
 
-Rearranging, as MLX: `flip`, `roll`, `tile`, `pad` (constant, edge, reflect or symmetric), `moveaxis`, `swapaxes`, `matrix_transpose`, `flatten`, `unflatten`, `unstack`, `atleast_1d`/`2d`/`3d`, `broadcast_arrays`, `tril`, `triu`, `diag`, `diagonal` and `as_strided` (a gather, so any strides are safe).
+Rearranging, as MLX: `flip`, `roll`, `tile`, `pad` (constant, edge, reflect or symmetric), `moveaxis`, `swapaxes`, `matrix_transpose`, `flatten`, `unflatten`, `unstack`, `atleast_1d`/`2d`/`3d`, `broadcast_arrays`, `tril`, `triu`, `diag`, `diagonal` and `as_strided` (a view without a copy; strides that leave the array are an error).
 
 ## Computation
 
@@ -163,6 +163,7 @@ For a square or tall f64 design, [`linalg::lstsq`](@/docs/forecasting.md#fit-a-r
 Other decompositions in `nuvec::linalg` follow MLX's `mx.linalg`.
 
 - **Any stream:** the decompositions run on the CPU, also inside a GPU computation. On unified memory the CPU kernels read and write the GPU graph's buffers, so no copy is made; MLX asks for a CPU stream instead.
+- **Errors:** `inv` and `tri_inv` of a singular matrix fail. `solve` returns infinities or NaN, as in MLX.
 - **Gradients:** `inv`, `solve`, `solve_triangular`, `tri_inv`, `cholesky`, `cholesky_inv`, `qr` (square and tall), `eigh`, `eigvalsh`, `svd`, `pinv`, `det`, `slogdet`, `lu`, `lu_factor` (square) and the SVD-based norms are differentiable (`grad`, `vjp`, `jvp`, `vmap`); MLX's `inv`, `solve`, `qr`, `svd`, `eigh` and `cholesky` are not. `eigh` and `cholesky` take their input as symmetric. `svd`'s vectors need distinct singular values. `eig`, complex inputs and the LU pivots have no derivative.
 
 ```rust

@@ -1,5 +1,5 @@
 +++
-title = "Serve many LLM requests: continuous batching in Rust, Python and Node.js"
+title = "Serve many LLM requests with continuous batching"
 description = "Serve several people from one local LLM in Rust, Python or Node.js: continuous batching with shared prompts, JSON schemas, tool calls and a memory limit."
 weight = 95
 [extra]
@@ -65,7 +65,7 @@ fn main() -> nuvec::Result<()> {
 - **Too many requests:** `max_waiting` requests wait at most. The next one gets `Error::Busy` in Rust, `queue.Full` in Python and `code` `"QueueFull"` in Node.js, which a server answers with status 503.
 - **Metrics:** `stats()` counts waiting, reading and running requests, the bytes of their state, and prompt, cached and generated tokens.
 
-For a fixed list of prompts, Python has mlx-lm's `nv.lm.batch_generate(model, tokenizer, prompts, max_tokens)`.
+For a fixed list of prompts, Python has mlx-lm's `nv.lm.batch_generate(model, tokenizer, prompts, max_tokens=256)`.
 
 ## What happens when a long prompt arrives?
 
@@ -90,7 +90,7 @@ If your clients must not find out what others have sent, set `shared_prefixes` t
 | `shared_prefixes` | 16 | Finished requests whose state is kept for others |
 | `memory` | 90% of what is free once the model is loaded | Bytes for all state: keys, values, recurrent states and the room they grow by |
 
-Node.js spells them `maxBatch`, `maxWaiting`, `sharedPrefixes` and `memory`. Rust also has `memory_fraction`, and `micro_batches` for a [pipelined model](@/docs/llm.md#several-macs-pipeline-parallelism).
+Node.js spells them `maxBatch`, `maxWaiting`, `sharedPrefixes` and `memory`. Rust also has `memory_fraction`, and `micro_batches` for a [pipelined model](@/docs/distributed.md#how-do-i-run-a-model-across-several-macs).
 
 At the limit, kept state goes first. Then the newest request goes back to the queue and is read again later, with the tokens it has produced. One that no longer fits even alone ends with an error (`FinishReason::CacheFull`).
 
@@ -159,7 +159,10 @@ fn serve(
 | `verify` | Reads the last token and a draft, and gives the logits after each. `rewind` then keeps what you accept. |
 | `rewind`, `checkpoint`, `snapshot` | Go back to an earlier position. A `snapshot` is yours to keep or drop. |
 | `detach`, `attach`, `save`, `load` | Move rows out of the context and back, or to a file. |
+| `read_bytes`, `verify_bytes` | The most bytes a read or a verification will add to `nbytes`. Nothing is allocated. |
+| `reserve` | Makes the room for a number of tokens now. |
 
 - **Speed:** on an M4 Pro with Qwen3-8B-4bit, four contexts stepped together decode 3 times as many tokens per second as one after the other, eight 5.8 times. That is `Batcher`'s speed and at least mlx-lm's.
 - **Exact:** within `nuvec::with_row_exact`, each context gets the bits it gets alone. Up to four contexts cost little more; eight cost twice as much with Qwen3-8B.
-- **Limits:** pipelined models have no contexts.
+- **Memory:** ask `read_bytes` before you admit a request, and `reserve` its room before you read. If memory runs out, `reserve` fails with an error whose `is_oom()` is true, and the context goes on as before. An error while tokens are read empties the context. The pass itself needs scratch memory on top: measure `peak_memory` once per model and chunk size.
+- **Limits:** pipelined models have no contexts. Sliding windows and recurrent layers replace their state as they read, so `reserve` has nothing to prepare for them; `read_bytes` counts them.

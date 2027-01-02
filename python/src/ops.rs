@@ -222,26 +222,13 @@ fn signbit_op(a: &Array) -> Array {
     }
 }
 
-/// Real scalars next to floating-point arrays become cached constants of the array's dtype.
-#[inline]
-fn pair(a: ScalarOrArray, b: ScalarOrArray) -> (ScalarOrArray, ScalarOrArray) {
-    match (&a, &b) {
-        (ScalarOrArray::Array(x), ScalarOrArray::Scalar(_)) => {
-            let b = crate::convert::weak(x, b);
-            (a, b)
-        }
-        (ScalarOrArray::Scalar(_), ScalarOrArray::Array(y)) => (crate::convert::weak(y, a), b),
-        _ => (a, b),
-    }
-}
-
 macro_rules! binary {
     ($($name:ident $(= $py:literal)? => $op:path, $doc:literal;)*) => {$(
         #[doc = $doc]
         #[pyfunction]
         #[pyo3(signature = (a, b, *, stream = None) $(, name = $py)?)]
         pub(crate) fn $name(a: Operand, b: Operand, stream: Option<StreamArg>) -> PyResult<PyArr> {
-            let (a, b) = pair(a.0, b.0);
+            let (a, b) = Operand::pair(a, b);
             out(on(stream, || $op(a, b)))
         }
     )*};
@@ -253,7 +240,7 @@ macro_rules! binary_pos {
         #[pyfunction]
         #[pyo3(signature = (a, b, /, *, stream = None) $(, name = $py)?)]
         pub(crate) fn $name(a: Operand, b: Operand, stream: Option<StreamArg>) -> PyResult<PyArr> {
-            let (a, b) = pair(a.0, b.0);
+            let (a, b) = Operand::pair(a, b);
             out(on(stream, || $op(a, b)))
         }
     )*};
@@ -303,7 +290,8 @@ pub(crate) fn divmod<'py>(
     b: Operand,
     stream: Option<StreamArg>,
 ) -> PyResult<Bound<'py, PyTuple>> {
-    let [q, r] = on(stream, || ops::divmod(a.0, b.0));
+    let (a, b) = Operand::pair(a, b);
+    let [q, r] = on(stream, || ops::divmod(a, b));
     tuple(py, vec![q, r])
 }
 
@@ -330,11 +318,11 @@ pub(crate) fn clip(
     }
     out(on(stream, || {
         let x = match a_min {
-            Some(lo) => ops::maximum(&a.0, lo.0),
+            Some(lo) => ops::maximum(&a.0, lo.beside(&a.0)),
             None => a.0.clone(),
         };
         match a_max {
-            Some(hi) => ops::minimum(&x, hi.0),
+            Some(hi) => ops::minimum(&x, hi.beside(&a.0)),
             None => x,
         }
     }))
@@ -416,7 +404,8 @@ pub(crate) fn where_(
     y: Operand,
     stream: Option<StreamArg>,
 ) -> PyResult<PyArr> {
-    out(on(stream, || ops::where_(condition.0, x.0, y.0)))
+    let (x, y) = Operand::pair(x, y);
+    out(on(stream, || ops::where_(condition.0, x, y)))
 }
 
 // ── Reductions and scans ────────────────────────────────────────────────────
@@ -874,14 +863,19 @@ fn scalar_of(obj: &Bound<'_, PyAny>) -> PyResult<Scalar> {
 
 /// Evenly spaced values in ``[start, stop)``; ``arange(stop)`` starts at zero.
 #[pyfunction]
-#[pyo3(signature = (start, stop = None, step = None, dtype = None, *, stream = None))]
+#[pyo3(signature = (start = None, stop = None, step = None, dtype = None, *, stream = None))]
 pub(crate) fn arange(
-    start: &Bound<'_, PyAny>,
+    start: Option<&Bound<'_, PyAny>>,
     stop: Option<&Bound<'_, PyAny>>,
     step: Option<&Bound<'_, PyAny>>,
     dtype: Option<DtypeArg>,
     stream: Option<StreamArg>,
 ) -> PyResult<PyArr> {
+    let (start, stop) = match (start, stop) {
+        (Some(start), stop) => (start, stop),
+        (None, Some(stop)) => (stop, None),
+        (None, None) => return Err(PyTypeError::new_err("[arange] needs a stop value.")),
+    };
     if stop.is_none()
         && step.is_none()
         && dtype.is_none()
@@ -1034,11 +1028,11 @@ pub(crate) fn meshgrid<'py>(
     sparse: Option<bool>,
     indexing: Option<&str>,
     stream: Option<StreamArg>,
-) -> PyResult<Bound<'py, PyList>> {
+) -> PyResult<Bound<'py, PyTuple>> {
     let xs = on(stream, || {
         ops::meshgrid(&arrays.0, sparse.unwrap_or(false), indexing.unwrap_or("xy"))
     });
-    list(py, xs)
+    Ok(list(py, xs)?.to_tuple())
 }
 
 // ── Shapes ──────────────────────────────────────────────────────────────────

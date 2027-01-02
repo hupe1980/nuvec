@@ -1174,8 +1174,8 @@ impl KvCache {
             .collect()
     }
 
-    /// Writes `rows` ([`rows_from`](Self::rows_from)) after the cached positions.
-    pub(crate) fn append_rows(&mut self, rows: &[Array], quant: Option<KvQuant>) -> Result<()> {
+    /// Refuses `rows` ([`rows_from`](Self::rows_from)) of another layout.
+    pub(crate) fn takes(&self, rows: &[Array], quant: Option<KvQuant>) -> Result<()> {
         let old = self.buffers();
         let layout = |a: &Array| {
             let s = a.shape();
@@ -1192,15 +1192,34 @@ impl KvCache {
                         && old.iter().map(layout).eq(rows.iter().map(layout))
                 }
             };
-        let (true, Some(l)) = (fits, l) else {
-            return Err(nuvec::Error::InvalidArgument(
+        match fits {
+            true => Ok(()),
+            false => Err(nuvec::Error::InvalidArgument(
                 "the rows do not fit this cache".into(),
-            ));
+            )),
+        }
+    }
+
+    /// Writes `rows` after the cached positions, into the room that is there or into larger
+    /// buffers, and says whether there was room. Only for rows it [`takes`](Self::takes).
+    pub(crate) fn append_rows(&mut self, rows: &[Array], quant: Option<KvQuant>) -> bool {
+        let l = rows[0].shape()[2];
+        let old = self.buffers();
+        // The handles in `old` are the only ones, so that writes are done in place.
+        (self.keys, self.values) = (None, None);
+        (self.qkeys, self.qvalues) = (None, None);
+        let at = self.offset - self.start..self.offset - self.start + l;
+        let fits = old.first().is_some_and(|a| at.end <= a.shape()[2]);
+        let (from, pad) = match fits {
+            true => (self.start, 0),
+            false => self.growth(l),
         };
-        let (from, pad) = self.growth(l);
-        let kept = (from - self.start, self.offset - self.start);
+        let kept = (from - self.start, at.start);
         let mut old = old.into_iter();
-        let mut next = rows.iter().map(|new| grow(old.next(), kept, new, pad));
+        let mut next = rows.iter().map(|new| match old.next() {
+            Some(old) if fits => old.at((.., .., at.clone())).set(new),
+            old => grow(old, kept, new, pad),
+        });
         let mut next = || next.next().expect("as many as rows");
         if quant.is_some() {
             self.qkeys = Some(std::array::from_fn(|_| next()));
@@ -1211,7 +1230,7 @@ impl KvCache {
         }
         self.start = from;
         self.offset += l;
-        Ok(())
+        fits
     }
 
     /// The buffers of keys and values, or of the three parts of each.
@@ -1221,10 +1240,13 @@ impl KvCache {
         dense.chain(quantized).cloned().collect()
     }
 
-    /// Drops the room past the cached positions and what the arrays share with others.
-    pub(crate) fn shrink(&mut self) {
+    /// Drops the room past the cached positions and what the arrays share with others. `held`
+    /// are the arrays (by id) that a checkpoint keeps anyway.
+    pub(crate) fn shrink(&mut self, held: &std::collections::HashSet<usize>) {
+        self.expected = 0;
         let n = self.offset - self.start;
-        let cut = |a: Array| match a.shape()[2] > n {
+        let kept = |a: &Array| held.contains(&nuvec::graph::id(a));
+        let cut = |a: Array| match a.shape()[2] > n && !kept(&a) {
             true => positions(&a, n).multiply(1),
             false => a,
         };
@@ -1236,7 +1258,10 @@ impl KvCache {
         }
         // A step with others leaves these as rows of one array for all.
         for a in [&mut self.conv, &mut self.recurrent] {
-            *a = a.take().map(|a| a.copy());
+            *a = a.take().map(|a| match kept(&a) {
+                true => a,
+                false => a.copy(),
+            });
         }
     }
 
@@ -1258,6 +1283,99 @@ impl KvCache {
     /// The quantization of the cached keys and values.
     pub(crate) fn quantization(&self) -> Option<KvQuant> {
         self.quant
+    }
+
+    /// The states of a verification's positions, kept to go back to
+    /// ([`keep_steps`](Self::keep_steps)).
+    pub(crate) fn kept_steps(&self) -> impl Iterator<Item = Array> + '_ {
+        let own = self
+            .steps
+            .iter()
+            .flat_map(|(states, input)| states.iter().chain(std::iter::once(input)));
+        own.chain(self.ngram.iter().flat_map(qwen4::NgramState::steps))
+            .cloned()
+    }
+
+    /// The most positions the buffers have room for while `tokens` more are read, `step` at a
+    /// time.
+    pub(crate) fn most_rows(&self, tokens: usize, step: usize) -> usize {
+        // The same cache without its arrays.
+        let mut next = Self {
+            window: self.window,
+            start: self.start,
+            offset: self.offset,
+            expected: self.expected,
+            ..Self::default()
+        };
+        next.expect(tokens);
+        let mut room = self.buffers().first().map_or(0, |a| a.shape()[2]);
+        let mut most = room;
+        // Without a window the first growth makes room for all.
+        let step = match self.window {
+            Some(_) => step.clamp(1, tokens.max(1)),
+            None => tokens.max(1),
+        };
+        for at in (0..tokens).step_by(step) {
+            let l = step.min(tokens - at) as i32;
+            let held = next.offset - next.start;
+            let excess = next.keep().is_some_and(|k| held > k + 2 * CACHE_STEP);
+            if held + l > room || excess {
+                let (from, pad) = next.growth(l);
+                next.start = from;
+                room = next.offset - from + l + pad;
+                most = most.max(room);
+            }
+            next.offset += l;
+        }
+        most as usize
+    }
+
+    /// Makes room for `l` more positions and the token after them, and says whether that
+    /// replaced the buffers. `position` gives the keys and values of one position, for a cache
+    /// that has none yet. Layers with a window replace their buffers as they read, and recurrent
+    /// layers their states: nothing to prepare.
+    pub(crate) fn reserve(
+        &mut self,
+        l: usize,
+        position: impl FnOnce() -> Option<[Array; 2]>,
+    ) -> bool {
+        let replaced = self.conv.is_some() || self.recurrent.is_some();
+        if self.window.is_some() || self.uncached || replaced {
+            return false;
+        }
+        self.expect(l);
+        let mut old = self.buffers();
+        let room = old.first().map_or(0, |a| a.shape()[2]);
+        if self.expected - self.start <= room {
+            return false;
+        }
+        let quantized = self.quant.is_some();
+        if old.is_empty() {
+            let Some([k, v]) = position() else {
+                return false;
+            };
+            old = match self.quant {
+                Some(q) => [q.encode(&k), q.encode_values(&v)].concat(),
+                None => vec![k, v],
+            };
+        }
+        let (from, pad) = self.growth(1);
+        let kept = (from - self.start, self.offset - self.start);
+        let mut grown = old.into_iter().map(|a| {
+            let mut shape = a.shape().to_vec();
+            shape[2] = 1;
+            let next = ops::broadcast_to(&ops::zeros((), a.dtype()), shape);
+            grow(Some(a), kept, &next, pad)
+        });
+        let mut next = || grown.next().expect("as many as buffers");
+        if quantized {
+            self.qkeys = Some(std::array::from_fn(|_| next()));
+            self.qvalues = Some(std::array::from_fn(|_| next()));
+        } else {
+            (self.keys, self.values) = (Some(next()), Some(next()));
+        }
+        self.start = from;
+        true
     }
 
     /// The cached arrays (to evaluate them).
@@ -1415,11 +1533,20 @@ impl Positions {
 
 impl Attention {
     /// The query and key norms, under either name.
-    fn qk_norms(&self) -> (Option<&RmsNorm>, Option<&RmsNorm>) {
-        (
+    fn qk_norms(&self) -> [Option<&RmsNorm>; 2] {
+        [
             self.q_norm.as_ref().or(self.q_layernorm.as_ref()),
             self.k_norm.as_ref().or(self.k_layernorm.as_ref()),
-        )
+        ]
+    }
+
+    /// The norms the rotation of `dtype` queries and keys applies: none where
+    /// [`Attention::input_scale`] has applied them.
+    fn rotation_norms(&self, dtype: DType) -> [Option<&RmsNorm>; 2] {
+        match self.explicit_mscale(dtype) {
+            true => [None; 2],
+            false => self.qk_norms(),
+        }
     }
 
     fn new(b: &Builder<'_>, path: &str, c: &Config, window: Option<usize>) -> Result<Self> {
@@ -1488,11 +1615,17 @@ impl Attention {
         self.mscale != 1.0 && dtype != DType::F32
     }
 
-    /// `x` (queries or keys before the rotation) times the mscale, where it is explicit.
+    /// `x` (queries or keys before the rotation) normalised by `norm` and times the mscale,
+    /// where it is explicit. Elsewhere `x`: its norm runs with the rotation
+    /// ([`Attention::rotation_norms`]).
     #[track_caller]
-    fn input_scale(&self, x: Array) -> Array {
+    fn input_scale(&self, x: Array, norm: Option<&RmsNorm>) -> Array {
         match self.explicit_mscale(x.dtype()) {
-            true => x.multiply(self.mscale),
+            true => match norm {
+                Some(n) => fast::rms_norm(&x, Some(n.weight.value()), n.eps),
+                None => x,
+            }
+            .multiply(self.mscale),
             false => x,
         }
     }
@@ -1602,7 +1735,7 @@ impl Attention {
             Some(eps) => fast::rms_norm(&v, None, eps),
             None => v,
         };
-        (self.input_scale(k), v)
+        (self.input_scale(k, self.qk_norms()[1]), v)
     }
 
     /// [`Attention::forward`] for one token of each of several sequences, `[B, 1, D]`: the
@@ -1630,9 +1763,9 @@ impl Attention {
         if plain && caches.iter().all(|c| c.is_plain()) {
             let ahead = i32::from(shared);
             let positions = positions.at(caches.iter().map(|c| c.offset - ahead).collect());
-            let (qn, kn) = self.qk_norms();
+            let [qn, kn] = self.rotation_norms(q.dtype());
             let rotated = |x: &Array, norm| self.rope.norm_rope_at(x, norm, positions);
-            let q = rotated(&self.input_scale(q), qn);
+            let q = rotated(&self.input_scale(q, self.qk_norms()[0]), qn);
             let new = own.map(|(k, v)| (rotated(&k, kn), v));
             let (held, spans): (Vec<_>, Vec<_>) = caches
                 .iter_mut()
@@ -1684,13 +1817,12 @@ impl Attention {
         let l = q.shape().get(2).copied().unwrap_or_default();
         let at = shared.map_or(cache.offset, |(_, at)| at);
         // The query and key (written into the cache) normalised and rotated in one kernel.
-        let q = self.input_scale(q);
+        let norms = self.rotation_norms(q.dtype());
+        let q = self.input_scale(q, self.qk_norms()[0]);
         let tree = cache.tree.clone();
         let q = match &tree {
-            Some(t) => self
-                .rope
-                .norm_rope_tree(&q, self.qk_norms().0, &t.positions(at)),
-            None => self.rope.norm_rope(&q, self.qk_norms().0, at, None),
+            Some(t) => self.rope.norm_rope_tree(&q, norms[0], &t.positions(at)),
+            None => self.rope.norm_rope(&q, norms[0], at, None),
         };
         let q = self.scale_positions(q, at, tree.as_ref());
         let kv = match shared {
@@ -1700,7 +1832,7 @@ impl Attention {
             }
             None => {
                 let (k, v) = own();
-                cache.update(&self.rope, self.qk_norms().1, &k, &v)
+                cache.update(&self.rope, norms[1], &k, &v)
             }
         };
         let scale = self.scale(q.dtype());
@@ -2610,12 +2742,6 @@ impl MoeMlp {
         // kernel each, the same bits).
         let gates = self.gate.forward(x).softmax_precise(-1);
         let (top, scores) = fast::moe_route(&gates, k, self.norm_topk_prob);
-        #[cfg(feature = "diagnostics")]
-        ROUTES.with(|r| {
-            if let Some(routes) = r.borrow_mut().as_mut() {
-                routes.push(top.clone());
-            }
-        });
         let experts = self.switch_mlp.forward(x, &top);
         self.with_shared(x, fast::weighted_sum(&experts, &scores))
     }
@@ -3343,6 +3469,19 @@ impl Model {
             _ => 0,
         };
         (dtype, self.model.layers.iter().map(bytes).collect())
+    }
+
+    /// The keys and values of one position of layer `i`, all zeros. `None` without own keys.
+    pub(crate) fn blank_position(&self, i: usize, dtype: DType) -> Option<[Array; 2]> {
+        let Mixer::Attention(a) = &self.model.layers.get(i)?.mixer else {
+            return None;
+        };
+        let keys = a.k_proj.as_ref()?.outputs();
+        let values = a.v_proj.as_ref().map_or(keys, Projection::outputs);
+        Some([keys, values].map(|width| {
+            let d = width as i32 / a.kv_heads;
+            ops::broadcast_to(&ops::zeros((), dtype), [1, a.kv_heads, 1, d])
+        }))
     }
 
     /// An empty cache per layer.
@@ -4273,21 +4412,4 @@ pub(crate) mod tests {
             }
         }
     }
-}
-
-#[cfg(feature = "diagnostics")]
-thread_local! {
-    /// The experts each mixture-of-experts layer chose, while [`record_routes`] runs.
-    static ROUTES: std::cell::RefCell<Option<Vec<Array>>> = const { std::cell::RefCell::new(None) };
-}
-
-/// Runs `f`, recording on this thread the experts every mixture-of-experts layer chose
-/// (`[B, L, k]` indices per layer call, in order), for routing studies
-/// (`examples/route_overlap.rs`). Only with the `diagnostics` feature.
-#[cfg(feature = "diagnostics")]
-pub fn record_routes<R>(f: impl FnOnce() -> R) -> (R, Vec<Array>) {
-    ROUTES.with(|r| *r.borrow_mut() = Some(Vec::new()));
-    let out = f();
-    let routes = ROUTES.with(|r| r.borrow_mut().take()).unwrap_or_default();
-    (out, routes)
 }

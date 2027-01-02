@@ -137,3 +137,75 @@ fn view_errors_vmap_and_derivatives() {
         .is_err()
     );
 }
+
+/// Any byte but 0 is true.
+#[test]
+fn bytes_viewed_as_bool_are_normalized() {
+    let b = array![2u8, 1, 0, 255].view(DType::Bool);
+    assert_eq!(b.to_vec::<bool>().unwrap(), [true, true, false, true]);
+    let same = b.equal(Array::from(true));
+    assert_eq!(same.to_vec::<bool>().unwrap(), [true, true, false, true]);
+}
+
+/// `as_strided` is a view: overlapping windows, backwards steps and repeated elements, its
+/// derivatives and its batching equal the gather of the same elements.
+#[test]
+fn strided_views() {
+    let x = Array::from_slice(&(0..12).map(|v| v as f32).collect::<Vec<_>>(), [3, 4]);
+    let x = x.t().astype(DType::F32); // not contiguous: read in row-major order
+    let flat = x.reshape([-1]);
+    for (shape, strides, offset) in [
+        (vec![5usize, 4], vec![2i64, 1], 0i64),
+        (vec![3, 2], vec![-3, -1], 11),
+        (vec![2, 3], vec![0, 4], 1),
+        (vec![], vec![], 5),
+        (vec![0, 3], vec![1, 1], 50),
+    ] {
+        let at: Vec<i32> = (0..shape.iter().product::<usize>())
+            .map(|mut k| {
+                let mut at = offset;
+                for (&n, &s) in shape.iter().zip(&strides).rev() {
+                    at += (k % n) as i64 * s;
+                    k /= n;
+                }
+                at as i32
+            })
+            .collect();
+        let dims: Vec<i32> = shape.iter().map(|&d| d as i32).collect();
+        let at = Array::from_slice(&at, [at.len()]);
+        let want = |x: &Array| ops::take(&x.reshape([-1]), &at, 0).reshape(dims.as_slice());
+        let got = |x: &Array| ops::as_strided(x, &shape, &strides, offset);
+        let equal = |a: &Array, b: &Array| {
+            assert_eq!(a.shape(), b.shape());
+            assert!(ops::array_equal(a, b, false).item::<bool>().unwrap());
+        };
+        equal(&got(&x), &want(&x));
+        equal(&got(&flat), &want(&flat));
+        equal(&got(&x).add(1.0), &want(&x).add(1.0));
+        let g = |f: &dyn Fn(&Array) -> Array| {
+            grad_flat(|xs: &[Array]| Ok(f(&xs[0]).square().sum(..)), &[0])(std::slice::from_ref(&x))
+                .unwrap()
+                .remove(0)
+        };
+        equal(&g(&got), &g(&want));
+        let batch = ops::stack(&[x.clone(), x.multiply(2.0)], 2);
+        let v = vmap_flat(|xs: &[Array]| Ok(vec![got(&xs[0])]), &[Some(2)], &[0])(&[batch]);
+        equal(&v.unwrap()[0].i(1), &want(&x.multiply(2.0)));
+    }
+    let huge = (1usize << 31) - 1;
+    assert_eq!(
+        ops::as_strided(&flat, &[huge, 2], &[0, 1], 0).shape(),
+        [i32::MAX, 2]
+    );
+    for (shape, strides, offset) in [
+        ([3usize, 2], [5i64, 1], 1),
+        ([2, 2], [-1, 0], 0),
+        ([huge, huge], [i64::MAX, i64::MAX], 0),
+    ] {
+        assert!(
+            ops::as_strided(&flat, &shape, &strides, offset)
+                .eval()
+                .is_err()
+        );
+    }
+}

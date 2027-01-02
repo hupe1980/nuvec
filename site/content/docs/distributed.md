@@ -35,6 +35,88 @@ fn main() -> Result<()> {
 }
 ```
 
+### Python
+
+`mx.distributed` has MLX's functions, and `nuvec.nn` its sharded layers, `average_gradients` and `fully_shard`:
+
+```python
+import nuvec as mx
+
+group = mx.distributed.init()
+x = mx.array([1.0, 2.0, 3.0])
+total = mx.distributed.all_sum(x)
+print(group.rank(), group.size(), total)
+```
+
+`mlx.launch` starts such programs. The backends are `"ring"` and `"any"`; `"mpi"`, `"nccl"` and `"jaccl"` are not in the wheel. `sum_scatter`, and with it `fully_shard`, runs on the ring, where MLX needs NCCL.
+
+## How do I run a model across several Macs?
+
+A model too large for one Mac runs across several, one pipeline stage per Mac, as mlx-lm's `--pipeline`. Each rank runs a contiguous range of the layers: rank 0 the last, the highest rank the first.
+
+- **Stages:** the stages pass each token's hidden state on with `send`/`recv`, a few kilobytes per token per link, so an ordinary Ethernet or Wi-Fi network is enough.
+- **Loading:** each rank reads only its stage's tensors. The embeddings are read on the first stage only, the final norm and head on the last only (and the embeddings there too when they are tied).
+- **Sampling:** only rank 0 computes the head and samples. Every rank receives its tokens, so `generate` and `Batcher` yield the same events on every rank, even on Macs of different GPU generations.
+
+Start one process per Mac with MLX's launcher (the ring over TCP, or JACCL over Thunderbolt 5), each running the same program:
+
+```rust,no_run
+use nuvec::lm::{GenerateOptions, Split, generate, load_model_pipelined};
+
+fn main() -> nuvec::Result<()> {
+    let group = nuvec::distributed::init(true)?;
+    let model =
+        load_model_pipelined("/models/Qwen3-32B-4bit", &group, Split::memory())?;
+    let options = GenerateOptions {
+        seed: Some(0),
+        ..GenerateOptions::default()
+    };
+    for token in generate(&model, &[9707, 11], options)? {
+        let _token = token?; // the same on every rank
+    }
+    Ok(())
+}
+```
+
+**Split:**
+- `Split::Even` is mlx-lm's even split (the extra layers go to the low ranks).
+- `Split::Layers(vec![..])` gives the layers per rank, rank 0 first.
+- `Split::memory()` sizes each stage by the Mac's free GPU memory, keeping 15% free for the KV cache. A group too small for the model fails on every rank before loading, naming the bytes.
+- `Model::pipeline(&group, split)` does the same on a model already loaded whole.
+
+**Serving:** a `Batcher` over a pipelined model splits the running requests into one micro-batch per stage and keeps them all in flight, so every Mac works on a different one. One request decodes at about one stage's speed plus the network hops; concurrent requests fill the pipeline. `BatcherOptions { micro_batches: Some(1), .. }` steps them as one batch.
+
+**Limits:**
+- Gemma models are not supported; mlx-lm does not pipeline them either.
+- Speculative decoding on a pipelined model is an error.
+- A Mac that leaves fails every rank's pending step, naming it, within the distributed timeout.
+
+### How do I decode faster with Thunderbolt 5?
+
+To decode one request faster across Macs cabled with Thunderbolt 5 (JACCL), split every layer instead, as mlx-lm's `model.shard(group)`. Each Mac keeps a slice of every attention, MLP, expert and Gated DeltaNet projection, and each layer's two outputs are summed over the group. An untied output head is split by vocabulary when the vocabulary divides. With greedy or seeded sampling every rank samples the same token from its own logits, as mlx-lm; otherwise rank 0 samples and shares its token.
+
+```rust,no_run
+use nuvec::lm::{GenerateOptions, generate, load_model_sharded};
+
+fn main() -> nuvec::Result<()> {
+    let group = nuvec::distributed::init(true)?;
+    let model = load_model_sharded("/models/Qwen3-30B-A3B-4bit", &group)?;
+    for token in generate(&model, &[9707, 11], GenerateOptions::default())? {
+        let _token = token?;
+    }
+    Ok(())
+}
+```
+
+- `Model::shard(&group)` does the same on a loaded model.
+- Sizes that do not divide (heads, hidden units, whole quantization groups) are an error naming the layer, and the model is left as it was. With fewer key/value heads than ranks, the ranks share them.
+- Every rank adds its partial sums in its own order, so logits match the single-process ones to within rounding, not bit for bit.
+- Gemma models are not supported, and a model is either pipelined or sharded, not both.
+
+Two ranks over Ethernet are slower than one Mac (an all-reduce per layer per token), so tensor parallelism is for JACCL.
+
+[`crates/nuvec/examples/pipeline_generate.rs`](https://github.com/hupe1980/nuvec/blob/main/crates/nuvec/examples/pipeline_generate.rs) (`--tensor` for tensor parallelism) is a ready-made program for `mlx.launch`.
+
 ## Collectives
 
 | Operation | Result |
@@ -53,7 +135,7 @@ As in MLX, the gradient of `all_sum` passes the cotangent through (each rank's l
 
 ## Tensor-parallel layers
 
-`nuvec::nn::sharded` splits a linear layer across a group as `mlx.nn` does: `AllToShardedLinear` keeps each rank's slice of the output features, and `ShardedToAllLinear` each rank's slice of the input features, summing the partial products with one `all_sum`. A pair of them splits an MLP (or attention's projections by heads) with one collective per pair. Both convert full-precision and quantized layers, and an uneven split is an error naming the layer. `nuvec::lm` shards whole models this way ([tensor parallelism](@/docs/llm.md#tensor-parallelism)).
+`nuvec::nn::sharded` splits a linear layer across a group as `mlx.nn` does: `AllToShardedLinear` keeps each rank's slice of the output features, and `ShardedToAllLinear` each rank's slice of the input features, summing the partial products with one `all_sum`. A pair of them splits an MLP (or attention's projections by heads) with one collective per pair. Both convert full-precision and quantized layers, and an uneven split is an error naming the layer. `nuvec::lm` shards whole models this way ([tensor parallelism](@/docs/distributed.md#how-do-i-decode-faster-with-thunderbolt-5)).
 
 ```rust
 use nuvec::distributed::Group;

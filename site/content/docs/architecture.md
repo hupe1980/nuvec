@@ -24,13 +24,13 @@ During generation, Rust plans the layers and WebGPU executes them. Each workgrou
 
 In the feed-forward layer, one kernel reads the four-bit gate and up matrices and writes `SiLU(gate) × up` directly. This saves two temporary buffers. The checkpoint keeps its original tensor names and layout.
 
-For a [batch of sequences](@/docs/javascript.md#how-do-i-process-a-batch-of-sequences), one shared matrix acts on every token. Nuvec treats contiguous leading axes as rows without copying or rearranging the data. A layer maps `[batch, length, inputs]` to `[batch, length, outputs]`.
+For a [batch of sequences](@/docs/javascript-layers.md#how-do-i-process-a-batch-of-sequences), one shared matrix acts on every token. Nuvec treats contiguous leading axes as rows without copying or rearranging the data. A layer maps `[batch, length, inputs]` to `[batch, length, outputs]`.
 
 Rust validates the layer sequence, checks reshape sizes and folds transposed weights into matrix products. The WebGPU worker runs the chain in one compute pass. Each layer reads the previous result on the GPU. Only the final array returns to the CPU.
 
 A residual projection reads an earlier input and applies bias, ReLU and the skip connection in one shader. It needs five storage bindings and one uniform binding. Normalization uses one workgroup per row and compiles on first use.
 
-For [attention](@/docs/javascript.md#how-do-i-run-causal-attention), WebGPU keeps one row of scores in workgroup memory. The shader handles head order directly, so splitting and merging heads needs no extra dispatch.
+For [attention](@/docs/javascript-layers.md#how-do-i-run-causal-attention), WebGPU keeps one row of scores in workgroup memory. The shader handles head order directly, so splitting and merging heads needs no extra dispatch.
 
 When three equal-width projections share an input and head layout, Rust combines them into one matrix product. WebGPU reads the packed rows directly. Native Node.js builds split the result into views and call Rust attention.
 
@@ -72,9 +72,9 @@ The thread’s active stream selects the backend for new operations. Resolve a [
 
 On CUDA, arrays live in managed memory that the CPU and the GPU both address, and views share it. The kernels are PTX that Nuvec generates and the driver compiles. Inputs that a kernel cannot read in their layout are packed on the GPU first.
 
-Work runs on one stream. Nuvec submits a graph without waiting between nodes, and [repeated kernel sequences](@/docs/gpu.md#does-nuvec-fuse-kernels-on-cuda) overlap where their memory allows it. It waits when the host reads a value, when an evaluation ends and before returning memory to the driver.
+Work runs on one stream. Nuvec submits a graph without waiting between nodes, and [repeated kernel sequences](@/docs/cuda.md#does-nuvec-fuse-kernels-on-cuda) overlap where their memory allows it. It waits when the host reads a value, when an evaluation ends and before returning memory to the driver.
 
-[Packed weights](@/docs/gpu.md#what-packed-weights-can-i-project) are read as they are stored. An update of an array nothing else refers to, such as a key/value cache, writes in place.
+[Packed weights](@/docs/cuda.md#what-packed-weights-can-i-project) are read as they are stored. An update of an array nothing else refers to, such as a key/value cache, writes in place.
 
 ## Evaluation
 

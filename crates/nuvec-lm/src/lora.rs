@@ -148,17 +148,6 @@ pub fn linear_to_lora_layers(
     to_adapters(model, num_layers, keys, params, FineTuneType::Lora, true)
 }
 
-/// [`linear_to_lora_layers`] with DoRA layers ([`LoraLinear::dora`], mlx-lm's
-/// `use_dora=True`): each also learns a magnitude `m` per output feature.
-pub fn linear_to_dora_layers(
-    model: &mut Model,
-    num_layers: usize,
-    keys: Option<&[&str]>,
-    params: LoraParams,
-) -> Result<usize> {
-    to_adapters(model, num_layers, keys, params, FineTuneType::Dora, true)
-}
-
 /// Prepares `model` for training as `config` says (mlx-lm's `train_model`): freezes it, then
 /// adds LoRA or DoRA layers, or (full fine-tuning) unfreezes every parameter of the last
 /// `num_layers` blocks, which must be full precision. Returns how many projections were

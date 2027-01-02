@@ -62,6 +62,25 @@ pub fn placeholder(dtype: DType, shape: &[i32]) -> Result<Array> {
     Array::placeholder(dtype, &dims)
 }
 
+/// Runs `f`, a trace to be replayed on other shapes when `on` (MLX's dynamic tracing):
+/// operations whose results depend on a size record it
+/// ([`Primitive::NumberOfElements`]) instead of computing with the traced one. Returns also
+/// whether an operation could not, so that the graph holds for the traced shapes only.
+pub fn with_dynamic_shapes<T>(on: bool, f: impl FnOnce() -> T) -> (T, bool) {
+    crate::transforms::with_dynamic_shapes(on, f)
+}
+
+/// The value of a [`Primitive::NumberOfElements`] over an input of shape `dims`.
+pub fn element_count(
+    dims: &[usize],
+    axes: &[usize],
+    inverted: bool,
+    dtype: DType,
+) -> Result<Array> {
+    let n: f64 = axes.iter().map(|&d| dims[d] as f64).product();
+    crate::ops::imp::scalar(if inverted { 1.0 / n } else { n }, dtype)
+}
+
 /// The arrays `a` is computed from, until it has been evaluated. Empty for host data and
 /// evaluated arrays.
 pub fn inputs(a: &Array) -> Vec<Array> {

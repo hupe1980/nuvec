@@ -78,13 +78,10 @@ On the CPU, float32 projections with more than 16 rows and K and N of at least 1
 From a checkout, run the comparison with [uv](https://docs.astral.sh/uv/). The first run downloads the official [amazon/chronos-2 checkpoint](https://huggingface.co/amazon/chronos-2/tree/29ec3766d36d6f73f0696f85560a422f50e8498c) and Python reference dependencies. The Rust example itself reads local safetensors weights and uses no Python.
 
 ```sh
-uv run scripts/forecasting/chronos2.py --output .qualification/forecast
-uv run --offline scripts/forecasting/chronos2.py --check .qualification/forecast
+uv run scripts/forecasting/chronos2.py            # CPU, and Metal on a Mac
 ```
 
-With `--output`, keep `report.json` alongside the nine raw arrays for a two-device run. It records the release and delivery times, 21 levels, checkpoint and file hashes, FP32 errors, control maxima, warmed timings and peak RSS. The second command rechecks each file, group isolation, response to weather, per-level errors and throughput arithmetic. It uses no model weights. Timings and peak memory remain observations from the original machine. To verify with only NumPy installed, run `python3.12 scripts/forecasting/chronos2.py --check .qualification/forecast`.
-
-The Rust example builds the `nuvec` crate with its default features, so on Apple targets its CPU run uses Accelerate. Choose a new output directory to keep the raw arrays, or omit `--output` to use temporary files. Use `--devices cpu` on a machine without Metal. To run just the Rust model with a local copy of the pinned weights, choose a fresh output filename.
+The Rust example builds the `nuvec` crate with its default features, so on Apple targets its CPU run uses Accelerate. To run just the Rust model with a local copy of the pinned weights, choose a fresh output filename.
 
 ```sh
 cargo run --release -p nuvec --example chronos2 -- model.safetensors metal predictions.npy
@@ -92,33 +89,17 @@ cargo run --release -p nuvec --example chronos2 -- model.safetensors metal predi
 
 ### How do I check a Python wheel?
 
-Install NumPy and safetensors alongside [nuvec](@/docs/python.md#how-do-i-install-nuvec-for-python). Pass that environment’s Python interpreter to the comparison. The official pipeline runs separately on CPU. Use a fresh output directory.
+Install NumPy and safetensors alongside [nuvec](@/docs/python.md#how-do-i-install-nuvec-for-python). Pass that environment’s Python interpreter to the comparison:
 
 ```sh
-uv run scripts/forecasting/chronos2.py --wheel-python .venv/bin/python --devices cuda --output .qualification/wheel-forecast
-uv run --offline scripts/forecasting/chronos2.py --check .qualification/wheel-forecast
+uv run scripts/forecasting/chronos2.py cuda --python .venv/bin/python
 ```
 
-On Apple Silicon, use `--devices cpu metal`. The wheel determines the build features. A CUDA run writes `wheel-cuda.npy`, two control arrays and `wheel-cuda.stats.json`. The counters bracket the timed requests after warmup. Keep the process records and CUDA stats with the raw files. Schema 2 binds each worker’s raw files, timing boundary, binary digest and hardware to its own run ID. The checker recomputes launch and allocation deltas. Use one visible GPU and ensure `nvidia-smi` is available.
-
-```sh
-python scripts/forecasting/chronos2.py --check .qualification/wheel-forecast --require-evidence
-```
-
-This offline check needs NumPy. It verifies internal consistency. It cannot authenticate the recorded machine or prove the origin of the files. Omit `--require-evidence` to replay schema 1 numerical results.
-
-To inspect hidden states with a local checkpoint, run the wheel directly. The optional trace exports each block in a separate pass after timing.
-
-```sh
-mkdir -p .qualification/trace
-.venv/bin/python scripts/forecasting/chronos_forecast.py cuda model.safetensors .qualification/trace --trace
-```
-
-The [stage benchmark](@/docs/benchmarks.md#which-command-measures-what) isolates embedding, attention and the first block.
+On Apple Silicon, use `cpu metal`.
 
 ### How do I forecast my own delivery window?
 
-Run from the checkout with `PYTHONPATH=scripts`, an installed wheel, NumPy, safetensors and the pinned local checkpoint. This example keeps weights on the selected device across calls.
+Run from the checkout with `PYTHONPATH=scripts/forecasting`, an installed wheel, NumPy, safetensors and the pinned local checkpoint. This example keeps weights on the selected device across calls.
 
 ```python
 from pathlib import Path
@@ -156,7 +137,7 @@ Predict the entire 152-step horizon before selecting delivery. The first 56 inte
 ```python
 import numpy as np
 
-raw = np.load(".qualification/forecast/cpu.npy")
+raw = np.load("predictions.npy")
 delivery = raw[:, 0, :, 56:]
 low, median, high = delivery[0, [1, 10, 19]]  # 0.05, 0.50 and 0.95
 ```

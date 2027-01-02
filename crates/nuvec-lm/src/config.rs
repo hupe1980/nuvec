@@ -587,7 +587,11 @@ impl Config {
                     "unsupported model type {other:?}; supported: llama, mistral, mistral3, \
                      ministral3, qwen2, qwen2_vl, qwen2_5_vl, qwen3, qwen3_vl, qwen3_moe, \
                      qwen3_vl_moe, qwen3_5, qwen3_5_moe, qwen4_moe, gpt_oss, gemma2, \
-                     gemma3, gemma4, granitemoehybrid, lfm2, lfm2_vl, lfm2_moe"
+                     gemma3, gemma4, granitemoehybrid, lfm2, lfm2_vl, lfm2_moe{}",
+                    match other {
+                        "bert" | "deberta-v2" => "; `SequenceClassifier` loads classifiers",
+                        _ => "",
+                    }
                 )));
             }
         };
@@ -601,15 +605,13 @@ impl Config {
         let qwen4 = model_type == "qwen4";
         let hybrid = model_type == "qwen3_5" || qwen4;
         let qwen3_moe = model_type == "qwen3_moe";
+        let chosen = |k, experts| match positive("num_experts_per_tok", k)? {
+            k if k > experts => Err(invalid(format!("{k} experts per token of {experts}"))),
+            k => Ok(k),
+        };
         let moe = match opt_int("num_experts")?.unwrap_or(0) {
             experts if (hybrid || qwen3_moe) && experts > 0 => {
-                let experts_per_token =
-                    positive("num_experts_per_tok", int("num_experts_per_tok")?)?;
-                if experts_per_token > experts {
-                    return Err(invalid(format!(
-                        "{experts_per_token} experts per token of {experts}"
-                    )));
-                }
+                let experts_per_token = chosen(int("num_experts_per_tok")?, experts)?;
                 Some(MixtureOfExperts {
                     experts,
                     experts_per_token,
@@ -639,13 +641,7 @@ impl Config {
             // mlx-lm's LFM2-MoE: dense layers below `num_dense_layers`, then sigmoid-routed
             // SwiGLU experts (no shared expert).
             experts if lfm2_moe && experts > 0 => {
-                let experts_per_token =
-                    positive("num_experts_per_tok", int("num_experts_per_tok")?)?;
-                if experts_per_token > experts {
-                    return Err(invalid(format!(
-                        "{experts_per_token} experts per token of {experts}"
-                    )));
-                }
+                let experts_per_token = chosen(int("num_experts_per_tok")?, experts)?;
                 Some(MixtureOfExperts {
                     experts,
                     experts_per_token,
@@ -663,13 +659,7 @@ impl Config {
                 // mlx-lm's Granite 4: a router over every expert, the softmax of the best `k`
                 // logits (as gpt-oss's, without biases), SwiGLU experts and a shared MLP.
                 let experts = int("num_local_experts")?;
-                let experts_per_token =
-                    positive("num_experts_per_tok", int("num_experts_per_tok")?)?;
-                if experts_per_token > experts {
-                    return Err(invalid(format!(
-                        "{experts_per_token} experts per token of {experts}"
-                    )));
-                }
+                let experts_per_token = chosen(int("num_experts_per_tok")?, experts)?;
                 Some(MixtureOfExperts {
                     experts,
                     experts_per_token,
@@ -687,18 +677,11 @@ impl Config {
                 // mlx-lm's gpt-oss: experts in every layer, softmax over the top k, a biased
                 // router, biased experts, the clamped SwiGLU (`swiglu_limit`, 7).
                 let experts = positive("num_local_experts", int("num_local_experts")?)?;
-                let experts_per_token = positive(
-                    "num_experts_per_tok",
-                    match opt_int("num_experts_per_tok")? {
-                        Some(k) => k,
-                        None => int("experts_per_token")?,
-                    },
-                )?;
-                if experts_per_token > experts {
-                    return Err(invalid(format!(
-                        "{experts_per_token} experts per token of {experts}"
-                    )));
-                }
+                let k = match opt_int("num_experts_per_tok")? {
+                    Some(k) => k,
+                    None => int("experts_per_token")?,
+                };
+                let experts_per_token = chosen(k, experts)?;
                 Some(MixtureOfExperts {
                     experts,
                     experts_per_token,
@@ -1039,7 +1022,7 @@ impl Config {
             vocab_size: positive("vocab_size", vocab_size)?,
             rms_norm_eps: float("rms_norm_eps")
                 .or_else(|| float("norm_eps"))
-                .unwrap_or(1e-6),
+                .unwrap_or(if model_type == "gpt_oss" { 1e-5 } else { 1e-6 }),
             // mlx-lm's defaults when the key is absent.
             rope_theta: rope_float("rope_theta").unwrap_or(match model_type.as_str() {
                 "qwen2" => 1e6,
@@ -1050,13 +1033,14 @@ impl Config {
             }),
             rope_scaling: match (hybrid, qwen3_moe) {
                 // `rope_parameters` also carries multimodal sections (text uses plain RoPE).
-                (true, _) => rope_scaling(rope)?,
+                (true, _) => rope_scaling(rope, c.get("max_position_embeddings"))?,
                 // mlx-lm's Qwen 3 MoE ignores `rope_scaling`.
                 (_, true) => RopeScaling::None,
                 _ => rope_scaling(
                     c.get("rope_scaling")
                         .filter(|r| **r != Json::Null)
                         .or(rope.filter(|_| gemma_settings.is_none())),
+                    c.get("max_position_embeddings"),
                 )?,
             },
             rope_traditional: !matches!(model_type.as_str(), "qwen3" | "qwen3_moe")
@@ -1235,7 +1219,10 @@ fn gemma3_settings(
             .or_else(|| c.get(key))
             .and_then(Json::as_f64)
             .map_or(theta, |v| v as f32);
-        Ok::<_, Error>((base, rope_scaling(own.or(scaling))?))
+        Ok::<_, Error>((
+            base,
+            rope_scaling(own.or(scaling), c.get("max_position_embeddings"))?,
+        ))
     };
     let full = rope("full_attention", "rope_theta", 1e6, c.get("rope_scaling"))?;
     let mut g = plain_gemma(c, hidden_size, (head_dim, kv_heads), 256.0, full)?;
@@ -1339,7 +1326,7 @@ fn gemma4_settings(
                     factor: get("factor").and_then(Json::as_f64).unwrap_or(1.0) as f32,
                 }
             }
-            _ => rope_scaling(p.flatten())?,
+            _ => rope_scaling(p.flatten(), c.get("max_position_embeddings"))?,
         };
         Ok::<_, Error>((base, scaling))
     };
@@ -1393,14 +1380,15 @@ fn gemma4_settings(
     })
 }
 
-pub(crate) fn rope_scaling(s: Option<&Json>) -> Result<RopeScaling> {
+/// The scaling `s` of a config whose maximum length is `longest` (mlx-lm's
+/// `max_position_embeddings`, which LongRoPE's factor depends on).
+pub(crate) fn rope_scaling(s: Option<&Json>, longest: Option<&Json>) -> Result<RopeScaling> {
     let Some(s) = s.filter(|s| **s != Json::Null) else {
         return Ok(RopeScaling::None);
     };
-    let kind = s
-        .get("type")
-        .or_else(|| s.get("rope_type"))
-        .and_then(Json::as_str)
+    let kind = ["type", "rope_type"]
+        .iter()
+        .find_map(|k| s.get(k).and_then(Json::as_str))
         .unwrap_or("default");
     let float = |k: &str, default: f32| {
         s.get(k)
@@ -1441,7 +1429,9 @@ pub(crate) fn rope_scaling(s: Option<&Json>) -> Result<RopeScaling> {
             };
             Ok(RopeScaling::LongRope(LongRope {
                 long_factor: factors,
-                max_position_embeddings: float("max_position_embeddings", 131_072.0),
+                max_position_embeddings: longest
+                    .and_then(Json::as_f64)
+                    .map_or(131_072.0, |v| v as f32),
                 original_max_position_embeddings: float("original_max_position_embeddings", 4096.0),
                 long_mscale: s
                     .get("long_mscale")

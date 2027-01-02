@@ -7,16 +7,20 @@ import math as _math
 import sys as _sys
 
 from . import _native as _native
+from . import _random as _random
 from ._array_api import ArrayNamespaceInfo as _ArrayNamespaceInfo
 from ._native import *
 from ._native import __version__ as __version__
 from ._native import array as array
+from ._native import distributed as distributed
 from ._native import fast as fast
 from ._native import fft as fft
 from ._native import random as random
 from ._native import speech as speech
 
+random.state = _random.state  # type: ignore[attr-defined]
 _sys.modules[__name__ + ".random"] = random
+_sys.modules[__name__ + ".distributed"] = distributed
 _sys.modules[__name__ + ".fast"] = fast
 _sys.modules[__name__ + ".fft"] = fft
 _sys.modules[__name__ + ".speech"] = speech
@@ -81,6 +85,7 @@ def printoptions(precision: int = -1) -> _PrintOptionsContext:
 
 from . import linalg as linalg
 from . import metal as metal
+from ._build import build_id as build_id
 from ._device import BackendName as BackendName
 from ._device import BackendStatus as BackendStatus
 from ._device import CudaStats as CudaStats

@@ -9,7 +9,14 @@ from collections.abc import Sequence
 from nuvec._native import Device, DeviceType, Dtype, Stream, array as array2
 from typing import Any, SupportsFloat, SupportsIndex
 
-__all__ = ["bernoulli", "categorical", "gumbel", "key", "laplace", "multivariate_normal", "normal", "permutation", "randint", "seed", "split", "truncated_normal", "uniform"]
+__all__ = ["_set_state", "_state", "bernoulli", "categorical", "gumbel", "key", "laplace", "multivariate_normal", "normal", "permutation", "randint", "seed", "split", "truncated_normal", "uniform"]
+
+def _set_state(key: array2 | bool | int | float | complex | Sequence[Any]) -> None: ...
+
+def _state() -> array:
+    """
+    The current key of this thread's sequence; `_set_state` replaces it.
+    """
 
 def bernoulli(p: array2 | bool | int | float | complex | Sequence[Any] | None = None, shape: SupportsGetItem[int, SupportsIndex] | None = None, key: array2 | bool | int | float | complex | Sequence[Any] | None = None, stream: Stream | Device | DeviceType | None = None) -> array:
     """

@@ -90,9 +90,5 @@ name = "creation"
 harness = false
 
 [[bench]]
-name = "attention_vjp"
-harness = false
-
-[[bench]]
 name = "lstsq"
 harness = false

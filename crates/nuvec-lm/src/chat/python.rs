@@ -40,6 +40,13 @@ pub(crate) fn dumps(value: &Value, o: &Dumps) -> Result<String, Error> {
 }
 
 fn dump(value: &Value, o: &Dumps, depth: usize, out: &mut String) -> Result<(), Error> {
+    // Python's recursion limit.
+    if depth >= 1000 {
+        return Err(Error::new(
+            ErrorKind::InvalidOperation,
+            "the value is nested too deeply for JSON",
+        ));
+    }
     match value.kind() {
         ValueKind::None => out.push_str("null"),
         ValueKind::Bool => out.push_str(if value.is_true() { "true" } else { "false" }),

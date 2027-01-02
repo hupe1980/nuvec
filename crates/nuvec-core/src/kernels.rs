@@ -5,6 +5,7 @@
 //! only see supported combinations.
 
 mod activations;
+mod complex;
 
 use bytemuck::Pod;
 use nuvec_cpu::{Gemm, MatView, View, map1, map1_fma, map2, map3};
@@ -331,6 +332,9 @@ pub(crate) fn scan(
             ScanOp::Prod => (T::mul_, T::from_canon(Canon::Int(1))),
             ScanOp::Max => (T::max_, T::from_canon(Canon::Float(f64::NEG_INFINITY))),
             ScanOp::Min => (T::min_, T::from_canon(Canon::Float(f64::INFINITY))),
+            ScanOp::LogAddExp if meta.dtype == DType::Complex64 => {
+                (T::logaddexp_, T::from_canon(Canon::Float(f64::NEG_INFINITY)))
+            }
             ScanOp::LogAddExp => (log_add_exp::<T>, T::from_canon(Canon::Float(f64::NEG_INFINITY))),
         };
         let mut out = output::<T>(meta.size)?;
@@ -496,14 +500,13 @@ pub(crate) fn unary(op: UnaryOp, a: Operand<'_>) -> Result<Buffer> {
     if op == UnaryOp::Sigmoid && matches!(a.0.dtype, DType::F16 | DType::BF16) {
         return activations::sigmoid(a);
     }
-    if (op, a.0.dtype) == (UnaryOp::Abs, DType::Complex64) {
+    if matches!(op, UnaryOp::Abs | UnaryOp::Imag) && a.0.dtype == DType::Complex64 {
         let mut out = output::<f32>(a.0.size)?;
-        map1(
-            &a.0.shape,
-            view::<Complex64>(a),
-            out.typed_mut::<f32>(),
-            |z| z.re.hypot(z.im),
-        );
+        let (z, dst) = (view::<Complex64>(a), out.typed_mut::<f32>());
+        match op {
+            UnaryOp::Abs => map1(&a.0.shape, z, dst, |z| z.re.hypot(z.im)),
+            _ => map1(&a.0.shape, z, dst, |z| z.im),
+        }
         return Ok(out);
     }
     if (op, a.0.dtype) == (UnaryOp::Exp, DType::F32) {
@@ -1346,8 +1349,8 @@ fn matmul_typed<T: Pod, G: Gemm + Pod>(a: Operand<'_>, b: Operand<'_>) -> Result
 /// Per-type element semantics, matching MLX: integers wrap; bool add/subtract/multiply
 /// are OR/XOR/AND; float maximum/minimum propagate NaN; f16/bf16 compute in f32.
 ///
-/// Operations the ops layer rejects for a type (ordering of complex, negation of bool,
-/// transcendental functions of integers or complex, division of integers) are unreachable.
+/// Operations the ops layer rejects for a type (negation of bool, transcendental functions
+/// and division of integers) are unreachable.
 trait Num: Scalar {
     fn add_(self, o: Self) -> Self;
     fn sub_(self, o: Self) -> Self;
@@ -1374,7 +1377,7 @@ trait Num: Scalar {
         unreachable!("floor division of bool or complex: {REJECTED}")
     }
     fn pow_(self, _: Self) -> Self {
-        unreachable!("power of bool or complex: {REJECTED}")
+        unreachable!("power of bool: {REJECTED}")
     }
     fn rem_(self, _: Self) -> Self {
         unreachable!("remainder of bool or complex: {REJECTED}")
@@ -1574,7 +1577,11 @@ macro_rules! float_num {
                     UnaryOp::Floor => self.floor(),
                     UnaryOp::Ceil => self.ceil(),
                     UnaryOp::Round => self.round_ties_even(),
-                    UnaryOp::Negative | UnaryOp::Abs | UnaryOp::Conjugate | UnaryOp::BitwiseInvert => {
+                    UnaryOp::Negative
+                    | UnaryOp::Abs
+                    | UnaryOp::Conjugate
+                    | UnaryOp::Imag
+                    | UnaryOp::BitwiseInvert => {
                         unreachable!("not transcendental")
                     }
                 }
@@ -1755,20 +1762,35 @@ impl Num for Complex64 {
             (self.im * o.re - self.re * o.im) / d,
         )
     }
-    fn max_(self, _: Self) -> Self {
-        unreachable!("complex maximum: {REJECTED}")
+    fn max_(self, o: Self) -> Self {
+        match self.is_nan_() || (!o.is_nan_() && o.lt_(self)) {
+            true => self,
+            false => o,
+        }
     }
-    fn min_(self, _: Self) -> Self {
-        unreachable!("complex minimum: {REJECTED}")
+    fn min_(self, o: Self) -> Self {
+        match self.is_nan_() || (!o.is_nan_() && self.lt_(o)) {
+            true => self,
+            false => o,
+        }
     }
     fn eq_(self, o: Self) -> bool {
         self == o
     }
-    fn lt_(self, _: Self) -> bool {
-        unreachable!("complex ordering: {REJECTED}")
+    fn lt_(self, o: Self) -> bool {
+        complex::less(self, o)
     }
-    fn le_(self, _: Self) -> bool {
-        unreachable!("complex ordering: {REJECTED}")
+    fn le_(self, o: Self) -> bool {
+        self == o || complex::less(self, o)
+    }
+    fn is_nan_(self) -> bool {
+        complex::is_nan(self)
+    }
+    fn logaddexp_(self, o: Self) -> Self {
+        complex::logaddexp(self, o)
+    }
+    fn pow_(self, o: Self) -> Self {
+        complex::power(self, o)
     }
     fn neg_(self) -> Self {
         Complex64::new(-self.re, -self.im)
@@ -1779,8 +1801,8 @@ impl Num for Complex64 {
     fn conj_(self) -> Self {
         Complex64::new(self.re, -self.im)
     }
-    fn float_(self, _: UnaryOp) -> Self {
-        unreachable!("complex transcendental: {REJECTED}")
+    fn float_(self, op: UnaryOp) -> Self {
+        complex::unary(op, self)
     }
 }
 

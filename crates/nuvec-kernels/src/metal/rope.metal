@@ -102,7 +102,7 @@ void rope_impl(
   auto head_idx = static_cast<int>((pos.z * N) % n_head_up);
   auto batch_idx = (pos.z * N) / n_head_up;
   auto batch_offset = offset[batch_idx * offset_stride];
-  float L = scale * static_cast<float>(pos.y + batch_offset);
+  float L = scale * static_cast<float>(static_cast<int>(pos.y) + batch_offset);
   auto mat_idx = batch_idx * n_head + head_idx;
 
   // Compute costheta, sintheta

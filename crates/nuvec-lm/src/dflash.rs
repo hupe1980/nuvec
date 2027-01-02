@@ -190,8 +190,9 @@ impl DFlashConfig {
         let int = |k: &str| {
             c.get(k)
                 .and_then(Json::as_i64)
+                .filter(|v| (1..=i64::from(i32::MAX)).contains(v))
                 .map(|v| v as usize)
-                .ok_or_else(|| invalid(format!("`{k}` missing")))
+                .ok_or_else(|| invalid(format!("`{k}` missing or out of range")))
         };
         let null = Json::Null;
         let d = c.get("dflash_config").unwrap_or(&null);
@@ -206,6 +207,9 @@ impl DFlashConfig {
                 .ok_or_else(|| invalid(format!("`{k}` missing or not positive")))
         };
         let layers = int("num_hidden_layers")?;
+        if layers > 4096 {
+            return Err(invalid(format!("{layers} layers")));
+        }
         let types: Vec<String> = match c.get("layer_types").and_then(Json::as_array) {
             Some(t) => t
                 .iter()
@@ -219,6 +223,7 @@ impl DFlashConfig {
         let window = c
             .get("sliding_window")
             .and_then(Json::as_i64)
+            .filter(|&w| w > 0)
             .map(|w| w as usize);
         let explicit_causal = c.get("is_causal").and_then(Json::as_bool);
         let mut windows = Vec::new();
@@ -249,16 +254,19 @@ impl DFlashConfig {
             .get("rope_parameters")
             .filter(|r| **r != Json::Null)
             .or_else(|| c.get("rope_scaling"));
-        let rope_scaling =
-            crate::config::rope_scaling(scaling).map_err(|e| invalid(format!("RoPE: {e}")))?;
+        let rope_scaling = crate::config::rope_scaling(scaling, c.get("max_position_embeddings"))
+            .map_err(|e| invalid(format!("RoPE: {e}")))?;
         let ids = setting("target_layer_ids")
             .and_then(Json::as_array)
             .ok_or_else(|| invalid("`target_layer_ids` missing".into()))?
             .iter()
-            .map(|v| v.as_i64().map(|v| v as usize))
+            .map(|v| v.as_i64().and_then(|v| usize::try_from(v).ok()))
             .collect::<Option<Vec<_>>>()
-            .ok_or_else(|| invalid("`target_layer_ids` must be integers".into()))?;
-        let block = setting("block_size").and_then(Json::as_i64).unwrap_or(16) as usize;
+            .ok_or_else(|| invalid("`target_layer_ids` must be layer numbers".into()))?;
+        let block = match setting("block_size") {
+            Some(_) => count("block_size")?,
+            None => 16,
+        };
         let v2 = match v2 {
             true => Some(DFlash2 {
                 conv_kernel_size: count("conv_kernel_size")?,
@@ -271,7 +279,10 @@ impl DFlashConfig {
         let dspark = match dspark {
             false => None,
             true => {
-                let rank = setting("markov_rank").and_then(Json::as_i64).unwrap_or(0) as usize;
+                let rank = match setting("markov_rank").and_then(Json::as_i64) {
+                    None | Some(0) => 0,
+                    Some(_) => count("markov_rank")?,
+                };
                 let head = setting("markov_head_type").and_then(Json::as_str);
                 if rank > 0 && head.unwrap_or("vanilla") != "vanilla" {
                     return Err(invalid(format!(
@@ -311,8 +322,8 @@ impl DFlashConfig {
             target_layer_ids: ids,
             mask_token_id: setting("mask_token_id")
                 .and_then(Json::as_i64)
-                .ok_or_else(|| invalid("`mask_token_id` missing".into()))?
-                as u32,
+                .and_then(|v| u32::try_from(v).ok())
+                .ok_or_else(|| invalid("`mask_token_id` missing or out of range".into()))?,
             windows,
             causal,
             output_multiplier: float("output_multiplier").unwrap_or(1.0),

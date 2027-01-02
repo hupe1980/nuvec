@@ -629,11 +629,7 @@ mod spec_063 {
             let _: Draft = Draft::from_tokens(&[1, 2]);
             let _: Draft = Draft::empty();
             let _: DraftPolicy = DraftPolicy::default();
-            let _ = [
-                DraftPolicy::Auto,
-                DraftPolicy::Fixed(2),
-                DraftPolicy::Adaptive(4),
-            ];
+            let _ = [DraftPolicy::Auto, DraftPolicy::Fixed(2)];
             let _: Auto = Auto {
                 len: 1,
                 break_even: 0.5,
@@ -985,9 +981,7 @@ mod spec_063 {
             data: &nuvec::lm::tuner::Dataset,
             c: &AdapterConfig,
         ) -> Result<()> {
-            use nuvec::lm::lora::{
-                FineTuneType, apply, linear_to_dora_layers, load_weights, save_weights,
-            };
+            use nuvec::lm::lora::{FineTuneType, apply, load_weights, save_weights};
             use nuvec::lm::tuner::{
                 AnyOptimizer, Event, TrainingArgs, build_optimizer, build_schedule, default_loss,
                 evaluate, read_config, train,
@@ -995,7 +989,6 @@ mod spec_063 {
             let _: Result<FineTuneType> = FineTuneType::from_name("full");
             let _: &str = FineTuneType::Lora.name();
             let _: usize = apply(m, c)?;
-            let _: Result<usize> = linear_to_dora_layers(m, 1, None, LoraParams::default());
             save_weights("w.safetensors", m)?;
             load_weights("w.safetensors", m)?;
             let config: nuvec::io::json::Json = read_config("c.yaml")?;
@@ -2141,6 +2134,21 @@ mod spec_426 {
     const _: fn(&Context) -> Checkpoint = Context::snapshot;
     const _: fn(&mut Context, &Checkpoint) -> Result<()> = Context::restore;
     const _: fn(&Checkpoint) -> (usize, usize) = |c| (c.position(), c.nbytes());
+    const _: fn(&Context, &Model, usize, usize) -> usize = Context::read_bytes;
+    const _: fn(&Context, &Model, usize) -> usize = Context::verify_bytes;
+    const _: fn(&mut Context, &Model, usize) -> Result<()> = Context::reserve;
+}
+
+/// Encoders that classify pairs of texts.
+#[cfg(feature = "lm")]
+mod classifier {
+    use nuvec::lm::SequenceClassifier;
+    use nuvec::{Array, Result};
+
+    const _: fn(&'static str) -> Result<SequenceClassifier> = |p| SequenceClassifier::load(p);
+    const _: fn(&SequenceClassifier) -> (&[String], usize) = |c| (c.labels(), c.max_tokens());
+    const _: fn(&SequenceClassifier, &Array, &Array, Option<&Array>) -> Result<Array> =
+        SequenceClassifier::logits;
 }
 
 /// A decoding step's attention over caches of their own.

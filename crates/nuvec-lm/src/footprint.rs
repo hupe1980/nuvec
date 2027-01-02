@@ -1,7 +1,7 @@
 //! Memory a model needs before it is loaded, from its configuration and weight headers.
 use crate::config::LayerType;
 use crate::inspection::{Readiness, inspect};
-use crate::{Config, GenerateOptions};
+use crate::{Config, GenerateOptions, KvQuant};
 use nuvec::{DType, Error, Result, fast};
 use nuvec_io::safetensors_layout;
 
@@ -214,6 +214,72 @@ pub(crate) struct StateSize {
     ngrams: usize,
 }
 
+/// What one layer's state takes, in bytes.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct LayerBytes {
+    /// A position's keys and values.
+    pub(crate) position: usize,
+    /// Qwen 4's index of all keys.
+    pub(crate) index: usize,
+    /// The state that every step replaces.
+    pub(crate) replaced: usize,
+}
+
+/// What `model`'s layers hold, as loaded, and the activations' dtype.
+fn loaded(model: &crate::Model) -> (Vec<Kind>, DType) {
+    let (dtype, keys) = model.kv_layer_bytes();
+    let mut kinds = layers(&model.config, dtype);
+    for (kind, own) in kinds.iter_mut().zip(keys) {
+        if let Kind::Keys { bytes, .. } = kind {
+            *bytes = own;
+        }
+    }
+    (kinds, dtype)
+}
+
+/// The bytes of a position whose `bytes` of keys and values are quantized: codes, and a scale
+/// and a bias per group.
+fn stored(bytes: usize, element: usize, quant: Option<KvQuant>) -> usize {
+    let Some(q) = quant else { return bytes };
+    let elements = bytes / element;
+    elements * q.bits.unsigned_abs() as usize / 8
+        + elements / q.group_size.unsigned_abs().max(1) as usize * 2 * element
+}
+
+/// What each layer of `model` takes at `context` positions. `quant` gives the quantization of
+/// a layer's keys and values.
+pub(crate) fn by_layer(
+    model: &crate::Model,
+    context: usize,
+    quant: impl Fn(usize) -> Option<KvQuant>,
+) -> Vec<LayerBytes> {
+    let (kinds, dtype) = loaded(model);
+    let size = StateSize::with(&model.config, dtype, Vec::new());
+    let index = size.index.map_or(0, |(_, row, ratio)| {
+        (size.indexed(context, context) + ratio) * row
+    });
+    let ngrams = model.config.qwen4.as_ref().and_then(|q| q.ngrams.as_ref());
+    let layer = |(i, kind)| {
+        let mut layer = match kind {
+            Kind::Keys { bytes, .. } => LayerBytes {
+                position: stored(bytes, dtype.size(), quant(i)),
+                index,
+                replaced: 0,
+            },
+            Kind::State { bytes } => LayerBytes {
+                replaced: bytes,
+                ..LayerBytes::default()
+            },
+            Kind::Shared => LayerBytes::default(),
+        };
+        if let Some(n) = ngrams.filter(|n| n.layers.contains(&i)) {
+            layer.replaced += size.ngrams / n.layers.len();
+        }
+        layer
+    };
+    kinds.into_iter().enumerate().map(layer).collect()
+}
+
 impl StateSize {
     fn new(c: &Config, dtype: DType) -> Self {
         Self::with(c, dtype, layers(c, dtype))
@@ -221,13 +287,7 @@ impl StateSize {
 
     /// Of `model` as loaded: a shard has part of the heads. Of a pipeline, all stages'.
     pub(crate) fn of(model: &crate::Model) -> Self {
-        let (dtype, keys) = model.kv_layer_bytes();
-        let mut kinds = layers(&model.config, dtype);
-        for (kind, own) in kinds.iter_mut().zip(keys) {
-            if let Kind::Keys { bytes, .. } = kind {
-                *bytes = own;
-            }
-        }
+        let (kinds, dtype) = loaded(model);
         Self::with(&model.config, dtype, kinds)
     }
 
@@ -261,30 +321,28 @@ impl StateSize {
     fn parts(&self, context: usize, options: &GenerateOptions) -> (usize, usize) {
         let step = options.prefill_step.max(1);
         let quant = options.kv_quant.filter(|q| context > q.start);
-        // Codes plus a scale and a bias per group, once the cache reaches `start` positions.
-        let stored = |bytes: usize| match quant {
-            Some(q) => {
-                let elements = bytes / self.element;
-                elements * q.bits.unsigned_abs() as usize / 8
-                    + elements / q.group_size.unsigned_abs().max(1) as usize * 2 * self.element
-            }
-            None => bytes,
-        };
         let (mut kv, mut recurrent) = (0, self.ngrams);
         for &(kind, n) in &self.layers {
             match kind {
                 Kind::Keys { bytes, window } => {
-                    kv += n * stored(bytes) * capacity(window, context, step);
+                    kv += n * stored(bytes, self.element, quant) * capacity(window, context, step);
                 }
                 Kind::State { bytes } => recurrent += n * bytes,
                 Kind::Shared => {}
             }
         }
-        if let Some((n, row, ratio)) = self.index {
-            let rows = capacity(None, context, step);
-            kv += n * (rows + capacity(None, rows / ratio, step)) * row;
+        if let Some((n, row, _)) = self.index {
+            kv += n * self.indexed(context, step) * row;
         }
         (kv, recurrent)
+    }
+
+    /// The rows of one of Qwen 4's key indexes: every key, and one per block.
+    fn indexed(&self, context: usize, step: usize) -> usize {
+        let rows = capacity(None, context, step);
+        rows + self
+            .index
+            .map_or(0, |(_, _, ratio)| capacity(None, rows / ratio, step))
     }
 
     /// The most bytes at `context` positions.

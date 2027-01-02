@@ -62,6 +62,14 @@ from nuvec.nn.layers.convolution_transpose import (
     ConvTranspose2d,
     ConvTranspose3d,
 )
+from nuvec.nn.layers.distributed import (
+    AllToShardedLinear,
+    FullyShardedModule,
+    QuantizedAllToShardedLinear,
+    QuantizedShardedToAllLinear,
+    ShardedToAllLinear,
+    fully_shard,
+)
 from nuvec.nn.layers.dropout import Dropout, Dropout2d, Dropout3d
 from nuvec.nn.layers.embedding import Embedding
 from nuvec.nn.layers.linear import Bilinear, Identity, Linear

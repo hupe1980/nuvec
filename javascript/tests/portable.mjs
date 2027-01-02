@@ -395,7 +395,11 @@ runExample(`
 `);
 assert.equal(runExample(example("Differentiate a function")).trim(), "14 [ 2, 4, 6 ]");
 assert.equal(
-  runExample(example("How do I run a projection off the main thread?") + "\nconsole.log(String(result));").trim(),
+  runExample(`
+    import * as nv from "nuvec";
+    const y = nv.array([[1, 2], [3, 4]]).matmul([[2], [1]]).add([1]);
+    console.log(String(await y.eval()));
+  `).trim(),
   "5,11",
 );
 

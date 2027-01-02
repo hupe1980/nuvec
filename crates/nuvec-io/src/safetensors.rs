@@ -249,6 +249,10 @@ fn parse_layout(json_bytes: &[u8], start: usize) -> Result<(Header, usize)> {
                 .collect::<Result<Vec<_>>>()?,
             _ => return Err(invalid(format!("`{name}`: missing shape"))),
         };
+        // Arrays count an axis in 31 bits.
+        if let Some(d) = shape.iter().find(|&&d| i32::try_from(d).is_err()) {
+            return Err(invalid(format!("`{name}`: an axis of {d} is too long")));
+        }
         let (begin, end) = match field("data_offsets") {
             Some(Json::Array(o)) if o.len() == 2 => {
                 (usize_of(&o[0], "an offset")?, usize_of(&o[1], "an offset")?)
@@ -1271,6 +1275,11 @@ mod tests {
         for size in [start, start + 7, start + 9, usize::MAX] {
             assert!(super::safetensors_header(&bytes, size).is_err());
         }
+        let json = br#"{"a":{"dtype":"F32","shape":[0,4294967296],"data_offsets":[0,0]}}"#;
+        let mut bytes = (json.len() as u64).to_le_bytes().to_vec();
+        bytes.extend(json);
+        let error = super::safetensors_header(&bytes, bytes.len()).unwrap_err();
+        assert!(error.to_string().contains("4294967296"), "{error}");
     }
 
     #[test]

@@ -389,6 +389,155 @@ inline complex64_t op_neg(complex64_t a) { return {-a.re, -a.im}; }
 inline complex64_t op_conj(complex64_t a) { return {a.re, -a.im}; }
 inline bool op_eq(complex64_t a, complex64_t b) { return a.re == b.re && a.im == b.im; }
 
+// NumPy's and MLX's order: by the real part, then by the imaginary part.
+inline bool op_lt(complex64_t a, complex64_t b) {
+    return a.re < b.re || (a.re == b.re && a.im < b.im);
+}
+inline bool is_nan_(complex64_t a) { return isnan(a.re) || isnan(a.im); }
+inline complex64_t op_max(complex64_t a, complex64_t b) {
+    return (is_nan_(a) || (!is_nan_(b) && op_lt(b, a))) ? a : b;
+}
+inline complex64_t op_min(complex64_t a, complex64_t b) {
+    return (is_nan_(a) || (!is_nan_(b) && op_lt(a, b))) ? a : b;
+}
+
+// Scaled by the larger part, so that no square overflows or vanishes.
+inline float magnitude_(complex64_t z) {
+    const float re = abs(z.re), im = abs(z.im);
+    if (isinf(re) || isinf(im)) {
+        return INFINITY;
+    }
+    if (isnan(z.re) || isnan(z.im)) {
+        return NAN;
+    }
+    // The plain form, as MLX's, where neither square leaves the range of floats.
+    const float most = max(re, im), least = min(re, im);
+    if (most < 1e18f && least > 1e-18f) {
+        return sqrt(re * re + im * im);
+    }
+    if (most == 0.0f) {
+        return 0.0f;
+    }
+    const float ratio = least / most;
+    return most * sqrt(1.0f + ratio * ratio);
+}
+
+// Functions of complex numbers, with C99's branch cuts. The inverse functions are Kahan's
+// ("Branch cuts for complex elementary functions"); circular functions are hyperbolic ones
+// of `i z`.
+inline complex64_t turn_(complex64_t z) { return {-z.im, z.re}; }
+inline complex64_t turn_back_(complex64_t z) { return {z.im, -z.re}; }
+inline complex64_t op_exp(complex64_t z) {
+    const float size = precise::exp(z.re);
+    if (size == 0.0f) {
+        return {0.0f, 0.0f};
+    }
+    if (z.im == 0.0f) {
+        return {size, z.im};
+    }
+    return {size * precise::cos(z.im), size * precise::sin(z.im)};
+}
+inline complex64_t op_log(complex64_t z) {
+    const float size = magnitude_(z);
+    float re = precise::log(size);
+    if (size > 0.5f && size < 2.0f) {
+        // Near one the logarithm is the distance of |z|^2 from one.
+        const float most = max(abs(z.re), abs(z.im)), least = min(abs(z.re), abs(z.im));
+        re = 0.5f * log1p_(fma(most - 1.0f, most + 1.0f, least * least));
+    }
+    return {re, precise::atan2(z.im, z.re)};
+}
+inline complex64_t op_log2(complex64_t z) {
+    const complex64_t l = op_log(z);
+    return {l.re * M_LOG2E_F, l.im * M_LOG2E_F};
+}
+inline complex64_t op_log10(complex64_t z) {
+    const complex64_t l = op_log(z);
+    return {l.re * M_LOG10E_F, l.im * M_LOG10E_F};
+}
+inline complex64_t op_log1p(complex64_t z) {
+    const complex64_t next = {1.0f + z.re, z.im};
+    const float distance = fma(z.re, 2.0f + z.re, z.im * z.im);
+    const float re = abs(distance) < 0.5f ? 0.5f * log1p_(distance) : op_log(next).re;
+    return {re, precise::atan2(next.im, next.re)};
+}
+inline complex64_t op_sqrt(complex64_t z) {
+    const float size = magnitude_(z);
+    if (size == 0.0f) {
+        return {0.0f, z.im};
+    }
+    const float t = precise::sqrt(0.5f * size + 0.5f * abs(z.re));
+    if (z.re >= 0.0f) {
+        return {t, 0.5f * z.im / t};
+    }
+    return {0.5f * abs(z.im) / t, copysign(t, z.im)};
+}
+inline complex64_t op_rsqrt(complex64_t z) { return op_div(complex64_t{1.0f, 0.0f}, op_sqrt(z)); }
+inline complex64_t op_sinh(complex64_t z) {
+    return {precise::sinh(z.re) * precise::cos(z.im), precise::cosh(z.re) * precise::sin(z.im)};
+}
+inline complex64_t op_cosh(complex64_t z) {
+    return {precise::cosh(z.re) * precise::cos(z.im), precise::sinh(z.re) * precise::sin(z.im)};
+}
+inline complex64_t op_tanh(complex64_t z) {
+    const float sin = precise::sin(z.im), cos = precise::cos(z.im);
+    // The real part rounds to one, and the squares below would overflow further out.
+    if (abs(z.re) > 20.0f) {
+        return {copysign(1.0f, z.re), 4.0f * sin * cos * precise::exp(-2.0f * abs(z.re))};
+    }
+    const float sinh = precise::sinh(z.re), cosh = precise::cosh(z.re);
+    const float d = sinh * sinh + cos * cos;
+    return {sinh * cosh / d, sin * cos / d};
+}
+inline complex64_t op_sin(complex64_t z) { return turn_back_(op_sinh(turn_(z))); }
+inline complex64_t op_cos(complex64_t z) { return op_cosh(turn_(z)); }
+inline complex64_t op_tan(complex64_t z) { return turn_back_(op_tanh(turn_(z))); }
+inline complex64_t op_arcsin(complex64_t z) {
+    const complex64_t a = op_sqrt(complex64_t{1.0f - z.re, -z.im});
+    const complex64_t b = op_sqrt(complex64_t{1.0f + z.re, z.im});
+    return {precise::atan2(z.re, a.re * b.re - a.im * b.im),
+            precise::asinh(a.re * b.im - a.im * b.re)};
+}
+inline complex64_t op_arccos(complex64_t z) {
+    const complex64_t a = op_sqrt(complex64_t{1.0f - z.re, -z.im});
+    const complex64_t b = op_sqrt(complex64_t{1.0f + z.re, z.im});
+    return {2.0f * precise::atan2(a.re, b.re), precise::asinh(b.re * a.im - b.im * a.re)};
+}
+inline complex64_t op_arccosh(complex64_t z) {
+    const complex64_t a = op_sqrt(complex64_t{z.re - 1.0f, z.im});
+    const complex64_t b = op_sqrt(complex64_t{z.re + 1.0f, z.im});
+    return {precise::asinh(a.re * b.re + a.im * b.im), 2.0f * precise::atan2(a.im, b.re)};
+}
+inline complex64_t op_arctanh(complex64_t z) {
+    const float x = abs(z.re), y = z.im, rest = 1.0f - x;
+    const float re = 0.25f * log1p_(4.0f * x / (rest * rest + y * y));
+    const float im = 0.5f * precise::atan2(2.0f * y, fma(rest, 1.0f + x, -y * y));
+    return {copysign(re, z.re), im};
+}
+inline complex64_t op_arcsinh(complex64_t z) { return turn_back_(op_arcsin(turn_(z))); }
+inline complex64_t op_arctan(complex64_t z) { return turn_back_(op_arctanh(turn_(z))); }
+inline complex64_t op_round(complex64_t z) { return {metal::rint(z.re), metal::rint(z.im)}; }
+
+// `a^b` by the principal logarithm; `0^b` is 0, or 1 for `b = 0`, where it is defined.
+inline complex64_t op_pow(complex64_t a, complex64_t b) {
+    if (b.re == 0.0f && b.im == 0.0f) {
+        return {1.0f, 0.0f};
+    }
+    if (a.re == 0.0f && a.im == 0.0f) {
+        const float out = b.re > 0.0f ? 0.0f : NAN;
+        return {out, out};
+    }
+    return op_exp(op_mul(b, op_log(a)));
+}
+inline complex64_t op_logaddexp(complex64_t a, complex64_t b) {
+    const bool first = op_lt(a, b);
+    const complex64_t low = first ? a : b, high = first ? b : a;
+    if (high.re == -INFINITY) {
+        return high;
+    }
+    return op_add(high, op_log1p(op_exp(op_sub(low, high))));
+}
+
 // ── Conversions (the CPU backend's rules) ────────────────────────────────────
 // The source is decomposed into an exact canonical value, which is then converted to the
 // destination: integers wrap, floats round once, float->integer saturates (NaN -> 0),

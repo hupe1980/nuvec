@@ -279,21 +279,11 @@ def export_sources(dest: Path) -> None:
     ).strip()
     # Export optional benchmarks and their local imports from the same commit.
     optional = [
-        "scripts/cuda_projection.py",
         "scripts/benchmarks/packed.py",
         "scripts/benchmarks/speech_wer.py",
+        "scripts/forecasting/chronos2.py",
+        "scripts/forecasting/chronos_forecast.py",
     ]
-    # HEAD may predate the forecasting directory. Keep both lists explicit.
-    forecasting = (
-        "chronos_patch.py",
-        "chronos_forecast.py",
-        "chronos2.py",
-        "chronos_evidence.py",
-        "chronos_profile.py",
-        "measure_process.py",
-    )
-    for directory in ("scripts/forecasting", "scripts"):
-        optional.extend(f"{directory}/{name}" for name in forecasting)
     present = subprocess.check_output(
         ["git", "-C", SRC, "ls-tree", "--name-only", revision, *optional], text=True
     ).splitlines()

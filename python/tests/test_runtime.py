@@ -66,12 +66,12 @@ def test_lm(tmp_path):
     base = Path(__file__).resolve().parents[2] / "crates/nuvec-lm/tests/fixtures/qwen3_f32"
     for file in ("config.json", "model.safetensors"):
         shutil.copy(base / file, tmp_path / file)
-    assert nv.lm.inspect(tmp_path).text == "Missing"
+    assert nv.lm.inspect(tmp_path).text == "missing"
     (tmp_path / "tokenizer.json").write_text(
         '{"pre_tokenizer":{"type":"ByteLevel"},"model":{"type":"BPE","vocab":{"a":3,"b":27,"Ċ":77},"merges":[]}}'
     )
     (tmp_path / "chat_template.jinja").write_text("a")
-    assert nv.lm.inspect(tmp_path).text == "Ready"
+    assert nv.lm.inspect(tmp_path).text == "ready"
     from nuvec.__main__ import main
 
     assert main(["--check", "cpu", "--model", str(tmp_path)]) == 0
@@ -94,17 +94,19 @@ def test_lm(tmp_path):
     )
     with pytest.raises(ValueError, match="64"):
         model.generate("a", stop=itertools.repeat("end"))
-    with pytest.raises(TypeError, match="tools, flag needs messages"):
-        model.generate("a", tools=[{}], flag=1)
+    with pytest.raises(TypeError, match="tools and template: only messages"):
+        model.generate("a", tools=[{}], template={"flag": 1})
     with pytest.raises(ValueError, match="list"):
         sampler, penalties = nv.lm.Sampler()._native(), nv.lm.LogitsProcessors()._native()
         model._model.chunks(None, "{}", "{}", 1, 0, sampler, penalties, None, [], None, None)
     with pytest.raises(ValueError, match="takes no tools"):
         model.generate(ask, tools=[{"name": "f"}])
-    with pytest.warns(UserWarning, match="does not read max_token$") as caught:
-        model.generate(ask, max_token=1, max_tokens=1)
+    with pytest.raises(TypeError, match="max_token"):
+        model.generate(ask, max_token=1)
+    with pytest.warns(UserWarning, match="does not read a$") as caught:
+        model.generate(ask, template={"a": 1}, max_tokens=1)
     with pytest.warns(UserWarning, match="does not read flag$") as also:
-        model.stream(ask, flag=1, max_tokens=1)
+        model.stream(ask, template={"flag": 1}, max_tokens=1)
     assert {w.filename for w in [*caught, *also]} == {__file__}
     for _ in model.stream("a", max_tokens=1000):
         break
@@ -189,9 +191,9 @@ def test_batch(tmp_path):
         _running = [small.stream("a", max_tokens=1000) for _ in range(9)]
 
     prompts = [tokenizer.encode("ab" * n) for n in (1, 3, 2)]
-    sampler = nv.lm.make_sampler(temp=0)
+    sampler = nv.lm.make_sampler(temp=0, xtc_special_tokens=None)
     answers = nv.lm.batch_generate(
-        model, tokenizer, prompts, [4, 1, 3], sampler=sampler, return_token_ids=True
+        model, tokenizer, prompts, max_tokens=[4, 1, 3], sampler=sampler, return_token_ids=True
     )
     for prompt, n, text, ids in zip(
         prompts, (4, 1, 3), answers.texts, answers.token_ids, strict=True
@@ -201,7 +203,7 @@ def test_batch(tmp_path):
         assert text == tokenizer.decode(ids)
     assert answers.stats.prompt_tokens == 12
     with pytest.raises(ValueError, match="2 max_tokens for 3"):
-        nv.lm.batch_generate(model, tokenizer, prompts, [1, 2])
+        nv.lm.batch_generate(model, tokenizer, prompts, max_tokens=[1, 2])
 
 
 def test_sampling_options(tmp_path):
@@ -354,7 +356,7 @@ def test_chat_template_ids_are_what_the_model_reads(tmp_path):
                     [message], add_generation_prompt=True, **variables
                 )
                 assert prompt == [*ids, *extra, 3]
-                scores = model.score([[message], prompt], ["a", "b"], **variables)
+                scores = model.score([[message], prompt], ["a", "b"], template=variables)
                 assert np.array_equal(scores[0], scores[1])
     message = {"role": "user", "content": "b<e>a"}
     text = tokenizer.apply_chat_template([message], tokenize=False)

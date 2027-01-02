@@ -19,12 +19,10 @@ import json
 import math
 import os
 import random
-import re
 import statistics
 import subprocess
 import sys
 import tempfile
-from fractions import Fraction
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -48,21 +46,12 @@ lora.run(lora.types.SimpleNamespace(**args))
 """
 
 
-def snapshot(model, revision=None):
-    if model is not None and Path(model).is_dir():
+def snapshot(model):
+    if Path(model).is_dir():
         return Path(model).resolve()
     home = Path(os.environ.get("HF_HOME", Path.home() / ".cache/huggingface"))
-    hub = Path(os.environ.get("HF_HUB_CACHE", home / "hub"))
-    if revision is not None and not re.fullmatch(r"[a-f0-9]{40}", revision):
-        raise ValueError("use --model PATH to replay this local model directory")
-    if model is None:
-        hits = list(hub.glob(f"models--*/snapshots/{revision}"))
-        if len(hits) != 1:
-            raise ValueError(f"cannot uniquely locate cached snapshot {revision}; supply --model PATH")
-        return hits[0]
-    repo = hub / f"models--{model.replace('/', '--')}"
-    ref = revision or (repo / "refs" / "main").read_text().strip()
-    return repo / "snapshots" / ref
+    repo = Path(os.environ.get("HF_HUB_CACHE", home / "hub")) / f"models--{model.replace('/', '--')}"
+    return repo / "snapshots" / (repo / "refs" / "main").read_text().strip()
 
 
 def data(dirname, words, fmt):
@@ -95,44 +84,6 @@ def parse(out, iterations, interval):
             max(r["peak_memory"] for r in rows), [r["train_loss"] for r in rows])
 
 
-def parse_budget(text):
-    """Parse decimal or binary memory units without rounding a fit boundary."""
-    units = {"B": 1, "KB": 1000, "MB": 1000**2, "GB": 1000**3,
-             "KiB": 1024, "MiB": 1024**2, "GiB": 1024**3}
-    match = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)\s*(B|KiB|MiB|GiB|KB|MB|GB)?", text.strip())
-    if not match:
-        raise argparse.ArgumentTypeError("use bytes or an explicit unit, for example 6000000000, 6GB or 6GiB")
-    size = Fraction(match[1]) * units[match[2] or "B"]
-    if size <= 0 or size.denominator != 1:
-        raise argparse.ArgumentTypeError("budget must represent a positive whole number of bytes")
-    return int(size)
-
-
-def show_selection(path, budget):
-    from training_capacity import lookup
-
-    result = lookup(json.loads(path.read_bytes()), budget)
-    print(f"{result['host']['chip']} | allocator budget {budget:,} bytes | {result['recipe']['snapshot']}")
-    for engine, choice in result["selection"].items():
-        if choice is None:
-            closest = result["nearest_over_budget"][engine]
-            if closest is None:
-                print(f"{engine:5}  no measured fit (no complete setting)")
-            else:
-                checkpoint = "on" if closest["checkpoint"] else "off"
-                print(f"{engine:5}  no measured fit. Closest setting had a worst-trial peak of {closest['peak_bytes']:,} bytes "
-                      f"at {closest['length']:,} tokens/row with checkpoint {checkpoint}, "
-                      f"short by {closest['shortfall_bytes']:,} B")
-            continue
-        checkpoint = "on" if choice["checkpoint"] else "off"
-        loss = choice["matched_loss"]
-        verdict = "unavailable" if loss is None else ("passed" if loss["passed"] else "failed")
-        print(f"{engine:5}  {choice['length']:,} tokens/row  checkpoint {checkpoint}  "
-              f"{choice['peak_bytes']:,} peak bytes  {choice['headroom_bytes']:,} spare bytes  "
-              f"{choice['trained_tokens_per_second']:,.0f} trained tokens/s  matched loss {verdict}")
-    print("Use --json for the recipe, loss differences and per-setting outcomes.")
-
-
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--model", default="mlx-community/Qwen3-0.6B-4bit")
@@ -145,49 +96,7 @@ def main():
     p.add_argument("--data-format", choices=["text", "chat"], default="text")
     p.add_argument("--mask-prompt", action="store_true")
     p.add_argument("--steps-per-report", type=int, default=10)
-    p.add_argument("--capacity", action="store_true", help="measure 4-row training workloads against a byte budget")
-    budgets = p.add_mutually_exclusive_group()
-    budgets.add_argument("--budget", type=parse_budget, dest="budget_bytes", metavar="SIZE",
-                         help="allocator budget, e.g. 6GiB, 1.5GB or an exact byte count")
-    budgets.add_argument("--budget-bytes", type=int, help="allocator budget in whole bytes")
-    p.add_argument("--out", type=Path, default=ROOT / "target/training-capacity.json")
-    p.add_argument("--select", type=Path, metavar="REPORT", help="look up a budget in a saved capacity report")
-    p.add_argument("--json", action="store_true", help="print the full machine-readable --select result")
-    p.add_argument("--replay", type=Path, metavar="REPORT", help="repeat only the selected Nuvec recipe on this Mac")
-    p.add_argument("--lengths", default="512,2048", help="distinct token lengths for the capacity matrix")
-    p.add_argument("--binary", type=Path, help="use a prebuilt nuvec binary for collection or replay")
-    p.add_argument("--corpus", type=Path, help="calibrate or replay four consecutive token windows from a local UTF-8 excerpt")
-    p.add_argument("--num-layers", type=int, help="trailing blocks to adapt in a capacity run (default 16; replay uses the recorded count)")
     a = p.parse_args()
-    explicit = {arg.split("=")[0] for arg in sys.argv[1:] if arg.startswith("--")}
-    if a.replay and "--model" not in explicit:
-        a.model = None
-    if a.capacity or a.select or a.replay:
-        supported = {"--capacity", "--budget", "--budget-bytes"}
-        if a.select and a.replay:
-            p.error("choose either offline --select or on-device --replay")
-        supported.add("--select" if a.select else "--replay")
-        if a.select:
-            supported.add("--json")
-        if a.replay:
-            supported.update(("--model", "--binary", "--corpus", "--num-layers"))
-        elif not a.select:
-            supported.update(("--model", "--binary", "--lengths", "--out", "--corpus", "--num-layers"))
-        if extra := sorted(explicit - supported):
-            p.error(f"unsupported in this capacity mode: {', '.join(extra)}")
-        from training_capacity import run_capacity
-        if not a.budget_bytes or a.budget_bytes <= 0:
-            p.error("supply a positive allocator budget, for example --budget 6GiB")
-        try:
-            if a.select and not a.json:
-                show_selection(a.select, a.budget_bytes)
-            else:
-                run_capacity(a)
-        except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
-            p.exit(1, f"training capacity: {error}\n")
-        return
-    if extra := sorted(explicit & {"--budget", "--budget-bytes", "--lengths", "--out", "--json", "--binary", "--corpus", "--num-layers"}):
-        p.error(f"{', '.join(extra)} requires --capacity or --select")
     engines = a.engines.split(",")
     if len(set(engines)) != len(engines) or not set(engines) <= {"nuvec", "mlx"}:
         p.error("--engines accepts nuvec, mlx, or both once each")

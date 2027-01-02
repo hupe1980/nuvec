@@ -35,10 +35,8 @@ out="nax-report-${arch}.md"
     echo
     echo "## Prefill against mlx-lm (NUVEC_NAX=$mode)"
     echo
-    NUVEC_NAX=$mode uv run --python 3.13 scripts/bench_parity.py mlx-community/Qwen3-8B-4bit \
-      mlx-community/Qwen3-30B-A3B-4bit --sections ttft --prompt-tokens 2048,32768 \
-      --no-baseline --out "target/nax-report-ttft-$mode.json" 2>/dev/null \
-      | grep -E "^\| (model|---|Qwen)" || echo "(skipped: the models are not cached)"
+    NUVEC_NAX=$mode python3 scripts/benchmarks/peer.py mlx-community/Qwen3-8B-4bit \
+      mlx-community/Qwen3-30B-A3B-4bit -p 2048 32768 2>/dev/null || echo "(skipped: the models are not cached)"
   done
 } | tee "$out"
 echo

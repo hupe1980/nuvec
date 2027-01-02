@@ -81,7 +81,7 @@ impl Fused {
             (Primitive::Unary(op), &[d]) => match op {
                 UnaryOp::Negative => d != DType::Bool,
                 UnaryOp::Abs => true,
-                UnaryOp::Conjugate => false,
+                UnaryOp::Conjugate | UnaryOp::Imag => false,
                 UnaryOp::BitwiseInvert => !is_float(d),
                 _ => is_float(d),
             },
@@ -503,7 +503,7 @@ fn unary_fn(op: UnaryOp) -> &'static str {
         UnaryOp::Cos => "cos",
         UnaryOp::Tanh => "tanh",
         UnaryOp::Sigmoid => "sigmoid",
-        UnaryOp::Conjugate => unreachable!("not fused"),
+        UnaryOp::Conjugate | UnaryOp::Imag => unreachable!("not fused"),
         op => op.name(),
     }
 }

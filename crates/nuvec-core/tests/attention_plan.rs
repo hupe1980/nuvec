@@ -65,6 +65,7 @@ fn grid() -> Vec<Case> {
     let mut cases = Vec::new();
     let heads = [(16, 2), (8, 8), (32, 8)];
     for &(d, dv) in &[
+        (32, 32),
         (64, 64),
         (80, 80),
         (128, 128),
@@ -132,8 +133,8 @@ fn expected(c: &Case, class: char) -> Route {
     let has_mask = c.mask == Mask::Bool;
     let causal = c.mask == Mask::Causal;
     if lq > 8 {
-        let head =
-            (d == dv && matches!(d, 64 | 72 | 80 | 96 | 128 | 192 | 256)) || (d, dv) == (96, 64);
+        let head = (d == dv && matches!(d, 32 | 64 | 72 | 80 | 96 | 128 | 192 | 256))
+            || (d, dv) == (96, 64);
         let causal_ok = !causal || lq <= lk;
         let huge = c.b * c.hq * lq * lk * c.dtype.size() > 8 << 30;
         // MLX's `use_fallback`: 192 and 256 compose, except causal half-precision
@@ -358,7 +359,7 @@ fn plan_grid() -> Vec<Case> {
     let mut cases = Vec::new();
     let mut i = 0usize;
     for &(b, hq, hkv) in &[(1, 16, 2), (2, 8, 8), (1, 32, 8)] {
-        for d in [64, 80, 128, 256, 512] {
+        for d in [32, 64, 80, 128, 256, 512] {
             for lq in [1usize, 4, 9, 33, 342, 1024] {
                 for lk in [lq, lq + 777, 8193] {
                     if b * hq * lq * lk * 4 > 96 << 20 {

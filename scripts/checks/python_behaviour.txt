@@ -1,0 +1,753 @@
+# One expression per line; see python_behaviour.py.
+mx.array([1,2,3])
+mx.array([1,2.5])
+mx.array([True,False])
+mx.array([1,True])
+mx.array(1)
+mx.array(1.0)
+mx.array([])
+mx.array([[1,2],[3]])
+mx.array("a")
+mx.array([mx.array(1),mx.array(2)])
+mx.array(np.arange(3))
+mx.array(np.arange(3.0))
+mx.array(np.float32(3))
+mx.array(np.int64(3))
+mx.array([np.float32(3)]) ## MLX takes no NumPy scalars in lists
+mx.array(2**40)
+mx.array([2**40])
+mx.array(1+2j)
+mx.array((1,2),mx.float16)
+mx.array(None)
+str(mx.array([1.0,2.0]))
+repr(mx.array([1.0,2.0]))
+repr(mx.array([[1,2],[3,4]]))
+repr(mx.zeros((20,20)))
+repr(mx.array([1e-8,1e10]))
+repr(mx.array([True]))
+repr(mx.array(float('nan')))
+repr(mx.float32)
+str(mx.float32)
+repr(mx.default_device())
+repr(mx.gpu)
+f"{mx.array(1.5):.2f}"
+f"{mx.array([1.5])}"
+f"{mx.array(3)}"
+len(mx.zeros((3,2)))
+len(mx.array(1))
+bool(mx.array([1,2]))
+bool(mx.array(0))
+int(mx.array(3.7))
+int(mx.array([3]))
+float(mx.array([1,2]))
+int(mx.array([1,2]))
+mx.array([1,2]).item()
+mx.array([1,2]).tolist()
+mx.array(5).tolist()
+list(mx.array([1,2]))
+[type(x).__name__ for x in mx.array([1,2])]
+mx.array([1,2,3])[5] ## MLX reads beyond the array
+mx.array([1,2,3])[1:10]
+mx.array([1,2,3])[-1]
+mx.array([1,2,3])[mx.array([0,2])]
+mx.array([1,2,3])[[0,2]]
+mx.array([1,2,3])[mx.array([True,False,True])]
+mx.array([1,2,3])[np.array([0,2])] ## MLX takes no NumPy index arrays
+mx.array([1,2,3])[1.0]
+mx.array([1,2,3])[None]
+mx.array([1,2,3])[...]
+mx.array([1,2,3])[0,0] ## NumPy's error class
+mx.array([1,2,3])["a"]
+mx.arange(12).reshape(3,4)[:,::-1]
+mx.arange(12).reshape(3,4)[1,mx.array([0,2])]
+mx.arange(12).reshape(3,4)[...,-1]
+x=mx.zeros((3,));;x[1]=5;;x
+x=mx.zeros((3,));;x[mx.array([0,0])]=mx.array([1.,2.]);;x
+x=mx.zeros((3,));;x[:]=mx.array([1,2]);;x
+x=mx.zeros((3,),mx.int32);;x[0]=1.7;;x
+x=mx.arange(4);;x[mx.array([True,False,True,False])]=9;;x
+x=mx.arange(4);;x[x>1]=mx.array(0);;x
+x=mx.arange(4);;y=x;;x+=1;;y
+x=mx.arange(4);;y=x;;x[0]=9;;y
+x=mx.arange(4);;x/=2;;x ## `x /= 2` is `x = x / 2`
+x=mx.arange(4);;x.at[0].add(5)
+x=mx.arange(4.);;x.at[mx.array([0,0])].add(5)
+mx.array([1,2])+1.5
+mx.array([1,2])/2
+mx.array([1,2])//2
+mx.array([5,-5])//3
+mx.array([5,-5])%3
+mx.array([1.5,-1.5])//1
+mx.array([1,2])**2
+mx.array([1,2])**-1
+mx.array([1,2])@mx.array([1,2])
+mx.array([1.,2])@mx.array([1,2])
+mx.array([1,2])@mx.array([1.,2,3])
+2-mx.array([1,2])
+2/mx.array([1,2])
+2**mx.array([1,2])
+mx.array([1,2])+np.array([1,2])
+np.array([1,2])+mx.array([1,2])
+np.array([1.,2])*mx.array([1,2])
+mx.array([1,2])+[1,2] ## a list is an array here, as in NumPy
+mx.array([1,2])+"a" ## NumPy's error class
+mx.array([1,2])==[1,2] ## a list is an array here, as in NumPy
+mx.array([1,2])==None ## nothing equals None
+mx.array([1,2])=="a"
+mx.array([1,2])!=mx.array([1,3])
+mx.array([1,2])==mx.array([1,2,3])
+mx.array([True])&mx.array([False])
+mx.array([1])&True
+~mx.array([True])
+~mx.array([1])
+~mx.array([1.])
+-mx.array([True])
+mx.array([True])+mx.array([True])
+mx.array([True])-mx.array([True])
+mx.array([1.])&1
+abs(mx.array([-1]))
+mx.array([1])<<2
+round(mx.array([1.55]),1)
+mx.array([1.5]).round()
+divmod(mx.array([5]),3)
+hash(mx.array(1)) is not None
+1 in mx.array([1,2])
+mx.array([1,2]).shape
+mx.array([1,2]).size
+mx.array([1,2]).nbytes
+mx.array([1,2]).itemsize
+mx.array([1,2]).ndim
+mx.array([1,2]).T
+mx.array([1+2j]).real
+mx.array([1.]).imag
+mx.array([1]).astype(mx.float16)
+mx.array([1]).astype("float16") ## types have names, as in NumPy
+mx.array([1]).astype(np.float32) ## types have names, as in NumPy
+mx.array([1]).astype(float) ## types have names, as in NumPy
+mx.zeros(3)
+mx.zeros([2,2])
+mx.zeros((2,),"int32") ## types have names, as in NumPy
+mx.zeros((2,),dtype=mx.int8)
+mx.zeros((-1,))
+mx.ones((2,),np.float32) ## types have names, as in NumPy
+mx.full((2,),3)
+mx.full((2,),3.0)
+mx.full(2,mx.array([1,2]))
+mx.arange(5)
+mx.arange(1,5,2)
+mx.arange(0,1,0.25)
+mx.arange(5.0)
+mx.arange(5,dtype=mx.float32)
+mx.arange(stop=5)
+mx.arange(0,5,0)
+mx.arange(5,0)
+mx.linspace(0,1,5)
+mx.linspace(0,1)[:3]
+mx.eye(2)
+mx.eye(2,3,1,mx.int32)
+mx.identity(2)
+mx.tri(3)
+mx.tril(mx.ones((2,2)))
+mx.diag(mx.array([1,2]))
+mx.diagonal(mx.ones((2,2)))
+mx.sum(mx.array([1,2]))
+mx.sum(mx.array([True,True]))
+mx.sum(mx.array([1,2],mx.int8))
+mx.mean(mx.array([1,2]))
+mx.mean(mx.zeros((0,)))
+mx.max(mx.zeros((0,)))
+mx.var(mx.array([1.,2]),ddof=1)
+mx.std(mx.array([1,2]))
+mx.median(mx.array([1,2,3,4]))
+mx.argmax(mx.array([1,3,2]))
+mx.argsort(mx.array([3,1,2]))
+mx.sort(mx.array([3,1,2]))
+mx.topk(mx.array([3,1,2]),2)
+mx.topk(mx.array([3,1,2]),5)
+mx.argpartition(mx.array([3,1,2]),1)
+mx.partition(mx.array([3,1,2]),7)
+mx.cumsum(mx.array([1,2,3]))
+mx.cumsum(mx.array([[1,2],[3,4]]))
+mx.cumsum(mx.array([1,2,3]),reverse=True,inclusive=False)
+mx.logcumsumexp(mx.array([1.,2.]))
+mx.concatenate([mx.array([1]),mx.array([2.])])
+mx.concatenate([mx.array([1]),mx.array([[2]])])
+mx.concatenate([])
+mx.concat([mx.array([1]),mx.array([1])])
+mx.stack([mx.array([1]),mx.array([2])],1)
+mx.stack([mx.array([1]),mx.array([2,3])])
+mx.split(mx.arange(6),3)
+mx.split(mx.arange(6),[2,4])
+mx.split(mx.arange(6),4)
+mx.reshape(mx.arange(6),(4,2))
+mx.reshape(mx.arange(6),(-1,2))
+mx.arange(6).reshape(2,-1)
+mx.arange(6).reshape([2,3])
+mx.arange(6).reshape(-1,-1)
+mx.arange(6).reshape(2,3).transpose()
+mx.arange(6).reshape(2,3).transpose(1,0)
+mx.arange(6).reshape(2,3).transpose((1,0))
+mx.arange(6).reshape(2,3).transpose(0,0)
+mx.arange(6).reshape(2,3).flatten()
+mx.arange(6).reshape(1,6).squeeze()
+mx.arange(6).reshape(1,6).squeeze(1)
+mx.expand_dims(mx.array([1]),(0,2))
+mx.broadcast_to(mx.array([1,2]),(3,2))
+mx.broadcast_to(mx.array([1,2]),(3,3))
+mx.where(mx.array([True,False]),1,0)
+mx.where(mx.array([True,False]),1.0,0)
+mx.where(mx.array([1,0]),mx.array([1.]),2)
+mx.clip(mx.array([1,5]),2,4)
+mx.clip(mx.array([1,5]),None,4)
+mx.clip(mx.array([1,5]),None,None)
+mx.minimum(1,mx.array([1.5]))
+mx.power(mx.array([2]),0.5)
+mx.exp(1)
+mx.sqrt(mx.array([4]))
+mx.abs(mx.array([-1,1],mx.int8))
+mx.take(mx.array([1,2,3]),mx.array([0]))
+mx.take(mx.array([[1,2],[3,4]]),1,axis=0)
+mx.take_along_axis(mx.array([[1,2],[3,4]]),mx.array([[0],[1]]),1)
+mx.put_along_axis(mx.array([[1,2],[3,4]]),mx.array([[0],[1]]),mx.array(9),1)
+mx.pad(mx.array([1,2]),1)
+mx.pad(mx.array([1,2]),(1,2),constant_values=7)
+mx.pad(mx.array([1,2]),1,mode="reflect")
+mx.repeat(mx.array([1,2]),2)
+mx.tile(mx.array([1,2]),(2,2))
+mx.einsum("ij,j->i",mx.ones((2,2)),mx.ones((2,)))
+mx.einsum("ij,jk",mx.ones((2,3)),mx.ones((2,2)))
+mx.meshgrid(mx.arange(2),mx.arange(2))
+mx.roll(mx.arange(3),1)
+mx.unique(mx.array([1,1]))
+mx.allclose(mx.array([1.]),mx.array([1.]))
+mx.array_equal(mx.array([1]),mx.array([1.]))
+mx.isnan(mx.array([float('nan')]))
+mx.softmax(mx.array([1.,2.]))
+mx.softmax(mx.array([1,2]))
+mx.logsumexp(mx.array([1.,2.]))
+mx.tensordot(mx.ones((2,2)),mx.ones((2,2)))
+mx.outer(mx.array([1,2]),mx.array([1,2]))
+mx.inner(mx.array([1,2]),mx.array([1,2]))
+mx.kron(mx.array([1,2]),mx.array([1,2]))
+mx.conv1d(mx.ones((1,4,1)),mx.ones((1,2,1)))
+mx.conv1d(mx.ones((1,4,2)),mx.ones((1,2,1)))
+mx.conv2d(mx.ones((1,4,4,1)),mx.ones((1,2,2,1)),padding=1)
+mx.addmm(mx.ones((2,2)),mx.ones((2,2)),mx.ones((2,2)),0.5,2)
+mx.view(mx.array([1.]),mx.int32)
+mx.issubdtype(mx.float32,mx.floating)
+mx.issubdtype(mx.float32,mx.float32)
+mx.finfo(mx.float32).max
+mx.iinfo(mx.int8).min
+mx.result_type(mx.array(1),mx.float16)
+mx.result_type(mx.int32,1.0)
+pickle.loads(pickle.dumps(mx.array([1,2])))
+copy.deepcopy(mx.array([1,2]))
+copy.copy(mx.array([1,2]))
+pickle.loads(pickle.dumps(mx.float32))==mx.float32 ## MLX cannot restore a dtype
+mx.float32=="float32"
+mx.float32==mx.array([1.]).dtype
+mx.float32.size
+{mx.float32:1}[mx.float32]
+np.array(mx.array([1,2],mx.bfloat16)) ## NumPy's error class
+np.asarray(mx.array([1.])).flags.writeable ## writing through the view would change a shared array
+np.array(mx.array([1.])).dtype.name
+np.sum(mx.array([1.,2.]))
+np.float32(2)*mx.array([1.])
+np.float64(2)*mx.array([1.])
+memoryview(mx.array([1.,2.])).format
+mx.array([1])+None
+mx.add(mx.array([1]),None)
+mx.sum(None)
+mx.array([1])*{} ## NumPy's error class
+mx.array([1])==object()
+mx.eval(None)
+mx.array([1])[{}]
+x=mx.zeros((3,));;x[0]=None;;x
+x=mx.zeros((3,));;x[0]="a";;x
+mx.stack([None])
+mx.concatenate([mx.array([1]),None])
+mx.maximum(mx.array([1]),None)
+mx.where(None,1,2)
+f"{mx.array(0.123456):.3f}"
+f"loss {mx.array(0.5)}"
+"{:>8.3f}".format(mx.array(0.5))
+"%.3f" % mx.array(0.5)
+print(mx.array(0.5))
+repr(mx.array(0.123456789))
+repr(mx.zeros((1000,1000)))[:60]
+len(repr(mx.zeros((100,100))))
+repr(mx.arange(2000))
+repr(nn.Linear(2,3))
+repr(nn.Sequential(nn.Linear(2,3),nn.ReLU()))
+repr(nn.Conv2d(1,2,3))
+repr(nn.MultiHeadAttention(8,2))
+repr(nn.Embedding(3,4))
+nn.Linear(2,3).parameters().keys()
+sorted(nn.Linear(2,3).state.keys())
+nn.Linear(2,3).weight.shape
+nn.Linear(2,3)(mx.ones((1,4)))
+nn.Linear(2,3)(mx.ones((1,2))).shape
+nn.Linear(2,3).foo
+nn.Linear(2,3).load_weights([("weight",mx.ones((3,2)))])
+nn.Linear(2,3).load_weights([("weight",mx.ones((3,2))),("bias",mx.ones((4,)))])
+nn.Linear(2,3).load_weights([("weight",mx.ones((3,2))),("bias",mx.ones((3,))),("x",mx.ones((3,)))])
+nn.Linear(2,3).load_weights("nope.safetensors")
+nn.Linear(2,3).load_weights("nope.bin")
+type(nn.Linear(2,3).freeze()).__name__
+nn.Linear(2,3).freeze().trainable_parameters()
+type(nn.Linear(2,3).update({"weight":mx.ones((3,2))})).__name__
+nn.Linear(2,3).update({"nope":mx.ones((3,2))})
+nn.Linear(2,3).update({"weight":1})
+nn.Linear(2,3).train().training
+nn.Linear(2,3).eval().training
+type(nn.Linear(2,3).apply(lambda x:x)).__name__
+len(nn.Sequential(nn.Linear(2,3),nn.ReLU()).leaf_modules()["layers"])
+[k for k,_ in nn.Sequential(nn.Linear(2,3),nn.ReLU()).named_modules()]
+m=nn.Linear(2,3);;m.set_dtype(mx.float16);;str(m.weight.dtype).split(".")[-1]
+m=nn.Sequential(nn.Linear(64,64));;nn.quantize(m);;repr(m)
+m=nn.Sequential(nn.Linear(30,64));;nn.quantize(m);;repr(m)
+nn.Linear("a",3)
+nn.Dropout(1.5)
+nn.Dropout(0.5)(mx.ones((3,))).shape
+nn.Conv2d(1,2,3)(mx.ones((1,8,8,1))).shape
+nn.Conv2d(1,2,3)(mx.ones((1,8,8,2))).shape
+nn.MultiHeadAttention(8,3)
+nn.LayerNorm(4)(mx.arange(4.))
+nn.RMSNorm(4)(mx.arange(4.))
+nn.GroupNorm(2,4)(mx.arange(8.).reshape(2,4))
+nn.BatchNorm(4)(mx.arange(8.).reshape(2,4))
+nn.gelu(mx.array([1.]))
+nn.gelu_approx(mx.array([1.]))
+nn.GELU("x")
+nn.silu(mx.array([1.]))
+nn.losses.cross_entropy(mx.array([[1.,2]]),mx.array([1]))
+nn.losses.cross_entropy(mx.array([[1.,2]]),mx.array([1]),reduction="mean")
+nn.losses.cross_entropy(mx.array([[1.,2]]),mx.array([1]),reduction="avg")
+nn.losses.mse_loss(mx.array([1.,2]),mx.array([1.]))
+nn.losses.mse_loss(mx.array([1.,2]),mx.array([1.,3]))
+nn.losses.binary_cross_entropy(mx.array([0.5]),mx.array([1.]))
+mx.grad(lambda x:x)(mx.array([1.,2]))
+mx.grad(lambda x:x.sum())(1.0)
+mx.grad(lambda x:x.sum())(mx.array([1,2])) ## an integer gradient is cut off
+mx.grad(lambda x:x.sum(),argnums=2)(mx.array([1.]))
+mx.grad(lambda x:3)(mx.array([1.]))
+mx.grad(lambda d:d["a"].sum())({"a":mx.array([1.])})
+mx.grad(lambda x,y:(x*y).sum(),argnums=[0,1])(mx.array([1.]),mx.array([2.]))
+mx.value_and_grad(lambda x:(x.sum(),{"a":x}))(mx.array([1.]))
+mx.value_and_grad(lambda x:[x.sum(),3])(mx.array([1.])) ## numbers pass through
+mx.value_and_grad(3)
+mx.grad(lambda x:x.sum().item())(mx.array([1.]))
+mx.vmap(lambda x:x*2)(mx.array([1,2]))
+mx.vmap(lambda x,y:x+y)(mx.array([1,2]),mx.array([1,2,3]))
+mx.vmap(lambda x:x,in_axes=3)(mx.array([1,2]))
+mx.vjp(lambda x:x*2,[mx.array([1.])],[mx.array([1.])])
+mx.jvp(lambda x:x*2,[mx.array([1.])],[mx.array([1.])])
+mx.jvp(lambda x:x*2,mx.array([1.]),mx.array([1.])) ## MLX takes an array for the list of its rows
+mx.compile(lambda x:x*2)(mx.array([1.]))
+mx.compile(lambda x:x*2)(3)
+mx.compile(lambda x,n:x*n)(mx.array([1.]),"a") ## NumPy's error class
+mx.compile(lambda x:(x if x.item()>0 else -x))(mx.array([1.]))
+mx.compile(lambda x:{"a":x,"b":None})(mx.array([1.]))
+mx.compile(lambda x:3)(mx.array([1.]))
+mx.compile(lambda *a,**k:a[0]+k["b"])(mx.array([1.]),b=mx.array([2.]))
+mx.eval(mx.array([1]))
+mx.eval([mx.array([1]),{"a":mx.array([1])}])
+mx.eval(3)
+mx.eval("a")
+mx.async_eval(mx.array([1]))
+mx.random.seed(0);;mx.random.uniform()
+mx.random.seed(0);;mx.random.uniform(shape=(2,))
+mx.random.seed(0);;mx.random.uniform(0,10,(2,))
+mx.random.uniform((2,2))
+mx.random.seed(0);;mx.random.normal((2,))
+mx.random.seed(0);;mx.random.normal(shape=[2],loc=1,scale=2)
+mx.random.seed(0);;mx.random.randint(0,10,(3,))
+mx.random.randint(0,10,shape=3).shape
+mx.random.seed(0);;mx.random.bernoulli(0.5,(3,))
+mx.random.seed(0);;mx.random.categorical(mx.zeros((4,)),num_samples=3)
+mx.random.seed(0);;mx.random.permutation(5)
+mx.random.seed(0);;mx.random.truncated_normal(-1,1,(2,))
+mx.random.seed(0);;mx.random.gumbel((2,))
+mx.random.key(0)
+mx.random.split(mx.random.key(0),3)
+type(mx.random.state).__name__
+len(mx.random.state)
+mx.random.state[0].shape
+mx.random.normal((2,),dtype=mx.int32)
+opt.SGD(0.1).learning_rate
+opt.SGD(learning_rate=0.1,momentum=0.9).state
+o=opt.Adam(1e-3);;m=nn.Linear(2,2);;o.update(m,m.parameters());;sorted(o.state.keys())
+o=opt.Adam(1e-3);;o.learning_rate=0.5;;o.learning_rate
+opt.Adam(opt.cosine_decay(0.1,10)).learning_rate
+opt.Adam().step
+opt.AdamW(1e-3).apply_gradients({"a":mx.array([1.])},{"a":mx.array([1.])})
+opt.SGD(0.1).update(nn.Linear(2,2),{"nope":mx.array([1.])})
+opt.clip_grad_norm({"a":mx.array([3.,4.])},1.0)
+opt.join_schedules([opt.linear_schedule(0,1,10),opt.cosine_decay(1,10)],[10])(5)
+opt.MultiOptimizer([opt.SGD(0.1),opt.Adam(0.1)],[])
+ut.tree_flatten({"a":[1,2],"b":{"c":3}})
+ut.tree_flatten({"a":[1,2]},destination={})
+ut.tree_unflatten([("a.0",1),("a.1",2)])
+ut.tree_map(lambda x:x+1,{"a":[1,(2,3)]})
+ut.tree_map_with_path(lambda k,x:k,{"a":[1,2]})
+ut.tree_reduce(lambda a,b:a+b,{"a":[1,2]},0)
+mx.save("x.npy",mx.array([1]));;mx.load("x.npy")
+mx.save("y",mx.array([1]));;mx.load("y.npy")
+mx.savez("z",a=mx.array([1]),b=mx.array([2.]));;sorted(mx.load("z.npz").items())
+mx.savez("z2",mx.array([1]));;mx.load("z2.npz")
+mx.save_safetensors("s",{"a":mx.array([1])},metadata={"k":"v"});;mx.load("s.safetensors",return_metadata=True)
+mx.save_safetensors("s",{"a":mx.array([1])},metadata={"k":1}) ## NumPy's error class
+mx.save_safetensors("s",[mx.array([1])])
+mx.load("nope.safetensors")
+mx.load("nope.npy")
+mx.load("nope.xyz")
+mx.load("nope.xyz",format="npy")
+mx.load("diff.py")
+mx.load("x.npy",format="foo")
+mx.save("/nonexistent/x.npy",mx.array([1]))
+mx.fast.scaled_dot_product_attention(mx.ones((1,1,2,4)),mx.ones((1,1,2,4)),mx.ones((1,1,2,4)),scale=0.5,mask="causal").shape
+mx.fast.scaled_dot_product_attention(mx.ones((1,1,2,4)),mx.ones((1,1,2,4)),mx.ones((1,1,2,4)),scale=0.5,mask="foo")
+mx.fast.scaled_dot_product_attention(mx.ones((1,1,2,4)),mx.ones((1,1,2,4)),mx.ones((1,1,2,4)),scale=0.5,mask=mx.array([[True,False],[True,True]])).shape
+mx.fast.scaled_dot_product_attention(mx.ones((1,1,2,4)),mx.ones((1,1,2,4)),mx.ones((1,1,2,4)),scale=0.5,mask=mx.ones((2,2),mx.int32))
+mx.fast.rope(mx.ones((1,1,2,4)),4,traditional=False,base=1e4,scale=1,offset=0).shape
+mx.fast.rope(mx.ones((1,1,2,4)),4,traditional=False,base=None,scale=1,offset=0)
+mx.fast.rms_norm(mx.ones((2,)),None,1e-5)
+mx.fast.layer_norm(mx.ones((2,)),mx.ones((3,)),None,1e-5)
+mx.linalg.norm(mx.array([3.,4.]))
+mx.linalg.norm(mx.array([3,4]))
+mx.linalg.inv(mx.eye(2),stream=mx.cpu)
+mx.linalg.inv(mx.zeros((2,2)),stream=mx.cpu) ## MLX gives zeros or NaN for what has no answer
+mx.linalg.svd(mx.eye(2),stream=mx.cpu)
+mx.linalg.cholesky(mx.array([[1.,2],[2,1]]),stream=mx.cpu) ## MLX gives zeros or NaN for what has no answer
+mx.linalg.solve(mx.eye(2),mx.ones((2,)),stream=mx.cpu)
+mx.fft.fft(mx.array([1.,2.]))
+mx.fft.rfft(mx.array([1,2,3,4]))
+mx.get_active_memory()>=0
+type(mx.get_peak_memory()).__name__
+mx.reset_peak_memory()
+mx.set_memory_limit(10**10)>0
+mx.set_cache_limit(10**9)>=0
+mx.set_wired_limit(0)
+mx.clear_cache()
+mx.metal.is_available()
+sorted(mx.metal.device_info().keys()) ## nuvec has no limit of live buffers
+sorted(mx.device_info().keys()) ## nuvec has no limit of live buffers
+mx.device_info()["device_name"]
+mx.set_default_device(mx.cpu);;r=mx.default_device();;mx.set_default_device(mx.gpu);;r
+mx.Device(mx.cpu)
+mx.Device("cpu")
+mx.new_stream(mx.gpu) is not None
+mx.add(mx.array(1),2,stream=mx.cpu)
+mx.add(1,2,stream="cpu")
+mx.add(1)
+mx.add(1,2,foo=3)
+mx.synchronize()
+mx.default_device()==mx.gpu
+mx.default_device()==mx.Device(mx.gpu,0)
+mx.default_device().type==mx.gpu
+mx.is_available(mx.gpu)
+mx.quantize(mx.ones((2,64)),foo=1)
+mx.quantize(mx.ones((2,63)))
+[a.shape for a in mx.quantize(mx.ones((2,64)))]
+mx.quantize(mx.ones((2,64)),bits=7)
+mx.array([1.,2.],dtype=mx.float64)+1 ## runs on the CPU by itself
+mx.exp(mx.array([1.],dtype=mx.float64)) ## runs on the CPU by itself
+mx.stop_gradient(mx.array([1.]))
+mx.checkpoint(lambda x:x)(mx.array([1.]))
+mx.array([1,2]).tolist.__doc__ is not None
+mx.add.__doc__ is not None
+isinstance(mx.array([1]),mx.array)
+mx.foo
+mx.array([1]).foo
+mx.array([1]).numpy()
+mx.array([1.]).to("cpu")
+mx.nn ## `nuvec.nn` is imported with nuvec
+mx.__version__
+mx.distributed.is_available()
+m=nn.Linear(2,2);;f"{sum(v.size for _,v in ut.tree_flatten(m.parameters()))/1e6:.3f}M"
+x=mx.array(0.0);;[exec("x=x+1",globals()) for _ in range(1)];;x
+mx.array([1.,2.]).mean().item()
+round(mx.array(1.234).item(),2)
+mx.array(1.5)>1
+mx.array([1,2,3]).max().item()
+mx.array([1,2])[None,:].shape
+mx.array([[1,2],[3,4]])[mx.arange(2),mx.array([0,1])]
+mx.array([1.]).dtype==mx.float32
+mx.array([1.]).dtype in (mx.float32,mx.float16)
+mx.zeros((2,)).at[0].maximum(3)
+mx.array(np.ones((2,2),dtype=np.float64)).dtype
+mx.array(np.ones((2,),dtype=np.int64)).dtype
+mx.array(np.ones((2,),dtype=bool))
+mx.array(np.ones((2,),dtype=np.uint16))
+mx.array(np.ones((2,),dtype=np.complex128)).dtype
+mx.array(np.ones((2,),dtype=np.float16)).dtype
+np.array(mx.array([1,2]),dtype=np.float64)
+np.array(mx.array([1.,2.]),copy=False)
+np.stack([mx.array([1]),mx.array([2])])
+np.mean(mx.array([1.,2.]))
+np.max(mx.array([1.,2.]))
+np.exp(mx.array([0.]))
+np.allclose(mx.array([1.]),mx.array([1.]))
+np.testing.assert_allclose(mx.array([1.]),[1.])
+mx.array([1.])*np.float64(2)
+mx.array([1.],mx.float16)*np.float32(2)
+mx.array([1.],mx.float16)+np.ones((1,),np.float32)
+mx.array([1,2])*np.array(2)
+mx.array([1,2])+np.int64(1)
+mx.array([3])[np.int64(0)]
+mx.array([3,4])[True]
+mx.arange(4)[mx.array(1)]
+mx.arange(4)[slice(mx.array(1),None)] ## arrays are indices
+mx.arange(10)[2:8:3]
+mx.reshape(mx.arange(4),-1) ## one size is a shape
+mx.arange(4).reshape((2,2)).tolist()
+mx.zeros((2,2)).sum(axis=(0,1),keepdims=True)
+mx.zeros((2,2)).sum(axis=[0,1])
+mx.zeros((2,2)).sum(-3)
+mx.zeros((2,3)).swapaxes(0,1).shape
+mx.zeros((2,3)).moveaxis(0,1).shape
+mx.zeros((2,3)).transpose(-1,0).shape
+mx.array([1,2]).sum().dtype
+mx.array([1,2],mx.int8).sum().dtype
+mx.array([1,2],mx.uint8).mean().dtype
+mx.array([True]).sum().dtype
+mx.array([1.,2.]).argmax().dtype
+mx.array([3,1],mx.uint8)-mx.array([4,1],mx.uint8)
+mx.array([1],mx.int32)+mx.array([1],mx.uint32)
+mx.array([1],mx.int64)+mx.array([1.],mx.float16)
+mx.array([1],mx.uint8)+1000
+mx.array([1],mx.uint8)+(-1)
+mx.array([1])+2**40
+mx.array([1.])+1j
+mx.zeros((2,2)).astype(mx.bool_)
+mx.logical_and(mx.array([1]),mx.array([0]))
+mx.all(mx.array([1,1])).item()
+mx.any(mx.array([0,1])).item()
+mx.nan_to_num(mx.array([float('nan'),float('inf')]))
+mx.cross(mx.array([1.,0,0]),mx.array([0.,1,0])) if hasattr(mx,"cross") else 0
+mx.trace(mx.eye(3))
+mx.square(mx.array([2]))
+mx.rsqrt(mx.array([4.]))
+mx.sigmoid(mx.array([0.]))
+mx.erfinv(mx.array([0.5]))
+mx.floor(mx.array([1.5])).dtype
+mx.round(mx.array([1.25]),1)
+mx.searchsorted(mx.array([1,2,3]),mx.array([2])) if hasattr(mx,"searchsorted") else 0
+mx.bitwise_and(mx.array([3]),mx.array([1]))
+mx.segmented_sum if 0 else 1
+mx.scatter_add_axis(mx.zeros((3,)),mx.array([0]),mx.array([1.])) if hasattr(mx,"scatter_add_axis") else 0
+mx.slice(mx.arange(5),mx.array([1]),(0,),(2,))
+mx.slice_update(mx.arange(5),mx.array([9]),mx.array([1]),(0,))
+mx.as_strided(mx.arange(5),(2,2),(1,1))
+mx.contiguous(mx.arange(3))
+mx.unflatten(mx.arange(4),0,(2,2)).shape
+mx.flatten(mx.zeros((2,3,4)),1,2).shape
+mx.atleast_2d(mx.array(1)).shape
+mx.conv_general(mx.ones((1,4,1)),mx.ones((1,2,1))).shape
+mx.convolve(mx.array([1.,2.]),mx.array([1.,1.]))
+mx.hadamard_transform(mx.ones((4,)))
+mx.isclose(mx.array([1.]),mx.array([1.]))
+mx.depends(mx.array([1]),mx.array([2]))
+m=nn.LSTM(2,3);;[y.shape for y in m(mx.ones((1,4,2)))]
+nn.Embedding(4,3)(mx.array([1,2])).shape
+nn.Embedding(4,3).as_linear(mx.ones((1,3))).shape
+nn.Upsample(2)(mx.ones((1,2,2,1))).shape
+nn.MaxPool2d(2,2)(mx.ones((1,4,4,1))).shape
+nn.RoPE(4)(mx.ones((1,3,4))).shape
+nn.MultiHeadAttention.create_additive_causal_mask(2)
+nn.TransformerEncoder(1,8,2)(mx.ones((1,2,8)),None).shape
+nn.Transformer(8,2)(mx.ones((1,2,8)),mx.ones((1,2,8)),None,None,None).shape
+nn.init.glorot_uniform()(mx.zeros((2,2))).shape
+nn.value_and_grad(nn.Linear(2,2),lambda x:x.sum())(mx.ones((2,)))[0]
+m=nn.Linear(2,2);;nn.value_and_grad(m,lambda m,x:m(x).sum())(m,mx.ones((2,)))[1].keys()
+m=nn.Linear(2,2);;m.weight=mx.ones((5,5));;m.weight.shape
+m=nn.Linear(2,2);;m["weight"].shape
+m=nn.Linear(2,2);;m.freeze(keys="bias",recurse=False);;list(m.trainable_parameters())
+m=nn.Linear(2,2);;m.save_weights("w.npz");;m.load_weights("w.npz") is m
+m=nn.Linear(2,2);;copy.deepcopy(m).weight.shape
+m=nn.Linear(2,2);;pickle.loads(pickle.dumps(m)).weight.shape
+m=nn.Module();;m.layers=[nn.Linear(1,1)];;m.foo=3;;repr(m)
+mx.custom_function(lambda x:x)(mx.array([1.]))
+mx.compile(lambda x:x+1,shapeless=True)(mx.ones((2,)))
+mx.disable_compile();;mx.enable_compile()
+mx.grad(lambda x:mx.stop_gradient(x).sum())(mx.array([1.]))
+mx.grad(lambda x:(x[0]**2))(mx.array([1.,2.]))
+mx.grad(mx.grad(lambda x:x**3))(mx.array(2.))
+mx.grad(lambda x:x**3)(2.0)
+mx.value_and_grad(lambda x,y:x*y,argnums=(0,1))(mx.array(2.),mx.array(3.))
+mx.eval({"a":[mx.array(1),None,3,"x"]})
+mx.random.normal([2,2]).shape
+mx.random.uniform(low=0,high=1,shape=(2,),dtype=mx.float16).dtype
+mx.random.randint(mx.array([0,5]),10,(2,)).shape
+mx.get_cache_memory()>=0
+mx.metal.get_active_memory()>=0
+mx.metal.clear_cache()
+mx.metal.start_capture("x.gputrace")
+mx.array([1,2,3]).__len__()
+iter(mx.array(1))
+list(zip(mx.array([1,2]),mx.array([3,4])))
+sum(mx.array([1,2]))
+max(mx.array([1,2]))
+sorted([mx.array(2),mx.array(1)])
+mx.array([1,2]) is mx.array([1,2])
+{mx.array(1):1} is not None
+mx.array([1.5,2.5],dtype=mx.int32)
+mx.array([-1],mx.uint8)
+mx.array([300],mx.uint8)
+mx.array([2**40],mx.int32) ## a wrong value, not a failure of the library
+mx.array(2**64) ## a wrong value, not a failure of the library
+mx.array([1.0])[0].item()
+"%d"%mx.array(3)
+format(mx.array(3),"d")
+f"{mx.array(3)!r}"
+str([mx.array(1)])
+repr(mx.array([0.1,1000000.,1e-5]))
+repr(mx.array([1+2j]))
+repr(mx.array([], mx.int32))
+repr(mx.zeros((2,0)))
+repr(mx.arange(8).reshape(2,2,2))
+repr(mx.array([1.5],mx.bfloat16))
+repr(mx.array(-0.0))
+repr(mx.array([1e38,-1e-38]))
+mx.grad(lambda w,x:(w*x).sum(),argnums=(0,1))(mx.array([1.]),mx.array([2])) ## an integer gradient is cut off
+mx.array([1.],mx.float16)*np.float64(2)
+mx.array([1.],mx.bfloat16)*np.float32(2)
+mx.arange(6).reshape(2,3).transpose(0)
+mx.array([1,2])==np.array([1,2])
+mx.array([1])+object() ## NumPy's error class
+mx.array([1.])+{1} ## NumPy's error class
+mx.abs(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]))
+mx.negative(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]))
+mx.exp(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]))
+mx.log(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]))
+mx.log2(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]))
+mx.log10(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]))
+mx.log1p(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]))
+mx.sqrt(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]))
+mx.rsqrt(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]))
+mx.square(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]))
+mx.reciprocal(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]))
+mx.sin(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]))
+mx.cos(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]))
+mx.tan(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]))
+mx.sinh(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]))
+mx.cosh(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]))
+mx.tanh(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]))
+mx.arcsin(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j])) ## MLX's Metal kernel is off by 2e-4
+mx.arccos(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]))
+mx.arctan(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]))
+mx.arcsinh(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j])) ## MLX has no complex kernel
+mx.arccosh(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j])) ## MLX has no complex kernel
+mx.arctanh(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j])) ## MLX has no complex kernel
+mx.sign(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]))
+mx.sigmoid(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]))
+mx.erf(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]))
+mx.expm1(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]))
+mx.floor(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]))
+mx.ceil(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]))
+mx.round(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]))
+mx.isnan(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]))
+mx.isinf(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]))
+mx.isfinite(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]))
+mx.logical_not(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]))
+mx.degrees(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]))
+mx.radians(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]))
+mx.sort(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]))
+mx.argsort(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]))
+mx.max(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]))
+mx.min(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]))
+mx.argmax(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j])) ## MLX has no complex kernel
+mx.sum(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]))
+mx.prod(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]))
+mx.mean(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]))
+mx.var(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]))
+mx.std(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]))
+mx.cumsum(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]))
+mx.cumprod(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]))
+mx.cummax(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]))
+mx.logsumexp(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]))
+mx.softmax(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]))
+mx.logcumsumexp(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]))
+mx.real(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]))
+mx.imag(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]))
+mx.conj(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]))
+mx.nan_to_num(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j])) ## MLX has no complex kernel
+mx.add(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]),mx.array([0.5-1j,2+0j,1+1j,1j,-1+3j]))
+mx.subtract(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]),mx.array([0.5-1j,2+0j,1+1j,1j,-1+3j]))
+mx.multiply(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]),mx.array([0.5-1j,2+0j,1+1j,1j,-1+3j]))
+mx.divide(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]),mx.array([0.5-1j,2+0j,1+1j,1j,-1+3j]))
+mx.power(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]),mx.array([0.5-1j,2+0j,1+1j,1j,-1+3j]))
+mx.maximum(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]),mx.array([0.5-1j,2+0j,1+1j,1j,-1+3j]))
+mx.minimum(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]),mx.array([0.5-1j,2+0j,1+1j,1j,-1+3j]))
+mx.less(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]),mx.array([0.5-1j,2+0j,1+1j,1j,-1+3j]))
+mx.less_equal(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]),mx.array([0.5-1j,2+0j,1+1j,1j,-1+3j]))
+mx.greater(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]),mx.array([0.5-1j,2+0j,1+1j,1j,-1+3j]))
+mx.greater_equal(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]),mx.array([0.5-1j,2+0j,1+1j,1j,-1+3j]))
+mx.equal(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]),mx.array([0.5-1j,2+0j,1+1j,1j,-1+3j]))
+mx.not_equal(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]),mx.array([0.5-1j,2+0j,1+1j,1j,-1+3j]))
+mx.logaddexp(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]),mx.array([0.5-1j,2+0j,1+1j,1j,-1+3j]))
+mx.arctan2(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]),mx.array([0.5-1j,2+0j,1+1j,1j,-1+3j]))
+mx.floor_divide(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]),mx.array([0.5-1j,2+0j,1+1j,1j,-1+3j])) ## complex numbers have no floor
+mx.remainder(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]),mx.array([0.5-1j,2+0j,1+1j,1j,-1+3j]))
+mx.matmul(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]),mx.array([0.5-1j,2+0j,1+1j,1j,-1+3j]))
+mx.inner(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]),mx.array([0.5-1j,2+0j,1+1j,1j,-1+3j]))
+mx.outer(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]),mx.array([0.5-1j,2+0j,1+1j,1j,-1+3j]))
+mx.isclose(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]),mx.array([0.5-1j,2+0j,1+1j,1j,-1+3j]))
+mx.array_equal(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]),mx.array([0.5-1j,2+0j,1+1j,1j,-1+3j]))
+mx.logical_and(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]),mx.array([0.5-1j,2+0j,1+1j,1j,-1+3j]))
+mx.kron(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]),mx.array([0.5-1j,2+0j,1+1j,1j,-1+3j]))
+f=lambda x:mx.real(mx.exp(x)).sum()+2*mx.imag(mx.exp(x)).sum();;mx.grad(f)(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]))
+f=lambda x:mx.real(mx.log(x)).sum()+2*mx.imag(mx.log(x)).sum();;mx.grad(f)(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]))
+f=lambda x:mx.real(mx.sqrt(x)).sum()+2*mx.imag(mx.sqrt(x)).sum();;mx.grad(f)(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]))
+f=lambda x:mx.real(mx.sin(x)).sum()+2*mx.imag(mx.sin(x)).sum();;mx.grad(f)(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]))
+f=lambda x:mx.real(mx.cos(x)).sum()+2*mx.imag(mx.cos(x)).sum();;mx.grad(f)(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]))
+f=lambda x:mx.real(mx.tan(x)).sum()+2*mx.imag(mx.tan(x)).sum();;mx.grad(f)(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]))
+f=lambda x:mx.real(mx.sinh(x)).sum()+2*mx.imag(mx.sinh(x)).sum();;mx.grad(f)(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]))
+f=lambda x:mx.real(mx.cosh(x)).sum()+2*mx.imag(mx.cosh(x)).sum();;mx.grad(f)(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]))
+f=lambda x:mx.real(mx.tanh(x)).sum()+2*mx.imag(mx.tanh(x)).sum();;mx.grad(f)(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]))
+f=lambda x:mx.real(mx.square(x)).sum()+2*mx.imag(mx.square(x)).sum();;mx.grad(f)(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]))
+f=lambda x:mx.real(mx.reciprocal(x)).sum()+2*mx.imag(mx.reciprocal(x)).sum();;mx.grad(f)(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]))
+f=lambda x:mx.real(mx.abs(x)).sum()+2*mx.imag(mx.abs(x)).sum();;mx.grad(f)(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]))
+f=lambda x:mx.real(mx.arcsin(x)).sum()+2*mx.imag(mx.arcsin(x)).sum();;mx.grad(f)(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]))
+f=lambda x:mx.real(mx.arctan(x)).sum()+2*mx.imag(mx.arctan(x)).sum();;mx.grad(f)(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]))
+f=lambda x:mx.real(mx.rsqrt(x)).sum()+2*mx.imag(mx.rsqrt(x)).sum();;mx.grad(f)(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]))
+f=lambda x:mx.real(mx.log1p(x)).sum()+2*mx.imag(mx.log1p(x)).sum();;mx.grad(f)(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]))
+f=lambda x:mx.real(mx.sign(x)).sum()+2*mx.imag(mx.sign(x)).sum();;mx.grad(f)(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]))
+f=lambda x,y:mx.real(mx.power(x,y)).sum();;mx.grad(f,argnums=(0,1))(mx.array([1+2j,-0.5+0.25j,0.1-3j,-3-4j,2+1e-3j]),mx.array([0.5-1j,2+0j,1+1j,1j,-1+3j]))
+mx.transpose(mx.ones((2,2)),(0,0))
+mx.sum(mx.ones((2,2)),axis=(0,0))
+mx.expand_dims(mx.ones(2),(0,0))
+np.ones(2,np.float32)+mx.ones((2,),mx.float16)
+mx.ones((2,),mx.bfloat16)+np.ones(2,np.float32)
+repr(mx.zeros((7,2)))
+repr(mx.zeros((2,3,0)))
+repr(mx.arange(7))
+mx.array([-1],mx.uint32) ## a wrong value, not a failure of the library
+mx.vjp(lambda x:x*2,mx.array([1.]),mx.array([1.])) ## MLX takes an array for the list of its rows
+mx.var(mx.array([1+2j,3.]),ddof=1)
+mx.grad(lambda x:mx.std(x))(mx.array([1+2j,3.]))
+mx.distributed.all_sum(mx.array([1.]))
+mx.distributed.all_gather(mx.array([1.]))
+mx.distributed.send(mx.array([1.]),0)
+mx.distributed.recv((2,),mx.float32,0)
+mx.distributed.init(strict=True)
+mx.distributed.init(backend="nope")
+mx.distributed.is_available("mpi")
+mx.distributed.init().size()
+mx.distributed.init().split(0) ## one process can always split
+nn.average_gradients({"a":mx.array([1.])})
+mx.array([1,2])+np.array([0.5,1.5]) ## MLX cuts off the fractions
+mx.flatten(mx.ones((2,3)),0,7).shape
+mx.flatten(mx.ones((2,3)),-7,1).shape
+mx.flatten(mx.ones((2,3)),1,0)
+mx.flatten(mx.ones((2,3)),5,7)
+mx.flatten(mx.array(1.)).shape
+mx.flatten(mx.ones((2,3)),1,1).shape
+f=mx.compile(lambda x:mx.flatten(x),shapeless=True);;[f(mx.ones((2,n))) for n in (2,4,3)]
+f=mx.compile(lambda x:mx.flatten(x,1,2),shapeless=True);;[f(mx.ones((n,2,n))) for n in (2,4,3)]
+f=mx.compile(lambda x:mx.unflatten(x,1,(2,-1)),shapeless=True);;[f(mx.arange(3.*n).reshape(3,n)) for n in (4,8,6)]
+f=mx.compile(lambda x:x.reshape(-1,2),shapeless=True);;[f(mx.arange(2.*n).reshape(2,n)) for n in (4,2,6)]
+f=mx.compile(lambda x:x.reshape(x.shape[0],-1),shapeless=True);;[f(mx.ones((n,2,2))) for n in (2,4)] ## MLX replays the first call's size
+f=mx.compile(lambda x:x[:2]*2,shapeless=True);;[f(mx.arange(1.*n)) for n in (4,8)] ## MLX cannot replay a slice
+f=mx.compile(lambda x:x.mean()+x.var(),shapeless=True);;[f(mx.arange(1.*n)) for n in (4,8)]
+f=mx.compile(mx.grad(lambda x:mx.flatten(x).square().sum()),shapeless=True);;[f(mx.ones((2,n))) for n in (2,4)] ## MLX replays the gradient with the first call's size

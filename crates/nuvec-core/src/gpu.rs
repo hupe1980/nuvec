@@ -1745,20 +1745,22 @@ mod metal {
                         && match op {
                             UnaryOp::Negative => d != DType::Bool,
                             UnaryOp::Abs => true,
-                            UnaryOp::Conjugate => d == DType::Complex64,
+                            UnaryOp::Conjugate | UnaryOp::Imag => d == DType::Complex64,
                             UnaryOp::BitwiseInvert => !is_float(d) && d != DType::Complex64,
-                            _ => is_float(d),
+                            op => is_float(d) || (d == DType::Complex64 && op.takes_complex()),
                         }
                 }
                 (Primitive::Binary(op), Some(d)) => {
                     not64(d)
                         && match op {
-                            BinaryOp::Divide => is_float(d) || d == DType::Complex64,
-                            BinaryOp::LogAddExp | BinaryOp::ArcTan2 => is_float(d),
+                            BinaryOp::Divide | BinaryOp::LogAddExp => {
+                                is_float(d) || d == DType::Complex64
+                            }
+                            BinaryOp::ArcTan2 => is_float(d),
                             op if op.is_bitwise() => !is_float(d) && d != DType::Complex64,
                             BinaryOp::Add | BinaryOp::Subtract | BinaryOp::Multiply => true,
-                            BinaryOp::Equal | BinaryOp::NotEqual => true,
-                            _ => d != DType::Complex64,
+                            BinaryOp::FloorDivide | BinaryOp::Remainder => d != DType::Complex64,
+                            _ => true,
                         }
                 }
                 (Primitive::Select, _) => true,

@@ -5,7 +5,7 @@ use nuvec::ops::DTypeCategory as Category;
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::PyString;
+use pyo3::types::{PyFloat, PyString};
 
 pub(crate) const ALL: [DType; 14] = {
     use DType::*;
@@ -239,13 +239,14 @@ impl Finfo {
     fn dtype(&self, py: Python<'_>) -> Py<Dtype> {
         object(py, self.dtype)
     }
-    fn __repr__(&self) -> String {
-        format!(
+    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
+        let short = |x: f64| PyFloat::new(py, x).call_method1("__format__", ("g",));
+        Ok(format!(
             "finfo(min={}, max={}, dtype={})",
-            crate::format::general(self.min, 6),
-            crate::format::general(self.max, 6),
+            short(self.min)?,
+            short(self.max)?,
             self.dtype.name()
-        )
+        ))
     }
 }
 

@@ -17,7 +17,7 @@ Run `cargo add nuvec`: one crate gives you MLX-style lazy arrays, transforms, la
 - For Metal, use Apple Silicon with **macOS 15** or newer.
 - Optionally install Apple’s Metal toolchain (`xcodebuild -downloadComponent MetalToolchain`). It precompiles shaders during the build. Without it, the first GPU operation compiles the embedded shaders.
 
-On Linux, [CUDA](@/docs/gpu.md#does-nuvec-support-cuda) needs only the NVIDIA driver, 535 or later, and is then the default device.
+On Linux, [CUDA](@/docs/cuda.md) needs only the NVIDIA driver, 535 or later, and is then the default device.
 
 ## Install
 
@@ -64,7 +64,7 @@ set_default_stream(Stream::default_for(Device::cpu())); // this thread now uses 
 assert!((y.item::<f32>().unwrap() - 30.192_875).abs() < 1e-4);
 ```
 
-`with_stream` runs a closure on another device and restores the previous default afterwards. The default stream is per thread. Operations without a GPU kernel, float64 arithmetic included, [use the CPU](@/docs/gpu.md#does-nuvec-support-cuda).
+`with_stream` runs a closure on another device and restores the previous default afterwards. The default stream is per thread. Operations without a GPU kernel, float64 arithmetic included, [use the CPU](@/docs/cuda.md).
 
 ## Generate text
 

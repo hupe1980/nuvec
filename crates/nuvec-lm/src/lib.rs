@@ -82,6 +82,8 @@ use nuvec_nn::Module;
 pub mod batch;
 #[cfg(feature = "chat")]
 pub mod chat;
+mod classifier;
+pub use classifier::SequenceClassifier;
 pub mod config;
 #[cfg(feature = "constrain")]
 pub mod constrain;
@@ -481,6 +483,15 @@ fn sanitize_gpt_oss(weights: BTreeMap<String, Array>) -> Result<BTreeMap<String,
     }
     // Every other entry along `axis`, from `first` (`v[..., first::2, ...]`); errors are
     // sticky and surface where the loader checks the weights.
+    if let Some((k, v)) = weights
+        .iter()
+        .find(|(k, v)| k.contains("gate_up_proj") && v.ndim() < 2)
+    {
+        return Err(Error::InvalidArgument(format!(
+            "{k}: {} dimensions, at least 2 expected",
+            v.ndim()
+        )));
+    }
     let rows = |v: &Array, first: i32, axis: i32| -> Array {
         let n = v.shape()[(axis + v.ndim() as i32) as usize];
         v.take(&nuvec::ops::arange(first, n, 2), axis)

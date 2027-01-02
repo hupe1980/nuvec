@@ -197,7 +197,7 @@ def test_model_metadata_does_not_prove_generation(monkeypatch, capsys):
     model = Mock()
     model.generate.side_effect = ValueError("private payload")
     monkeypatch.setattr(nv.lm, "LocalModel", Mock(return_value=model))
-    monkeypatch.setattr(nv.lm, "inspect", Mock(return_value=Mock(text="Ready")))
+    monkeypatch.setattr(nv.lm, "inspect", Mock(return_value=Mock(text="ready")))
     previous = _native._current_backend()
     assert cli.main(["--check", "cpu", "--model", "private", "--json"]) == 1
     output = capsys.readouterr().out

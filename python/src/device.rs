@@ -308,6 +308,19 @@ pub(crate) fn device_count(device_type: DeviceType) -> usize {
     }
 }
 
+/// The processor's name: the chip's on a Mac, where CPU and GPU are one.
+fn processor() -> String {
+    let listed = || {
+        let text = std::fs::read_to_string("/proc/cpuinfo").ok()?;
+        let line = text.lines().find(|l| l.starts_with("model name"))?;
+        Some(line.split_once(':')?.1.trim().to_owned())
+    };
+    nuvec::metal::device_info()
+        .map(|chip| chip.name.clone())
+        .or_else(listed)
+        .unwrap_or_else(|| "cpu".into())
+}
+
 /// Facts about ``d`` (the default device by default).
 #[pyfunction]
 #[pyo3(signature = (d = None))]
@@ -344,9 +357,12 @@ pub(crate) fn device_info<'py>(
         info.set_item("integrated", gpu.integrated)?;
         return Ok(info);
     }
-    {
-        info.set_item("device_name", "cpu")?;
-    }
+    info.set_item("device_name", processor())?;
+    let architecture = match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        other => other,
+    };
+    info.set_item("architecture", architecture)?;
     Ok(info)
 }
 

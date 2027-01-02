@@ -367,31 +367,43 @@ pub(crate) fn cholesky_in_place<T: Lapack>(
 }
 
 /// The inverse in place: `inv(Aᵀ) = inv(A)ᵀ`, so the row-major buffer needs no transpose.
-pub(crate) fn inv_in_place<T: Lapack>(out: &mut [T], n: usize) {
+pub(crate) fn inv_in_place<T: Lapack>(out: &mut [T], n: usize) -> Result<(), String> {
     let mut ipiv = vec![0; n.max(1)];
-    T::getrf(n as Int, n as Int, out, &mut ipiv);
+    if T::getrf(n as Int, n as Int, out, &mut ipiv) > 0 {
+        return Err("the matrix is singular".into());
+    }
     let lwork = query::<T>(|w| T::getri(n as Int, out, &ipiv, w));
     let mut work = vec![T::default(); lwork];
     T::getri(n as Int, out, &ipiv, &mut work);
+    Ok(())
 }
 
 /// The inverse of a triangle in place: row-major lower ⇔ column-major upper.
-pub(crate) fn tri_inv_in_place<T: Lapack>(a: &mut [T], n: usize, upper: bool) {
-    T::trtri(if upper { b'L' } else { b'U' }, n as Int, a);
+pub(crate) fn tri_inv_in_place<T: Lapack>(
+    a: &mut [T],
+    n: usize,
+    upper: bool,
+) -> Result<(), String> {
+    if T::trtri(if upper { b'L' } else { b'U' }, n as Int, a) > 0 {
+        return Err("the triangular matrix is singular".into());
+    }
     clear_triangle(a, n, upper);
+    Ok(())
 }
 
-/// LU with partial pivoting: the packed factors of `P A` (row-major) and LAPACK's 0-based
-/// pivots.
-pub(crate) fn lu<T: Lapack>(a: &[T], n: usize, out: &mut [T], pivots: &mut [usize]) {
-    let mut cm = transpose(a, n, n);
-    let mut ipiv = vec![0; n.max(1)];
-    T::getrf(n as Int, n as Int, &mut cm, &mut ipiv);
-    for i in 0..n {
+/// LU of an `m × n` matrix with partial pivoting: the packed factors of `P A` (row-major)
+/// and LAPACK's `min(m, n)` 0-based pivots.
+pub(crate) fn lu<T: Lapack>(a: &[T], m: usize, n: usize, out: &mut [T], pivots: &mut [usize]) {
+    let mut cm = transpose(a, m, n);
+    let mut ipiv = vec![0; m.min(n).max(1)];
+    T::getrf(m as Int, n as Int, &mut cm, &mut ipiv);
+    for i in 0..m {
         for j in 0..n {
-            out[i * n + j] = cm[j * n + i];
+            out[i * n + j] = cm[j * m + i];
         }
-        pivots[i] = (ipiv[i] - 1) as usize;
+    }
+    for (p, &i) in pivots.iter_mut().zip(&ipiv) {
+        *p = (i - 1) as usize;
     }
 }
 

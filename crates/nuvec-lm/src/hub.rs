@@ -49,7 +49,31 @@ pub trait Transport: Send + Sync {
     fn fetch(&self, request: &Request<'_>, out: &mut dyn Write) -> io::Result<()>;
 }
 
-/// The default transport: the system `curl`, with retries.
+/// Runs `fetch` again after a failure that may pass ([`io::ErrorKind::TimedOut`]), up to
+/// three times with growing pauses.
+fn with_retries(mut fetch: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+    for pause in [1, 2, 4] {
+        match fetch() {
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => {
+                std::thread::sleep(std::time::Duration::from_secs(pause));
+            }
+            done => return done,
+        }
+    }
+    fetch()
+}
+
+/// Whether curl's exit `code` or the HTTP `status` it reports may pass: no connection, a
+/// connection that broke or stalled, a busy server.
+fn transient(code: Option<i32>, status: Option<u16>) -> bool {
+    match status {
+        Some(s) => matches!(s, 408 | 429 | 500..=599),
+        None => matches!(code, Some(5 | 6 | 7 | 18 | 28 | 35 | 52 | 55 | 56 | 92)),
+    }
+}
+
+/// The default transport: the system `curl`. A transfer that stands still for a minute
+/// fails.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Curl;
 
@@ -64,7 +88,8 @@ impl Transport for Curl {
         }
         let mut cmd = Command::new("curl");
         cmd.args(["--fail", "--location", "--silent", "--show-error"])
-            .args(["--retry", "3", "--connect-timeout", "30"])
+            .args(["--connect-timeout", "30"])
+            .args(["--speed-limit", "1", "--speed-time", "60"])
             .args(["--user-agent", concat!("nuvec/", env!("CARGO_PKG_VERSION"))])
             // Headers come from stdin, so a token never appears in the process list.
             .args(["--config", "-"]);
@@ -108,9 +133,13 @@ impl Transport for Curl {
         if status.success() {
             return Ok(());
         }
-        let kind = match stderr.rsplit("returned error: ").next().map(str::trim) {
-            Some("401" | "403") => io::ErrorKind::PermissionDenied,
-            Some("404") => io::ErrorKind::NotFound,
+        let http = stderr
+            .rsplit_once("returned error: ")
+            .and_then(|(_, s)| s.trim().parse::<u16>().ok());
+        let kind = match http {
+            Some(401 | 403) => io::ErrorKind::PermissionDenied,
+            Some(404) => io::ErrorKind::NotFound,
+            _ if transient(status.code(), http) => io::ErrorKind::TimedOut,
             _ => io::ErrorKind::Other,
         };
         Err(io::Error::new(
@@ -140,18 +169,6 @@ pub struct Progress<'a> {
     pub total: u64,
 }
 
-/// Where downloaded files go.
-#[derive(Debug, Clone)]
-pub enum Store {
-    /// The Hugging Face cache layout under this hub directory, shared with mlx-lm and
-    /// `huggingface_hub`.
-    HfCache(PathBuf),
-    /// Plain directories `<root>/<owner>--<name>/<commit>/`, with every safetensors file
-    /// aligned so Nuvec maps its weights without a copy. Only Nuvec reads the padding
-    /// these files contain.
-    Aligned(PathBuf),
-}
-
 /// A progress callback.
 pub type ProgressFn = Arc<dyn Fn(&Progress<'_>) + Send + Sync>;
 
@@ -161,8 +178,9 @@ pub type ProgressFn = Arc<dyn Fn(&Progress<'_>) + Send + Sync>;
 pub struct Options {
     /// A branch, tag or 40-character commit.
     pub revision: String,
-    /// Where files go; `None` is the Hugging Face cache ([`cache_dir`]).
-    pub store: Option<Store>,
+    /// The cache, in the layout that mlx-lm and `huggingface_hub` share; `None` is the
+    /// user's ([`cache_dir`]).
+    pub cache_dir: Option<PathBuf>,
     /// The transport; `None` is [`Curl`].
     pub transport: Option<Arc<dyn Transport>>,
     /// Called as bytes arrive, at most once per MiB.
@@ -175,7 +193,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             revision: "main".into(),
-            store: None,
+            cache_dir: None,
             transport: None,
             progress: None,
             connections: 8,
@@ -187,7 +205,7 @@ impl std::fmt::Debug for Options {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Options")
             .field("revision", &self.revision)
-            .field("store", &self.store)
+            .field("cache_dir", &self.cache_dir)
             .field("connections", &self.connections)
             .finish_non_exhaustive()
     }
@@ -314,7 +332,7 @@ struct Entry {
 pub fn download(repo: &str, options: &Options) -> Result<PathBuf> {
     if !valid_repo(repo) {
         return Err(invalid(format!(
-            "{repo}: not a Hub id (expected owner/name)"
+            "{repo}: not a local directory or a Hub id (owner/name)"
         )));
     }
     if !valid_revision(&options.revision) {
@@ -323,17 +341,17 @@ pub fn download(repo: &str, options: &Options) -> Result<PathBuf> {
             options.revision
         )));
     }
-    let store = match &options.store {
-        Some(s) => s.clone(),
-        None => Store::HfCache(cache_dir()?),
+    let hub = match &options.cache_dir {
+        Some(dir) => dir.clone(),
+        None => cache_dir()?,
     };
     if is_commit(&options.revision)
-        && let Some(dir) = complete_snapshot(&store, repo, &options.revision)
+        && let Some(dir) = complete_snapshot(&hub, repo, &options.revision)
     {
         return Ok(dir);
     }
     if offline() {
-        return cached(&store, repo, &options.revision).ok_or_else(|| {
+        return cached(&hub, repo, &options.revision).ok_or_else(|| {
             invalid(format!(
                 "{repo}: offline (HF_HUB_OFFLINE) and not in the cache; run `nuvec pull {repo}` with network access"
             ))
@@ -344,13 +362,13 @@ pub fn download(repo: &str, options: &Options) -> Result<PathBuf> {
     let (commit, entries) = match list(&*transport, repo, &options.revision, token.as_deref()) {
         Ok(found) => found,
         Err(e) => {
-            return cached(&store, repo, &options.revision).ok_or(e);
+            return cached(&hub, repo, &options.revision).ok_or(e);
         }
     };
     let plan = Plan {
         repo,
         commit: &commit,
-        store: &store,
+        hub: &hub,
         transport: &*transport,
         token: token.as_deref(),
         progress: options.progress.as_deref(),
@@ -371,29 +389,29 @@ fn list(
         endpoint(),
         percent_encode(revision)
     );
-    let mut body = Vec::new();
-    transport
-        .fetch(
-            &Request {
-                url: &url,
-                range: None,
-                token,
-            },
-            &mut body,
-        )
-        .map_err(|e| match e.kind() {
-            // The Hub answers 401 for missing and private repos alike.
-            io::ErrorKind::PermissionDenied | io::ErrorKind::NotFound => invalid(format!(
-                "{repo}: no such model at {revision}, or it is private; check the id{}",
-                if token.is_some() {
-                    " and that your token can read it"
-                } else {
-                    ", or run `hf auth login`"
-                }
-            )),
-            _ => Error::Io(format!("{repo}: cannot list files at {revision}: {e}")),
-        })?;
-    let info = json::parse(&body)?;
+    let mut body = Listing(Vec::new());
+    let request = Request {
+        url: &url,
+        range: None,
+        token,
+    };
+    with_retries(|| {
+        body.0.clear();
+        transport.fetch(&request, &mut body)
+    })
+    .map_err(|e| match e.kind() {
+        // The Hub answers 401 for missing and private repos alike.
+        io::ErrorKind::PermissionDenied | io::ErrorKind::NotFound => invalid(format!(
+            "{repo}: no such model at {revision}, or it is private; check the id{}",
+            if token.is_some() {
+                " and that your token can read it"
+            } else {
+                ", or run `hf auth login`"
+            }
+        )),
+        _ => Error::Io(format!("{repo}: cannot list files at {revision}: {e}")),
+    })?;
+    let info = json::parse(&body.0)?;
     let commit = info
         .get("sha")
         .and_then(Json::as_str)
@@ -452,31 +470,20 @@ fn percent_encode(s: &str) -> String {
     out
 }
 
-fn repo_dir(store: &Store, repo: &str) -> PathBuf {
-    match store {
-        Store::HfCache(hub) => hub.join(format!("models--{}", repo.replace('/', "--"))),
-        Store::Aligned(root) => root.join(repo.replace('/', "--")),
-    }
+fn repo_dir(hub: &Path, repo: &str) -> PathBuf {
+    hub.join(format!("models--{}", repo.replace('/', "--")))
 }
 
-fn snapshot_dir(store: &Store, repo: &str, commit: &str) -> PathBuf {
-    match store {
-        Store::HfCache(_) => repo_dir(store, repo).join("snapshots").join(commit),
-        Store::Aligned(_) => repo_dir(store, repo).join(commit),
-    }
+fn snapshot_dir(hub: &Path, repo: &str, commit: &str) -> PathBuf {
+    repo_dir(hub, repo).join("snapshots").join(commit)
 }
 
-/// A complete snapshot for `commit`. Aligned stores mark completion with a file; in the
-/// shared Hugging Face cache (also written by other tools) a snapshot counts as complete
-/// when it has a config and every weight file its index names, or the unsharded weights
-/// (some conversions keep the index of the checkpoint they were made from).
-fn complete_snapshot(store: &Store, repo: &str, commit: &str) -> Option<PathBuf> {
-    let dir = snapshot_dir(store, repo, commit);
-    let complete = match store {
-        Store::Aligned(_) => dir.join(".complete").is_file(),
-        Store::HfCache(_) => dir.join("config.json").is_file() && weights_present(&dir),
-    };
-    complete.then_some(dir)
+/// A complete snapshot for `commit`. Other tools write to the cache too, so a snapshot is
+/// complete when it has a config and every weight file its index names, or the unsharded
+/// weights (some conversions keep the index of the checkpoint they were made from).
+fn complete_snapshot(hub: &Path, repo: &str, commit: &str) -> Option<PathBuf> {
+    let dir = snapshot_dir(hub, repo, commit);
+    (dir.join("config.json").is_file() && weights_present(&dir)).then_some(dir)
 }
 
 fn weights_present(dir: &Path) -> bool {
@@ -504,26 +511,23 @@ fn weights_present(dir: &Path) -> bool {
 }
 
 /// A cached snapshot for `revision`: the commit it names or the ref points to.
-fn cached(store: &Store, repo: &str, revision: &str) -> Option<PathBuf> {
+fn cached(hub: &Path, repo: &str, revision: &str) -> Option<PathBuf> {
     let commit = if is_commit(revision) {
         revision.to_owned()
     } else {
-        let refs = match store {
-            Store::HfCache(_) => repo_dir(store, repo).join("refs").join(revision),
-            Store::Aligned(_) => repo_dir(store, repo).join(format!("{revision}.ref")),
-        };
+        let refs = repo_dir(hub, repo).join("refs").join(revision);
         fs::read_to_string(refs).ok()?.trim().to_owned()
     };
     if !is_commit(&commit) {
         return None;
     }
-    complete_snapshot(store, repo, &commit)
+    complete_snapshot(hub, repo, &commit)
 }
 
 struct Plan<'a> {
     repo: &'a str,
     commit: &'a str,
-    store: &'a Store,
+    hub: &'a Path,
     transport: &'a dyn Transport,
     token: Option<&'a str>,
     progress: Option<&'a (dyn Fn(&Progress<'_>) + Send + Sync)>,
@@ -532,26 +536,19 @@ struct Plan<'a> {
 
 impl Plan<'_> {
     fn run(&self, revision: &str, entries: &[Entry]) -> Result<PathBuf> {
-        let snapshot = snapshot_dir(self.store, self.repo, self.commit);
-        let repo = repo_dir(self.store, self.repo);
-        let staging = match self.store {
-            Store::HfCache(_) => repo.join("blobs"),
-            Store::Aligned(_) => repo.join(".incomplete"),
-        };
-        for dir in [&snapshot, &staging] {
+        let snapshot = snapshot_dir(self.hub, self.repo, self.commit);
+        let repo = repo_dir(self.hub, self.repo);
+        let blobs = repo.join("blobs");
+        for dir in [&snapshot, &blobs] {
             fs::create_dir_all(dir).map_err(io_err(dir))?;
         }
         let total = entries.iter().map(|e| e.size).sum();
         let missing: Vec<&Entry> = entries
             .iter()
-            .filter(|e| !snapshot.join(&e.name).is_file() && !staging.join(&e.blob).is_file())
+            .filter(|e| !snapshot.join(&e.name).is_file() && !blobs.join(&e.blob).is_file())
             .collect();
-        let mut needed: u64 = missing.iter().map(|e| e.size).sum();
-        if matches!(self.store, Store::Aligned(_)) {
-            // A file is aligned into a copy before its download is removed.
-            needed += missing.iter().map(|e| e.size).max().unwrap_or(0);
-        }
-        check_space(self.repo, needed, free_bytes(&staging))?;
+        let needed: u64 = missing.iter().map(|e| e.size).sum();
+        check_space(self.repo, needed, free_bytes(&blobs))?;
         let done = AtomicU64::new(0);
         for entry in entries {
             let dst = snapshot.join(&entry.name);
@@ -559,29 +556,16 @@ impl Plan<'_> {
                 done.fetch_add(entry.size, Ordering::Relaxed);
                 continue;
             }
-            let blob = staging.join(&entry.blob);
+            let blob = blobs.join(&entry.blob);
             if !blob.is_file() {
                 self.fetch(entry, &blob, &done, total)?;
             } else {
                 done.fetch_add(entry.size, Ordering::Relaxed);
             }
-            self.place(entry, &blob, &dst)?;
+            place(entry, &dst)?;
         }
-        match self.store {
-            Store::HfCache(_) => {
-                if !is_commit(revision) {
-                    write_ref(&repo.join("refs").join(revision), self.commit)?;
-                }
-            }
-            Store::Aligned(_) => {
-                if !is_commit(revision) {
-                    write_ref(&repo.join(format!("{revision}.ref")), self.commit)?;
-                }
-                let _ = fs::remove_dir_all(&staging);
-            }
-        }
-        if matches!(self.store, Store::Aligned(_)) {
-            write_atomic(&snapshot.join(".complete"), b"")?;
+        if !is_commit(revision) {
+            write_ref(&repo.join("refs").join(revision), self.commit)?;
         }
         Ok(snapshot)
     }
@@ -668,28 +652,32 @@ impl Plan<'_> {
                 .map(|(range, got)| {
                     let (file, url, save) = (&file, &url, &save);
                     scope.spawn(move || {
-                        let start = range.start + got.load(Ordering::Relaxed);
-                        if start >= range.end {
-                            return Ok(());
-                        }
-                        let mut writer = RangeWriter {
-                            file,
-                            pos: start,
-                            got,
-                            done,
-                            since_save: 0,
-                            save,
-                            report: &|| self.report(&entry.name, done, total),
-                        };
-                        let whole = single && start == 0;
-                        self.transport.fetch(
-                            &Request {
-                                url,
-                                range: (!whole).then_some(start..range.end),
-                                token: self.token,
-                            },
-                            &mut writer,
-                        )
+                        with_retries(|| {
+                            // Each attempt goes on from the bytes written so far.
+                            let start = range.start + got.load(Ordering::Relaxed);
+                            if start >= range.end {
+                                return Ok(());
+                            }
+                            let mut writer = RangeWriter {
+                                file,
+                                pos: start,
+                                end: range.end,
+                                got,
+                                done,
+                                since_save: 0,
+                                save,
+                                report: &|| self.report(&entry.name, done, total),
+                            };
+                            let whole = single && start == 0;
+                            self.transport.fetch(
+                                &Request {
+                                    url,
+                                    range: (!whole).then_some(start..range.end),
+                                    token: self.token,
+                                },
+                                &mut writer,
+                            )
+                        })
                     })
                 })
                 .collect::<Vec<_>>();
@@ -739,34 +727,20 @@ impl Plan<'_> {
             });
         }
     }
+}
 
-    /// Makes a verified blob visible at `dst`.
-    fn place(&self, entry: &Entry, blob: &Path, dst: &Path) -> Result<()> {
-        let up = entry.name.matches('/').count();
-        if let Some(dir) = dst.parent().filter(|_| up > 0) {
-            fs::create_dir_all(dir).map_err(io_err(dir))?;
-        }
-        match self.store {
-            Store::HfCache(_) => {
-                let target = Path::new(&"../".repeat(up + 2))
-                    .join("blobs")
-                    .join(&entry.blob);
-                let tmp = temp_beside(dst);
-                std::os::unix::fs::symlink(&target, &tmp).map_err(io_err(&tmp))?;
-                fs::rename(&tmp, dst).map_err(io_err(dst))
-            }
-            Store::Aligned(_) => {
-                if entry.name.ends_with(".safetensors") {
-                    let tmp = temp_beside(dst);
-                    nuvec_io::align_safetensors(blob, &tmp)?;
-                    fs::rename(&tmp, dst).map_err(io_err(dst))?;
-                    fs::remove_file(blob).map_err(io_err(blob))
-                } else {
-                    fs::rename(blob, dst).map_err(io_err(dst))
-                }
-            }
-        }
+/// Makes a verified blob visible at `dst`.
+fn place(entry: &Entry, dst: &Path) -> Result<()> {
+    let up = entry.name.matches('/').count();
+    if let Some(dir) = dst.parent().filter(|_| up > 0) {
+        fs::create_dir_all(dir).map_err(io_err(dir))?;
     }
+    let target = Path::new(&"../".repeat(up + 2))
+        .join("blobs")
+        .join(&entry.blob);
+    let tmp = temp_beside(dst);
+    std::os::unix::fs::symlink(&target, &tmp).map_err(io_err(&tmp))?;
+    fs::rename(&tmp, dst).map_err(io_err(dst))
 }
 
 /// Records which commit a branch or tag names.
@@ -813,7 +787,7 @@ fn free_bytes(dir: &Path) -> Option<u64> {
 fn check_space(repo: &str, needed: u64, free: Option<u64>) -> Result<()> {
     match free {
         Some(free) if needed > free => Err(Error::Io(format!(
-            "{repo}: needs {:.2} GB but {:.2} GB are free; free space or choose another store",
+            "{repo}: needs {:.2} GB but {:.2} GB are free; free space or choose another cache directory (HF_HUB_CACHE)",
             needed as f64 / 1e9,
             free as f64 / 1e9
         ))),
@@ -877,10 +851,31 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     fs::rename(&tmp, path).map_err(io_err(path))
 }
 
+/// A repository's file list, in memory: at most 64 MiB.
+struct Listing(Vec<u8>);
+
+impl Write for Listing {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.0.len() + buf.len() > 64 << 20 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "the file list is too long",
+            ));
+        }
+        self.0.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Writes one range of a file with positioned writes, counting progress.
 struct RangeWriter<'a> {
     file: &'a File,
     pos: u64,
+    end: u64,
     got: &'a AtomicU64,
     done: &'a AtomicU64,
     since_save: u64,
@@ -890,8 +885,14 @@ struct RangeWriter<'a> {
 
 impl Write for RangeWriter<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.file.write_all_at(buf, self.pos)?;
         let n = buf.len() as u64;
+        if n > self.end - self.pos {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "the server sent more than the requested bytes",
+            ));
+        }
+        self.file.write_all_at(buf, self.pos)?;
         self.pos += n;
         self.got.fetch_add(n, Ordering::Relaxed);
         let before = self.done.fetch_add(n, Ordering::Relaxed);
@@ -952,7 +953,7 @@ mod tests {
     fn small_files_are_checked_against_their_git_blob_id() {
         assert_eq!(git_blob(b"{}"), "9e26dfeeb6e641a33dae4961196235bdb965b21b");
         let dir = tempdir("hub-git-blob");
-        let mut t = fake(&unaligned_safetensors());
+        let mut t = fake(&[7u8; 64]);
         for (suffix, body) in &mut t.files {
             if suffix == "/config.json" {
                 *body = b"[]".to_vec();
@@ -967,7 +968,7 @@ mod tests {
     }
 
     #[test]
-    fn hostile_listing_names_never_leave_the_store() {
+    fn hostile_listing_names_never_leave_the_cache() {
         for name in [
             "../x.json",
             "a/b.json",
@@ -1026,6 +1027,7 @@ mod tests {
     struct Flaky {
         inner: Fake,
         cut: AtomicU64,
+        error: io::ErrorKind,
         served: AtomicU64,
     }
 
@@ -1045,7 +1047,7 @@ mod tests {
             out.write_all(&body[..n])?;
             self.served.fetch_add(n as u64, Ordering::Relaxed);
             if cut > 0 {
-                return Err(io::Error::other("connection reset"));
+                return Err(io::Error::new(self.error, "connection reset"));
             }
             Ok(())
         }
@@ -1060,6 +1062,7 @@ mod tests {
         let t = Arc::new(Flaky {
             inner: fake(&weights),
             cut: AtomicU64::new(half),
+            error: io::ErrorKind::Other,
             served: AtomicU64::new(0),
         });
         assert!(download("o/m", &options(&dir, t.clone())).is_err());
@@ -1075,6 +1078,7 @@ mod tests {
         let t = Arc::new(Flaky {
             inner: fake(&weights),
             cut: AtomicU64::new(0),
+            error: io::ErrorKind::Other,
             served: AtomicU64::new(0),
         });
         let snaps: Vec<PathBuf> = std::thread::scope(|scope| {
@@ -1089,6 +1093,49 @@ mod tests {
             weights
         );
         assert_eq!(t.served.load(Ordering::Relaxed), weights.len() as u64);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failure_that_may_pass_is_tried_again() {
+        let weights = [7u8; 10_000];
+        let dir = tempdir("hub-retry");
+        let t = Arc::new(Flaky {
+            inner: fake(&weights),
+            cut: AtomicU64::new(4_000),
+            error: io::ErrorKind::TimedOut,
+            served: AtomicU64::new(0),
+        });
+        let snap = download("o/m", &options(&dir, t.clone())).unwrap();
+        assert_eq!(fs::read(snap.join("model.safetensors")).unwrap(), weights);
+        // The second attempt went on behind the first one's bytes.
+        assert_eq!(t.served.load(Ordering::Relaxed), 10_000);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Answers every request with more bytes than were asked for.
+    struct Endless(Fake);
+
+    impl Transport for Endless {
+        fn fetch(&self, request: &Request<'_>, out: &mut dyn Write) -> io::Result<()> {
+            self.0.fetch(request, out)?;
+            match request.url.contains("/model.safetensors") {
+                true => out.write_all(&[1; 100]),
+                false => Ok(()),
+            }
+        }
+    }
+
+    #[test]
+    fn bytes_beyond_the_range_are_refused() {
+        let dir = tempdir("hub-endless");
+        let t = Arc::new(Endless(fake(&[7u8; 1000])));
+        let err = download("o/m", &options(&dir, t)).unwrap_err().to_string();
+        assert!(err.contains("model.safetensors"), "{err}");
+        let blobs = fs::read_dir(dir.join("models--o--m/blobs")).unwrap();
+        for blob in blobs.flatten() {
+            assert!(blob.metadata().unwrap().len() <= 1000, "{blob:?}");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1141,7 +1188,7 @@ mod tests {
 
     fn options(dir: &Path, transport: Arc<dyn Transport>) -> Options {
         Options {
-            store: Some(Store::HfCache(dir.to_owned())),
+            cache_dir: Some(dir.to_owned()),
             transport: Some(transport),
             connections: 4,
             ..Options::default()
@@ -1314,48 +1361,6 @@ mod tests {
         for id in ["", "a", "a/b/c", "../x", "a/.b", "a/b c"] {
             assert!(download(id, &Options::default()).is_err(), "{id}");
         }
-    }
-
-    /// A safetensors file as mlx-community checkpoints are often laid out: a 2-byte tensor
-    /// before a float32 one, so the float32 data is not element aligned.
-    fn unaligned_safetensors() -> Vec<u8> {
-        let data: Vec<u8> = (0..4096u32)
-            .flat_map(|i| (i as f32).to_le_bytes())
-            .collect();
-        let mut header = format!(
-            r#"{{"a":{{"dtype":"BF16","shape":[1],"data_offsets":[0,2]}},"w":{{"dtype":"F32","shape":[4096],"data_offsets":[2,{}]}}}}"#,
-            2 + data.len()
-        );
-        while header.len() % 8 != 0 {
-            header.push(' ');
-        }
-        let mut file = (header.len() as u64).to_le_bytes().to_vec();
-        file.extend(header.as_bytes());
-        file.extend([0x80, 0x3f]);
-        file.extend(&data);
-        file
-    }
-
-    // SC-006: an aligned store maps the weights instead of copying them.
-    #[test]
-    fn aligned_store_loads_without_copies() {
-        let weights = unaligned_safetensors();
-        let dir = tempdir("hub-aligned");
-        let original = dir.join("original.safetensors");
-        fs::write(&original, &weights).unwrap();
-        assert!(nuvec_io::safetensors_footprint(&original).unwrap().copied > 0);
-        let aligned = Options {
-            store: Some(Store::Aligned(dir.join("store"))),
-            ..options(&dir, Arc::new(fake(&weights)))
-        };
-        let snap = download("o/m", &aligned).unwrap();
-        let file = snap.join("model.safetensors");
-        let footprint = nuvec_io::safetensors_footprint(&file).unwrap();
-        assert_eq!(footprint.copied, 0);
-        assert!(footprint.mapped > 0);
-        let loaded = nuvec_io::load_safetensors(&file).unwrap();
-        assert_eq!(loaded.tensors["w"].to_vec::<f32>().unwrap()[4095], 4095.0);
-        let _ = fs::remove_dir_all(&dir);
     }
 
     fn tempdir(name: &str) -> PathBuf {

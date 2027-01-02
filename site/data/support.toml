@@ -60,6 +60,7 @@ link = "@/docs/neural-networks.md"
 "Rust Metal" = ["crates/nuvec-nn/tests/mlx.rs"]
 "Rust CUDA" = ["crates/nuvec-nn/tests/layers_mlx.rs"]
 "Python" = ["python/tests/test_nn.py::test_layers_match_mlx", "python/tests/test_training_scripts.py::test_training_matches_mlx"]
+"Node.js" = { limit = "Dense layers, attention and gradients", tests = ["javascript/tests/portable.mjs", "javascript/tests/native.mjs"] }
 
 [[row]]
 name = "Text generation"
@@ -81,7 +82,7 @@ link = "@/docs/serving.md"
 
 [[row]]
 name = "Text embeddings"
-link = "@/docs/llm.md#how-do-i-search-my-own-texts"
+link = "@/docs/embeddings.md#how-do-i-search-my-own-texts"
 "Rust CPU" = ["crates/nuvec-lm/tests/embed.rs::rows_together_are_the_rows_alone"]
 "Rust Metal" = ["crates/nuvec-lm/tests/embed.rs::vectors_on_the_gpu_are_those_of_the_cpu"]
 "Rust CUDA" = ["crates/nuvec-lm/tests/embed.rs::vectors_on_the_gpu_are_those_of_the_cpu"]
@@ -90,12 +91,20 @@ link = "@/docs/llm.md#how-do-i-search-my-own-texts"
 
 [[row]]
 name = "Reranking and classification"
-link = "@/docs/llm.md#how-do-i-rerank-passages"
+link = "@/docs/embeddings.md#how-do-i-rerank-passages"
 "Rust CPU" = ["crates/nuvec-lm/tests/score.rs::rows_together_are_the_rows_alone"]
 "Rust Metal" = ["crates/nuvec-lm/tests/score.rs::rows_together_are_the_rows_alone"]
 "Rust CUDA" = ["crates/nuvec-lm/tests/score.rs::rows_together_are_the_rows_alone"]
 "Python" = ["python/tests/test_runtime.py::test_batch"]
 "Node.js" = ["javascript/tests/lm.mjs"]
+
+[[row]]
+name = "BERT and DeBERTa cross-encoders"
+link = "@/docs/embeddings.md#how-do-i-run-a-bert-or-deberta-cross-encoder"
+"Rust CPU" = ["crates/nuvec-lm/tests/classifier.rs::logits_are_those_of_the_original"]
+"Rust Metal" = ["crates/nuvec-lm/tests/classifier.rs::logits_are_those_of_the_original"]
+"Rust CUDA" = ["crates/nuvec-lm/tests/classifier.rs::logits_are_those_of_the_original"]
+"Python" = ["python/tests/test_classifier.py::test_logits_take_what_a_tokenizer_gives"]
 
 [[row]]
 name = "Sharing arrays with NumPy and DLPack"

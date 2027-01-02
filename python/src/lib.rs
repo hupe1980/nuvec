@@ -3,8 +3,10 @@
 #![deny(unsafe_code)]
 
 mod array;
+mod classifier;
 mod convert;
 mod device;
+mod distributed;
 mod dtype;
 mod fft;
 mod format;
@@ -18,10 +20,21 @@ mod runtime;
 mod speech;
 
 use nuvec::{Array, Error, OpErrorKind};
-use pyo3::exceptions::{PyIndexError, PyMemoryError, PyOSError, PyRuntimeError, PyValueError};
+use pyo3::exceptions::{PyIndexError, PyMemoryError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
+use pyo3::sync::PyOnceLock;
+use pyo3::types::PyType;
 
 pyo3::import_exception!(queue, Full);
+
+/// A file error is an `OSError`, as in Python, and a `RuntimeError`, as in MLX.
+fn file_error(msg: String) -> PyErr {
+    static TYPE: PyOnceLock<Py<PyType>> = PyOnceLock::new();
+    Python::attach(|py| match TYPE.import(py, "nuvec._errors", "FileError") {
+        Ok(ty) => PyErr::from_type(ty.clone(), msg),
+        Err(e) => e,
+    })
+}
 
 /// The Python exception for an engine error, as MLX raises it: `[op] message`.
 pub(crate) fn error(e: Error) -> PyErr {
@@ -29,6 +42,12 @@ pub(crate) fn error(e: Error) -> PyErr {
         Error::Op { op, kind, .. } => {
             let msg = format!("[{op}] {kind}");
             match kind {
+                // An axis given twice is a wrong value, as in MLX.
+                OpErrorKind::InvalidAxis { axis, ndim }
+                    if (-(ndim as i64)..ndim as i64).contains(&i64::from(axis)) =>
+                {
+                    PyValueError::new_err(msg)
+                }
                 OpErrorKind::InvalidAxis { .. } | OpErrorKind::InvalidIndex { .. } => {
                     PyIndexError::new_err(msg)
                 }
@@ -38,7 +57,7 @@ pub(crate) fn error(e: Error) -> PyErr {
         }
         Error::InvalidArgument(msg) => PyValueError::new_err(msg),
         Error::OutOfMemory { .. } => PyMemoryError::new_err(e.to_string()),
-        Error::Io(msg) => PyOSError::new_err(msg),
+        Error::Io(msg) => file_error(msg),
         Error::Busy(msg) => Full::new_err(msg),
         _ => PyRuntimeError::new_err(e.to_string()),
     }
@@ -60,6 +79,8 @@ mod _native {
 
     #[pymodule_export]
     use crate::array::{ArrayAt, ArrayIterator, PyArr};
+    #[pymodule_export]
+    use crate::classifier::SequenceClassifier;
     #[pymodule_export]
     use crate::device::{
         DeviceType, PyDevice, PyStream, StreamContext, clear_cache, clear_streams, default_device,
@@ -114,8 +135,18 @@ mod _native {
     mod random {
         #[pymodule_export]
         use crate::random::{
-            bernoulli, categorical, gumbel, key, laplace, multivariate_normal, normal, permutation,
-            randint, seed, split, truncated_normal, uniform,
+            _set_state, _state, bernoulli, categorical, gumbel, key, laplace, multivariate_normal,
+            normal, permutation, randint, seed, split, truncated_normal, uniform,
+        };
+    }
+
+    /// Groups of processes and collectives over them.
+    #[pymodule]
+    mod distributed {
+        #[pymodule_export]
+        use crate::distributed::{
+            PyGroup, all_gather, all_max, all_min, all_sum, init, is_available, recv, recv_like,
+            send, sum_scatter,
         };
     }
 

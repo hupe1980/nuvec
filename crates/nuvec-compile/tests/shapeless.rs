@@ -1,7 +1,7 @@
-//! Shapeless `compile` (MLX's `shapeless=True`): one trace per input structure, dtypes and
-//! ranks; replays on other shapes equal the uncompiled function bit for bit, on the CPU and
-//! the GPU (where the element-wise chains are fused); operations whose parameters fix a
-//! shape fail the trace with an error naming them.
+//! Shapeless `compile` (MLX's `shapeless=True`): one trace per input structure, dtypes,
+//! ranks and size-1 axes; replays on other shapes equal the uncompiled function bit for bit, on the CPU and
+//! the GPU (where the element-wise chains are fused); functions with an operation whose
+//! parameters fix a shape are traced once per shape.
 
 use nuvec_compile::{__trace_count, Options, compile_flat_with};
 use nuvec_core::{Array, DType, Device, Result, Stream, array, set_default_stream};
@@ -96,7 +96,7 @@ fn gate(a_log: &Array, dt_bias: &Array) -> impl Fn(&[Array]) -> Result<Vec<Array
 }
 
 #[test]
-fn activations_trace_once_for_every_length() {
+fn activations_trace_once_for_all_lengths() {
     let mut rng = Rng(0x5eed);
     let heads = 8;
     let a_log = Array::from_slice(&rng.values(heads), [heads]);
@@ -122,9 +122,10 @@ fn activations_trace_once_for_every_length() {
                     let got = bits(&compiled(&xs).unwrap());
                     assert_eq!(got, want, "{name} {dtype:?} {rows} rows on {device:?}");
                 }
+                // No rows, one row and several: an axis of size 1 broadcasts.
                 assert_eq!(
                     __trace_count() - before,
-                    1,
+                    3,
                     "{name} {dtype:?} on {device:?}"
                 );
                 // Another rank traces again.
@@ -132,7 +133,7 @@ fn activations_trace_once_for_every_length() {
                     .map(|_| rng.input(&[2, 3, if name == "gate" { heads } else { 4 }], dtype))
                     .collect();
                 assert_eq!(bits(&compiled(&xs).unwrap()), bits(&f(&xs).unwrap()));
-                assert_eq!(__trace_count() - before, 2);
+                assert_eq!(__trace_count() - before, 4);
             }
         }
     }
@@ -167,7 +168,8 @@ fn broadcasting_follows_the_shapes_of_each_call() {
                 "{x:?} with {b:?} on {device:?}"
             );
         }
-        assert_eq!(__trace_count() - before, 1);
+        // Once per pattern of size-1 axes, which broadcast.
+        assert_eq!(__trace_count() - before, 6);
         // Shapes that do not broadcast fail as the uncompiled call does.
         let xs = [array![[1.0, 2.0, 3.0]], array![[1.0, 2.0]]];
         assert!(f(&xs).unwrap()[0].eval().is_err());
@@ -198,30 +200,189 @@ fn intermediate_outputs_keep_their_shapes() {
     }
 }
 
+/// Results that depend on a size follow each call's shapes: means and variances (also
+/// through the norm fallbacks), their gradients, and axes of size 1.
 #[test]
-fn operations_that_fix_a_shape_are_rejected() {
+fn sizes_follow_the_shapes_of_each_call() {
+    use nuvec_core::{VarOptions, fast, grad_flat, ops, vmap_flat};
+    let cases: [(&str, FlatFn); 20] = [
+        ("mean", |xs| Ok(vec![xs[0].mean(..), xs[0].mean(-1)])),
+        ("var", |xs| {
+            let unbiased = VarOptions {
+                ddof: 1,
+                keepdims: false,
+            };
+            Ok(vec![xs[0].var(..), xs[0].var_with(.., unbiased)])
+        }),
+        ("rms_norm", |xs| {
+            Ok(vec![fast::rms_norm(&xs[0], None, 1e-5)])
+        }),
+        ("layer_norm", |xs| {
+            Ok(vec![fast::layer_norm(&xs[0], None, None, 1e-5)])
+        }),
+        ("flatten", |xs| {
+            let all = ops::flatten(&xs[0], 0, -1);
+            Ok(vec![all.exp(), ops::flatten(&xs[0], 1, 1)])
+        }),
+        ("grad flatten", |xs| {
+            let f = |x: &[Array]| Ok(ops::flatten(&x[0], 0, -1).square().sum(..));
+            grad_flat(f, &[0])(xs)
+        }),
+        ("unflatten", |xs| {
+            let pairs = ops::unflatten(&xs[0].reshape([-1]), 0, &[-1, 1]);
+            Ok(vec![pairs.t()])
+        }),
+        ("conv1d", |xs| {
+            let x = ops::expand_dims(&xs[0], [-1]);
+            let w = ops::ones([1, 1, 1], DType::F32);
+            Ok(vec![ops::conv1d(&x, &w, 1, 0, 1, 1)])
+        }),
+        ("flip", |xs| Ok(vec![ops::flip(&xs[0], None)])),
+        ("roll", |xs| Ok(vec![ops::roll(&xs[0], &[1], Some(&[-1]))])),
+        ("last", |xs| {
+            Ok(vec![xs[0].i((.., &Array::from_slice(&[-1i32], [1])))])
+        }),
+        ("searchsorted", |xs| {
+            let sorted = ops::sort(&xs[0].reshape([-1]), 0);
+            Ok(vec![ops::searchsorted(&sorted, &xs[0], false)])
+        }),
+        ("hadamard", |xs| {
+            Ok(vec![ops::hadamard_transform(&xs[0], None)])
+        }),
+        ("like", |xs| {
+            Ok(vec![ops::zeros_like(&xs[0]), ops::ones_like(&xs[0])])
+        }),
+        ("grad take_along_axis", |xs| {
+            let first = Array::from_slice(&[0i32], [1, 1]);
+            let f = move |x: &[Array]| Ok(ops::take_along_axis(&x[0], &first, 1).square().sum(..));
+            grad_flat(f, &[0])(xs)
+        }),
+        ("grad mean", |xs| {
+            grad_flat(|x: &[Array]| Ok(x[0].square().mean(..)), &[0])(xs)
+        }),
+        ("grad var", |xs| {
+            grad_flat(|x: &[Array]| Ok(x[0].var(..)), &[0])(xs)
+        }),
+        ("grad sum", |xs| {
+            grad_flat(|x: &[Array]| Ok(x[0].sum(-1).square().sum(..)), &[0])(xs)
+        }),
+        ("grad layer_norm", |xs| {
+            let f = |x: &[Array]| {
+                let y = fast::layer_norm(&x[0], None, None, 1e-5);
+                Ok(y.square().multiply(&y).sum(..))
+            };
+            grad_flat(f, &[0])(xs)
+        }),
+        ("vmap var", |xs| {
+            let unbiased = VarOptions {
+                ddof: 1,
+                keepdims: false,
+            };
+            let f = move |x: &[Array]| Ok(vec![x[0].var_with(.., unbiased)]);
+            vmap_flat(f, &[], &[])(xs)
+        }),
+    ];
+    let mut tolerance = ops::CloseOptions::default();
+    (tolerance.atol, tolerance.equal_nan) = (1e-6, true);
+    let mut rng = Rng(23);
+    for device in devices() {
+        set_default_stream(Stream::default_for(device));
+        for (name, f) in cases {
+            let compiled = compile_flat_with(Options::default().shapeless(true), f);
+            let before = __trace_count();
+            for shape in [
+                [2, 4],
+                [3, 8],
+                [1, 1],
+                [3, 4],
+                [1, 4],
+                [1, 8],
+                [4, 1],
+                [8, 1],
+            ] {
+                let x = [rng.input(&shape, DType::F32)];
+                let got = compiled(&x).unwrap();
+                for (got, want) in got.iter().zip(&f(&x).unwrap()) {
+                    assert_eq!(got.shape(), want.shape(), "{name} {shape:?} {device:?}");
+                    let close = ops::allclose(got, want, tolerance);
+                    assert!(close.item::<bool>().unwrap(), "{name} {shape:?} {device:?}");
+                }
+            }
+            // One trace per pattern of size-1 axes; for those that hold sizes, a trace per
+            // shape after the first attempt.
+            let per_shape = [
+                "flatten",
+                "grad flatten",
+                "unflatten",
+                "flip",
+                "roll",
+                "last",
+                "searchsorted",
+                "grad take_along_axis",
+            ];
+            // The composition without a kernel reshapes.
+            let composed = ["hadamard", "conv1d"].contains(&name) && device != Device::gpu(0);
+            let want = if composed || per_shape.contains(&name) {
+                9
+            } else {
+                4
+            };
+            assert_eq!(__trace_count() - before, want, "{name} on {device:?}");
+        }
+    }
+}
+
+#[test]
+fn parts_of_complex_numbers_follow_the_shape() {
+    use nuvec_core::{Complex64, ops};
+    for device in devices() {
+        set_default_stream(Stream::default_for(device));
+        let f = compile_flat_with(Options::default().shapeless(true), |xs| {
+            Ok(vec![ops::imag(&xs[0]), ops::real(&xs[0])])
+        });
+        for n in [3, 5] {
+            let z = ops::full([n], 1.0).astype(DType::Complex64);
+            let parts = f(&[z.multiply(Complex64::new(2.0, f32::INFINITY))]).unwrap();
+            assert_eq!(parts[0].shape(), [n]);
+        }
+        let z = Array::from([Complex64::new(1.0, 2.0), Complex64::new(3.0, -4.0)]);
+        let parts = f(&[z]).unwrap();
+        assert_eq!(parts[0].to_vec::<f32>().unwrap(), [2.0, -4.0]);
+        assert_eq!(parts[1].to_vec::<f32>().unwrap(), [1.0, 3.0]);
+    }
+}
+
+/// A function whose trace holds the traced sizes is traced once per shape, also when the
+/// operation did nothing on the first one.
+#[test]
+fn operations_that_fix_a_shape_trace_once_per_shape() {
     let cases: [(&str, FlatFn); 3] = [
-        ("reshape", |xs| Ok(vec![xs[0].reshape([12]).exp()])),
+        ("reshape", |xs| Ok(vec![xs[0].reshape([3, 4]).exp()])),
         ("slice", |xs| Ok(vec![xs[0].i(0..2).exp()])),
-        ("broadcast_to", |xs| {
-            Ok(vec![xs[0].broadcast_to([2, 3, 4]).exp()])
+        ("searchsorted", |xs| {
+            let sorted = nuvec_core::ops::arange(0, xs[0].shape()[0], 1);
+            let sorted = sorted.add(xs[0].sum(..).multiply(0.0));
+            Ok(vec![nuvec_core::ops::searchsorted(
+                &sorted,
+                &array![1.5],
+                false,
+            )])
         }),
     ];
     for device in devices() {
         set_default_stream(Stream::default_for(device));
         for (name, f) in cases {
-            let x = Array::from_slice(&[0.5f32; 12], [3, 4]);
-            let err =
-                compile_flat_with(Options::default().shapeless(true), f)(std::slice::from_ref(&x))
-                    .unwrap_err()
-                    .to_string();
-            assert!(
-                err.contains(name) && err.contains("shapeless"),
-                "{name}: {err}"
-            );
-            // Without the option the same function compiles.
-            let shaped = compile_flat_with(Options::default(), f)(std::slice::from_ref(&x));
-            assert_eq!(bits(&shaped.unwrap()), bits(&f(&[x]).unwrap()));
+            let compiled = compile_flat_with(Options::default().shapeless(true), f);
+            let before = __trace_count();
+            for round in 0..2 {
+                for shape in [[3, 4], [4, 3], [2, 6]] {
+                    let x = [Array::from_slice(&[0.5f32; 12], shape)];
+                    let (got, want) = (compiled(&x).unwrap(), f(&x).unwrap());
+                    assert_eq!(bits(&got), bits(&want), "{name} {shape:?} round {round}");
+                }
+            }
+            // One attempt for every shape, then one trace each.
+            assert_eq!(__trace_count() - before, 4, "{name} on {device:?}");
         }
     }
 }
@@ -261,5 +422,5 @@ fn tree_and_stateful_entry_points() {
         want = want.add(x.multiply(2.0).sum(0));
     }
     assert_eq!(bits(&[acc]), bits(&[want]));
-    assert_eq!(__trace_count() - before, 1);
+    assert_eq!(__trace_count() - before, 2);
 }

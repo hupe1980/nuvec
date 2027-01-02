@@ -38,6 +38,8 @@ pub enum UnaryOp {
     Sigmoid,
     /// The complex conjugate (identity for real numbers).
     Conjugate,
+    /// The imaginary part of complex numbers, in float32.
+    Imag,
     /// The inverse error function.
     ErfInv,
     /// The error function (MLX's single-precision approximation).
@@ -88,9 +90,24 @@ impl UnaryOp {
             Self::Negative
                 | Self::Abs
                 | Self::Conjugate
+                | Self::Imag
                 | Self::Floor
                 | Self::Ceil
                 | Self::Round
+                | Self::BitwiseInvert
+        )
+    }
+
+    /// Whether the function takes complex numbers (MLX's set).
+    pub(crate) fn takes_complex(self) -> bool {
+        !matches!(
+            self,
+            Self::Sigmoid
+                | Self::ErfInv
+                | Self::Erf
+                | Self::Expm1
+                | Self::Floor
+                | Self::Ceil
                 | Self::BitwiseInvert
         )
     }
@@ -112,6 +129,7 @@ impl UnaryOp {
             Self::Tanh => "tanh",
             Self::Sigmoid => "sigmoid",
             Self::Conjugate => "conjugate",
+            Self::Imag => "imag",
             Self::ErfInv => "erfinv",
             Self::Erf => "erf",
             Self::Expm1 => "expm1",
@@ -385,8 +403,29 @@ pub enum Primitive {
     },
     /// Presented as a larger shape with zero strides. A view.
     Broadcast(Shape),
+    /// A row-contiguous input's elements presented with any shape and strides, which may
+    /// repeat elements or run backwards (MLX's `AsStrided`). A view.
+    AsStrided {
+        /// The output shape.
+        shape: Shape,
+        /// Elements between neighbours, per dimension.
+        strides: Vec<isize>,
+        /// The element the view starts at.
+        offset: isize,
+    },
     /// The input unchanged, but no gradient flows through it. A view.
     StopGradient,
+    /// The input's number of elements over `axes` (or its reciprocal), a scalar of `dtype`
+    /// (MLX's `NumberOfElements`). Recorded only while a shapeless `compile` traces; a
+    /// replay knows the shape and puts the value in its place.
+    NumberOfElements {
+        /// The counted axes, sorted.
+        axes: crate::shape::Shape,
+        /// One over the count.
+        inverted: bool,
+        /// The scalar's dtype.
+        dtype: DType,
+    },
     /// The input's bytes reinterpreted as `dtype` (MLX's `view`): the same shape when the
     /// element sizes agree, else the last dimension scaled by their ratio. A view of a
     /// row-contiguous input (or of equal element sizes); otherwise a copy, reinterpreted.
@@ -599,7 +638,9 @@ impl Primitive {
             Self::Transpose(_) => "transpose",
             Self::Slice { .. } => "slice",
             Self::Broadcast(_) => "broadcast_to",
+            Self::AsStrided { .. } => "as_strided",
             Self::StopGradient => "stop_gradient",
+            Self::NumberOfElements { .. } => "number_of_elements",
             Self::View(_) => "view",
             Self::ToFp8 => "to_fp8",
             Self::SortedOffsets { .. } => "sorted_offsets",
@@ -636,8 +677,8 @@ impl Primitive {
     }
 
     /// Whether the parameters hold sizes taken from the traced shapes, so a replay on other
-    /// shapes would be wrong (MLX's primitives without `output_shapes`): shapeless `compile`
-    /// rejects these. `Broadcast` is listed; shapeless `compile` re-derives its shape from
+    /// shapes would be wrong (MLX's primitives without `output_shapes`): `compile`
+    /// traces functions with these once per shape. `Broadcast` is listed; shapeless `compile` re-derives its shape from
     /// the operands it was broadcast against. `Attention` keeps kernel choices made for the
     /// traced lengths.
     pub fn fixes_shape(&self) -> bool {
@@ -647,6 +688,7 @@ impl Primitive {
             | Self::Slice { .. }
             | Self::SliceUpdate { .. }
             | Self::Broadcast(_)
+            | Self::AsStrided { .. }
             | Self::RandomBits { .. }
             | Self::Arange { .. }
             | Self::MetalKernel(_)
@@ -663,6 +705,7 @@ impl Primitive {
             | Self::Squeeze(_)
             | Self::ExpandDims(_)
             | Self::StopGradient
+            | Self::NumberOfElements { .. }
             | Self::View(_)
             | Self::ToFp8
             | Self::FromFp8(_)
@@ -749,19 +792,24 @@ impl Primitive {
                 let supported = match op {
                     UnaryOp::Negative => a.dtype() != DType::Bool,
                     UnaryOp::Abs | UnaryOp::Conjugate => true,
+                    UnaryOp::Imag => a.dtype() == DType::Complex64,
                     UnaryOp::BitwiseInvert => {
                         matches!(
                             a.dtype().category(),
                             Category::Bool | Category::Signed | Category::Unsigned
                         )
                     }
-                    _ => a.dtype().category() == Category::Float,
+                    op => match a.dtype().category() {
+                        Category::Float => true,
+                        Category::Complex => op.takes_complex(),
+                        _ => false,
+                    },
                 };
                 if !supported {
                     return Err(Error::unsupported_dtype(op.name(), a.dtype()));
                 }
                 let dtype = match (op, a.dtype()) {
-                    (UnaryOp::Abs, DType::Complex64) => DType::F32,
+                    (UnaryOp::Abs | UnaryOp::Imag, DType::Complex64) => DType::F32,
                     (_, d) => d,
                 };
                 computed(dtype, a.dims())
@@ -771,7 +819,7 @@ impl Primitive {
                 self.same_shape_and_dtype(a, b)?;
                 let category = a.dtype().category();
                 let unsupported = match op {
-                    BinaryOp::LogAddExp | BinaryOp::ArcTan2 => category != Category::Float,
+                    BinaryOp::ArcTan2 => category != Category::Float,
                     BinaryOp::LeftShift | BinaryOp::RightShift => {
                         !matches!(category, Category::Signed | Category::Unsigned)
                     }
@@ -779,16 +827,13 @@ impl Primitive {
                         category,
                         Category::Bool | Category::Signed | Category::Unsigned
                     ),
-                    BinaryOp::FloorDivide | BinaryOp::Power | BinaryOp::Remainder => {
+                    BinaryOp::FloorDivide | BinaryOp::Remainder => {
                         matches!(category, Category::Bool | Category::Complex)
                     }
-                    BinaryOp::Divide => !matches!(category, Category::Float | Category::Complex),
-                    BinaryOp::Maximum
-                    | BinaryOp::Minimum
-                    | BinaryOp::Less
-                    | BinaryOp::LessEqual
-                    | BinaryOp::Greater
-                    | BinaryOp::GreaterEqual => category == Category::Complex,
+                    BinaryOp::Power => category == Category::Bool,
+                    BinaryOp::Divide | BinaryOp::LogAddExp => {
+                        !matches!(category, Category::Float | Category::Complex)
+                    }
                     _ => false,
                 };
                 if unsupported {
@@ -847,6 +892,16 @@ impl Primitive {
                     }
                 }
             }
+            Self::NumberOfElements { axes, dtype, .. } => {
+                let [a] = self.arity::<1>(inputs)?;
+                if axes.iter().any(|&d| d >= a.ndim()) {
+                    return Err(Error::InvalidArgument(format!(
+                        "number_of_elements: axes {axes:?} for {} dimensions",
+                        a.ndim()
+                    )));
+                }
+                computed(*dtype, &[])
+            }
             Self::Squeeze(_) | Self::ExpandDims(_) => {
                 let [a] = self.arity::<1>(inputs)?;
                 let shape = self.unit_axes_shape(a.dims())?;
@@ -893,6 +948,36 @@ impl Primitive {
                     dtype: a.dtype(),
                     shape: len.as_slice().into(),
                     strides: Some(strides),
+                }
+            }
+            Self::AsStrided {
+                shape,
+                strides,
+                offset,
+            } => {
+                let [a] = self.arity::<1>(inputs)?;
+                if shape.len() != strides.len() || !a.flags().row_contiguous {
+                    return Err(Error::InvalidArgument(
+                        "as_strided: one stride per dimension of a contiguous array".into(),
+                    ));
+                }
+                // The elements lie between the sums of the negative and the positive steps.
+                let (mut low, mut high) = (*offset as i128, *offset as i128);
+                for (&n, &s) in shape.iter().zip(strides) {
+                    let reach = (n as i128 - 1) * s as i128;
+                    low += reach.min(0);
+                    high += reach.max(0);
+                }
+                if !shape.contains(&0) && (low < 0 || high >= a.size() as i128) {
+                    return Err(Error::InvalidArgument(format!(
+                        "as_strided: the view reaches elements {low} to {high} of an array of {}",
+                        a.size()
+                    )));
+                }
+                OutputSpec {
+                    dtype: a.dtype(),
+                    shape: shape.clone(),
+                    strides: Some(strides.as_slice().into()),
                 }
             }
             Self::Broadcast(shape) => {
@@ -1039,8 +1124,7 @@ impl Primitive {
                 }
                 let supported = match op {
                     ReduceOp::And | ReduceOp::Or => a.dtype() == DType::Bool,
-                    ReduceOp::Max | ReduceOp::Min => a.dtype() != DType::Complex64,
-                    ReduceOp::Sum | ReduceOp::Prod => true,
+                    _ => true,
                 };
                 if !supported {
                     return Err(Error::unsupported_dtype(self.name(), a.dtype()));
@@ -1056,9 +1140,6 @@ impl Primitive {
             }
             Self::ArgReduce { axis, .. } => {
                 let [a] = self.arity::<1>(inputs)?;
-                if a.dtype() == DType::Complex64 {
-                    return Err(Error::unsupported_dtype(self.name(), a.dtype()));
-                }
                 computed(DType::U32, &self.reduced_shape(a.dims(), &[*axis])?)
             }
             Self::GatherAxis { axis } => {
@@ -1102,15 +1183,6 @@ impl Primitive {
                         a.ndim()
                     )));
                 }
-                let ordered = matches!(
-                    self,
-                    Self::Sort { .. }
-                        | Self::ArgSort { .. }
-                        | Self::Scan {
-                            op: ScanOp::Max | ScanOp::Min,
-                            ..
-                        }
-                );
                 let float_only = matches!(
                     self,
                     Self::Scan {
@@ -1119,9 +1191,7 @@ impl Primitive {
                     }
                 );
                 let category = a.dtype().category();
-                if (ordered && category == crate::Category::Complex)
-                    || (float_only && category != crate::Category::Float)
-                {
+                if float_only && !matches!(category, Category::Float | Category::Complex) {
                     return Err(Error::unsupported_dtype(self.name(), a.dtype()));
                 }
                 let dtype = match self {

@@ -7,7 +7,7 @@
 use std::path::PathBuf;
 
 use nuvec::{Array, DType, Device, Stream, set_default_stream};
-use nuvec_lm::{GenerateOptions, generate, load_model};
+use nuvec_lm::{GenerateOptions, Sampler, generate, load_model};
 use nuvec_nn::RopeScaling;
 
 #[path = "common/fixture.rs"]
@@ -96,6 +96,37 @@ fn quantized_qwen2_with_biases_matches_mlx_lm() {
     check("qwen2_q4", 1e-2);
 }
 
+/// YaRN's factor after query and key norms in bfloat16, and LongRoPE's for the model's own
+/// maximum length.
+#[test]
+fn scaled_ropes_match_mlx_lm() {
+    check("qwen3_yarn_bf16", 2e-2);
+    check("llama_longrope_f32", 1e-4);
+}
+
+/// Seeded draws are mlx-lm's tokens.
+#[test]
+fn seeded_draws_match_mlx_lm() {
+    if !gpu() {
+        return;
+    }
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/draws.safetensors");
+    let file = nuvec_io::load_safetensors(&path).unwrap().tensors;
+    for dtype in ["f32", "bf16"] {
+        let logprobs = &file[&format!("{dtype}_logprobs")];
+        nuvec::random::seed(7);
+        let sampler = Sampler {
+            temperature: 0.8,
+            ..Default::default()
+        };
+        let got: Vec<u32> = (0..64)
+            .map(|_| sampler.sample(logprobs).unwrap().to_vec::<u32>().unwrap()[0])
+            .collect();
+        let want = file[&format!("{dtype}_tokens")].to_vec::<u32>().unwrap();
+        assert_eq!(got, want, "{dtype}");
+    }
+}
+
 /// Floating-point quantized checkpoints as `mlx_lm.convert --q-mode` writes them: dense
 /// mxfp4, nvfp4 and mxfp8, mixture-of-experts with 8-bit affine routers (a per-layer
 /// config) and nvfp4 experts with a global scale each; each layer's mode is recognised from
@@ -182,13 +213,11 @@ fn parameter_paths_are_distinct() {
         if !path.join("config.json").is_file() || !path.join("model.safetensors").is_file() {
             continue;
         }
-        if path
-            .file_name()
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .starts_with("dflash_")
-        {
+        let name = path.file_name().unwrap().to_str().unwrap();
+        if name.ends_with("_classifier") {
+            continue;
+        }
+        if name.starts_with("dflash_") {
             let e = load_model(&path).unwrap_err().to_string();
             assert!(e.contains("DFlashDrafter::load"), "{e}");
             continue;
@@ -1154,10 +1183,9 @@ fn sampler_filters_match_mlx_lm() {
     }
 }
 
-/// The compiled draw picks the token the uncompiled Gumbel-max formula picks with the same
-/// key, and each draw takes a new key from the thread's sequence.
+/// A draw is that of `random::categorical` on the scaled logits with the same key, and each draw takes a new key from the thread's sequence.
 #[test]
-fn compiled_categorical_draws_equal_the_formula_with_fresh_keys() {
+fn draws_take_fresh_keys() {
     use nuvec::random;
     use nuvec_lm::sample::categorical;
     if !gpu() {
@@ -1167,10 +1195,10 @@ fn compiled_categorical_draws_equal_the_formula_with_fresh_keys() {
         .reshape([1, 4096])
         .astype(DType::BF16);
     let formula = |key: &Array, t: f32| -> u32 {
-        let u = random::uniform(1e-30, 1.0, logits.shape(), DType::F32, key);
-        let g = u.log().negative().log().negative();
-        let scaled = logits.astype(DType::F32).multiply(1.0 / f64::from(t));
-        scaled.add(&g).argmax(-1).to_vec::<u32>().unwrap()[0]
+        let scaled = logits.multiply(1.0 / f64::from(t));
+        random::categorical(&scaled, -1, key)
+            .to_vec::<u32>()
+            .unwrap()[0]
     };
     for (i, t) in [0.7f32, 1.0, 1.3, 0.7, 2.0, 0.7].into_iter().enumerate() {
         // The key the compiled draw will take next.
@@ -1311,7 +1339,7 @@ fn speculative_decoding_keeps_penalized_output() {
             prompt: prompt.len(),
             tokens: plain.iter().map(|t| (t + 1) % 128).collect(),
         };
-        let (ids, _) = run(Box::new(wrong), DraftPolicy::Adaptive(3));
+        let (ids, _) = run(Box::new(wrong), DraftPolicy::Fixed(3));
         assert_eq!(ids, plain, "{name}: wrong drafts");
         let (ids, _) = run(Box::<PromptLookup>::default(), DraftPolicy::Auto);
         assert_eq!(ids, plain, "{name}: prompt lookup");
@@ -2789,8 +2817,8 @@ mod lora {
                 std::process::id()
             ));
             model.save_trainable(&path).unwrap();
-            let file = nuvec_io::load_safetensors(&path).unwrap();
-            let mut saved: Vec<&String> = file.tensors.keys().collect();
+            let file = nuvec_io::load_safetensors(&path).unwrap().tensors;
+            let mut saved: Vec<&String> = file.keys().collect();
             saved.sort();
             let mut want: Vec<&String> = trainable.iter().collect();
             want.sort();

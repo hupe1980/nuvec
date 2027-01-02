@@ -1,6 +1,8 @@
 //! Scores of given next tokens for many prompts, and the pass over rows of tokens that
 //! scores and embeddings share.
 
+use std::collections::HashSet;
+
 use crate::model::KvCache;
 use crate::{LocalModel, Model};
 use nuvec::{Array, DType, Error, Result, async_eval, ops};
@@ -116,7 +118,7 @@ impl Model {
         let mut begun = self.new_cache();
         if shared > 0 {
             crate::generate::prefill(self, &mut begun, &rows[0].as_ref()[..shared], PASS)?;
-            begun.iter_mut().for_each(KvCache::shrink);
+            begun.iter_mut().for_each(|c| c.shrink(&HashSet::new()));
         }
         let rest = |i: usize| &rows[i].as_ref()[shared..];
         let mut order: Vec<usize> = (0..rows.len()).collect();

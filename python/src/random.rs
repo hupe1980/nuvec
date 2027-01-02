@@ -59,6 +59,17 @@ pub(crate) fn key(seed: u64) -> PyResult<PyArr> {
     out(random::key(seed))
 }
 
+/// The current key of this thread's sequence; `_set_state` replaces it.
+#[pyfunction]
+pub(crate) fn _state() -> PyResult<PyArr> {
+    out(random::sequence_key())
+}
+
+#[pyfunction]
+pub(crate) fn _set_state(key: ArrayArg) {
+    random::set_sequence_key(key.0);
+}
+
 /// Seed the global PRNG.
 #[pyfunction]
 #[pyo3(signature = (seed))]
@@ -88,7 +99,7 @@ pub(crate) fn uniform(
     let key = key.map(|k| k.0);
     let scalar = |x: &Option<Operand>, default: f64| match x {
         None => Some(default),
-        Some(Operand(ScalarOrArray::Scalar(s))) => real(s),
+        Some(Operand(ScalarOrArray::Scalar(s), _)) => real(s),
         _ => None,
     };
     if let (Some(lo), Some(hi)) = (scalar(&low, 0.0), scalar(&high, 1.0)) {
@@ -120,7 +131,7 @@ pub(crate) fn normal(
     let key = key.map(|k| k.0);
     let scalar = |x: &Option<Operand>, default: f64| match x {
         None => Some(default),
-        Some(Operand(ScalarOrArray::Scalar(s))) => real(s),
+        Some(Operand(ScalarOrArray::Scalar(s), _)) => real(s),
         _ => None,
     };
     if let (Some(m), Some(s)) = (scalar(&loc, 0.0), scalar(&scale, 1.0)) {
@@ -161,8 +172,8 @@ pub(crate) fn truncated_normal(
         let b = ops::erf(&ops::divide(&hi, r2));
         let eps = ops::full(Vec::<i32>::new(), f64::from(f32::EPSILON)).astype(d);
         let u = uniform(
-            Some(Operand(ScalarOrArray::Array(ops::add(&a, &eps)))),
-            Some(Operand(ScalarOrArray::Array(ops::subtract(&b, &eps)))),
+            Some(Operand::from(ops::add(&a, &eps))),
+            Some(Operand::from(ops::subtract(&b, &eps))),
             shape,
             Some(DtypeArg(d)),
             key.map(ArrayArg),
@@ -294,7 +305,7 @@ pub(crate) fn categorical(
             "[categorical] At most one of shape or num_samples can be specified.",
         ));
     }
-    let mut logits = logits.0;
+    let logits = logits.0;
     let n = logits.ndim() as i32;
     let ax = if axis < 0 { axis + n } else { axis };
     if ax < 0 || ax >= n {
@@ -302,26 +313,14 @@ pub(crate) fn categorical(
     }
     let key = key.map(|k| k.0);
     let mut reduced: Vec<i32> = logits.shape().to_vec();
-    let classes = reduced.remove(ax as usize);
-    // MLX's sampling: the argmax of Gumbel noise plus the logits, the noise drawn with the
-    // classes inserted into the sample shape, so the bits match MLX's for the same key.
-    let out_shape = match (shape, num_samples) {
-        (Some(s), _) => s,
+    reduced.remove(ax as usize);
+    out(on(stream, || match (shape, num_samples) {
+        (Some(s), _) => random::categorical_shape(&logits, ax, s, key.as_ref()),
         (None, Some(k)) => {
-            let mut l = logits.shape().to_vec();
-            l.insert(ax as usize + 1, 1);
-            logits = ops::reshape(&logits, l);
             reduced.push(k);
-            reduced
+            random::categorical_shape(&ops::expand_dims(&logits, -1), ax, reduced, key.as_ref())
         }
-        (None, None) => reduced,
-    };
-    let offset = ax as usize + out_shape.len() + 1 - logits.ndim();
-    let mut gumbel_shape = out_shape;
-    gumbel_shape.insert(offset, classes);
-    out(on(stream, || {
-        let g = random::gumbel(gumbel_shape, DType::F32, key.as_ref());
-        ops::argmax(&ops::add(&g, &logits), offset as i32)
+        (None, None) => random::categorical(&logits, ax, key.as_ref()),
     }))
 }
 

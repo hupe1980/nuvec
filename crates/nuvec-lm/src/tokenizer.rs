@@ -335,6 +335,9 @@ fn o200k_match(chars: &[(usize, char)], i: usize, contractions: bool, digits: us
     spaces(chars, i)
 }
 
+/// The most a normalizer may multiply the length of a text by.
+const MAX_GROWTH: usize = 64;
+
 /// A SentencePiece-style tokenizer's normalizer step.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Normalize {
@@ -574,7 +577,6 @@ struct Added {
     /// Matches only between characters that are not part of a word.
     single_word: bool,
     /// A control token of the model, not a word of its output formats.
-    #[cfg(feature = "chat")]
     special: bool,
 }
 
@@ -588,7 +590,6 @@ impl Added {
             lstrip: flag("lstrip"),
             rstrip: flag("rstrip"),
             single_word: flag("single_word"),
-            #[cfg(feature = "chat")]
             special: flag("special"),
         }
     }
@@ -932,6 +933,19 @@ impl Tokenizer {
         if let Some(n) = file.get("normalizer").filter(|n| **n != Json::Null) {
             steps(n, &mut normalize)?;
         }
+        // Repeated replacements multiply a text's length: real ones turn a space into `▁`.
+        let mut growth = 1usize;
+        for step in &normalize {
+            if let Normalize::Replace(pattern, content) = step {
+                if pattern.is_empty() {
+                    return Err(invalid("Replace of an empty pattern"));
+                }
+                growth = growth.saturating_mul(content.len().div_ceil(pattern.len()).max(1));
+            }
+        }
+        if growth > MAX_GROWTH || normalize.len() > 64 {
+            return Err(invalid("the normalizer grows a text without bound"));
+        }
         let one_char = |s: Option<&str>| s.and_then(|s| s.chars().next()).unwrap_or('▁');
         let (mut metaspace, mut split) = (None, SplitOn::Nothing);
         let pre = file.get("pre_tokenizer").filter(|p| **p != Json::Null);
@@ -1105,6 +1119,11 @@ impl Tokenizer {
             }
             other => Err(invalid(format!("unsupported pre-tokenizer {other:?}"))),
         }
+    }
+
+    /// Whether `id` is a special token, such as `<|im_end|>`.
+    pub fn is_special(&self, id: u32) -> bool {
+        self.added.iter().any(|a| a.special && a.id == id)
     }
 
     /// The id of a token string (an added token's text or a byte-level vocabulary entry).
@@ -1862,6 +1881,31 @@ pub(crate) mod tests {
                 assert!(Tokenizer::from_json(&file).is_err(), "{text}");
             }
         }
+    }
+
+    #[test]
+    fn a_normalizer_that_multiplies_a_text_is_an_error() {
+        let unbounded = |steps: &[&str]| {
+            let steps: Vec<String> = steps
+                .iter()
+                .map(|content| {
+                    format!(
+                        r#"{{"type":"Replace","pattern":{{"String":"a"}},"content":"{content}"}}"#
+                    )
+                })
+                .collect();
+            let text = format!(
+                r#"{{"normalizer":{{"type":"Sequence","normalizers":[{}]}},
+                   "model":{{"type":"BPE","byte_fallback":true,"vocab":{{"a":0}},
+                   "merges":[]}}}}"#,
+                steps.join(",")
+            );
+            let made = Tokenizer::from_json(&json::parse(text.as_bytes()).unwrap());
+            made.is_err_and(|e| e.to_string().contains("grows a text without bound"))
+        };
+        let ten = "a".repeat(10);
+        assert!(!unbounded(&["▁"]) && !unbounded(&[&ten]));
+        assert!(unbounded(&[&ten, &ten]));
     }
 
     #[test]

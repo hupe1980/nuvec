@@ -378,12 +378,16 @@ fn variance(a: &Array, axes: &[usize], keepdims: bool, ddof: i32) -> Result<Arra
         imp::mean(&a, &isize_axes(axes), true)?
     };
     let d = imp::subtract(&a, &mu)?;
-    let v = mean_over(&imp::multiply(&d, &d)?, axes, keepdims)?;
+    // The squared distance from the mean: a real number, also for complex ones.
+    let (square, dtype) = match dtype {
+        DType::Complex64 => (imp::multiply(&d, &imp::conjugate(&d)?)?, DType::F32),
+        _ => (imp::multiply(&d, &d)?, dtype),
+    };
+    let v = mean_over(&imp::astype(&square, dtype)?, axes, keepdims)?;
     if ddof == 0 {
         return Ok(v);
     }
-    let n: f64 = axes.iter().map(|&d| a.dims()[d] as f64).product();
-    let n = imp::astype(&crate::creation::from_data(&[n], &[])?, dtype)?;
+    let n = imp::number_of_elements(&a, axes, false, dtype)?;
     let rest = imp::maximum(&imp::subtract(&n, f64::from(ddof))?, 0.0)?;
     imp::multiply(&v, &imp::divide(&n, &rest)?)
 }
@@ -762,15 +766,15 @@ fn split_at_op(
     axis: Option<i64>,
 ) -> Vec<Array> {
     Array::sticky_vec("split", at, &[a], indices.len() + 1, || {
-        let indices = indices
-            .iter()
-            .map(|&i| {
-                usize::try_from(i).map_err(|_| {
-                    Error::InvalidArgument(format!("split: index {i} must not be negative"))
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        crate::indexing::split_at(a, &indices, axes::given_axis(axis, a.ndim())?)
+        let axis = axes::given_axis(axis, a.ndim())?;
+        let n = a.dims()[crate::view::normalize_axis(axis, a.ndim())?] as i64;
+        // Negative positions count from the end, as in a slice.
+        let at = |&i: &i32| match i64::from(i) {
+            i if i < 0 => (i + n).max(0) as usize,
+            i => i as usize,
+        };
+        let indices: Vec<usize> = indices.iter().map(at).collect();
+        crate::indexing::split_at(a, &indices, axis)
     })
 }
 
@@ -1187,10 +1191,12 @@ pub fn block_masked_mm(
 #[track_caller]
 pub fn view(x: &Array, dtype: DType) -> Array {
     Array::sticky("view", Location::caller(), &[x], || {
-        Ok(
-            Array::from_op(crate::primitive::Primitive::View(dtype), vec![x.clone()])?
-                .swap_remove(0),
-        )
+        let bits = |d| Array::from_op_single(crate::primitive::Primitive::View(d), [x.clone()]);
+        // A bool is 0 or 1: any other byte is true.
+        match dtype == DType::Bool && x.dtype() != DType::Bool {
+            true => imp::not_equal(&bits(DType::U8)?, 0),
+            false => bits(dtype),
+        }
     })
 }
 
@@ -1248,6 +1254,13 @@ pub fn hadamard_transform(a: &Array, scale: Option<f32>) -> Array {
         }
         let n = a.dims().last().copied().unwrap_or(1);
         crate::hadamard::decompose(n)?;
+        if scale.is_none() && crate::transforms::dynamic_shape(a) {
+            // The size belongs to each call of the compiled function.
+            let y = hadamard_transform(a, Some(1.0));
+            let last = a.ndim().saturating_sub(1);
+            let share = imp::number_of_elements(a, &[last], true, y.dtype())?;
+            return imp::multiply(&y, &imp::sqrt(&share)?);
+        }
         let scale = scale.unwrap_or(1.0 / (n as f32).sqrt());
         let dtype = if a.dtype().category() == crate::Category::Float {
             a.dtype()
@@ -1839,7 +1852,7 @@ fn arange_in(
 #[track_caller]
 pub fn zeros_like(a: &Array) -> Array {
     Array::sticky("zeros_like", Location::caller(), &[a], || {
-        imp::broadcast_to(&imp::zeros(&[], a.dtype())?, a.dims())
+        imp::broadcast_like(&imp::zeros(&[], a.dtype())?, a)
     })
 }
 
@@ -1847,7 +1860,7 @@ pub fn zeros_like(a: &Array) -> Array {
 #[track_caller]
 pub fn ones_like(a: &Array) -> Array {
     Array::sticky("ones_like", Location::caller(), &[a], || {
-        imp::broadcast_to(&imp::ones(&[], a.dtype())?, a.dims())
+        imp::broadcast_like(&imp::ones(&[], a.dtype())?, a)
     })
 }
 
@@ -1857,7 +1870,7 @@ pub fn full_like(a: &Array, value: impl Into<ScalarOrArray>) -> Array {
     let value = value.into();
     Array::sticky("full_like", Location::caller(), &[a], || {
         let v = imp::astype(&operand(value.clone(), a.dtype())?, a.dtype())?;
-        imp::contiguous(&imp::broadcast_to(&v, a.dims())?)
+        imp::contiguous(&imp::broadcast_like(&v, a)?)
     })
 }
 
@@ -1943,7 +1956,8 @@ methods! {
         /// assert_eq!(array![1, 3].divide(2).to_vec::<f32>().unwrap(), [0.5, 1.5]);
         /// ```
         fn divide(&self, other: impl Into<ScalarOrArray>) -> Array;
-        /// Element-wise maximum; NaN propagates. Not defined for complex numbers.
+        /// Element-wise maximum; NaN propagates. Complex numbers compare by their real, then
+        /// their imaginary part.
         ///
         /// ```
         /// use nuvec_core::array;
@@ -1951,7 +1965,7 @@ methods! {
         /// assert_eq!(array![-1.0, 2.0].maximum(0.0).to_vec::<f32>().unwrap(), [0.0, 2.0]);
         /// ```
         fn maximum(&self, other: impl Into<ScalarOrArray>) -> Array;
-        /// Element-wise minimum; NaN propagates. Not defined for complex numbers.
+        /// Element-wise minimum; NaN propagates. Complex numbers compare as in `maximum`.
         fn minimum(&self, other: impl Into<ScalarOrArray>) -> Array;
         /// Element-wise `log(exp(self) + exp(other))`, computed stably, in floating point.
         fn logaddexp(&self, other: impl Into<ScalarOrArray>) -> Array;
@@ -1969,7 +1983,7 @@ methods! {
         fn floor_divide(&self, other: impl Into<ScalarOrArray>) -> Array;
         /// Element-wise `self` to the power `other` (MLX's `power`, Python's `**`), in the
         /// promoted dtype: `pow` for floats, repeated squaring for integers (wrapping; 0 for
-        /// a negative exponent, which MLX leaves undefined). Not defined for bool or complex.
+        /// a negative exponent, which MLX leaves undefined). Not defined for bool.
         /// The derivative in `other` is taken as 0 where `self ≤ 0`.
         ///
         /// ```

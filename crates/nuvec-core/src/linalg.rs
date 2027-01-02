@@ -141,17 +141,20 @@ pub fn lu_factor(a: &Array) -> [Array; 2] {
 }
 
 /// `(P, L, U)` with `A = L[P, :] @ U` (MLX's `lu`): `P` (uint32) a row permutation, `L`
-/// unit lower and `U` upper triangular.
+/// unit lower and `U` upper triangular. An `m × n` matrix gives `m × k` and `k × n` factors,
+/// `k = min(m, n)`.
 #[track_caller]
 pub fn lu(a: &Array) -> [Array; 3] {
     sticky_n("linalg::lu", &[a], || {
         let mut out = record(LinalgOp::LuFactor, vec![a.clone()])?;
         let packed = out.remove(0);
         let rows = out.remove(0);
-        let n = a.dims()[a.ndim() - 1] as i32;
-        let eye = ops::eye(n, None, 0, a.dtype());
-        let l = ops::tril(&packed, -1).add(&eye);
-        let u = ops::triu(&packed, 0);
+        // `L` is m × k and `U` k × n, with k = min(m, n).
+        let (m, n) = (a.dims()[a.ndim() - 2] as i32, a.dims()[a.ndim() - 1] as i32);
+        let k = m.min(n);
+        let eye = ops::eye(m, Some(k), 0, a.dtype());
+        let l = ops::tril(&packed.i((crate::Ellipsis, 0..k)), -1).add(&eye);
+        let u = ops::triu(&packed.i((crate::Ellipsis, 0..k, ..)), 0);
         // P[rows[k]] = k: the inverse permutation.
         let p = ops::argsort(&rows, -1).astype(DType::U32);
         Ok(vec![p.into_result()?, l.into_result()?, u.into_result()?])
@@ -167,7 +170,7 @@ pub fn cholesky(a: &Array, upper: bool) -> Array {
     })
 }
 
-/// `A⁻¹` (a singular matrix gives non-finite values).
+/// `A⁻¹`. An exactly singular matrix is an error when the result is evaluated.
 #[track_caller]
 pub fn inv(a: &Array) -> Array {
     sticky("linalg::inv", &[a], || {
@@ -175,7 +178,8 @@ pub fn inv(a: &Array) -> Array {
     })
 }
 
-/// The inverse of the lower (or `upper`) triangle of `a`.
+/// The inverse of the lower (or `upper`) triangle of `a`. A zero on the diagonal is an error
+/// when the result is evaluated.
 #[track_caller]
 pub fn tri_inv(a: &Array, upper: bool) -> Array {
     sticky("linalg::tri_inv", &[a], || {
@@ -214,6 +218,9 @@ pub fn pinv(a: &Array) -> Array {
         }
         let (m, n) = (a.dims()[nd - 2] as i32, a.dims()[nd - 1] as i32);
         let k = m.min(n);
+        if k == 0 {
+            return ops::zeros_like(&ops::swapaxes(a, -1, -2)).into_result();
+        }
         let [u, s, vt] = svd(a);
         let eps = if a.dtype() == DType::F64 {
             f64::EPSILON
@@ -361,6 +368,13 @@ fn trace_of_solve(a: &Array, t: &Array) -> Array {
 
 /// `(sign, log|det|)` from the LU factors.
 fn signed_log_det(a: &Array) -> Result<[Array; 2]> {
+    if let [.., m, n] = a.dims()
+        && m != n
+    {
+        return Err(Error::InvalidArgument(format!(
+            "linalg::slogdet: the matrices must be square, not {m}×{n}"
+        )));
+    }
     let mut out = record(LinalgOp::LuFactor, vec![a.clone()])?;
     let packed = out.remove(0);
     let pivots = out.remove(1);

@@ -5,6 +5,7 @@ use std::panic::Location;
 
 use super::{arrays_of, imp, isize_axes};
 use crate::axes::Axes;
+use crate::primitive::{Primitive, UnaryOp};
 use crate::scalar::ScalarOrArray;
 use crate::transforms::IntoResult;
 use crate::{Array, Category, DType, Error, Result, at_least_float};
@@ -189,9 +190,7 @@ pub fn imag(a: &Array) -> Array {
         if a.dtype() != DType::Complex64 {
             return imp::multiply(&imp::astype(a, DType::F32)?, 0.0);
         }
-        // imag(z) = re(−i·z)
-        let minus_i = crate::creation::from_data(&[crate::Complex64::new(0.0, -1.0)], &[])?;
-        imp::astype(&imp::multiply(a, &minus_i)?, DType::F32)
+        Array::from_op_single(Primitive::Unary(UnaryOp::Imag), [a.clone()])
     })
 }
 

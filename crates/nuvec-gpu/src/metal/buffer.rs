@@ -4,13 +4,13 @@ use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
-use objc2::rc::{Retained, autoreleasepool};
+use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{MTLBuffer, MTLDevice};
 
-use super::Device;
 use super::allocator::{Pool, Raw};
 use super::command::Fence;
+use super::{Device, autoreleasepool};
 use crate::{GpuError, Result};
 
 /// GPU memory in unified (shared) storage: the CPU reads and writes it in place.
@@ -68,7 +68,7 @@ impl Device {
     /// wiring.
     fn alloc_buffer(&self, len: usize, gpu: bool) -> Result<Buffer> {
         let pool = self.pool().clone();
-        let (raw, size, busy, ptr) = autoreleasepool(|_| {
+        let (raw, size, busy, ptr) = autoreleasepool(|| {
             Ok::<_, GpuError>(match pool.alloc(self.raw(), len, gpu)? {
                 Some((raw, size, busy)) => {
                     let ptr = raw.contents().cast();
@@ -103,7 +103,7 @@ impl Device {
     /// a `&[u8]` (undefined behaviour), and access past a truncated end raises `SIGBUS`.
     /// Map only files nothing writes while they are in use, such as model weights.
     pub fn map_file(&self, path: &std::path::Path) -> Result<Buffer> {
-        autoreleasepool(|_| self.map_file_now(path, None))
+        autoreleasepool(|| self.map_file_now(path, None))
     }
 
     /// [`Device::map_file`] for the bytes `offset..offset + len` of the file only: a page
@@ -115,7 +115,7 @@ impl Device {
         offset: usize,
         len: usize,
     ) -> Result<Buffer> {
-        autoreleasepool(|_| self.map_file_now(path, Some((offset, len))))
+        autoreleasepool(|| self.map_file_now(path, Some((offset, len))))
     }
 
     fn map_file_now(
@@ -535,7 +535,7 @@ impl Drop for Buffer {
         let Some(raw) = self.raw.take() else {
             return;
         };
-        autoreleasepool(|_| {
+        autoreleasepool(|| {
             if self.mapped {
                 // Metal unmaps the file once the last reference (ours or a command
                 // buffer's) is released.

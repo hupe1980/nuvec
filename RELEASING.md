@@ -3,7 +3,7 @@
 Rust, Python and JavaScript share the workspace version. Run `python3 scripts/checks/version.py` with Python 3.11+ to check the manifests and local packages in the workspace, JavaScript and YOLO Cargo lockfiles. This read-only check works offline. The site examples use their own published dependencies.
 
 1. Commit the release changes and concise user-facing notes under `## [Unreleased]` in `CHANGELOG.md`.
-2. For kernel, scheduler or model changes, run `just bench-parity --tier smoke --baseline "$previous" --out target/smoke.json` on the reference Mac in normal power mode on AC with other builds paused. The runner checks power and compiler activity around fresh workers. After interruption restore these conditions and use `--resume` with the same inputs. Probes can miss short bursts between samples. Verify the saved record with `just bench-validate --require-smoke "$previous" target/smoke.json`. Smoke and quick require at least 0.97× before rounding. A miss triggers one matched repeat of the section. Incomplete evidence exits with status 1. A confirmed regression exits with status 4. Fix it or obtain a release-owner exception and describe the cost in the changelog.
+2. Run `just bench-peer` on the reference Mac, with other programs closed, and put its table into the [benchmark page](site/content/docs/benchmarks.md). A cell below 0.97× in two sessions is a bug.
 3. On an Apple Silicon Mac, run `just release X.Y.Z`. It updates workspace versions and the changelog, runs CI with the Metal suites required (`NUVEC_REQUIRE_GPU=1`; GitHub's runners have no GPU), verifies all packages with a publish dry run, checks the public API, and creates the release commit and local tag.
 4. Push `main` and `vX.Y.Z` to `origin`. One release run checks the tagged commit's CI, the API, the Python distributions and the npm archive. It then writes `SHA256SUMS` and a CycloneDX SBOM, attests every file's provenance, publishes to crates.io, PyPI and npm through Trusted Publishing, and creates the GitHub release. If a registry fails, the release stays a draft titled "(incomplete)". Before announcing, verify the files with `sha256sum -c SHA256SUMS` and `gh attestation verify <file> --repo hupe1980/nuvec`.
 
@@ -61,39 +61,9 @@ Use the checkout and exact stable tag for the candidate being verified. Restore 
 
 The dedicated publisher has the GitHub environment `pypi` and OIDC permission. Configure [PyPI Trusted Publishing](https://docs.pypi.org/trusted-publishers/adding-a-publisher/) on project `nuvec` with owner `hupe1980`, repository `nuvec`, workflow `release.yml` and environment `pypi`. No PyPI API token is needed. Release candidates skip Python publication because the workspace uses the stable version number. Verify the PyPI files and attestations before announcing a stable release.
 
-## Reference measurements
+## Long checks
 
-Run one physical timing campaign at a time. For a tagged comparison, set `release` and `previous` to distinct version tags and use the pinned local checkpoints.
-
-```sh
-mkdir -p .qualification
-run=$(mktemp -d .qualification/run-XXXXXXXX)
-just qualify-mlx --preflight --nuvec-ref "$release" --out "$run/inputs.json"
-just qualify-mlx --nuvec-ref "$release" --out "$run/report.json"
-just bench-parity --tier quick --nuvec-ref "$release" --baseline "$previous" --out "$run/quick.json"
-just bench-validate --release-tag "$release" --require-quick "$previous" \
-  --numerics "$run/report.json" "$run/quick.json"
-```
-
-Keep each run directory until its evidence is archived. Preflight checks both numerical snapshots and the host without running inference. Only the full replay qualifies. Failed or interrupted runs retain completed cases. Use a fresh directory for a retry.
-
-Add `--publish` to the validator to archive a verified pair locally. Use `--fixture-only` with `qualify-mlx` for numerical checks without model weights. For allocator or indexing changes, run `just soak 1` and `just test-large` on a Mac with enough memory. [Benchmark guide](https://hupe1980.github.io/nuvec/docs/benchmarks/)
-
-### Classifier diagnostics
-
-Use the [paired classifier check](site/demo/README.md#compare-completed-predictions) for changes to packed inference, scheduling or host reads. Record the exact builds, batch and device. Keep the generation checks above. Calibrate with identical builds first. Treat order-dependent timings as inconclusive. Investigate any extra score readback or incorrect prediction. For a median time ratio above 1.03, repeat with reversed starting order before attributing a slowdown to a build.
-
-## Diagnose long decode on a release Mac
-
-For a completed Qwen3-30B-A3B-4bit 160-repeat comparison, set `record` to the printed `local replay` path. The private directory under `.qualification/paired-decode/` holds the exact record and two executables. Retain the whole directory through qualification. Only run binaries from your own trusted checkout. Use a quiet Mac on AC with normal power mode and the original software versions. The output directory must be new.
-
-```sh
-python3 scripts/bench_parity.py --check-replay "$record"
-just bench-parity --paired-decode "$record" "$attempt"
-just bench-validate --paired "$record" "$attempt/paired.json"
-```
-
-The first command verifies the local files offline. The replay runs 24 fresh processes in two sessions, each with six ordered MLX and nuvec pairs. Each process warms up before timing 128 tokens. Compare the median nuvec/MLX speed ratio in each session with 0.98. Two misses give `repeated_miss`, two passes give `stable`, and split or incomplete evidence gives `inconclusive`. Rust or Clang compiler activity sampled around a worker, or an unavailable probe, gives `inconclusive`. The validator exits successfully only for `stable`. Keep the original release verdict and all partial attempts.
+For allocator or indexing changes, run `just soak 1` and `just test-large` on a Mac with enough memory.
 
 ## Linux CUDA
 

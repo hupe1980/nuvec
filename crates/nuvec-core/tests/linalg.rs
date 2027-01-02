@@ -110,6 +110,16 @@ fn invalid_inputs_are_errors() {
             .eval()
             .is_err()
     );
+    // Singular matrices, not their leftover factors.
+    let singular = array![[1.0, 2.0], [2.0, 4.0]];
+    for x in [
+        linalg::inv(&singular),
+        linalg::inv(&ops::zeros([2, 2], DType::F64)),
+        linalg::tri_inv(&array![[2.0, 0.0], [1.0, 0.0]], false),
+    ] {
+        let e = x.eval().unwrap_err().to_string();
+        assert!(e.contains("singular"), "{e}");
+    }
     let e = linalg::inv(&Array::from(1.0f32)).eval().unwrap_err();
     assert!(e.to_string().contains("linalg::inv"), "{e}");
 }
@@ -380,4 +390,50 @@ fn only_a_one_dimensional_right_hand_side_is_a_vector() {
     assert!(linalg::solve(&a, &mat(2, 3, 1, DType::F32)).eval().is_err());
     let b = mat(3, 2, 1, DType::F32).expand_dims(0);
     assert_eq!(linalg::solve(&a, &b).shape(), [2, 3, 2]);
+}
+
+/// The singular vectors of an empty matrix are identities, never old memory.
+#[test]
+fn empty_matrices_have_identity_singular_vectors() {
+    for dtype in [DType::F32, DType::F64, DType::Complex64] {
+        for (m, n) in [(0, 3), (3, 0)] {
+            drop(ops::full([3, 3], 7.5).astype(dtype).eval());
+            if dtype != DType::Complex64 {
+                let inverse = linalg::pinv(&ops::zeros([m, n], dtype));
+                inverse.eval().unwrap();
+                assert_eq!(inverse.shape(), [n, m]);
+            }
+            let [u, s, vt] = linalg::svd(&ops::zeros([m, n], dtype));
+            assert_eq!(s.shape(), [0]);
+            for (x, k) in [(u, m), (vt, n)] {
+                let eye = ops::eye(k, None, 0, dtype);
+                assert!(ops::array_equal(&x, &eye, false).item::<bool>().unwrap());
+            }
+        }
+    }
+}
+
+/// `A = L[P, :] U` for tall and wide matrices, alone and in a batch.
+#[test]
+fn rectangular_lu() {
+    for dtype in [DType::F32, DType::F64] {
+        for (m, n) in [(5, 3), (3, 5), (1, 4), (4, 1)] {
+            let a = mat(2 * m, n, 7, dtype).reshape([2, m as i32, n as i32]);
+            let [p, l, u] = linalg::lu(&a);
+            let k = m.min(n) as i32;
+            assert_eq!(l.shape(), [2, m as i32, k]);
+            assert_eq!(u.shape(), [2, k, n as i32]);
+            assert_eq!(linalg::lu_factor(&a)[1].shape(), [2, k]);
+            for b in 0..2 {
+                let rows = ops::take(&l.i(b), &p.i(b), 0);
+                let error = max_abs(&rows.matmul(&u.i(b)).subtract(a.i(b)));
+                assert!(error < 1e-5, "{m}×{n}: {error}");
+            }
+        }
+    }
+    assert!(
+        linalg::slogdet(&mat(3, 2, 1, DType::F32))[0]
+            .eval()
+            .is_err()
+    );
 }

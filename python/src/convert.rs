@@ -130,8 +130,22 @@ impl Host {
         }
     }
 
-    fn build(self, shape: &[usize], dtype: Option<DType>) -> Array {
+    fn build(self, shape: &[usize], dtype: Option<DType>) -> PyResult<Array> {
         let dtype = dtype.unwrap_or_else(|| self.default_dtype());
+        // As in MLX, integers of 32 bits and more must fit, and shorter ones wrap around.
+        let range = match dtype {
+            DType::I32 => i64::from(i32::MIN)..=i64::from(i32::MAX),
+            DType::U32 => 0..=i64::from(u32::MAX),
+            DType::U64 => 0..=i64::MAX,
+            _ => i64::MIN..=i64::MAX,
+        };
+        if let Self::Int(x) = &self
+            && let Some(x) = x.iter().find(|x| !range.contains(x))
+        {
+            return Err(PyValueError::new_err(format!(
+                "Converting {x} to {dtype} would result in overflow."
+            )));
+        }
         macro_rules! typed {
             ($t:ty, $b:expr, $i:expr, $f:expr, $c:expr) => {{
                 let data: Vec<$t> = match self {
@@ -154,7 +168,7 @@ impl Host {
                 )
             };
         }
-        match dtype {
+        Ok(match dtype {
             DType::Bool => typed!(bool, |b| b, |i| i != 0, |f| f != 0.0, |c: Complex64| c.re
                 != 0.0
                 || c.im != 0.0),
@@ -189,7 +203,7 @@ impl Host {
                 |f| Complex64::new(f as f32, 0.0),
                 |c| c
             ),
-        }
+        })
     }
 }
 
@@ -264,6 +278,9 @@ impl Walker {
 }
 
 fn invalid_type(obj: &Bound<'_, PyAny>) -> PyErr {
+    if obj.is_none() {
+        return PyTypeError::new_err("expected an array or a number, not None");
+    }
     let ty = obj
         .get_type()
         .name()
@@ -280,14 +297,14 @@ fn scalar_array(obj: &Bound<'_, PyAny>, dtype: Option<DType>) -> PyResult<Option
         let v = obj.cast::<PyFloat>()?.value();
         return Ok(Some(match dtype {
             None | Some(DType::F32) => Array::from(v as f32),
-            Some(d) => Host::Float(vec![v]).build(&[], Some(d)),
+            Some(d) => Host::Float(vec![v]).build(&[], Some(d))?,
         }));
     }
     let mut host = Host::Bool(Vec::new());
     if !host.push(obj)? {
         return Ok(None);
     }
-    Ok(Some(host.build(&[], dtype)))
+    Ok(Some(host.build(&[], dtype)?))
 }
 
 /// A flat list that starts with a float, read straight into float32. `None` when it holds
@@ -339,7 +356,7 @@ pub(crate) fn to_array(obj: &Bound<'_, PyAny>, dtype: Option<DType>) -> PyResult
                 if w.shape.contains(&0) && dtype.is_none() {
                     w.host = Host::Float(Vec::new());
                 }
-                Ok(w.host.build(&w.shape, dtype))
+                w.host.build(&w.shape, dtype)
             }
             Err(Walk::Err(e)) => Err(e),
             Err(Walk::Stack) => {
@@ -451,10 +468,15 @@ fn from_numpy(obj: &Bound<'_, PyAny>, dtype: Option<DType>) -> PyResult<Array> {
             let v: Vec<u16> = typed.as_array().iter().copied().collect();
             Array::from_slice(v.reinterpret_cast::<bf16>(), &shape[..])
         }
-        (b'O', _) if shape.is_empty() => {
+        // Only an object array of the caller's: NumPy also makes one of whatever it cannot read.
+        (b'O', _) if shape.is_empty() && obj.cast::<PyUntypedArray>().is_ok() => {
             let item = arr.call_method0("item")?;
+            if item.cast::<PyUntypedArray>().is_ok() {
+                return Err(invalid_type(&item));
+            }
             return to_array(&item, dtype);
         }
+        (b'O', _) => return Err(invalid_type(obj)),
         _ => {
             return Err(PyValueError::new_err(format!(
                 "Invalid type {} received in array initialization.",
@@ -563,15 +585,73 @@ impl<'a, 'py> FromPyObject<'a, 'py> for ArrayArg {
     }
 }
 
-/// A binary operand argument.
-pub(crate) struct Operand(pub ScalarOrArray);
+/// A binary operand argument, and whether it came as another library's data (NumPy, a list).
+pub(crate) struct Operand(pub ScalarOrArray, pub(crate) bool);
+
+impl Operand {
+    pub(crate) fn new(obj: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let x = operand(obj)?;
+        let foreign = matches!(x, ScalarOrArray::Array(_)) && obj.cast::<PyArr>().is_err();
+        Ok(Self(x, foreign))
+    }
+
+    /// The operand next to `like`. Foreign data takes its dtype, as in MLX, unless that would
+    /// drop the fraction of a float or the imaginary part; scalars see [`weak`].
+    pub(crate) fn beside(self, like: &Array) -> ScalarOrArray {
+        match self {
+            Self(ScalarOrArray::Array(a), true) => {
+                let fits = rank(a.dtype()) <= rank(like.dtype());
+                ScalarOrArray::Array(match fits && a.dtype() != like.dtype() {
+                    true => a.astype(like.dtype()),
+                    false => a,
+                })
+            }
+            Self(x, _) => weak(like, x),
+        }
+    }
+
+    /// Both operands of an operation.
+    pub(crate) fn pair(a: Self, b: Self) -> (ScalarOrArray, ScalarOrArray) {
+        match (&a, &b) {
+            (Self(ScalarOrArray::Array(x), false), _) => {
+                let b = b.beside(x);
+                (a.0, b)
+            }
+            (_, Self(ScalarOrArray::Array(y), _)) => {
+                let a = a.beside(y);
+                (a, b.0)
+            }
+            (Self(ScalarOrArray::Array(x), true), _) => {
+                let b = b.beside(x);
+                (a.0, b)
+            }
+            _ => (a.0, b.0),
+        }
+    }
+}
+
+impl From<Array> for Operand {
+    fn from(a: Array) -> Self {
+        Self(ScalarOrArray::Array(a), false)
+    }
+}
+
+/// Booleans, integers, real and complex numbers in order.
+fn rank(dtype: DType) -> u8 {
+    match dtype {
+        DType::Bool => 0,
+        DType::F16 | DType::BF16 | DType::F32 | DType::F64 => 2,
+        DType::Complex64 => 3,
+        _ => 1,
+    }
+}
 
 impl<'a, 'py> FromPyObject<'a, 'py> for Operand {
     type Error = PyErr;
     const INPUT_TYPE: pyo3::inspect::PyStaticExpr = ArrayArg::INPUT_TYPE;
 
     fn extract(obj: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
-        operand(&obj).map(Self)
+        Self::new(&obj)
     }
 }
 

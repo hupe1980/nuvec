@@ -32,7 +32,7 @@ Apple Silicon (M1 or later) with macOS 15 or newer.
 
 ## Does nuvec run on Linux?
 
-Yes. Rust and Python use the NVIDIA GPU by default if [CUDA is ready](@/docs/gpu.md#does-nuvec-support-cuda), which takes only the driver, and the CPU otherwise. Arrays, gradients and [language models](@/docs/llm.md) run on both. Check available devices with `python -m nuvec` or `nuvec::device_report()`.
+Yes. Rust and Python use the NVIDIA GPU by default if [CUDA is ready](@/docs/cuda.md), which takes only the driver, and the CPU otherwise. Arrays, gradients and [language models](@/docs/llm.md) run on both. Check available devices with `python -m nuvec` or `nuvec::device_report()`.
 
 ## Can I use it from Python?
 
@@ -56,7 +56,7 @@ Yes. A schema, a regular expression or a grammar [constrains the output](@/docs/
 
 ## Can I train models?
 
-Use [`nuvec::data::Batches`](@/docs/io.md#how-do-i-batch-training-arrays) to shuffle arrays or stream NumPy files. Define layers and optimizers with `nuvec::nn` and `nuvec::optimizers` and compile training steps with `compile_mut`. For a language model, `nuvec lora` supports LoRA, DoRA and full fine-tuning on text, chat or completion data. [Fine-tuning](@/docs/llm.md#fine-tuning)
+Use [`nuvec::data::Batches`](@/docs/io.md#how-do-i-batch-training-arrays) to shuffle arrays or stream NumPy files. Define layers and optimizers with `nuvec::nn` and `nuvec::optimizers` and compile training steps with `compile_mut`. For a language model, `nuvec lora` supports LoRA, DoRA and full fine-tuning on text, chat or completion data. [Fine-tuning](@/docs/fine-tuning.md)
 
 ## Is the API stable?
 

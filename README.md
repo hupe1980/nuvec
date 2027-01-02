@@ -29,7 +29,7 @@ uvx nuvec run mlx-community/Qwen3-0.6B-4bit "Write a haiku about Rust"
 | Package | Use it to |
 |---|---|
 | Rust: `cargo add nuvec` | Put models and arrays into an app. Everything below is available |
-| Python: `pip install nuvec` | Run code written for `mlx.core`, `mlx.nn` and mlx-lm, on macOS and Linux |
+| Python: `pip install nuvec` | Run code written for `mlx.core` and `mlx.nn`, and mlx-lm's `load`, `generate`, `stream_generate` and `batch_generate`, on macOS and Linux |
 | Node.js: `npm install nuvec` | Run language models and speech recognition from JavaScript |
 | Browser: `npm install nuvec` | Run Qwen3-0.6B and small networks on the visitor's device |
 
@@ -39,7 +39,7 @@ uvx nuvec run mlx-community/Qwen3-0.6B-4bit "Write a haiku about Rust"
 
 | Environment | Where the computation runs |
 |---|---|
-| Rust and Python | CPU, [Metal on Apple Silicon](https://hupe1980.github.io/nuvec/docs/gpu/#do-i-need-a-metal-feature-in-cargo) or [CUDA](https://hupe1980.github.io/nuvec/docs/gpu/#does-nuvec-support-cuda) on Linux |
+| Rust and Python | CPU, [Metal on Apple Silicon](https://hupe1980.github.io/nuvec/docs/gpu/#do-i-need-a-metal-feature-in-cargo) or [CUDA](https://hupe1980.github.io/nuvec/docs/cuda/) on Linux |
 | Browser | Wasm for CPU arrays and gradients. WebGPU for inference, including [four-bit classifiers](https://hupe1980.github.io/nuvec/docs/javascript/#run-a-four-bit-digit-classifier) and [Qwen3](https://hupe1980.github.io/nuvec/docs/javascript/#run-qwen3-in-a-browser) |
 | Node.js | Wasm on CPU. [Metal or CUDA](javascript/README.md#run-on-metal-or-cuda-in-nodejs) for dense layers, attention and final softmax, and for [language models](javascript/README.md#how-do-i-run-a-language-model-in-nodejs) and [speech recognition](javascript/README.md#how-do-i-transcribe-speech-in-nodejs) |
 
@@ -78,7 +78,7 @@ const [value, gradient] = nv.valueAndGrad(a => a.multiply(a).sum())(x);
 console.log(value.item(), gradient.toList()); // 14 [2, 4, 6]
 ```
 
-Gradients run on CPU. For WebGPU inference, [load the CPU runtime on demand](javascript/README.md#how-do-i-avoid-downloading-the-cpu-runtime-for-webgpu) or [share Safetensors weights across languages](https://hupe1980.github.io/nuvec/docs/io/#how-do-i-share-weights-across-languages).
+Gradients run on CPU. For WebGPU inference, [load the CPU runtime on demand](https://hupe1980.github.io/nuvec/docs/javascript/#how-do-i-avoid-downloading-the-cpu-runtime-for-webgpu) or [share Safetensors weights across languages](https://hupe1980.github.io/nuvec/docs/io/#how-do-i-share-weights-across-languages).
 
 ## Rust quick start
 
@@ -116,11 +116,7 @@ Fit the same dense layer in [Rust](https://hupe1980.github.io/nuvec/docs/neural-
 
 [Transcribe speech](https://hupe1980.github.io/nuvec/docs/speech/) with Parakeet-TDT or Whisper: text, segments and word times from Rust, Python, Node.js or `nuvec transcribe meeting.wav`.
 
-[Search your own texts](https://hupe1980.github.io/nuvec/docs/llm/#how-do-i-search-my-own-texts) with Qwen3-Embedding: `model.embed(texts)` in Rust, Python and Node.js. `model.score(prompts, answers)` [reranks](https://hupe1980.github.io/nuvec/docs/llm/#how-do-i-rerank-passages) what you found, or [classifies](https://hupe1980.github.io/nuvec/docs/llm/#how-do-i-classify-text-with-a-language-model) texts, without generating.
-
-On CPU, [four-bit projections](https://hupe1980.github.io/nuvec/docs/quantization/) can decode a single float32 or bfloat16 row directly from packed weights. On NVIDIA, [every model family runs](https://hupe1980.github.io/nuvec/docs/llm/#run-a-model-on-cuda) on the GPU by default.
-
-[Load a named dense layer](https://hupe1980.github.io/nuvec/docs/neural-networks/#how-do-i-load-a-named-dense-layer) from the same Safetensors file in Rust, Python and JavaScript.
+[Search your own texts](https://hupe1980.github.io/nuvec/docs/embeddings/#how-do-i-search-my-own-texts) with Qwen3-Embedding: `model.embed(texts)` in Rust, Python and Node.js. `model.score(prompts, answers)` [reranks](https://hupe1980.github.io/nuvec/docs/embeddings/#how-do-i-rerank-passages) what you found, or [classifies](https://hupe1980.github.io/nuvec/docs/embeddings/#how-do-i-classify-text-with-a-language-model) texts, without generating. [BERT and DeBERTa cross-encoders](https://hupe1980.github.io/nuvec/docs/embeddings/#how-do-i-run-a-bert-or-deberta-cross-encoder) rank passages or check whether a claim follows from a text.
 
 One crate holds everything: arrays and transforms, [`nuvec::nn` and `nuvec::optimizers`](https://hupe1980.github.io/nuvec/docs/neural-networks/), [`nuvec::lm`](https://hupe1980.github.io/nuvec/docs/llm/) for local checkpoints, [batched requests](https://hupe1980.github.io/nuvec/docs/serving/) and LoRA training, and [`nuvec::speech`](https://hupe1980.github.io/nuvec/docs/speech/). It also installs the `nuvec` command:
 
@@ -146,7 +142,7 @@ fn main() -> nuvec::Result<()> {
 }
 ```
 
-`LocalModel::open` loads a local directory or cached model without network access. `stream_chat` gives the answer as it is generated, with the model's [reasoning and tool calls](https://hupe1980.github.io/nuvec/docs/llm/#how-do-i-get-reasoning-and-tool-calls) apart from the text, and `generate_text` completes a text. A `Grammar` gives [output that fits a JSON schema](https://hupe1980.github.io/nuvec/docs/llm/#how-do-i-get-output-that-fits-a-schema). To hide a delimiter, pass `--stop "<END>"` to the generate example. [Stop strings and streaming latency](https://hupe1980.github.io/nuvec/docs/llm/#stop-strings-and-streaming-latency)
+`LocalModel::open` loads a local directory or cached model without network access. `stream_chat` gives the answer as it is generated, with the model's [reasoning and tool calls](https://hupe1980.github.io/nuvec/docs/llm/#how-do-i-get-reasoning-and-tool-calls) apart from the text, and `generate_text` completes a text. A `Grammar` gives [output that fits a JSON schema](https://hupe1980.github.io/nuvec/docs/llm/#how-do-i-get-output-that-fits-a-schema). To hide a delimiter, pass `--stop "<END>"` to `nuvec run`. [Stop strings and streaming latency](https://hupe1980.github.io/nuvec/docs/llm/#how-do-i-stop-generation-early)
 
 ## Which device will run my arrays?
 
@@ -157,14 +153,10 @@ Run `python -m nuvec` or call `nuvec::device_report()` in Rust. [Choose a device
 | `metal` | yes | Apple Silicon GPU |
 | `accelerate` | yes | Apple's BLAS and LAPACK on the CPU |
 | `lm` | yes | `nuvec::lm` and the `nuvec` command |
-| `cuda` | yes | [NVIDIA GPUs](https://hupe1980.github.io/nuvec/docs/gpu/#does-nuvec-support-cuda) on Linux |
+| `cuda` | yes | [NVIDIA GPUs](https://hupe1980.github.io/nuvec/docs/cuda/) on Linux |
 | `jaccl` | | [RDMA over Thunderbolt 5](https://hupe1980.github.io/nuvec/docs/distributed/) between Macs |
 
 To [serve many requests](https://hupe1980.github.io/nuvec/docs/serving/) from one model, make a `Batch` (`model.batch()` in Python and Node.js). It has the model's methods, runs the requests of all threads together and reads shared prompts once.
-
-### Reuse packed weights
-
-Check four-bit packing with `python -m nuvec --check cpu --workload packed`. In JavaScript, [load named four-bit layers from one file](javascript/README.md#load-several-packed-layers-from-one-file), chain them with `nn.Sequential` and append [`softmax()`](javascript/README.md#how-do-i-get-class-probabilities) for class probabilities. [Measure the batch-size tradeoff](https://hupe1980.github.io/nuvec/docs/benchmarks/#which-command-measures-what) on your device.
 
 ## Building and testing
 
@@ -174,9 +166,9 @@ cd nuvec
 just ci
 ```
 
-Install `just`, `cargo-deny`, `jq` and nightly Miri; rustup selects the pinned compiler. `just msrv` [builds a separate consumer on the minimum compiler](https://hupe1980.github.io/nuvec/docs/getting-started/#how-do-i-check-compiler-compatibility). On macOS, `xcodebuild -downloadComponent MetalToolchain` lets the build precompile shaders; `NUVEC_REQUIRE_METALLIB=1` makes that mandatory and [avoids a slow first GPU request](https://hupe1980.github.io/nuvec/docs/llm/#first-gpu-request).
+Install `just`, `cargo-deny`, `jq` and nightly Miri; rustup selects the pinned compiler. `just msrv` [builds a separate consumer on the minimum compiler](https://hupe1980.github.io/nuvec/docs/getting-started/#how-do-i-check-compiler-compatibility). On macOS, `xcodebuild -downloadComponent MetalToolchain` lets the build precompile shaders; `NUVEC_REQUIRE_METALLIB=1` makes that mandatory and [avoids a slow first GPU request](https://hupe1980.github.io/nuvec/docs/gpu/#how-does-work-reach-the-metal-gpu).
 
-[Contributing](CONTRIBUTING.md) · [Testing guide](https://hupe1980.github.io/nuvec/docs/testing/) · [Benchmarks](https://hupe1980.github.io/nuvec/docs/benchmarks/) · [Script guide](scripts/README.md) · [CUDA comparisons](https://hupe1980.github.io/nuvec/docs/gpu/#how-do-i-compare-two-cuda-builds-with-mlx)
+[Contributing](CONTRIBUTING.md) · [Testing guide](https://hupe1980.github.io/nuvec/docs/testing/) · [Benchmarks](https://hupe1980.github.io/nuvec/docs/benchmarks/) · [Script guide](scripts/README.md)
 
 ## API stability
 

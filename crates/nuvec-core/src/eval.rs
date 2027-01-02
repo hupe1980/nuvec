@@ -140,6 +140,7 @@ impl Scheduled {
             match primitive {
                 Primitive::Transpose(_)
                 | Primitive::Broadcast(_)
+                | Primitive::AsStrided { .. }
                 | Primitive::StopGradient
                 | Primitive::Slice { .. } => true,
                 Primitive::Reshape(_) | Primitive::Squeeze(_) | Primitive::ExpandDims(_) => {
@@ -963,6 +964,11 @@ fn view_outputs(primitive: &Primitive, operands: &[Operand<'_>]) -> Result<Optio
         | Primitive::Broadcast(_)
         | Primitive::StopGradient
         | Primitive::Depends { .. } => share(operands[0].1.offset),
+        Primitive::AsStrided { shape, offset, .. } => {
+            // An empty view has no first element.
+            let start = if shape.contains(&0) { 0 } else { *offset };
+            share(operands[0].1.offset + start)
+        }
         Primitive::Slice { .. } => {
             let (meta, data) = operands[0];
             let (_, delta) =
@@ -1159,8 +1165,13 @@ fn cpu(primitive: &Primitive, operands: &[Operand<'_>]) -> Result<Vec<Data>> {
         | Primitive::ExpandDims(_)
         | Primitive::Copy
         | Primitive::View(_) => new(kernels::contiguous(operands[0].0, operands[0].1)?),
+        // Recorded on `compile`'s placeholders only, which are never evaluated.
+        Primitive::NumberOfElements { .. } => Err(Error::InvalidArgument(
+            "number_of_elements: only a shapeless trace records it".into(),
+        )),
         Primitive::Transpose(_)
         | Primitive::Broadcast(_)
+        | Primitive::AsStrided { .. }
         | Primitive::Slice { .. }
         | Primitive::StopGradient
         | Primitive::Depends { .. }

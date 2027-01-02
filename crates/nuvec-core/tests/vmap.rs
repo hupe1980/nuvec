@@ -294,10 +294,11 @@ fn mlx_edge_cases_and_errors() {
         x.clone()
     ])));
     assert!(invalid(vmap_flat(add2, &[], &[])(&[x.clone(), ones3])));
-    assert!(invalid(vmap_flat(add2, &[Some(2), None], &[])(&[
-        x.clone(),
-        x.clone()
-    ])));
+    let beyond = vmap_flat(add2, &[Some(2), None], &[])(&[x.clone(), x.clone()]);
+    assert!(matches!(
+        beyond.unwrap_err().kind(),
+        Some(OpErrorKind::InvalidAxis { axis: 2, ndim: 2 })
+    ));
     assert!(invalid(vmap_flat(add2, &[Some(0)], &[])(&[
         x.clone(),
         x.clone()

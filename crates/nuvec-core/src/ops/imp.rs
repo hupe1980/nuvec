@@ -40,21 +40,11 @@ pub(crate) fn binary(op: BinaryOp, a: &Array, b: &Array) -> Result<Array> {
         // MLX shifts booleans as uint8.
         dtype = DType::U8;
     }
-    let ordered = matches!(
+    let real = matches!(
         op,
-        BinaryOp::Maximum
-            | BinaryOp::Minimum
-            | BinaryOp::LogAddExp
-            | BinaryOp::FloorDivide
-            | BinaryOp::Remainder
-            | BinaryOp::Power
-            | BinaryOp::ArcTan2
-            | BinaryOp::Less
-            | BinaryOp::LessEqual
-            | BinaryOp::Greater
-            | BinaryOp::GreaterEqual
+        BinaryOp::FloorDivide | BinaryOp::Remainder | BinaryOp::ArcTan2
     );
-    if ordered && dtype == DType::Complex64 {
+    if real && dtype == DType::Complex64 {
         return Err(Error::unsupported_dtype(op.name(), dtype));
     }
     let shape = view::broadcast_shapes(op.name(), a.dims(), b.dims())?;
@@ -87,21 +77,21 @@ binary_fn! {
     multiply => Multiply;
     /// Element-wise true division `a / b`. Integer operands are promoted to floating point.
     divide => Divide;
-    /// Element-wise maximum; NaN propagates. Not defined for complex numbers.
+    /// Element-wise maximum; NaN propagates.
     maximum => Maximum;
-    /// Element-wise minimum; NaN propagates. Not defined for complex numbers.
+    /// Element-wise minimum; NaN propagates.
     minimum => Minimum;
     /// Element-wise `a == b` as a bool array.
     equal => Equal;
     /// Element-wise `a != b` as a bool array.
     not_equal => NotEqual;
-    /// Element-wise `a < b` as a bool array. Not defined for complex numbers.
+    /// Element-wise `a < b` as a bool array.
     less => Less;
-    /// Element-wise `a <= b` as a bool array. Not defined for complex numbers.
+    /// Element-wise `a <= b` as a bool array.
     less_equal => LessEqual;
-    /// Element-wise `a > b` as a bool array. Not defined for complex numbers.
+    /// Element-wise `a > b` as a bool array.
     greater => Greater;
-    /// Element-wise `a >= b` as a bool array. Not defined for complex numbers.
+    /// Element-wise `a >= b` as a bool array.
     greater_equal => GreaterEqual;
 }
 
@@ -119,9 +109,8 @@ pub(crate) fn unary(op: UnaryOp, a: &Array) -> Result<Array> {
     }
     let unsupported = match op {
         UnaryOp::Negative => dtype == DType::Bool,
-        UnaryOp::Abs | UnaryOp::Conjugate => false,
-        UnaryOp::BitwiseInvert => matches!(dtype.category(), Category::Float | Category::Complex),
-        _ => dtype == DType::Complex64,
+        UnaryOp::BitwiseInvert if dtype.category() == Category::Float => true,
+        op => dtype == DType::Complex64 && !op.takes_complex(),
     };
     if unsupported {
         return Err(Error::unsupported_dtype(op.name(), dtype));
@@ -138,12 +127,17 @@ pub(crate) fn conjugate(a: &Array) -> Result<Array> {
 }
 
 /// Element-wise sign: `-1`, `0` or `1` in `a`'s dtype, as MLX's `sign` (`(a > 0) - (a < 0)`,
-/// so NaN gives 0). Unsigned integers and booleans give `a != 0`. Complex numbers are not
-/// supported.
+/// so NaN gives 0). Unsigned integers and booleans give `a != 0`, complex numbers
+/// `a / |a|`.
 pub(crate) fn sign(a: &Array) -> Result<Array> {
     let dtype = a.dtype();
     match dtype.category() {
-        Category::Complex => Err(Error::unsupported_dtype("sign", dtype)),
+        Category::Complex => {
+            let a = stop_gradient(a)?;
+            let magnitude = abs(&a)?;
+            let unit = divide(&a, &astype(&magnitude, dtype)?)?;
+            where_(equal(&magnitude, 0)?, 0, &unit)
+        }
         Category::Bool | Category::Unsigned => astype(&greater(a, 0)?, dtype),
         _ => subtract(
             astype(&greater(a, 0)?, dtype)?,
@@ -328,12 +322,16 @@ pub(crate) fn astype(a: &Array, dtype: DType) -> Result<Array> {
 /// The same elements in another shape; one dimension may be `-1` (inferred). Shares the
 /// data when the layout permits, otherwise copies.
 pub(crate) fn reshape(a: &Array, shape: &[isize]) -> Result<Array> {
+    if a.ndim() == 1 && shape == [-1] {
+        return Ok(a.clone());
+    }
     let shape = view::infer_shape(a.size(), shape)?;
     reshape_to(a, shape)
 }
 
 pub(crate) fn reshape_to(a: &Array, shape: Shape) -> Result<Array> {
-    if a.dims() == shape.as_slice() {
+    // On other lengths the same sizes can be another shape.
+    if a.dims() == shape.as_slice() && !crate::transforms::dynamic_shape(a) {
         return Ok(a.clone());
     }
     single(Primitive::Reshape(shape), [a.clone()])
@@ -356,7 +354,11 @@ pub(crate) fn slice(a: &Array, args: &[SliceArg]) -> Result<Array> {
         .iter()
         .zip(a.dims())
         .all(|(d, &n)| d.start == 0 && d.step == 1 && d.len == n);
-    if full {
+    // On other shapes only `..` keeps every element.
+    let same = |a: &Array| {
+        args.iter().all(|s| *s == SliceArg::full()) || !crate::transforms::dynamic_shape(a)
+    };
+    if full && same(a) {
         return Ok(a.clone());
     }
     let primitive = Primitive::Slice {
@@ -477,16 +479,12 @@ fn reduction(
     dtype: DType,
 ) -> Result<Array> {
     let axes = normalize_axes(a, axes)?;
-    if matches!(op, ReduceOp::Max | ReduceOp::Min) {
-        if a.dtype() == DType::Complex64 {
-            return Err(Error::unsupported_dtype(op.name(), a.dtype()));
-        }
-        if axes.iter().any(|&d| a.dims()[d] == 0) {
-            return Err(Error::InvalidArgument(format!(
-                "{}: cannot reduce a zero-length axis (no identity)",
-                op.name()
-            )));
-        }
+    let ordered = matches!(op, ReduceOp::Max | ReduceOp::Min);
+    if ordered && axes.iter().any(|&d| a.dims()[d] == 0) {
+        return Err(Error::InvalidArgument(format!(
+            "{}: cannot reduce a zero-length axis (no identity)",
+            op.name()
+        )));
     }
     let a = astype(a, dtype)?;
     if axes.is_empty() {
@@ -548,18 +546,42 @@ pub(crate) fn any(a: &Array, axes: &[isize], keepdims: bool) -> Result<Array> {
 /// Mean over `axes` (empty = all), in at least float32. Empty reductions are NaN.
 pub(crate) fn mean(a: &Array, axes: &[isize], keepdims: bool) -> Result<Array> {
     let dtype = at_least_float(a.dtype());
-    let count: usize = normalize_axes(a, axes)?
-        .iter()
-        .map(|&d| a.dims()[d])
-        .product();
-    let scale = scalar(1.0 / count as f64, dtype)?;
+    let scale = number_of_elements(a, &normalize_axes(a, axes)?, true, dtype)?;
     multiply(&sum(a, axes, keepdims)?, &scale)
 }
 
-fn arg_reduction(op: ArgReduceOp, a: &Array, axis: Option<isize>, keepdims: bool) -> Result<Array> {
-    if a.dtype() == DType::Complex64 {
-        return Err(Error::unsupported_dtype(op.name(), a.dtype()));
+/// The number of elements of `a` over `axes` (sorted), or its reciprocal, as a scalar: a
+/// constant, or the recorded count while a shapeless `compile` traces `a`.
+pub(crate) fn number_of_elements(
+    a: &Array,
+    axes: &[usize],
+    inverted: bool,
+    dtype: DType,
+) -> Result<Array> {
+    if crate::transforms::dynamic_shape(a) {
+        let axes = axes.into();
+        return single(
+            Primitive::NumberOfElements {
+                axes,
+                inverted,
+                dtype,
+            },
+            [a.clone()],
+        );
     }
+    crate::graph::element_count(a.dims(), axes, inverted, dtype)
+}
+
+/// `a` broadcast to `like`'s shape. While a shapeless `compile` traces, a selection: an
+/// element-wise operation, whose replay follows `like`.
+pub(crate) fn broadcast_like(a: &Array, like: &Array) -> Result<Array> {
+    if a.dtype() == like.dtype() && crate::transforms::dynamic_shape(like) {
+        return where_(&scalar(1.0, DType::Bool)?, a, like);
+    }
+    broadcast_to(a, like.dims())
+}
+
+fn arg_reduction(op: ArgReduceOp, a: &Array, axis: Option<isize>, keepdims: bool) -> Result<Array> {
     let Some(axis) = axis else {
         // Over the flattened array; with keepdims the result has one size-1 dimension per
         // input dimension.
@@ -607,6 +629,12 @@ pub(crate) fn matmul(a: &Array, b: &Array) -> Result<Array> {
 /// `addmm`. On the GPU it is one kernel (the GEMM's epilogue), so `Linear` layers use it for
 /// their bias.
 pub(crate) fn addmm(c: &Array, a: &Array, b: &Array, alpha: f32, beta: f32) -> Result<Array> {
+    if beta == 0.0 {
+        // As in BLAS, `c` is not read: its NaNs do not reach the result.
+        let dtype = promote_types(promote_types(a.dtype(), b.dtype()), c.dtype());
+        let y = multiply(&product(&astype(a, dtype)?, b, None)?, f64::from(alpha))?;
+        return broadcast_to(c, y.dims()).map(|_| y);
+    }
     product(a, b, Some((c, alpha, beta)))
 }
 
@@ -981,6 +1009,22 @@ pub(crate) fn repeat(a: &Array, repeats: usize, axis: Option<isize>) -> Result<A
 /// The body of [`crate::ops::copy`] (the `Copy` primitive).
 pub(crate) fn copy(a: &Array) -> Result<Array> {
     crate::primitive::copy(a)
+}
+
+/// The element each position of an `as_strided` view shows.
+pub(crate) fn strided_positions(
+    shape: &[usize],
+    strides: &[isize],
+    offset: isize,
+) -> Result<Array> {
+    let mut at = scalar(offset as f64, DType::I64)?;
+    for (d, (&n, &s)) in shape.iter().zip(strides).enumerate() {
+        let steps = multiply(&arange(0.0, n as f64, 1.0, DType::I64)?, s as i64)?;
+        let mut along: Shape = Shape::from_elem(1, shape.len());
+        along[d] = n;
+        at = add(&at, &reshape_to(&steps, along)?)?;
+    }
+    broadcast_to(&at, shape)
 }
 
 /// `a` in row-major memory: itself if it already is, else a copy (MLX's `contiguous`).

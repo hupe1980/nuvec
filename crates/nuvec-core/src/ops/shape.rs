@@ -112,7 +112,7 @@ pub fn roll(a: &Array, shift: &[i32], axes: Option<&[i32]>) -> Array {
                 continue;
             }
             let s = s.rem_euclid(n) as isize;
-            if s == 0 {
+            if s == 0 && (n == 1 || !crate::transforms::dynamic_shape(a)) {
                 continue;
             }
             let n = n as isize;
@@ -1173,7 +1173,7 @@ fn einsum_parse(name: &'static str, subscripts: &str, operands: &[Array]) -> Res
         for (&c, &d) in t.iter().zip(x.dims()) {
             let e = size.entry(c).or_insert(d);
             if *e != d && *e != 1 && d != 1 {
-                return Err(err("an index has two different sizes"));
+                return Err(err(&format!("index '{c}' has the sizes {e} and {d}")));
             }
             *e = (*e).max(d);
         }
@@ -1320,6 +1320,10 @@ pub fn searchsorted(a: &Array, values: &Array, right: bool) -> Array {
                 "the sorted array must have one dimension",
             ));
         }
+        if crate::transforms::dynamic_shape(a) {
+            // The number of steps follows the array's length.
+            crate::transforms::fix_sizes();
+        }
         let n = a.size();
         let mut below = imp::zeros(values.dims(), DType::I32)?;
         // A binary search of every value at once, which goes on where `a[probe - 1]` is below.
@@ -1459,36 +1463,25 @@ pub fn unique(a: &Array, size: i32, fill_value: Option<f64>) -> Unique {
 }
 
 /// A view of `a`'s elements (in row-major order) with `shape`, element `strides` and
-/// `offset` (MLX's `as_strided`), gathered so that it is safe for any strides.
+/// `offset` (MLX's `as_strided`). Strides may repeat elements or run backwards; a view that
+/// reaches outside the array is an error.
+///
+/// ```
+/// use nuvec_core::{array, ops};
+///
+/// // Windows of 3 elements, 1 apart.
+/// let w = ops::as_strided(&array![1, 2, 3, 4], &[2, 3], &[1, 1], 0);
+/// assert_eq!(w.to_vec::<i32>().unwrap(), [1, 2, 3, 2, 3, 4]);
+/// ```
 #[track_caller]
 pub fn as_strided(a: &Array, shape: &[usize], strides: &[i64], offset: i64) -> Array {
     sticky("as_strided", &[a], || {
-        if shape.len() != strides.len() {
-            return Err(invalid(
-                "as_strided",
-                "the shape and the strides differ in length",
-            ));
-        }
-        let count: usize = shape.iter().product();
-        let mut idx = vec![0i64; count];
-        for (k, slot) in idx.iter_mut().enumerate() {
-            let mut rem = k;
-            let mut at = offset;
-            for (d, &n) in shape.iter().enumerate().rev() {
-                at += (rem % n.max(1)) as i64 * strides[d];
-                rem /= n.max(1);
-            }
-            *slot = at;
-        }
-        if idx.iter().any(|&i| i < 0 || i as usize >= a.size().max(1)) && count > 0 {
-            return Err(invalid("as_strided", "the view reaches outside the array"));
-        }
-        let idx: Vec<i32> = idx.into_iter().map(|i| i as i32).collect();
-        let flat = imp::reshape(a, &[a.size() as isize])?;
-        imp::reshape(
-            &take(&flat, &idx, 0)?,
-            &shape.iter().map(|&d| d as isize).collect::<Vec<_>>(),
-        )
+        let view = crate::primitive::Primitive::AsStrided {
+            shape: shape.into(),
+            strides: strides.iter().map(|&s| s as isize).collect(),
+            offset: offset as isize,
+        };
+        Array::from_op_single(view, [imp::contiguous(a)?])
     })
 }
 
@@ -1601,13 +1594,14 @@ pub fn flatten(a: &Array, start_axis: i32, end_axis: i32) -> Array {
             return imp::reshape(a, &[1]);
         }
         let n = a.ndim();
-        let (s, e) = (
-            axis_of("flatten", start_axis, n)?,
-            axis_of("flatten", end_axis, n)?,
-        );
+        // Axes out of range stand for the first and the last one, as in MLX.
+        let from_start = |axis: i32| i64::from(axis) + if axis < 0 { n as i64 } else { 0 };
+        let s = from_start(start_axis).max(0);
+        let e = from_start(end_axis).min(n as i64 - 1);
         if s > e {
             return Err(invalid("flatten", "the start axis is after the end axis"));
         }
+        let (s, e) = (s as usize, e as usize);
         let mut dims: Vec<isize> = a.dims()[..s].iter().map(|&d| d as isize).collect();
         dims.push(a.dims()[s..=e].iter().product::<usize>() as isize);
         dims.extend(a.dims()[e + 1..].iter().map(|&d| d as isize));

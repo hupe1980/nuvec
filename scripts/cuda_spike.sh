@@ -12,7 +12,7 @@ if [[ -n ${NVIDIA_TF32_OVERRIDE+x} && ${TESTS_ONLY:-0} != 1 ]]; then
 fi
 timeout 30 nvidia-smi --query-gpu=name,driver_version,compute_cap,memory.total --format=csv
 
-suites="cuda_spike cuda_arrays gpu_primitives worker_device device_report batcher cuda_models embed score nuvec_gpu nuvec_core"
+suites="cuda_spike cuda_arrays gpu_primitives worker_device device_report batcher cuda_models embed score classifier context_memory nuvec_gpu nuvec_core"
 built=$(timeout 1800 cargo test --locked --release -p nuvec-gpu -p nuvec-core -p nuvec-lm -p nuvec \
   --features nuvec-gpu/cuda,nuvec-core/cuda,nuvec-lm/cuda,nuvec/cuda --lib --tests --no-run \
   --message-format=json-render-diagnostics |

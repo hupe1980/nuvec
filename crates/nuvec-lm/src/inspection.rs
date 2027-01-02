@@ -26,6 +26,18 @@ pub enum Selection {
     /// No usable directory.
     Unresolved,
 }
+impl Selection {
+    /// Stable code, as in [`CheckpointReport::to_json`].
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Directory => "directory",
+            Self::Main => "main",
+            Self::Revision => "revision",
+            Self::Latest => "latest",
+            Self::Unresolved => "unresolved",
+        }
+    }
+}
 /// Structural assessment only. A successful load still depends on tensor contents and shapes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Readiness {
@@ -39,6 +51,18 @@ pub enum Readiness {
     Unsupported,
     /// Metadata is inconsistent or malformed.
     Invalid,
+}
+impl Readiness {
+    /// Stable code, as in [`CheckpointReport::to_json`].
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Ready => "ready",
+            Self::Unknown => "unknown",
+            Self::Missing => "missing",
+            Self::Unsupported => "unsupported",
+            Self::Invalid => "invalid",
+        }
+    }
 }
 /// One actionable structural problem.
 #[derive(Debug)]
@@ -118,7 +142,7 @@ impl CheckpointReport {
             action,
         });
     }
-    /// Versioned machine-readable report, also emitted by the generate example.
+    /// Versioned machine-readable report.
     pub fn to_json(&self) -> String {
         let optional = |v: &Option<String>| v.as_deref().map_or_else(|| "null".into(), quote);
         let files = self
@@ -141,9 +165,9 @@ impl CheckpointReport {
             .iter()
             .map(|i| {
                 format!(
-                    r#"{{"file":{},"status":"{:?}","cause":{},"action":{}}}"#,
+                    r#"{{"file":{},"status":"{}","cause":{},"action":{}}}"#,
                     quote(&i.file),
-                    i.status,
+                    i.status.code(),
                     quote(&i.cause),
                     quote(i.action)
                 )
@@ -157,12 +181,12 @@ impl CheckpointReport {
             .collect::<Vec<_>>()
             .join(",");
         format!(
-            r#"{{"version":1,"directory":{},"selection":"{:?}","revision":{},"model":"{:?}","text":"{:?}","family":{},"quantization":{},"bytes":{},"mapped":{},"copied":{},"on_demand":{},"files":[{files}],"issues":[{issues}],"warnings":[{warnings}]}}"#,
+            r#"{{"version":1,"directory":{},"selection":"{}","revision":{},"model":"{}","text":"{}","family":{},"quantization":{},"bytes":{},"mapped":{},"copied":{},"on_demand":{},"files":[{files}],"issues":[{issues}],"warnings":[{warnings}]}}"#,
             quote(&self.directory.to_string_lossy()),
-            self.selection,
+            self.selection.code(),
             optional(&self.revision),
-            self.model,
-            self.text,
+            self.model.code(),
+            self.text.code(),
             optional(&self.family),
             optional(&self.quantization),
             self.bytes,
@@ -238,7 +262,7 @@ fn cached(hub: &Path, model: &str, revision: Option<&str>) -> Result<(PathBuf, S
         };
         invalid(format!(
             "{model}: not a local directory and not in the Hugging Face cache at {}{at}; \
-             download it with `nuvec pull {model}{flag}` or `LocalModel::from_hub`",
+             download it with `nuvec pull {model}{flag}`",
             hub.display()
         ))
     };

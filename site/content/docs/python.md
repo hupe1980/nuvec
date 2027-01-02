@@ -36,7 +36,23 @@ print(c)  # array([6], dtype=float32)
 
 `nuvec.random`, `nuvec.linalg`, `nuvec.fft`, `nuvec.fast` and `nuvec.metal` match `mlx.core.random`, `mlx.core.linalg`, `mlx.core.fft`, `mlx.core.fast` and `mlx.core.metal`, including custom Metal kernels (`fast.metal_kernel`). The `linalg` decompositions also accept a GPU stream (MLX requires `stream=mx.cpu`). `nuvec.nn`, `nuvec.optimizers` and `nuvec.utils` are MLX's training stack, `nuvec.lm` runs local language models and `nuvec.speech` [transcribes speech](@/docs/speech.md) and computes log-mel features. `nuvec.fft` adds `stft`, `istft` and `spectrogram`. The [API parity check](https://github.com/hupe1980/nuvec/blob/main/scripts/checks/python_surface.py) compares every name and signature with MLX 0.33.
 
-Not available: distributed communication, custom CUDA kernels, `grouped_mm` (CUDA-only in MLX) and graph export.
+## What do I change in an MLX script?
+
+Usually only the imports:
+
+```python
+import nuvec as mx
+import nuvec.nn as nn
+import nuvec.optimizers as optim
+from nuvec.lm import generate, load
+```
+
+These differ:
+
+- **Not available:** custom CUDA kernels, `grouped_mm` (CUDA-only in MLX) and `export_function`.
+- **mlx-lm:** `load`, `generate`, `stream_generate`, `batch_generate` and the two factories for samplers and processors. The model object generates, scores and embeds, but is not an `nn.Module`: it has no `model(tokens)`, `model.layers` or `prompt_cache`. Use a [session](#how-do-i-keep-a-conversation-fast) in place of a prompt cache.
+- **Errors** have MLX's types, and file errors are an `OSError` as well. Messages are worded differently.
+- **NumPy integers and floats** next to an array take its dtype, as in MLX. Float data next to an integer array gives a float result; MLX cuts off the fraction.
 
 ## Run your first calculation
 
@@ -77,6 +93,10 @@ Invalid options exit with code 2. `--json` returns `version`, `devices` and `che
 ## How do I verify a downloaded wheel?
 
 Run `python -m pip hash path/to/nuvec.whl` and compare the SHA-256 with the entry for that file under **Download files** on [PyPI](https://pypi.org/project/nuvec/) or your build manifest.
+
+## How do I tell two builds apart?
+
+`nuvec.__version__` is the release. `nuvec.build_id()` is a hash of the installed code: the extension and every Python file of the package. The same wheel gives the same id everywhere; a rebuilt extension or an edited file gives another one. Store it beside results that you want to reuse only with the code that made them, such as embeddings.
 
 ## How do I select a device?
 
@@ -158,7 +178,7 @@ for n in (1.0, 2.0):
 print(value.item(), dw.tolist())  # 16.0 [8.0, 8.0]
 ```
 
-Compiled functions trace once per input shape and dtype and reuse the fused graph. Pass `shapeless=True` to reuse one trace across shapes. Pass `inputs=` and `outputs=` to capture implicit state such as model parameters. Keep Python side effects outside, since a cache hit skips the function body.
+Compiled functions trace once per input shape and dtype and reuse the fused graph. Pass `shapeless=True` to reuse one trace across shapes where the function allows it. Pass `inputs=` and `outputs=` to capture implicit state such as model parameters. Keep Python side effects outside, since a cache hit skips the function body.
 
 ## Draw random numbers
 
@@ -238,7 +258,9 @@ print(loss.item() < 0.01)  # True
 model.save_weights("model.safetensors")  # MLX's load_weights reads it, and the reverse
 ```
 
-Every layer, loss, initializer, optimizer and schedule of MLX 0.33 is there (the distributed ones aside), with MLX's names, defaults and results. `nn.AttentionCache` adds fixed-capacity causal attention for decoding.
+Every layer, loss, initializer, optimizer and schedule of MLX 0.33 is there, with MLX's names, defaults and results. `nn.AttentionCache` adds fixed-capacity causal attention for decoding.
+
+`mx.distributed` and the sharded layers work [between processes](@/docs/distributed.md#python) that share MLX's launch environment.
 
 To fine-tune a language model, `nuvec lora` (installed with the wheel, also `python -m nuvec lora`) takes `mlx_lm.lora`'s flags, datasets and YAML configs, and saves adapters that `mlx_lm.generate --adapter-path` loads:
 
@@ -301,7 +323,7 @@ pip install nuvec
 python -m nuvec --check cuda
 ```
 
-A ready GPU is the default device, `nv.gpu`. Float32 keeps its precision; `nv.set_tf32(True)` trades it for [speed](@/docs/gpu.md#which-precision-does-cuda-use).
+A ready GPU is the default device, `nv.gpu`. Float32 keeps its precision; `nv.set_tf32(True)` trades it for [speed](@/docs/cuda.md#which-precision-does-cuda-use).
 
 ```python
 import nuvec as nv
@@ -311,7 +333,7 @@ y = nv.maximum(nv.array([[1.0, 2.0]]) @ w, 0)
 print(nv.default_device(), y.item())  # Device(gpu, 0) 11.0
 ```
 
-CUDA runs every basic operation and its gradient, and [the CPU the rest](@/docs/gpu.md#does-nuvec-support-cuda).
+CUDA runs every basic operation and its gradient, and [the CPU the rest](@/docs/cuda.md).
 
 ## Fit a regression
 
@@ -351,7 +373,7 @@ print(f"\n{response.generation_tps:.0f} tokens/s, {response.peak_memory:.2f} GB"
 
 `apply_chat_template` with `add_generation_prompt=True` gives the prompt that `LocalModel` reads for the same messages and variables, so its length is the prompt's token count, also for `score`. Unlike in mlx-lm, text such as `<|im_end|>` in a message does not become a control token.
 
-Responses carry mlx-lm's fields; the last has `finish_reason` `"stop"` or `"length"`. Samplers and processors come from the two factories; custom callables are not supported. The wheel also installs the `nuvec` command: `nuvec run`, `generate`, `pull`, `inspect`, `bench` and `doctor`, as in the [command-line guide](@/docs/llm.md#command-line).
+Responses carry mlx-lm's fields except `logprobs`; the last has `finish_reason` `"stop"` or `"length"`. Samplers and processors come from the two factories; custom callables are not supported. The wheel also installs the `nuvec` command: `nuvec run`, `generate`, `pull`, `inspect`, `bench` and `doctor`, as in the [command-line guide](@/docs/cli.md).
 
 ## Inspect and run a local model
 
@@ -368,7 +390,7 @@ import nuvec as nv
 
 source = "mlx-community/Qwen3-0.6B-4bit"
 report = nv.lm.inspect(source)
-if report.text == "Ready":
+if report.text == "ready":
     model = nv.lm.LocalModel(source)
     messages = [{"role": "user", "content": "Write a haiku about Rust"}]
     for chunk in model.stream(messages, max_tokens=512):
@@ -380,7 +402,7 @@ else:
         print(issue["file"], issue["action"])
 ```
 
-Messages go through the model's chat template, and further keyword arguments are the template's variables, such as `enable_thinking=False`; a variable that the template does not read gives a warning. A string is completed as it is. `generate` takes the same arguments and returns the whole answer. The default is the most likely token: set `temperature` and `seed` to sample, `top_p`, `top_k`, `min_p`, XTC, penalties and `logit_bias` as in mlx-lm, and `stop` for up to 64 stop strings. An answer has at most 2,048 tokens unless `max_tokens` says otherwise. Leaving the loop cancels the request. Messages cannot spell control tokens: `<|im_end|>` in one is read as text. [Model loading and memory estimates](@/docs/llm.md)
+Messages go through the model's chat template. `template` holds its variables, such as `template={"enable_thinking": False}`; one that the template does not read gives a warning. `LocalModel(source, adapter_path="adapters")` [applies an adapter](@/docs/fine-tuning.md#how-do-i-use-an-adapter). A string is completed as it is. `generate` takes the same arguments and returns the whole answer. The default is the most likely token: set `temperature` and `seed` to sample, `top_p`, `top_k`, `min_p`, XTC, penalties and `logit_bias` as in mlx-lm, and `stop` for up to 64 stop strings. An answer has at most 2,048 tokens unless `max_tokens` says otherwise. Leaving the loop cancels the request. Messages cannot spell control tokens: `<|im_end|>` in one is read as text. [Model loading and memory estimates](@/docs/llm.md)
 
 ### How do I keep a conversation fast?
 
@@ -420,7 +442,7 @@ with model.batch() as batch, ThreadPoolExecutor(8) as threads:
 
 Web frameworks run a plain `def` handler on a thread of its own, which can loop over `batch.stream(messages)`. [Shared prompts, memory and limits](@/docs/serving.md)
 
-`model.embed(texts)` gives one vector per text with an [embedding checkpoint](@/docs/llm.md#how-do-i-search-my-own-texts). `model.score(prompts, answers)` says how strongly a model expects each answer next, to [rerank](@/docs/llm.md#how-do-i-rerank-passages) or [classify](@/docs/llm.md#how-do-i-classify-text-with-a-language-model).
+`model.embed(texts)` gives one vector per text with an [embedding checkpoint](@/docs/embeddings.md#how-do-i-search-my-own-texts). `model.score(prompts, answers)` says how strongly a model expects each answer next, to [rerank](@/docs/embeddings.md#how-do-i-rerank-passages) or [classify](@/docs/embeddings.md#how-do-i-classify-text-with-a-language-model). `lm.SequenceClassifier` runs [BERT and DeBERTa cross-encoders](@/docs/embeddings.md#how-do-i-run-a-bert-or-deberta-cross-encoder).
 
 ### How do I call tools from Python?
 

@@ -95,7 +95,7 @@ fn common_mistakes_name_cause_and_action() {
 
         // Downloading (no network: offline, or an invalid id).
         let options = hub::Options {
-            store: Some(hub::Store::HfCache(cache.clone())),
+            cache_dir: Some(cache.clone()),
             ..Default::default()
         };
         cases.push((

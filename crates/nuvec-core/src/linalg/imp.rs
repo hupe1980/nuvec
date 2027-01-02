@@ -65,7 +65,7 @@ impl LinalgOp {
     }
 
     fn square(&self) -> bool {
-        !matches!(self, Self::Qr | Self::Svd { .. })
+        !matches!(self, Self::Qr | Self::Svd { .. } | Self::LuFactor)
     }
 
     /// The outputs' dtypes and shapes, after checking the inputs.
@@ -125,9 +125,9 @@ impl LinalgOp {
                 v
             }
             Self::LuFactor => vec![
-                (d, with(&[rows, rows])),
+                (d, a.dims().to_vec()),
                 (DType::U32, with(&[rows])),
-                (DType::U32, with(&[rows])),
+                (DType::U32, with(&[k])),
             ],
             Self::Cholesky { .. } | Self::Inverse | Self::TriInverse { .. } => {
                 vec![(d, a.dims().to_vec())]
@@ -364,28 +364,29 @@ impl LinalgOp {
                 outs.extend(vo);
             }
             Self::LuFactor => {
-                let mut f = alloc(batch * n * n)?;
-                let mut rows_out = Buffer::try_alloc(batch * n * 4)?;
-                let mut pivots = Buffer::try_alloc(batch * n * 4)?;
-                let mut rows = vec![0usize; n];
+                let mut f = alloc(batch * m * n)?;
+                let mut rows_out = Buffer::try_alloc(batch * m * 4)?;
+                let mut pivots = Buffer::try_alloc(batch * k * 4)?;
+                let mut rows = vec![0usize; m];
                 for i in 0..batch {
                     nuvec_cpu::linalg::lu(
                         mat(i),
+                        m,
                         n,
-                        &mut f.typed_mut::<T>()[i * n * n..(i + 1) * n * n],
+                        &mut f.typed_mut::<T>()[i * m * n..(i + 1) * m * n],
                         &mut rows,
                     );
                     let r = rows_out.typed_mut::<u32>();
                     for (j, &x) in rows.iter().enumerate() {
-                        r[i * n + j] = x as u32;
+                        r[i * m + j] = x as u32;
                     }
                     // LAPACK's pivots: the row swapped into position j at step j.
-                    let mut at: Vec<usize> = (0..n).collect();
-                    let mut pos: Vec<usize> = (0..n).collect();
+                    let mut at: Vec<usize> = (0..m).collect();
+                    let mut pos: Vec<usize> = (0..m).collect();
                     let p = pivots.typed_mut::<u32>();
-                    for j in 0..n {
+                    for j in 0..k {
                         let s = pos[rows[j]];
-                        p[i * n + j] = s as u32;
+                        p[i * k + j] = s as u32;
                         let (rj, rs) = (at[j], at[s]);
                         at.swap(j, s);
                         pos[rj] = s;
@@ -403,9 +404,9 @@ impl LinalgOp {
                         Self::Cholesky { upper } => {
                             nuvec_cpu::linalg::cholesky_in_place(x, n, upper).map_err(fail)?;
                         }
-                        Self::Inverse => nuvec_cpu::linalg::inv_in_place(x, n),
+                        Self::Inverse => nuvec_cpu::linalg::inv_in_place(x, n).map_err(fail)?,
                         Self::TriInverse { upper } => {
-                            nuvec_cpu::linalg::tri_inv_in_place(x, n, upper)
+                            nuvec_cpu::linalg::tri_inv_in_place(x, n, upper).map_err(fail)?;
                         }
                         _ => unreachable!(),
                     }
@@ -600,6 +601,9 @@ impl LinalgOp {
                 // with Φ = tril(Lᵀ tril(Ḡ, -1), -1) + triu(triu(Ḡ) Uᵀ), Ā = P⁻¹ L⁻ᵀ Φ U⁻ᵀ.
                 let lu = &outputs[0];
                 let n = lu.dims()[lu.ndim() - 1] as i32;
+                if lu.dims()[lu.ndim() - 2] != n as usize {
+                    return Err(invalid(name, "only square matrices have a derivative"));
+                }
                 let l = ops::tril(lu, -1).add(ops::eye(n, None, 0, lu.dtype()));
                 let u = ops::triu(lu, 0);
                 let phi_l = mm(&mt(&l), &ops::tril(&g[0], -1));

@@ -55,6 +55,28 @@ def _argnums(
     return single, nums, list(argnames)
 
 
+def _differentiable(tree: Any, name: int | str) -> Any:
+    """`tree` with its Python numbers as arrays; integers have no gradient."""
+    if isinstance(tree, (int, float)) and not isinstance(tree, bool):
+        return array(float(tree))
+    if isinstance(tree, array):
+        if not _native.issubdtype(tree.dtype, _native.DtypeCategory.inexact):
+            raise ValueError(
+                f"[grad] argument {name!r} holds an array of {tree.dtype}, and only "
+                "floating-point and complex arrays have a gradient. Convert it with "
+                "astype(float32), or leave it out of argnums."
+            )
+        return tree
+    if isinstance(tree, tuple):
+        items = [_differentiable(x, name) for x in tree]
+        return type(tree)(*items) if hasattr(tree, "_fields") else tuple(items)
+    if isinstance(tree, list):
+        return [_differentiable(x, name) for x in tree]
+    if isinstance(tree, dict):
+        return {k: _differentiable(v, name) for k, v in tree.items()}
+    return tree
+
+
 def value_and_grad(
     fun: Callable[..., Any],
     argnums: int | Sequence[int] | None = None,
@@ -65,6 +87,8 @@ def value_and_grad(
     ``fun`` returns a scalar array, or a list or tuple whose first element is the scalar
     loss (the rest are returned as values, without gradients).
     """
+    if not callable(fun):
+        raise TypeError(f"[value_and_grad] expected a function, not {type(fun).__name__}")
     single, nums, names = _argnums("value_and_grad", argnums, argnames)
 
     @wraps(fun)
@@ -75,7 +99,8 @@ def value_and_grad(
                     f"[value_and_grad] Can't compute the gradient of argument index {n} "
                     f"because the function is called with only {len(args)} positional arguments."
                 )
-        targets = [args[n] for n in nums] + [kwargs[k] for k in names]
+        targets = [_differentiable(args[n], n) for n in nums]
+        targets += [_differentiable(kwargs[k], k) for k in names]
         shape: list[Any] = []
 
         def call(xs: list[array]) -> list[array]:
@@ -145,19 +170,25 @@ def _outputs(fun: Callable[..., Any], fname: str) -> Callable[[list[array]], lis
     return call
 
 
+def _listed(arrays: array | list[array]) -> list[array]:
+    return [arrays] if isinstance(arrays, array) else arrays
+
+
 def jvp(
-    fun: Callable[..., Any], primals: list[array], tangents: list[array]
+    fun: Callable[..., Any], primals: array | list[array], tangents: array | list[array]
 ) -> tuple[list[array], list[array]]:
     """``fun``'s outputs and its Jacobian-vector products with ``tangents``."""
+    primals, tangents = _listed(primals), _listed(tangents)
     results = _native._transform("jvp", _outputs(fun, "jvp"), primals, [], [], tangents)
     n = len(results) // 2
     return results[:n], results[n:]
 
 
 def vjp(
-    fun: Callable[..., Any], primals: list[array], cotangents: list[array]
+    fun: Callable[..., Any], primals: array | list[array], cotangents: array | list[array]
 ) -> tuple[list[array], list[array]]:
     """``fun``'s outputs and its vector-Jacobian products with ``cotangents``."""
+    primals, cotangents = _listed(primals), _listed(cotangents)
     results = _native._transform("vjp", _outputs(fun, "vjp"), primals, [], [], cotangents)
     n = len(results) - len(primals)
     return results[:n], results[n:]

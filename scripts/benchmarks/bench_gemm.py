@@ -100,8 +100,6 @@ def nuvec_results(names) -> dict[tuple[str, str], float]:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Benchmark Metal matrix products against MLX.")
     names = [shape[0] for shape in SHAPES]
-    parser.add_argument("--baseline", metavar="REF", help="run an order-balanced trial against this nuvec revision and pinned MLX")
-    parser.add_argument("--out", type=Path, help="write the trial record to this path")
     parser.add_argument("--mlx-worker", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("shapes", nargs="*", metavar="SHAPE", help=", ".join(names))
     args = parser.parse_args()
@@ -114,14 +112,6 @@ def main() -> None:
         for (name, label), samples in mlx_samples(shapes, half_only=True).items():
             print(name, label, *samples, sep="\t")
         return
-    if args.baseline or args.out:
-        from gemm_trial import TRIAL_SHAPES, run_trial
-
-        if not (args.baseline and args.out):
-            parser.error("--baseline and --out are required together")
-        if selected and sorted(selected) != sorted(TRIAL_SHAPES):
-            parser.error(f"trial shapes must occur once each: {', '.join(TRIAL_SHAPES)}")
-        raise SystemExit(run_trial(ROOT, args.baseline, args.out, mx, SHAPES))
     # Throughput drifts over minutes (thermals, background load): alternate the two
     # programs twice and keep each side's best time per case.
     runs = []

@@ -377,10 +377,6 @@ pub enum DraftPolicy {
     Tree(usize),
     /// Up to this many, every step (A/B measurements).
     Fixed(usize),
-    /// Up to this many, pausing after rejected drafts: after a draft with nothing
-    /// accepted, drafting pauses for 1, 2, 4, … (at most 16) steps, until a draft is
-    /// accepted again.
-    Adaptive(usize),
 }
 
 /// The verifications [`DraftPolicy::Auto`] averages, and the tokens it then pauses for.
@@ -524,8 +520,8 @@ pub struct SpeculativeGeneration<'a, D: Drafter> {
     stats: SpeculativeStats,
     time_stages: bool,
     rounds: Option<Vec<VerifyRound>>,
-    /// Steps left without drafting, and the next pause after a rejected draft.
-    pause: (usize, usize),
+    /// Steps left without drafting.
+    pause: usize,
     /// Without a draft, steps are pipelined as in [`crate::generate`]: the next token,
     /// submitted but not read yet.
     inflight: Option<Array>,
@@ -636,7 +632,7 @@ pub(crate) fn start<'a, D: Drafter>(
         stats: SpeculativeStats::default(),
         time_stages: false,
         rounds: None,
-        pause: (0, 1),
+        pause: 0,
         inflight: None,
         draft_due: false,
         probed: None,
@@ -716,7 +712,7 @@ impl<D: Drafter> SpeculativeGeneration<'_, D> {
     fn draft_len(&self) -> usize {
         match self.policy {
             DraftPolicy::Auto => self.auto.len,
-            DraftPolicy::Fixed(n) | DraftPolicy::Adaptive(n) | DraftPolicy::Tree(n) => n,
+            DraftPolicy::Fixed(n) | DraftPolicy::Tree(n) => n,
         }
     }
 
@@ -819,8 +815,8 @@ impl<D: Drafter> SpeculativeGeneration<'_, D> {
     /// draft is due.
     fn after_plain_token(&mut self) -> Result<()> {
         self.probed = None;
-        if self.pause.0 > 0 {
-            self.pause.0 -= 1;
+        if self.pause > 0 {
+            self.pause -= 1;
             self.draft_due = false;
         } else if self.drafter.needs_hidden() {
             // Model drafters always have a draft, unless plain decoding is timed faster.
@@ -883,7 +879,11 @@ impl<D: Drafter> SpeculativeGeneration<'_, D> {
             0.0 => nuvec::speculative::accept_greedy(&rows, &draft.tokens, &none),
             _ => {
                 let logprobs = rows.subtract(rows.logsumexp_keepdims(-1));
-                let probs = sampler.probabilities(&logprobs)?;
+                let coin = match sampler.xtc_probability > 0.0 {
+                    true => self.keys.next()?,
+                    false => None,
+                };
+                let probs = sampler.probabilities(&logprobs, coin.as_ref())?;
                 let key = match self.keys.next()? {
                     Some(k) => k,
                     None => nuvec::random::next_key(),
@@ -920,22 +920,16 @@ impl<D: Drafter> SpeculativeGeneration<'_, D> {
         self.stats.drafted += k;
         self.stats.accepted += accepted;
         match self.policy {
-            DraftPolicy::Adaptive(_) => {
-                self.pause = match accepted {
-                    0 => (self.pause.1, (self.pause.1 * 2).min(16)),
-                    _ => (0, 1),
-                };
-            }
             DraftPolicy::Auto if !self.timed() => {
                 if self.switch.record(accepted, self.auto.break_even) {
-                    self.pause.0 = PAUSE;
+                    self.pause = PAUSE;
                     self.stats.pauses += 1;
                 }
             }
             DraftPolicy::Auto => {}
             DraftPolicy::Fixed(_) | DraftPolicy::Tree(_) => {}
         }
-        self.draft_due = self.pause.0 == 0;
+        self.draft_due = self.pause == 0;
         if let Some(rounds) = &mut self.rounds {
             rounds.push(VerifyRound {
                 start: first - 1,
@@ -1124,10 +1118,10 @@ impl<D: Drafter> SpeculativeGeneration<'_, D> {
             && !self.timed()
             && self.switch.record(accepted, self.auto.break_even)
         {
-            self.pause.0 = PAUSE;
+            self.pause = PAUSE;
             self.stats.pauses += 1;
         }
-        self.draft_due = self.pause.0 == 0;
+        self.draft_due = self.pause == 0;
         self.context.extend(&new);
         self.pending.extend(&new);
         Ok(())
@@ -1173,7 +1167,7 @@ impl<D: Drafter> SpeculativeGeneration<'_, D> {
             .min(left.saturating_sub(1));
         let probed = self.probed.take();
         let start = std::time::Instant::now();
-        let mut timed = self.pause.0 == 0 && max > 0 && probed.is_none() && self.timed();
+        let mut timed = self.pause == 0 && max > 0 && probed.is_none() && self.timed();
         if timed && self.modes.mode() == modes::Mode::Plain {
             return self.plain_step();
         }
@@ -1181,7 +1175,7 @@ impl<D: Drafter> SpeculativeGeneration<'_, D> {
             true => self.modes.mode() == modes::Mode::Tree,
             false => self.tree_due(),
         };
-        if self.pause.0 == 0 && max > 0 && probed.is_none() && tree_due {
+        if self.pause == 0 && max > 0 && probed.is_none() && tree_due {
             // Depth is capped by the tokens left (`max`); a node count is not.
             let nodes = verify_rows(&self.model, false) - 1;
             let depth = match self.policy {
@@ -1210,7 +1204,7 @@ impl<D: Drafter> SpeculativeGeneration<'_, D> {
                 None => {}
             }
         }
-        let draft = match self.pause.0 {
+        let draft = match self.pause {
             0 if max > 0 => {
                 let d = match probed {
                     Some(d) => d,

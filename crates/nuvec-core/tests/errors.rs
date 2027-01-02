@@ -66,8 +66,12 @@ fn every_op_family_reports_the_callers_location() {
         "add",
         OpErrorKind::InvalidArgument(_)
     );
-    case!(c.exp(), "exp", OpErrorKind::UnsupportedDType(_));
-    case!(c.less(&c), "less", OpErrorKind::UnsupportedDType(_));
+    case!(c.erf(), "erf", OpErrorKind::UnsupportedDType(_));
+    case!(
+        c.remainder(&c),
+        "remainder",
+        OpErrorKind::UnsupportedDType(_)
+    );
     case!(x.select(&x, &y), "where", OpErrorKind::ShapeMismatch { .. });
     // Reductions, keepdims twins, var/std, arg reductions, softmax.
     case!(
@@ -83,7 +87,6 @@ fn every_op_family_reports_the_callers_location() {
     case!(x.var(-3), "var", OpErrorKind::InvalidAxis { .. });
     case!(x.argmax(5), "argmax", OpErrorKind::InvalidAxis { .. });
     case!(x.softmax(9), "softmax", OpErrorKind::InvalidAxis { .. });
-    case!(c.max(..), "max", OpErrorKind::UnsupportedDType(_));
     // Shape ops.
     case!(
         x.reshape([4, 2]),

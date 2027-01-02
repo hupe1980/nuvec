@@ -536,31 +536,15 @@ NUVEC_BINARY(le, Le, bool, nbool, nbool)
 NUVEC_BINARY(gt, Gt, bool, nbool, nbool)
 NUVEC_BINARY(ge, Ge, bool, nbool, nbool)
 
-// complex64: arithmetic, conjugation, magnitude and equality (ordering is rejected by the ops
-// layer).
+// complex64: arithmetic, functions and NumPy's order.
 struct Magnitude {
-    // Scaled by the larger part, so that no square overflows or vanishes.
-    float operator()(complex64_t z) {
-        const float re = abs(z.re), im = abs(z.im);
-        if (isinf(re) || isinf(im)) {
-            return INFINITY;
-        }
-        if (isnan(z.re) || isnan(z.im)) {
-            return NAN;
-        }
-        // The plain form, as MLX's, where neither square leaves the range of floats.
-        const float most = max(re, im), least = min(re, im);
-        if (most < 1e18f && least > 1e-18f) {
-            return sqrt(re * re + im * im);
-        }
-        if (most == 0.0f) {
-            return 0.0f;
-        }
-        const float ratio = least / most;
-        return most * sqrt(1.0f + ratio * ratio);
-    }
+    float operator()(complex64_t z) { return magnitude_(z); }
 };
 NUVEC_UNARY(abs, Magnitude, complex64, complex64_t, float)
+struct Imaginary {
+    float operator()(complex64_t z) { return z.im; }
+};
+NUVEC_UNARY(imag, Imaginary, complex64, complex64_t, float)
 NUVEC_UNARY(neg, Neg, complex64, complex64_t, complex64_t)
 NUVEC_UNARY(conj, Conj, complex64, complex64_t, complex64_t)
 NUVEC_BINARY(add, Add, complex64, complex64_t, complex64_t)
@@ -569,6 +553,34 @@ NUVEC_BINARY(mul, Mul, complex64, complex64_t, complex64_t)
 NUVEC_BINARY(div, Div, complex64, complex64_t, complex64_t)
 NUVEC_BINARY(eq, Eq, complex64, complex64_t, nbool)
 NUVEC_BINARY(ne, Ne, complex64, complex64_t, nbool)
+NUVEC_BINARY(lt, Lt, complex64, complex64_t, nbool)
+NUVEC_BINARY(le, Le, complex64, complex64_t, nbool)
+NUVEC_BINARY(gt, Gt, complex64, complex64_t, nbool)
+NUVEC_BINARY(ge, Ge, complex64, complex64_t, nbool)
+NUVEC_BINARY(max, Max, complex64, complex64_t, complex64_t)
+NUVEC_BINARY(min, Min, complex64, complex64_t, complex64_t)
+NUVEC_BINARY(power, Power, complex64, complex64_t, complex64_t)
+NUVEC_BINARY(logaddexp, LogAddExp, complex64, complex64_t, complex64_t)
+NUVEC_UNARY(exp, Exp, complex64, complex64_t, complex64_t)
+NUVEC_UNARY(log, Log, complex64, complex64_t, complex64_t)
+NUVEC_UNARY(log2, Log2, complex64, complex64_t, complex64_t)
+NUVEC_UNARY(log10, Log10, complex64, complex64_t, complex64_t)
+NUVEC_UNARY(log1p, Log1p, complex64, complex64_t, complex64_t)
+NUVEC_UNARY(sqrt, Sqrt, complex64, complex64_t, complex64_t)
+NUVEC_UNARY(rsqrt, Rsqrt, complex64, complex64_t, complex64_t)
+NUVEC_UNARY(sin, Sin, complex64, complex64_t, complex64_t)
+NUVEC_UNARY(cos, Cos, complex64, complex64_t, complex64_t)
+NUVEC_UNARY(tan, Tan, complex64, complex64_t, complex64_t)
+NUVEC_UNARY(sinh, Sinh, complex64, complex64_t, complex64_t)
+NUVEC_UNARY(cosh, Cosh, complex64, complex64_t, complex64_t)
+NUVEC_UNARY(tanh, Tanh, complex64, complex64_t, complex64_t)
+NUVEC_UNARY(arcsin, ArcSin, complex64, complex64_t, complex64_t)
+NUVEC_UNARY(arccos, ArcCos, complex64, complex64_t, complex64_t)
+NUVEC_UNARY(arctan, ArcTan, complex64, complex64_t, complex64_t)
+NUVEC_UNARY(arcsinh, ArcSinh, complex64, complex64_t, complex64_t)
+NUVEC_UNARY(arccosh, ArcCosh, complex64, complex64_t, complex64_t)
+NUVEC_UNARY(arctanh, ArcTanh, complex64, complex64_t, complex64_t)
+NUVEC_UNARY(round, Round, complex64, complex64_t, complex64_t)
 
 #define NUVEC_MOVE(bits, T)                                                                         \
     template [[host_name("nuvec_select_" #bits "_c")]] [[kernel]] void select_c<T>(                \

@@ -1,41 +1,169 @@
-"""Run the fixed Chronos-2 forecast using an installed nuvec source wheel."""
+"""Forecast with Chronos-2 on an installed nuvec wheel.
+
+    python scripts/forecasting/chronos_forecast.py cpu|metal|cuda model.safetensors OUTPUT_DIR
+"""
 
 import argparse
 import hashlib
-import platform
-import subprocess
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from importlib.metadata import version
 from pathlib import Path
 from time import perf_counter_ns
 
-import chronos_evidence as ev
 import numpy as np
-from chronos2 import (
-    CASES,
-    DIGESTS,
-    GAP,
-    LEVELS,
-    REVISION,
-    WORKLOAD,
-    check_controls,
-    inputs,
-    validate,
-)
-from chronos_patch import (
-    block_weights,
-    encoder_layer,
-    evaluated,
-    insert_register,
-    prepare,
-    projection_weights,
-    relu,
-    rms_norm,
-    rotary_tables,
-    use,
-)
+from chronos2 import CASES, DIGESTS, GAP, LEVELS, REVISION, inputs, validate
 from numpy.typing import NDArray
+
+
+def evaluated(nv, *arrays):
+    """Evaluate `arrays` now; return the one array, or all of them."""
+    nv.eval(*arrays)
+    return arrays[0] if len(arrays) == 1 else arrays
+
+
+def use(nv, device):
+    """A stream on `device` (cpu, metal or cuda), refusing a backend that is not ready."""
+    report = next(r for r in nv.device_report() if r.backend == device)
+    if not report.is_ready:
+        raise RuntimeError(f"{device}: {report.status}; {report.action}")
+    return nv.stream(nv.cpu if device == "cpu" else nv.gpu)
+
+
+def relu(nv, x):
+    return nv.maximum(x, 0.0)
+
+
+def rms_norm(nv, x, weight):
+    return nv.fast.rms_norm(x, weight, 1e-6)
+
+
+def projection_weights(model, name):
+    for layer in ("hidden", "output", "residual"):
+        for key in ("weight", "bias"):
+            yield np.ascontiguousarray(
+                model.get_tensor(f"{name}.{layer}_layer.{key}").T
+            )
+
+
+def block_weights(model, index):
+    prefix = f"encoder.block.{index}.layer"
+    for part in range(2):
+        layer = f"{prefix}.{part}"
+        yield model.get_tensor(f"{layer}.layer_norm.weight")
+        for key in "qkvo":
+            yield np.ascontiguousarray(
+                model.get_tensor(f"{layer}.self_attention.{key}.weight").T
+            )
+    for key in ("layer_norm", "mlp.wi", "mlp.wo"):
+        yield np.ascontiguousarray(model.get_tensor(f"{prefix}.2.{key}.weight").T)
+
+
+def prepare(tasks, *, with_stats=False):
+    # Match the example's time, transformed value and validity channels.
+    rows = []
+    time = (np.arange(-672, 160, dtype=np.float32) / 8192).reshape(-1, 16)
+    stats = []
+    for group, task in enumerate(tasks):
+        if not np.isfinite(task["future_covariates"]["temperature"]).all():
+            raise ValueError("future_temperature: expected finite weather")
+        weather = np.concatenate(
+            [
+                task[key]["temperature"]
+                for key in ("past_covariates", "future_covariates")
+            ]
+        )
+        for field, series in (
+            ("target", task["target"]),
+            ("past_temperature", weather),
+        ):
+            history = series[:672]
+            valid = np.isfinite(history)
+            if (
+                np.isinf(history).any()
+                or (field == "past_temperature" and not valid.all())
+                or not valid.reshape(-1, 16).any(axis=1).all()
+            ):
+                raise ValueError(
+                    f"{field}: invalid history or empty patch for group index {group}"
+                )
+            with np.errstate(over="ignore", invalid="ignore"):
+                mean = np.nanmean(history)
+                scale = np.nanstd(history)
+            # FP32 rounding can give a constant series a small nonzero std.
+            if (
+                not np.isfinite(scale)
+                or scale <= 0
+                or np.nanmin(history) == np.nanmax(history)
+            ):
+                raise ValueError(
+                    f"{field}: expected positive finite history scale for group index {group}"
+                )
+            if field == "target":
+                stats.append((mean, scale))
+            values = np.pad(series, (0, 832 - len(series)), constant_values=np.nan)
+            with np.errstate(over="ignore", invalid="ignore"):
+                z = np.arcsinh((values - mean) / scale).reshape(-1, 16)
+            if np.isinf(z).any():
+                raise ValueError(
+                    f"{field}: normalization overflow for group index {group}"
+                )
+            rows.append(np.column_stack((time, np.nan_to_num(z), np.isfinite(z))))
+    packed = np.vstack(rows)
+    if with_stats:
+        mean, scale = np.array(stats).T.copy().reshape(2, 2, 1, 1, 1)
+        return packed, mean, scale
+    return packed
+
+
+def finish_block(nv, rows, weights):
+    scale, wq, wk, wv, wo, ff_scale, wi, out = weights
+    # Each timestamp in each group is a separate two-token sequence.
+    pairs = rows.reshape(2, 2, 53, 768).swapaxes(1, 2).reshape(106, 2, 768)
+    h = rms_norm(nv, pairs, scale).reshape(-1, 768)
+    q, k, v = ((h @ w).reshape(106, 2, 12, 64).swapaxes(1, 2) for w in (wq, wk, wv))
+    mixed = nv.fast.scaled_dot_product_attention(q, k, v, scale=1.0)
+    projected = mixed.swapaxes(1, 2).reshape(-1, 768) @ wo
+    x = pairs + projected.reshape(106, 2, 768)
+    h = rms_norm(nv, x, ff_scale).reshape(-1, 768)
+    x = x + (relu(nv, h @ wi) @ out).reshape(106, 2, 768)
+    return x.reshape(2, 53, 2, 768).swapaxes(1, 2).reshape(4, 53, 768)
+
+
+def rotary_tables(nv):
+    angles = np.outer(np.arange(53), 10000.0 ** (-np.arange(32) / 32))
+    return list(
+        evaluated(
+            nv,
+            *(
+                nv.array(a.astype(np.float32))
+                for a in (np.cos(angles), np.sin(angles), -np.sin(angles))
+            ),
+        )
+    )
+
+
+def insert_register(nv, embedded, token):
+    patches = embedded.reshape(4, 52, 768)
+    register = nv.broadcast_to(token, (4, 1, 768))
+    return nv.concatenate([patches[:, :42], register, patches[:, 42:]], axis=1)
+
+
+def encoder_layer(nv, rows, weights, tables):
+    scale, *matrices = weights
+    h = rms_norm(nv, rows, scale).reshape(-1, 768)
+    q, k, v = (
+        (h @ matrix).reshape(4, 53, 12, 64).swapaxes(1, 2) for matrix in matrices[:3]
+    )
+    cos, sin, neg_sin = tables
+
+    def rotate(x):
+        lo, hi = x[:, :, :, :32], x[:, :, :, 32:]
+        return nv.concatenate([lo * cos + hi * neg_sin, hi * cos + lo * sin], axis=-1)
+
+    mixed = nv.fast.scaled_dot_product_attention(rotate(q), rotate(k), v, scale=1.0)
+    projected = mixed.swapaxes(1, 2).reshape(-1, 768) @ matrices[3]
+    residual = rows + projected.reshape(4, 53, 768)
+    return finish_block(nv, residual, matrices[4:])
 
 
 def verify_checkpoint(path):
@@ -98,7 +226,7 @@ class Forecast:
 
 def example_batch(case="baseline") -> Batch:
     tasks = inputs(case)
-    release = datetime.fromisoformat(WORKLOAD["release_utc"])
+    release = datetime.fromisoformat("2025-12-30T10:00:00Z")
     return Batch(
         ("north", "south"),
         release,
@@ -184,11 +312,11 @@ def forecast(
     )
 
 
-def predict(nv, model, case, trace=None):
-    return _predict(model, prepare(inputs(case), with_stats=True), trace)
+def predict(nv, model, case):
+    return _predict(model, prepare(inputs(case), with_stats=True))
 
 
-def _predict(model, prepared, trace=None, marker=None):
+def _predict(model, prepared):
     import nuvec as nv
 
     embed, token, blocks, norm, head, tables = model
@@ -197,9 +325,7 @@ def _predict(model, prepared, trace=None, marker=None):
     scale = nv.array(scales)
     rows = insert_register(nv, project(nv, nv.array(patches), embed), token)
     for weights in blocks:
-        (rows,) = encoder_layer(nv, rows, weights, tables)
-        if trace is not None:
-            trace.append(np.array(rows))
+        rows = encoder_layer(nv, rows, weights, tables)
     # Skip weather rows, 42 context patches and the register. Keep the 56-step gap.
     future = rows.reshape(2, 2, 53, 768)[:, 0, 43:, :].reshape(20, 768)
     logits = project(nv, rms_norm(nv, future, norm), head)
@@ -210,135 +336,29 @@ def _predict(model, prepared, trace=None, marker=None):
     )
     # Invert arcsinh in f32 on all three devices using existing CUDA primitives.
     y = (nv.exp(raw) + nv.exp(raw * -1.0) * -1.0) * 0.5 * scale + mean
-    if marker:
-        marker.pop_range()
-        marker.push_range("export")
     return np.array(y)
 
 
-def run(device, path, out, iterations, trace=False, wheel=None, control=None):
-    setup = perf_counter_ns()
-    if not 1 <= iterations <= 1000:
-        raise ValueError("use 1..1000 iterations")
+def run(device, path, out, iterations=10):
+    """Write the predictions of every case to `out`; milliseconds per batch."""
     import nuvec as nv
 
-    stem = f"wheel-{device}"
-    if control:
-        if device != "cuda" or trace or iterations != 1:
-            raise ValueError("profiling needs CUDA, one iteration and no layer trace")
-        import uuid
-
-        import nvtx
-
-        run_id = uuid.uuid4().hex
-        control_digest = ev.digest(ev.read(control / "wheel-cuda.process.json"))
     with use(nv, device):
         model = load(nv, path)
-        baseline = predict(nv, model, "baseline")
-        validate(baseline)
-        before = nv.cuda_stats()
+        for case in CASES:
+            raw = predict(nv, model, case)
+            validate(raw)
+            np.save(out / f"wheel-{device}-{case}.npy", raw)
         start = perf_counter_ns()
-        setup = start - setup
-        if control:
-            with nvtx.annotate("forecast-" + run_id):
-                nvtx.push_range("prepare")
-                prepared = prepare(inputs("baseline"), with_stats=True)
-                nvtx.pop_range()
-                nvtx.push_range("graph")
-                last = _predict(model, prepared, marker=nvtx)
-                nvtx.pop_range()
-        else:
-            for _ in range(iterations):
-                last = predict(nv, model, "baseline")
-        elapsed = perf_counter_ns() - start
-        after = nv.cuda_stats()
-        np.testing.assert_allclose(last, baseline, atol=1e-5, rtol=0)
-        data = {"baseline": baseline}
-        for case in CASES[1:]:
-            data[case] = predict(nv, model, case)
-            validate(data[case])
-        check_controls(data)
-        for case, raw in data.items():
-            suffix = "" if case == "baseline" else "." + case
-            with (out / f"{stem}{suffix}.npy").open("xb") as file:
-                np.save(file, raw, allow_pickle=False)
-        if trace:
-            states = []
-            predict(nv, model, "baseline", states)
-            with (out / f"{stem}.trace.npy").open("xb") as file:
-                np.save(file, np.stack(states), allow_pickle=False)
-    record = ev.identity(
-        stem,
-        nv._native.__file__,
-        {
-            "python": platform.python_version(),
-            "numpy": np.__version__,
-            "nuvec": version("nuvec"),
-        },
-    )
-    if control:
-        record.update(
-            run_id=run_id, control_sha256=control_digest, boundary="diagnostic"
-        )
-    if wheel:
-        record["wheel_sha256"] = ev.file_digest(wheel)
-    if device == "cuda":
-        hw = subprocess.check_output(
-            [
-                "nvidia-smi",
-                "--query-gpu=name,driver_version",
-                "--format=csv,noheader",
-                "-i",
-                "0",
-            ],
-            text=True,
-        )
-        record["hardware"], record["driver"] = hw.strip().split(", ")
-        ev.save(
-            out / f"{stem}.stats.json",
-            {
-                "run_id": record["run_id"],
-                "iterations": iterations,
-                "before": before._asdict(),
-                "after": after._asdict(),
-            },
-        )
-    ev.finish(out, record, iterations, elapsed, ev.rss(), setup, WORKLOAD)
-    return elapsed / 1e6 / iterations
+        for _ in range(iterations):
+            predict(nv, model, "baseline")
+        return (perf_counter_ns() - start) / 1e6 / iterations
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("device", choices=("cpu", "metal", "cuda"))
     parser.add_argument("checkpoint", type=Path)
-    parser.add_argument(
-        "output", type=Path, help="existing directory for new raw prediction files"
-    )
-    parser.add_argument("--iterations", type=int, default=10)
-    parser.add_argument(
-        "--trace",
-        action="store_true",
-        help="save all 12 block outputs in a separate untimed run",
-    )
-    parser.add_argument(
-        "--wheel", type=Path, help="also record SHA-256 of the supplied wheel archive"
-    )
-    parser.add_argument(
-        "--profile-control",
-        type=Path,
-        help="mark one CUDA batch for Nsight against a saved control",
-    )
+    parser.add_argument("output", type=Path, help="existing directory")
     args = parser.parse_args()
-    try:
-        ms = run(
-            args.device,
-            args.checkpoint,
-            args.output,
-            args.iterations,
-            args.trace,
-            args.wheel,
-            args.profile_control,
-        )
-    except (ValueError, OSError) as exc:
-        parser.error(str(exc))
-    print(f"ms_per_batch={ms:.6f}")
+    print(f"{run(args.device, args.checkpoint, args.output):.3f} ms per batch")

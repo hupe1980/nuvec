@@ -18,8 +18,7 @@
 //! `dflash` (with `--dflash-dir DIR`, a DFlash drafter's directory; `--dflash-bits 4`
 //! quantizes its full-precision weights);
 //! `--policy auto` (default: the drafter's measured length and kill switch; `--draft`
-//! then only switches speculation on), `adaptive` (pause after rejected drafts) or
-//! `fixed`. `--row-exact` makes speculative and batched tokens plain decoding's, bit for
+//! then only switches speculation on), `fixed` or `tree`. `--row-exact` makes speculative and batched tokens plain decoding's, bit for
 //! bit (`GenerateOptions::row_exact`). `--text-file F` reads the prompt text from a file.
 //!
 //! Token-id prompts (files with one prompt per line, comma-separated ids):
@@ -184,10 +183,9 @@ fn main() -> nuvec::Result<()> {
             };
             let policy = match policy.as_str() {
                 "auto" => DraftPolicy::Auto,
-                "adaptive" => DraftPolicy::Adaptive(draft),
                 "fixed" => DraftPolicy::Fixed(draft),
                 "tree" => DraftPolicy::Tree(draft),
-                p => fail(&format!("--policy {p}: auto, adaptive, fixed or tree")),
+                p => fail(&format!("--policy {p}: auto, fixed or tree")),
             };
             let mut g = speculative_generate(&model, ids, options, d, policy)?;
             if emit_ids || profile {

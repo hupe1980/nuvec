@@ -41,6 +41,7 @@
 
 use std::cell::Cell;
 use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use nuvec_core::graph::{self, Fused, FusedRef, Primitive};
@@ -107,7 +108,8 @@ impl Options {
     }
 
     /// Shapeless compilation (MLX's `shapeless=True`): the function is traced once per
-    /// input structure, dtypes and ranks, and replayed for any shapes of those ranks. Each
+    /// input structure, dtypes, ranks and positions of empty and size-1 axes, and replayed
+    /// for any other lengths. Each
     /// replay infers the shapes again, and element-wise operations broadcast their operands
     /// as the uncompiled ones do, so the results are the shaped compile's bit for bit.
     ///
@@ -127,10 +129,10 @@ impl Options {
     /// # }
     /// ```
     ///
-    /// - Operations whose parameters hold traced sizes fail the trace with an error naming
-    ///   them: reshapes, slices and slice updates, broadcasts other than an element-wise
-    ///   operation's own, random draws, custom Metal kernels and attention (whose kernel
-    ///   choice depends on the lengths). Compile those without the option.
+    /// - A function with an operation that holds traced sizes is traced once per shape, as
+    ///   without the option: reshapes, slices and slice updates, broadcasts other than an
+    ///   element-wise operation's own, random draws, custom Metal kernels and attention
+    ///   (whose kernel choice depends on the lengths).
     /// - As in MLX, Rust code that reads a shape while tracing (`x.shape()[0]`, a branch on
     ///   a size) bakes the first call's value in, and constants built from a traced shape
     ///   keep it: a replay on another shape then fails in the operation that uses them.
@@ -148,7 +150,7 @@ impl Options {
         F: Fn(&I) -> R + 'f,
         R: IntoResult<Ok = O>,
     {
-        let cache: Mutex<Cache<(Tape, O)>> = Mutex::new(Cache::new(self.cache_capacity));
+        let traces: Traces<O> = Traces::new(self);
         move |inputs: &I| {
             let leaves = inputs.leaves();
             if leaves.iter().any(|a| graph::is_tracer(a) || a.is_failed()) {
@@ -156,11 +158,9 @@ impl Options {
                 // call carries to the outputs): no trace.
                 return f(inputs).into_result();
             }
-            let key = Key::new(vec![inputs.def()], &leaves, self.shapeless.then_some(0));
-            let cached = lock(&cache).get(&key);
-            let entry = match cached {
-                Some(entry) => entry,
-                None => {
+            let traced = traces.get(
+                |shapeless| Key::new(vec![inputs.def()], &leaves, shapeless.then_some(0)),
+                |stream, shapeless| {
                     let mut out = None;
                     let mut body = |xs: &[Array]| -> Result<Vec<Array>> {
                         let o = f(&inputs.unflatten(xs.iter().cloned())?).into_result()?;
@@ -168,18 +168,11 @@ impl Options {
                         out = Some(o.map(|_, a| light(a)));
                         Ok(leaves)
                     };
-                    let tape = Tape::trace(&mut body, &leaves, key.stream, self.shapeless)?;
-                    let out =
-                        out.ok_or_else(|| Error::InvalidArgument("compile: no output".into()))?;
-                    let entry = Arc::new((tape, out));
-                    if !entry.0.captures_tracer() {
-                        lock(&cache).insert(key, entry.clone());
-                    }
-                    entry
-                }
-            };
-            let (tape, template) = &*entry;
-            template.unflatten(tape.replay(&leaves)?)
+                    let tape = Tape::trace(&mut body, &leaves, stream, shapeless)?;
+                    Ok(tape.zip(out))
+                },
+            )?;
+            traced.extra.unflatten(traced.tape.replay(&leaves)?)
         }
     }
 
@@ -192,7 +185,7 @@ impl Options {
         F: Fn(&mut S, &I) -> R + 'f,
         R: IntoResult<Ok = O>,
     {
-        let cache: Mutex<Cache<MutTape<S, O>>> = Mutex::new(Cache::new(self.cache_capacity));
+        let traces: Traces<Stateful<S, O>> = Traces::new(self);
         let changed_last = Cell::new(false);
         move |state: &mut S, inputs: &I| {
             let state_leaves = state.leaves();
@@ -211,26 +204,15 @@ impl Options {
             all.push(key0.clone());
             all.extend(state_leaves.iter().cloned());
             all.extend(input_leaves.iter().cloned());
-            let shapeless = self.shapeless.then_some(1 + state_leaves.len());
-            let key = Key::new(vec![pre_def.clone(), inputs.def()], &all, shapeless);
-            let cached = lock(&cache).get(&key);
-            let entry = match cached {
-                Some(entry) => entry,
-                None => {
-                    let entry = Arc::new(MutTape::trace(
-                        &f,
-                        state,
-                        inputs,
-                        &all,
-                        key.stream,
-                        self.shapeless,
-                    )?);
-                    if !entry.tape.captures_tracer() {
-                        lock(&cache).insert(key, entry.clone());
-                    }
-                    entry
-                }
-            };
+            let states = 1 + state_leaves.len();
+            let traced = traces.get(
+                |shapeless| {
+                    let defs = vec![pre_def.clone(), inputs.def()];
+                    Key::new(defs, &all, shapeless.then_some(states))
+                },
+                |stream, shapeless| Stateful::trace(&f, state, inputs, &all, stream, shapeless),
+            )?;
+            let (tape, entry) = (&traced.tape, &traced.extra);
             let changed = entry.post_def != pre_def;
             if changed && changed_last.get() {
                 return Err(Error::InvalidArgument(
@@ -239,7 +221,7 @@ impl Options {
                         .into(),
                 ));
             }
-            let mut outputs = entry.tape.replay(&all)?;
+            let mut outputs = tape.replay(&all)?;
             let next_key = outputs.pop().expect("the key is the last output");
             let state_out = outputs.split_off(entry.outputs);
             let out = entry.out.unflatten(outputs)?;
@@ -385,8 +367,7 @@ pub struct CacheInfo {
 /// output structure only. It must not hold arrays or other traced state.
 pub struct FlatProgram<F, M> {
     f: F,
-    shapeless: bool,
-    cache: Mutex<Cache<(Tape, M)>>,
+    traces: Traces<M>,
 }
 
 impl<F, M> FlatProgram<F, M>
@@ -398,14 +379,13 @@ where
     pub fn new(options: Options, f: F) -> Self {
         Self {
             f,
-            shapeless: options.shapeless,
-            cache: Mutex::new(Cache::new(options.cache_capacity)),
+            traces: Traces::new(options),
         }
     }
 
     /// Read counters without updating recency or evaluating any results.
     pub fn cache_info(&self) -> CacheInfo {
-        let cache = lock(&self.cache);
+        let cache = lock(&self.traces.cache);
         CacheInfo {
             currsize: cache.tapes.len(),
             ..cache.info
@@ -417,32 +397,20 @@ where
         if inputs.iter().any(|a| graph::is_tracer(a) || a.is_failed()) {
             return (self.f)(inputs);
         }
-        let key = Key::new(Vec::new(), inputs, self.shapeless.then_some(0));
-        let cached = lock(&self.cache).get(&key);
-        let entry = match cached {
-            Some(entry) => entry,
-            None => {
+        let traced = self.traces.get(
+            |shapeless| Key::new(Vec::new(), inputs, shapeless.then_some(0)),
+            |stream, shapeless| {
                 let mut metadata = None;
-                let tape = Tape::trace(
-                    &mut |xs| {
-                        let (outputs, layout) = (self.f)(xs)?;
-                        metadata = Some(layout);
-                        Ok(outputs)
-                    },
-                    inputs,
-                    key.stream,
-                    self.shapeless,
-                )?;
-                let layout =
-                    metadata.ok_or_else(|| Error::InvalidArgument("compile: no output".into()))?;
-                let entry = Arc::new((tape, layout));
-                if !entry.0.captures_tracer() {
-                    lock(&self.cache).insert(key, entry.clone());
-                }
-                entry
-            }
-        };
-        Ok((entry.0.replay(inputs)?, entry.1.clone()))
+                let mut body = |xs: &[Array]| {
+                    let (outputs, layout) = (self.f)(xs)?;
+                    metadata = Some(layout);
+                    Ok(outputs)
+                };
+                let tape = Tape::trace(&mut body, inputs, stream, shapeless)?;
+                Ok(tape.zip(metadata))
+            },
+        )?;
+        Ok((traced.tape.replay(inputs)?, traced.extra.clone()))
     }
 }
 
@@ -455,17 +423,17 @@ fn light(a: &Array) -> Array {
     graph::placeholder(a.dtype(), a.shape()).unwrap_or_else(|_| a.clone())
 }
 
-/// A [`compile_mut`] trace: the tape (outputs: `f`'s, then the post-call state's, then the
-/// advanced random key), the output and post-state templates, and the post-call structure.
-struct MutTape<S, O> {
-    tape: Tape,
+/// What a [`compile_mut`] trace keeps with its tape (whose outputs are `f`'s, then the
+/// post-call state's, then the advanced random key): the output and post-state templates, and
+/// the post-call structure.
+struct Stateful<S, O> {
     outputs: usize,
     out: O,
     post: S,
     post_def: TreeDef,
 }
 
-impl<S: Tree, O: Tree> MutTape<S, O> {
+impl<S: Tree, O: Tree> Stateful<S, O> {
     /// Traces `f` with the thread's random key (`all[0]`), the state's leaves and the
     /// inputs' as placeholders; `state` itself is not changed.
     fn trace<I: Tree, R: IntoResult<Ok = O>>(
@@ -475,7 +443,7 @@ impl<S: Tree, O: Tree> MutTape<S, O> {
         all: &[Array],
         stream: Stream,
         shapeless: bool,
-    ) -> Result<Self> {
+    ) -> Result<Option<(Tape, Self)>> {
         let ns = state.len();
         let key0 = all[0].clone();
         let mut traced: Option<(O, S)> = None;
@@ -495,16 +463,67 @@ impl<S: Tree, O: Tree> MutTape<S, O> {
         };
         let result = Tape::trace(&mut body, all, stream, shapeless);
         random::set_sequence_key(key0.clone());
-        let tape = result?;
-        let (out, post) =
-            traced.ok_or_else(|| Error::InvalidArgument("compile_mut: no output".into()))?;
-        Ok(Self {
-            tape,
-            outputs: out.len(),
-            out: out.map(|_, a| light(a)),
-            post_def: post.def(),
-            post: post.map(|_, a| light(a)),
-        })
+        Ok(result?.zip(traced).map(|(tape, (out, post))| {
+            let extra = Self {
+                outputs: out.len(),
+                out: out.map(|_, a| light(a)),
+                post_def: post.def(),
+                post: post.map(|_, a| light(a)),
+            };
+            (tape, extra)
+        }))
+    }
+}
+
+/// A tape and what its caller keeps with it.
+struct Traced<T> {
+    tape: Tape,
+    extra: T,
+}
+
+/// A compiled function's tapes.
+struct Traces<T> {
+    cache: Mutex<Cache<Traced<T>>>,
+    /// Whether tapes are replayed on other shapes. Cleared by the first trace that holds for
+    /// its shapes only: from then on the function is traced once per shape.
+    shapeless: AtomicBool,
+}
+
+impl<T> Traces<T> {
+    fn new(options: Options) -> Self {
+        Self {
+            cache: Mutex::new(Cache::new(options.cache_capacity)),
+            shapeless: AtomicBool::new(options.shapeless),
+        }
+    }
+
+    /// The tape of the inputs' key (`key(shapeless)`), traced by `trace(stream, shapeless)`
+    /// when there is none; a shapeless `trace` gives `None` when it fixes a shape. The cache
+    /// is not locked while tracing.
+    fn get(
+        &self,
+        key: impl Fn(bool) -> Key,
+        trace: impl Fn(Stream, bool) -> Result<Option<(Tape, T)>>,
+    ) -> Result<Arc<Traced<T>>> {
+        loop {
+            let shapeless = self.shapeless.load(Ordering::Relaxed);
+            let key = key(shapeless);
+            if let Some(found) = lock(&self.cache).get(&key) {
+                return Ok(found);
+            }
+            let Some((tape, extra)) = trace(key.stream, shapeless)? else {
+                if !shapeless {
+                    return Err(Error::InvalidArgument("compile: no output".into()));
+                }
+                self.shapeless.store(false, Ordering::Relaxed);
+                continue;
+            };
+            let traced = Arc::new(Traced { tape, extra });
+            if !traced.tape.captures_tracer() {
+                lock(&self.cache).insert(key, traced.clone());
+            }
+            return Ok(traced);
+        }
     }
 }
 
@@ -566,12 +585,20 @@ struct Key {
     stream: Stream,
     row_exact: bool,
     defs: Vec<TreeDef>,
-    /// Dtype and shape per input (`Ok`), or dtype and rank for a shapeless input (`Err`).
-    inputs: Vec<(DType, std::result::Result<Vec<usize>, usize>)>,
+    inputs: Vec<(DType, Sizes)>,
+}
+
+/// The sizes of an input that a trace depends on.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum Sizes {
+    Exact(Vec<usize>),
+    /// A shapeless input's axes: 0, 1 or longer. Operations treat empty and size-1 axes
+    /// (which broadcast) differently, so a trace is only replayed on the same kinds.
+    Kinds(Vec<u8>),
 }
 
 impl Key {
-    /// The key of `inputs`; those from position `shapeless` on are keyed by dtype and rank.
+    /// The key of `inputs`; those from position `shapeless` on are shapeless.
     fn new(defs: Vec<TreeDef>, inputs: &[Array], shapeless: Option<usize>) -> Self {
         let from = shapeless.unwrap_or(inputs.len());
         Self {
@@ -584,7 +611,12 @@ impl Key {
                 .map(|(i, a)| {
                     (
                         a.dtype(),
-                        if i < from { Ok(dims(a)) } else { Err(a.ndim()) },
+                        match i < from {
+                            true => Sizes::Exact(dims(a)),
+                            false => {
+                                Sizes::Kinds(dims(a).iter().map(|&n| n.min(2) as u8).collect())
+                            }
+                        },
                     )
                 })
                 .collect(),
@@ -633,22 +665,26 @@ const MAX_VIEWS: usize = 64;
 
 impl Tape {
     /// Traces `f` on placeholders like `inputs`, simplifies the graph and, on a GPU,
-    /// fuses element-wise chains.
+    /// fuses element-wise chains. `None` for a shapeless trace that fixes a shape.
     fn trace(
         f: &mut dyn FnMut(&[Array]) -> Result<Vec<Array>>,
         inputs: &[Array],
         stream: Stream,
         shapeless: bool,
-    ) -> Result<Self> {
+    ) -> Result<Option<Self>> {
         TRACES.with(|n| n.set(n.get() + 1));
         let placeholders = inputs
             .iter()
             .map(|a| graph::placeholder(a.dtype(), a.shape()))
             .collect::<Result<Vec<_>>>()?;
-        let outputs = f(&placeholders)?;
-        let mut tape = Builder::new(&placeholders).build(&outputs);
-        if shapeless {
-            tape.make_shapeless()?;
+        let (outputs, fixed) = graph::with_dynamic_shapes(shapeless, || f(&placeholders));
+        let outputs = outputs?;
+        if fixed {
+            return Ok(None);
+        }
+        let mut tape = Builder::new(&placeholders, shapeless).build(&outputs);
+        if shapeless && !tape.make_shapeless() {
+            return Ok(None);
         }
         if stream.device.kind != DeviceKind::Cpu {
             tape.fuse(inputs, stream.device);
@@ -658,7 +694,7 @@ impl Tape {
         for (i, step) in tape.steps.iter().enumerate() {
             tape.offsets.push(tape.offsets[i] + step.outputs.len());
         }
-        Ok(tape)
+        Ok(Some(tape))
     }
 
     /// Whether a constant is an array being traced by a running transform (a tracer `f`
@@ -676,7 +712,15 @@ impl Tape {
             Ref::Step(s, o) => values[self.offsets[s] + o].clone(),
         };
         for step in &self.steps {
-            if self.shapeless && is_element_wise(&step.primitive) {
+            if let Primitive::NumberOfElements {
+                axes,
+                inverted,
+                dtype,
+            } = &step.primitive
+            {
+                let of = get(&step.inputs[0], &values);
+                values.push(graph::element_count(&dims(&of), axes, *inverted, *dtype)?);
+            } else if self.shapeless && is_element_wise(&step.primitive) {
                 let mut args: Vec<Array> = step.inputs.iter().map(|r| get(r, &values)).collect();
                 self.broadcast_operands(step, &mut args)?;
                 graph::append_primitive(step.primitive.clone(), args, &mut values)?;
@@ -739,9 +783,9 @@ impl Tape {
     /// replay re-derives that broadcast from the operands (as MLX's `Broadcast` does from
     /// its partner inputs). So an element-wise step's broadcast operands are replaced by
     /// their sources, and so are the broadcast views among the constants (scalar operands,
-    /// captured weights). Steps left without a use are dropped; a step whose parameters
-    /// still fix a shape fails the trace.
-    fn make_shapeless(&mut self) -> Result<()> {
+    /// captured weights). Steps left without a use are dropped. False when a step's
+    /// parameters still fix a shape.
+    fn make_shapeless(&mut self) -> bool {
         self.shapeless = true;
         // The constant each broadcast-view constant was expanded from.
         let mut sources: HashMap<usize, usize> = HashMap::new();
@@ -779,14 +823,10 @@ impl Tape {
             }
         }
         self.drop_unused();
-        match self.steps.iter().find(|s| s.primitive.fixes_shape()) {
-            Some(s) => Err(Error::InvalidArgument(format!(
-                "compile (shapeless): `{}` fixes a traced shape; compile this function \
-                 without shapeless",
-                s.primitive.name()
-            ))),
-            None => Ok(()),
-        }
+        // A constant broadcast for another operation has the traced sizes too.
+        let fixed = |r: &Ref| matches!(r, Ref::Const(c) if sources.contains_key(c));
+        let fixes = |s: &Step| s.primitive.fixes_shape() || s.inputs.iter().any(fixed);
+        !self.steps.iter().any(fixes) && !self.outputs.iter().any(fixed)
     }
 
     /// Removes the steps no output depends on.
@@ -1048,6 +1088,8 @@ impl Tape {
 
 /// Builds a tape from a traced graph, simplifying as it goes.
 struct Builder {
+    /// Whether the tape is for other shapes too: a reshape to the traced shape stays.
+    shapeless: bool,
     /// Resolved arrays, by operation id and output index.
     refs: HashMap<(usize, usize), Ref>,
     consts: Vec<Array>,
@@ -1059,13 +1101,14 @@ struct Builder {
 }
 
 impl Builder {
-    fn new(placeholders: &[Array]) -> Self {
+    fn new(placeholders: &[Array], shapeless: bool) -> Self {
         let refs = placeholders
             .iter()
             .enumerate()
             .map(|(i, p)| ((graph::id(p), graph::output_index(p)), Ref::Input(i)))
             .collect();
         Self {
+            shapeless,
             refs,
             consts: Vec::new(),
             scalars: HashMap::new(),
@@ -1129,7 +1172,8 @@ impl Builder {
             }
             return;
         };
-        if siblings.len() == 1 && is_identity(&primitive, &inputs[0], a) {
+        let kept = self.shapeless && matches!(primitive, Primitive::Reshape(_));
+        if siblings.len() == 1 && !kept && is_identity(&primitive, &inputs[0], a) {
             self.refs.insert(Self::key(a), args[0]);
             return;
         }
@@ -1208,6 +1252,7 @@ fn is_identity(primitive: &Primitive, input: &Array, output: &Array) -> bool {
         // Not `StopGradient`: a replay under an outer transform must still stop gradients.
         Primitive::Broadcast(_) | Primitive::Reshape(_) => same,
         Primitive::Transpose(axes) => axes.iter().enumerate().all(|(i, &a)| i == a),
+        Primitive::ExpandDims(axes) | Primitive::Squeeze(axes) => axes.is_empty(),
         Primitive::AsType(d) => *d == input.dtype(),
         _ => false,
     }
@@ -1254,6 +1299,7 @@ mod tests {
             false,
         )
         .unwrap()
+        .expect("no shapeless trace")
     }
 
     fn names(tape: &Tape) -> Vec<&'static str> {

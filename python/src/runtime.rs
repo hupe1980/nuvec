@@ -584,7 +584,14 @@ fn sampling(sampler: SamplerArgs, penalties: PenaltyArgs) -> nuvec::lm::Generate
 }
 
 impl Model {
-    fn opened(mut model: nuvec::lm::LocalModel, float32: bool) -> nuvec::Result<Self> {
+    fn opened(
+        mut model: nuvec::lm::LocalModel,
+        float32: bool,
+        adapter: Option<std::path::PathBuf>,
+    ) -> nuvec::Result<Self> {
+        if let Some(dir) = adapter {
+            model.load_adapter(dir)?;
+        }
         if float32 {
             model.model_mut().to_float32()?;
         }
@@ -630,8 +637,13 @@ impl Model {
 #[pymethods]
 impl Model {
     #[new]
-    fn new(py: Python<'_>, path: &str, float32: bool) -> PyResult<Self> {
-        py.detach(|| Self::opened(nuvec::lm::LocalModel::open(path)?, float32))
+    fn new(
+        py: Python<'_>,
+        path: &str,
+        float32: bool,
+        adapter: Option<std::path::PathBuf>,
+    ) -> PyResult<Self> {
+        py.detach(|| Self::opened(nuvec::lm::LocalModel::open(path)?, float32, adapter))
             .map_err(error)
     }
 
@@ -642,10 +654,11 @@ impl Model {
         source: &str,
         revision: Option<String>,
         float32: bool,
+        adapter: Option<std::path::PathBuf>,
     ) -> PyResult<Self> {
         py.detach(|| {
             if std::path::Path::new(source).is_dir() {
-                return Self::opened(nuvec::lm::LocalModel::open(source)?, float32);
+                return Self::opened(nuvec::lm::LocalModel::open(source)?, float32, adapter);
             }
             let mut options = nuvec::lm::hub::Options::default();
             if let Some(revision) = revision {
@@ -654,6 +667,7 @@ impl Model {
             Self::opened(
                 nuvec::lm::LocalModel::from_hub_with(source, &options)?,
                 float32,
+                adapter,
             )
         })
         .map_err(error)
@@ -714,8 +728,12 @@ impl Model {
             .map_err(error)
     }
 
-    fn decode(&self, py: Python<'_>, ids: Vec<u32>) -> String {
-        py.detach(|| self.0.tokenizer().decode(&ids))
+    fn decode(&self, py: Python<'_>, mut ids: Vec<u32>, skip_special_tokens: bool) -> String {
+        let tokenizer = self.0.tokenizer();
+        if skip_special_tokens {
+            ids.retain(|&id| !tokenizer.is_special(id));
+        }
+        py.detach(|| tokenizer.decode(&ids))
     }
 
     /// The chat template applied to `messages` (JSON), with extra template variables
@@ -756,6 +774,18 @@ impl Model {
     #[getter]
     fn eos_token_ids(&self) -> Vec<u32> {
         self.0.model().config.eos_token_ids.clone()
+    }
+
+    /// The checkpoint's `bos_token` or `eos_token` and its id.
+    fn special_token(&self, name: &str) -> Option<(String, u32)> {
+        self.0.special_token(name)
+    }
+
+    /// The source of the chat template.
+    #[getter]
+    fn chat_template(&self) -> PyResult<Option<String>> {
+        let template = self.0.template().map_err(error)?;
+        Ok(template.map(|t| t.source().to_owned()))
     }
 
     #[getter]
@@ -1146,11 +1176,9 @@ impl Chunks {
                 }
                 let generation = stream.generation();
                 let reason = match generation.finish_reason() {
-                    Some(FinishReason::Length) => "length",
-                    Some(FinishReason::EndOfSequence) => "eos",
-                    Some(FinishReason::Stop(_)) => "stop",
                     Some(FinishReason::Error(e)) => return Err(e.clone()),
-                    _ => return Err(Error::Backend("incomplete generation".into())),
+                    Some(reason) => reason.code(),
+                    None => return Err(Error::Backend("incomplete generation".into())),
                 };
                 let end = (
                     generation.prompt_tokens(),

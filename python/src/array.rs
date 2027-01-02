@@ -76,7 +76,7 @@ pub(crate) fn check_host(a: &Array) -> PyResult<()> {
 
 fn binary(a: &PyArr, b: Operand, f: fn(ScalarOrArray, ScalarOrArray) -> Array) -> PyResult<PyArr> {
     let a = a.array();
-    let b = convert::weak(&a, b.0);
+    let b = b.beside(&a);
     out(f(ScalarOrArray::Array(a), b))
 }
 
@@ -86,13 +86,13 @@ fn reflected(
     f: fn(ScalarOrArray, ScalarOrArray) -> Array,
 ) -> PyResult<PyArr> {
     let a = a.array();
-    let b = convert::weak(&a, b.0);
+    let b = b.beside(&a);
     out(f(b, ScalarOrArray::Array(a)))
 }
 
 fn inplace(a: &PyArr, b: Operand, f: fn(ScalarOrArray, ScalarOrArray) -> Array) -> PyResult<()> {
     let x = a.array();
-    let b = convert::weak(&x, b.0);
+    let b = b.beside(&x);
     let r = checked(f(ScalarOrArray::Array(x), b))?;
     a.replace(r);
     Ok(())
@@ -202,45 +202,6 @@ fn variadic(args: &Bound<'_, PyTuple>) -> PyResult<crate::ops::IntList> {
         return crate::ops::ints(&args.get_item(0)?);
     }
     crate::ops::ints(args.as_any())
-}
-
-/// Elements in the scalar Python form of `a`'s dtype.
-fn element_repr(a: &Array) -> PyResult<Box<dyn Fn(usize) -> String>> {
-    use DType::*;
-    let a = a.clone();
-    macro_rules! data {
-        ($t:ty, $f:expr) => {{
-            let v = a.to_vec::<$t>().map_err(error)?;
-            Box::new(move |i: usize| ($f)(v[i])) as Box<dyn Fn(usize) -> String>
-        }};
-    }
-    let p = crate::format::precision();
-    let g = move |x: f64| crate::format::general(x, p);
-    Ok(match a.dtype() {
-        Bool => data!(bool, |v: bool| if v { "True" } else { "False" }.to_string()),
-        U8 => data!(u8, |v: u8| v.to_string()),
-        U16 => data!(u16, |v: u16| v.to_string()),
-        U32 => data!(u32, |v: u32| v.to_string()),
-        U64 => data!(u64, |v: u64| v.to_string()),
-        I8 => data!(i8, |v: i8| v.to_string()),
-        I16 => data!(i16, |v: i16| v.to_string()),
-        I32 => data!(i32, |v: i32| v.to_string()),
-        I64 => data!(i64, |v: i64| v.to_string()),
-        F16 => data!(nuvec::f16, move |v: nuvec::f16| g(v.to_f64())),
-        BF16 => data!(nuvec::bf16, move |v: nuvec::bf16| g(v.to_f64())),
-        F32 => data!(f32, move |v: f32| g(f64::from(v))),
-        F64 => data!(f64, g),
-        Complex64 => data!(nuvec::Complex64, move |v: nuvec::Complex64| {
-            let im = f64::from(v.im);
-            let sign = if im < 0.0 || (im == 0.0 && im.is_sign_negative()) {
-                "-"
-            } else {
-                "+"
-            };
-            format!("{}{sign}{}j", g(f64::from(v.re)), g(im.abs()))
-        }),
-        d => return Err(PyTypeError::new_err(format!("unsupported dtype {d}"))),
-    })
 }
 
 /// An iterator over the first axis.
@@ -528,17 +489,26 @@ array_methods! {
     fn __repr__(&self) -> PyResult<String> {
         let a = self.array();
         check_host(&a)?;
-        let dims: Vec<usize> = a.shape().iter().map(|&d| d as usize).collect();
-        let body = if a.size() == 0 {
-            "[]".to_string()
-        } else {
-            let item = element_repr(&a)?;
-            crate::format::nested(&*item, &dims, "array(".len())
-        };
-        Ok(format!("array({body}, dtype={})", a.dtype()))
+        a.eval().map_err(error)?;
+        Ok(format!("{a:.*}", crate::format::precision()))
     }
     fn __str__(&self) -> PyResult<String> {
         self.__repr__()
+    }
+    fn __format__<'py>(
+        slf: &Bound<'py, Self>,
+        format_spec: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        // A scalar formats as its number: `f"{loss:.3f}"`.
+        if slf.get().lock().ndim() == 0 {
+            return slf.call_method0("item")?.call_method1("__format__", (format_spec,));
+        }
+        if format_spec.is_truthy()? {
+            return Err(PyTypeError::new_err(
+                "unsupported format string passed to nuvec.array.__format__",
+            ));
+        }
+        slf.call_method0("__str__")
     }
     fn __len__(&self) -> PyResult<usize> {
         let a = self.lock();
@@ -813,8 +783,8 @@ impl PyArr {
                 .into_any()
                 .unbind());
         }
-        match convert::operand(other) {
-            Ok(b) => Ok(Py::new(py, binary(self, Operand(b), f)?)?.into_any()),
+        match Operand::new(other) {
+            Ok(b) => Ok(Py::new(py, binary(self, b, f)?)?.into_any()),
             Err(_) => Ok(pyo3::types::PyBool::new(py, ne)
                 .to_owned()
                 .into_any()

@@ -1008,6 +1008,27 @@ impl Array {
         }
     }
 
+    /// The elements `places` steps from the first one in memory, evaluating first if needed.
+    pub(crate) fn elements_at<T: Element>(&self, places: &[isize]) -> Result<Vec<T>> {
+        if let Some(e) = self.error() {
+            return Err(e.clone());
+        }
+        let data = self.readback_data()?;
+        let size = self.itemsize();
+        let mut out = Vec::with_capacity(places.len());
+        for place in places {
+            let at = data.offset + place;
+            #[cfg(all(feature = "cuda", target_os = "linux"))]
+            if data.buffer.is_cuda() {
+                out.extend(data.buffer.read_cuda::<T>(at, 1)?);
+                continue;
+            }
+            let start = at.max(0) as usize * size;
+            out.extend(T::read_bytes(&data.buffer.bytes()[start..start + size]));
+        }
+        Ok(out)
+    }
+
     /// Copies all elements in row-major order into caller-owned storage.
     ///
     /// The destination must match the dtype and contain exactly [`size()`](Self::size)
@@ -1127,7 +1148,7 @@ impl fmt::Debug for Array {
             Some(Ok(_)) if cfg!(all(target_arch = "wasm32", nuvec_dense_wasm)) => {
                 d.field("status", &"evaluated")
             }
-            Some(Ok(_)) => match crate::display::values(self) {
+            Some(Ok(_)) => match crate::display::values(self, 6) {
                 Ok(values) => d.field("values", &format_args!("{values}")),
                 Err(_) => d.field("status", &"evaluated"),
             },
@@ -1138,12 +1159,12 @@ impl fmt::Debug for Array {
     }
 }
 
-/// Evaluates and prints the values as MLX and NumPy do: `array([[1, 2], [3, 4]], dtype=int32)`
-/// (more than 1,000 elements are summarised with the first and last 3 along each axis), or
-/// `<failed: …>` with the error.
+/// Evaluates and prints the values as MLX does: `array([[1, 2], [3, 4]], dtype=int32)`, axes
+/// longer than 6 with their first and last 3 entries, floats with 6 significant digits
+/// (`{a:.3}`: 3), or `<failed: …>` with the error.
 impl fmt::Display for Array {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match crate::display::values(self) {
+        match crate::display::values(self, f.precision().unwrap_or(6)) {
             Ok(values) => write!(f, "array({values}, dtype={})", self.dtype()),
             Err(e) => write!(f, "<failed: {e}>"),
         }

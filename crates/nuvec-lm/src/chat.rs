@@ -191,7 +191,7 @@ impl ChatTemplate {
         );
         env.set_auto_escape_callback(|_| AutoEscape::None);
         // Bounds the work a template can do (an endless loop is an error, not a hang);
-        // real templates over long conversations use well under 1% of it.
+        // real templates over long conversations use a few percent of it.
         env.set_fuel(Some(TEMPLATE_FUEL));
         env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
         env.set_formatter(|out, _state, value| {
@@ -285,6 +285,12 @@ impl ChatTemplate {
     /// The template names.
     pub fn names(&self) -> impl Iterator<Item = &str> {
         self.names.iter().map(String::as_str)
+    }
+
+    /// The Jinja source of the `default` template (or the only one).
+    pub fn source(&self) -> &str {
+        let i = self.names.iter().position(|n| n == "default").unwrap_or(0);
+        self.sources.get(i).map_or("", String::as_str)
     }
 
     /// The template transformers selects: `options.template` if given; else `tool_use`
@@ -562,7 +568,7 @@ fn value(json: &Json) -> Value {
 }
 
 /// The template instructions one render may run.
-const TEMPLATE_FUEL: u64 = 100_000_000;
+const TEMPLATE_FUEL: u64 = 20_000_000;
 
 /// The widest `tojson` indent; wider is an error rather than an unbounded allocation.
 const MAX_INDENT: i64 = 64;

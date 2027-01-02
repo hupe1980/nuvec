@@ -191,6 +191,20 @@ pub enum FinishReason {
     Error(nuvec::Error),
 }
 
+impl FinishReason {
+    /// Stable code shared by the command line, Python and JavaScript.
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::EndOfSequence => "eos",
+            Self::Length => "length",
+            Self::Stop(_) => "stop",
+            Self::CacheFull => "cache_full",
+            Self::Cancelled => "cancelled",
+            Self::Error(_) => "error",
+        }
+    }
+}
+
 /// What `token`, the `n`-th generated (from 1), does: whether it is emitted, and why
 /// generation ends with it. Shared by every generation path, so they end alike.
 pub(crate) fn judge(

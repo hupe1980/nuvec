@@ -301,14 +301,7 @@ fn reduce_errors() {
         "only the reduced axes must be non-empty"
     );
     let z = ops::zeros([2], DType::Complex64);
-    assert!(matches!(
-        z.min(..).check(),
-        Err(Error::Op {
-            op: "min",
-            kind: OpErrorKind::UnsupportedDType(_),
-            ..
-        })
-    ));
+    assert_eq!(z.min(..).item(), Ok(Complex64::new(0.0, 0.0)));
 }
 
 // ── User story 2: argmax / argmin ───────────────────────────────────────────
@@ -374,13 +367,7 @@ fn arg_reduce_rules() {
     assert_eq!(nan.argmax(..).item::<u32>().unwrap(), 1);
     assert_eq!(nan.argmin(..).item::<u32>().unwrap(), 1);
     assert!(ops::zeros([0], DType::F32).argmax(..).check().is_err());
-    assert!(matches!(
-        ops::zeros([2], DType::Complex64).argmax(..).check(),
-        Err(Error::Op {
-            kind: OpErrorKind::UnsupportedDType(_),
-            ..
-        })
-    ));
+    assert!(ops::zeros([2], DType::Complex64).argmax(..).check().is_ok());
     assert!(a.argmax(2).check().is_err());
 }
 

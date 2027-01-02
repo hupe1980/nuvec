@@ -104,7 +104,7 @@ cargo run -p nuvec --example digits -- metal
 cargo run -p nuvec --example digits -- cuda
 ```
 
-The example reads the bundled weights and 1,797 labelled digits. Expect **1,701 correct**. It prints the first three predictions, including a two mistaken for an eight. Metal requires Apple Silicon. The CUDA example ran on NVIDIA A40 and L4. See [CUDA setup](@/docs/gpu.md#does-nuvec-support-cuda) for Linux.
+The example reads the bundled weights and 1,797 labelled digits. Expect **1,701 correct**. It prints the first three predictions, including a two mistaken for an eight. Metal requires Apple Silicon. The CUDA example ran on NVIDIA A40 and L4. See [CUDA setup](@/docs/cuda.md) for Linux.
 
 To use the [checkpoint](@/docs/first-prediction.md#rust) in your own program, load it once and share its arrays across layers.
 
@@ -130,15 +130,15 @@ Use the checkpoint’s group size and bit width. The prefix selects exact keys s
 
 `LayerNorm::new(features)` centers each token and scales it using the population variance. `RmsNorm::new(features)` uses the mean square without centering. Both normalize the last axis and default to `eps = 1e-5`.
 
-For checkpoint parameters, use `nuvec::fast::layer_norm(&x, &weight, &bias, eps)` or `nuvec::fast::rms_norm(&x, &weight, eps)`. Keep one scale and optional shift per feature. See the residual examples in [Python](@/docs/python.md#fit-a-dense-layer) and [JavaScript](@/docs/javascript.md#how-do-i-normalize-a-sequence).
+For checkpoint parameters, use `nuvec::fast::layer_norm(&x, &weight, &bias, eps)` or `nuvec::fast::rms_norm(&x, &weight, eps)`. Keep one scale and optional shift per feature. See the residual examples in [Python](@/docs/python.md#fit-a-dense-layer) and [JavaScript](@/docs/javascript-layers.md#how-do-i-normalize-a-sequence).
 
 ## How do I share attention heads?
 
 Use `[batch, heads, length, width]` tensors. Four query heads and two key/value heads give each consecutive pair of queries a shared key/value head. With causal masking, the last query sees every key. An empty row contributes zero to the output and gradients.
 
-Use `nuvec::fast::scaled_dot_product_attention` with `AttentionOptions::causal()` in Rust, `nv.fast.scaled_dot_product_attention(q, k, v, scale=scale, mask="causal")` in Python or [JavaScript attention](@/docs/javascript.md#how-do-i-run-causal-attention).
+Use `nuvec::fast::scaled_dot_product_attention` with `AttentionOptions::causal()` in Rust, `nv.fast.scaled_dot_product_attention(q, k, v, scale=scale, mask="causal")` in Python or [JavaScript attention](@/docs/javascript-layers.md#how-do-i-run-causal-attention).
 
-To [split and merge heads](@/docs/javascript.md#how-do-i-split-and-merge-attention-heads), reshape each projection from `[batch, tokens, features]` to `[batch, tokens, heads, width]`, then exchange the middle axes. Undo the exchange before flattening the features. Reshaping alone would mix tokens. For JavaScript self-attention, pass the same input tensor to all three projections. Use equal head widths. The number of key and value heads must divide the query head count. Finish the block with a [GELU layer](@/docs/javascript.md#how-do-i-add-a-transformer-feed-forward-layer) or a [SwiGLU layer](@/docs/javascript.md#how-do-i-use-swiglu) before evaluating it.
+To [split and merge heads](@/docs/javascript-layers.md#how-do-i-split-and-merge-attention-heads), reshape each projection from `[batch, tokens, features]` to `[batch, tokens, heads, width]`, then exchange the middle axes. Undo the exchange before flattening the features. Reshaping alone would mix tokens. For JavaScript self-attention, pass the same input tensor to all three projections. Use equal head widths. The number of key and value heads must divide the query head count. Finish the block with a [GELU layer](@/docs/javascript-layers.md#how-do-i-add-a-transformer-feed-forward-layer) or a [SwiGLU layer](@/docs/javascript-layers.md#how-do-i-use-swiglu) before evaluating it.
 
 ## How do I cache attention keys and values?
 
@@ -371,29 +371,6 @@ cargo run --release -p nuvec --example stream_regression -- features.npy targets
 
 [Adaptive batches](@/docs/io.md#how-do-i-read-numpy-files-larger-than-memory) cap each step at 4,096 rows and 16 MiB of raw input across both files. With 1,024 features and one target, each full step uses 4,092 rows. The last update uses the actual remaining row count. The command prints completed rows, steps and coefficients.
 
-## Find a training workload that fits
-
-Look up a measured batch size and sequence length before loading the model. The report shows the allocator peak, spare bytes, supervised tokens per second and loss for the selected setting.
-
-```sh
-just training-capacity --select site/static/experiments/training-capacity-m4-pro.json --budget 6GiB
-```
-
-To calibrate the cached Qwen3-0.6B-4bit checkpoint on your Mac, run `just training-capacity --budget 6GiB --out target/capacity.json`. Use `--replay target/capacity.json --budget 6GiB` to repeat the selected workload.
-
-## Calibrate a routed adapter on your own text
-
-Pass a local UTF-8 file with at least four times the longest requested row length in tokens. This command adapts the last transformer block of a four-bit Qwen3-30B-A3B checkpoint.
-
-```sh
-just training-capacity --model mlx-community/Qwen3-30B-A3B-4bit \
-  --corpus corpus.txt --num-layers 1 --lengths 128,256,512 --budget 18GiB --out target/moe.json
-just training-capacity --select target/moe.json --budget 18GiB
-just training-capacity --replay target/moe.json --corpus corpus.txt --budget 18GiB
-```
-
-On a 48 GiB M4 Pro, four 512-token rows with checkpointing off used 17.16 GiB and reached 660 supervised tokens/s. This measurement includes mapped weights in the training budget. Other models, layer counts and sequence lengths need their own calibration. [Measured recipe](../../experiments/moe-grouped-training-512-m4-pro.json)
-
 ## Compare an adapter with its base
 
 Put one JSON object per line in `data/test.jsonl`, such as `{"text":"fn main() {}"}`. Point `model` at the local checkpoint and `adapter` at its saved adapter directory.
@@ -404,30 +381,3 @@ nuvec lora \
 ```
 
 The `COMPARE` record gives the target count, both losses and the signed change in nats per target. A negative change favors the adapter. To score exact token IDs, replace `--data data --test-batches -1` with `--token-batch rows.json --max-seq-length 512`. Each row needs at least two IDs.
-
-From a checkout, `just adapter-quality` displays the recorded comparison. To repeat it with the pinned checkpoint cached locally and keep the trained factors, use a fresh output directory.
-
-```sh
-just adapter-quality collect --bundle target/my-adapter
-just adapter-quality check target/my-adapter/report.json
-```
-
-Pass `target/my-adapter` directly to the [generation example](@/docs/llm.md#generate-with-a-saved-adapter).
-
-### How do I score Rust completions?
-
-`just rust-completions` shows the six-task Rust evaluation; `just adapter-transfer` checks Rust-expression answers against private test vectors. Both need Node.js and the `wasm32-unknown-unknown` target.
-
-```sh
-rustup target add wasm32-unknown-unknown
-just rust-completions check --rescore        # re-execute the recorded answers
-just adapter-transfer self-test              # 60 public expressions, offline, no model
-just adapter-transfer power 60               # paired-comparison power for 60 tasks
-just adapter-transfer preflight manifest.json --sha256 "$MANIFEST_SHA" \
-  --training training.json --vectors private.json
-just adapter-transfer check manifest.json --sha256 "$MANIFEST_SHA" \
-  --training training.json --vectors private.json \
-  --answers answers.json --answers-sha256 "$ANSWERS_SHA"
-```
-
-The manifest pins the SHA-256 of the training inventory, the private vectors and `scripts/training/rust_completion_quality.py`; `scripts/tests/training/test_adapter_transfer.py` shows every JSON field. The answer file has one `observations` record (`id`, `arm`, `text`, `status`) per case and arm (`base`, `source`, `task`); the checker re-runs each status before pairing results. Preflight rejects public self-test cases and prompts that match them after normalization. [Recorded pilot](../../experiments/moe-adapter-transfer-pilot-m4-pro.json): `just adapter-transfer pilot`.

@@ -9,9 +9,9 @@ use crate::array::Array;
 use crate::cast::Canon;
 use crate::indexing::{put_along_axis, take_along_axis};
 use crate::ops::imp::{
-    self as ops, add, broadcast_to, conjugate, cos, divide, equal, exp, greater, greater_equal,
-    less, less_equal, log, matmul, multiply, negative, not_equal, reshape, sin, stop_gradient,
-    subtract, sum, transpose, where_,
+    self as ops, add, broadcast_like, conjugate, cos, divide, equal, exp, greater, greater_equal,
+    less, less_equal, log, matmul, multiply, negative, not_equal, reshape, sin, squeeze,
+    stop_gradient, subtract, sum, transpose, where_,
 };
 use crate::primitive::{BinaryOp, Primitive, ReduceOp, ScanOp, ScatterReduce, UnaryOp};
 use crate::quantized::{dequantize, quantized_matmul};
@@ -216,13 +216,13 @@ fn scan_jvp(
 /// Zeros shaped like `a`, as a broadcast scalar (no allocation).
 pub(crate) fn zeros_like(a: &Array) -> Result<Array> {
     let zero = ops::filled(&[], a.dtype(), |_| Canon::Int(0))?;
-    broadcast_to(&zero, a.dims())
+    broadcast_like(&zero, a)
 }
 
 /// Ones shaped like `a`, as a broadcast scalar.
 fn ones_like(a: &Array) -> Result<Array> {
     let one = ops::filled(&[], a.dtype(), |_| Canon::Int(1))?;
-    broadcast_to(&one, a.dims())
+    broadcast_like(&one, a)
 }
 
 /// `a` with its last axis split into groups: `[..., C]` → `[..., C / size, size]`.
@@ -360,7 +360,10 @@ fn sum_to(g: &Array, shape: &[usize]) -> Result<Array> {
     } else {
         sum(g, &axes, true)?
     };
-    reshape(&summed, &isize_shape(shape))
+    if extra == 0 {
+        return Ok(summed);
+    }
+    squeeze(&summed, &(0..extra as isize).collect::<Vec<_>>())
 }
 
 /// `∂out/∂x` of `prod` over `axes`: the product of the other elements, exact with zeros.
@@ -399,6 +402,14 @@ fn first_extreme(x: &Array, axes: &[usize], op: ReduceOp) -> Result<Array> {
         inverse[a] = i;
     }
     transpose(&reshape(&onehot, &isize_shape(moved.dims()))?, &inverse)
+}
+
+/// Whether a view takes complex numbers as pairs of float32 or back, which is linear.
+fn pairs(from: DType, to: DType) -> bool {
+    matches!(
+        (from, to),
+        (DType::Complex64, DType::F32) | (DType::F32, DType::Complex64)
+    )
 }
 
 /// `z / |z|` as complex64 (0 at 0): the reverse-mode derivative of complex `abs`.
@@ -471,7 +482,7 @@ impl Primitive {
                 UnaryOp::Rsqrt => negative(&divide(multiply(v, out)?, multiply(x, 2)?)?)?,
                 // Rounding has a zero derivative (MLX).
                 UnaryOp::Floor | UnaryOp::Ceil | UnaryOp::Round => zeros_like(x)?,
-                UnaryOp::BitwiseInvert => return Ok(None),
+                UnaryOp::BitwiseInvert | UnaryOp::Imag => return Ok(None),
             },
             Self::Binary(op) => {
                 let (a, b) = (&inputs[0], &inputs[1]);
@@ -493,6 +504,14 @@ impl Primitive {
                         multiply(v, greater_equal(a, b)?.try_astype(a.dtype())?)?
                     }
                     // As MLX: σ(a − b) for `a`, 1 − σ(a − b) for `b`.
+                    (BinaryOp::LogAddExp, _) if a.dtype() == DType::Complex64 => {
+                        let other = if i == 0 {
+                            subtract(b, a)?
+                        } else {
+                            subtract(a, b)?
+                        };
+                        divide(v, add(1, ops::exp(&other)?)?)?
+                    }
                     (BinaryOp::LogAddExp, 0) => multiply(v, ops::sigmoid(&subtract(a, b)?)?)?,
                     (BinaryOp::LogAddExp, _) => {
                         multiply(v, subtract(1, ops::sigmoid(&subtract(a, b)?)?)?)?
@@ -552,6 +571,10 @@ impl Primitive {
                 g.try_astype(DType::Complex64)?,
                 complex_sign(&inputs[0], &outputs[0])?,
             )?)]);
+        }
+        if let Self::Unary(UnaryOp::Imag) = self {
+            let i = Array::from(crate::Complex64::new(0.0, 1.0));
+            return Ok(vec![Some(multiply(g.try_astype(DType::Complex64)?, i)?)]);
         }
         if self.is_elementwise() {
             // MLX's convention: the cotangent times the conjugate derivative. These
@@ -755,12 +778,32 @@ impl Primitive {
                 Ok(vec![base, update])
             }
             Self::Broadcast(_) => one(sum_to(g, x.dims())),
+            // Every element gets the sum of its appearances in the view.
+            Self::AsStrided {
+                shape,
+                strides,
+                offset,
+            } => {
+                let n = [x.size() as isize];
+                let at = ops::strided_positions(shape, strides, *offset)?;
+                let zeros = reshape(&zeros_like(x)?, &n)?;
+                let sums = crate::indexing::scatter_add_along_axis(
+                    &zeros,
+                    &reshape(&at, &[-1])?,
+                    &reshape(g, &[-1])?,
+                    0,
+                )?;
+                one(reshape(&sums, &isize_shape(x.dims())))
+            }
             Self::StopGradient
+            | Self::NumberOfElements { .. }
             | Self::ArgReduce { .. }
             | Self::RandomBits { .. }
             | Self::Arange { .. }
             | Self::FileRows(_)
             | Self::SortedOffsets { .. } => Ok(vec![None]),
+            // A complex number is the pair of its parts, whose cotangents are its own parts.
+            Self::View(to) if pairs(x.dtype(), *to) => one(record(Self::View(x.dtype()), vec![g.clone()])),
             Self::View(_) | Self::ToFp8 | Self::FromFp8(_) => match wanted[0] {
                 true => Err(Error::InvalidArgument(format!(
                     "{}: there is no derivative through a bit reinterpretation or an fp8 code",
@@ -769,7 +812,7 @@ impl Primitive {
                 false => Ok(vec![None]),
             },
             Self::Reduce { op, axes } => match op {
-                ReduceOp::Sum => one(broadcast_to(g, x.dims())),
+                ReduceOp::Sum => one(broadcast_like(g, x)),
                 ReduceOp::Prod => one(multiply(
                     g,
                     conjugate(&prod_weights(x, &outputs[0], axes)?)?,
@@ -945,6 +988,9 @@ impl Primitive {
             let re = multiply(conjugate(z)?, &t)?.try_astype(DType::F32)?;
             return Ok(vec![where_(equal(out, 0)?, 0, divide(&re, out)?)?]);
         }
+        if let (Self::Unary(UnaryOp::Imag), Some(t)) = (self, &tangents[0]) {
+            return Ok(vec![Array::from_op_single(self.clone(), [t.clone()])?]);
+        }
         let tangent = |i: usize| -> Result<Array> {
             match &tangents[i] {
                 Some(t) => Ok(t.clone()),
@@ -985,6 +1031,9 @@ impl Primitive {
             Self::Squeeze(_) | Self::ExpandDims(_) => one(record(self.clone(), vec![tangent(0)?])),
             Self::Transpose(axes) => one(transpose(&tangent(0)?, axes)),
             Self::Slice { .. } | Self::Broadcast(_) => one(record(self.clone(), vec![tangent(0)?])),
+            Self::AsStrided { .. } => {
+                one(record(self.clone(), vec![ops::contiguous(&tangent(0)?)?]))
+            }
             Self::SliceUpdate { .. } => one(record(self.clone(), vec![tangent(0)?, tangent(1)?])),
             Self::GatherAxis { .. } => {
                 one(record(self.clone(), vec![tangent(0)?, inputs[1].clone()]))
@@ -1038,6 +1087,7 @@ impl Primitive {
                 (0..inputs.len()).map(tangent).collect::<Result<_>>()?,
             )),
             Self::StopGradient
+            | Self::NumberOfElements { .. }
             | Self::ArgReduce { .. }
             | Self::RandomBits { .. }
             | Self::Arange { .. }
@@ -1045,6 +1095,10 @@ impl Primitive {
             | Self::SortedOffsets { .. } => {
                 one(zeros_like(out))
             }
+            Self::View(to) if pairs(inputs[0].dtype(), *to) => match &tangents[0] {
+                Some(t) => one(record(self.clone(), vec![t.clone()])),
+                None => one(zeros_like(out)),
+            },
             Self::View(_) | Self::ToFp8 | Self::FromFp8(_) => match tangents[0] {
                 Some(_) => Err(Error::InvalidArgument(format!(
                     "{}: there is no derivative through a bit reinterpretation or an fp8 code",

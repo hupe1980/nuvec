@@ -196,10 +196,57 @@ pub(crate) fn gumbel(shape: &[usize], dtype: DType, key: Option<&Array>) -> Resu
     )?)?)
 }
 
-/// The body of [`crate::random::categorical`].
-pub(crate) fn categorical(logits: &Array, axis: isize, key: Option<&Array>) -> Result<Array> {
-    let noise = gumbel(logits.dims(), logits.dtype(), key)?;
-    crate::ops::imp::argmax(&add(&noise, logits)?, Some(axis), false)
+/// The body of [`crate::random::categorical_shape`] (MLX's `categorical_impl`): `shape`, or
+/// the logits' without `axis`.
+pub(crate) fn categorical(
+    logits: &Array,
+    axis: usize,
+    shape: Option<&[usize]>,
+    key: Option<&Array>,
+) -> Result<Array> {
+    let mut reduced = logits.dims().to_vec();
+    let classes = reduced.remove(axis);
+    let shape = match shape {
+        Some(s) => {
+            if crate::graph::broadcast_shapes("categorical", s, &reduced)? != s {
+                return Err(Error::InvalidArgument(format!(
+                    "[categorical] the shape {s:?} does not hold the logits' {reduced:?}"
+                )));
+            }
+            s.to_vec()
+        }
+        None => reduced,
+    };
+    // One distribution: a search in its cumulative weights draws one number per sample.
+    if classes > 0 && logits.size() == classes && !shape.is_empty() {
+        let x = crate::ops::imp::reshape(logits, &[classes as isize])?;
+        let x = x.try_astype(crate::promote_types(logits.dtype(), DType::F32))?;
+        return one_distribution(&x, &shape, key);
+    }
+    let at = axis + shape.len() + 1 - logits.ndim();
+    let mut noise = shape;
+    noise.insert(at, classes);
+    let noise = gumbel(&noise, DType::F32, key)?;
+    crate::ops::imp::argmax(&add(&noise, logits)?, Some(at as isize), false)
+}
+
+fn one_distribution(x: &Array, shape: &[usize], key: Option<&Array>) -> Result<Array> {
+    use crate::ops;
+    let m = ops::max(x, ..);
+    // At an infinite maximum the distribution is uniform over the entries that reach it.
+    let w = ops::where_(
+        ops::isinf(&m),
+        ops::equal(x, &m).astype(x.dtype()),
+        ops::exp(&ops::subtract(x, &m)),
+    );
+    let exclusive = crate::ScanOptions {
+        reverse: false,
+        exclusive: true,
+    };
+    let below = ops::cumsum_with(&w, 0, exclusive);
+    let u = uniform(0.0, 1.0, shape, DType::F32, key)?;
+    let u = ops::multiply(&u, ops::sum(&w, ..));
+    ops::subtract(ops::searchsorted(&below, &u, true), 1u32).check()
 }
 
 /// The body of [`crate::random::randint`].

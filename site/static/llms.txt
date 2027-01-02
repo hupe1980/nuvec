@@ -12,6 +12,8 @@
 - [Getting started with Rust](https://hupe1980.github.io/nuvec/docs/getting-started/): install, compute a gradient, run a model
 - [Python](https://hupe1980.github.io/nuvec/docs/python/): MLX-compatible Python API, NumPy exchange, CUDA wheels
 - [JavaScript and TypeScript](https://hupe1980.github.io/nuvec/docs/javascript/): Wasm, WebGPU, and language and speech models in Node.js
+- [Transformer layers in JavaScript](https://hupe1980.github.io/nuvec/docs/javascript-layers/): attention, caches, rotary positions and SwiGLU on WebGPU, Metal and CUDA
+- [Command line](https://hupe1980.github.io/nuvec/docs/cli/): chat, download, inspect, benchmark, fine-tune and transcribe with `nuvec`
 - [Classify handwritten digits](https://hupe1980.github.io/nuvec/docs/first-prediction/): load one four-bit classifier in Rust, Python and JavaScript
 
 ## Core
@@ -23,6 +25,7 @@
 ## GPU
 
 - [Metal, CUDA and GPU profiling](https://hupe1980.github.io/nuvec/docs/gpu/)
+- [NVIDIA CUDA](https://hupe1980.github.io/nuvec/docs/cuda/): requirements, precision, packed weights and troubleshooting
 - [Support matrix](https://hupe1980.github.io/nuvec/docs/support/): what runs on CPU, Metal, CUDA and in the browser
 - [Fused and custom Metal kernels](https://hupe1980.github.io/nuvec/docs/kernels/)
 - [Quantization](https://hupe1980.github.io/nuvec/docs/quantization/)
@@ -30,7 +33,9 @@
 ## Libraries
 
 - [Neural networks](https://hupe1980.github.io/nuvec/docs/neural-networks/)
-- [LLM inference and fine-tuning](https://hupe1980.github.io/nuvec/docs/llm/): supported models, chat, tool calls, JSON output, sessions, embeddings, reranking, classification, LoRA, command line
+- [LLM inference](https://hupe1980.github.io/nuvec/docs/llm/): supported models, chat, tool calls, JSON output and sessions
+- [Embeddings, reranking and classification](https://hupe1980.github.io/nuvec/docs/embeddings/): Qwen3-Embedding, Qwen3-Reranker, BERT and DeBERTa cross-encoders
+- [Fine-tuning](https://hupe1980.github.io/nuvec/docs/fine-tuning/): LoRA, DoRA and full fine-tuning with mlx-lm's data and adapter formats
 - [Serve many LLM requests](https://hupe1980.github.io/nuvec/docs/serving/): continuous batching in Rust, Python and Node.js, shared prompts, memory limit, metrics, own scheduler
 - [Speech recognition](https://hupe1980.github.io/nuvec/docs/speech/): Parakeet-TDT and Whisper with word times, log-mel features
 - [Speculative decoding](https://hupe1980.github.io/nuvec/docs/speculative-decoding/)

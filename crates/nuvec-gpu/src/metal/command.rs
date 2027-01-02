@@ -6,7 +6,7 @@ use std::ptr::NonNull;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 use block2::RcBlock;
-use objc2::rc::{Retained, autoreleasepool};
+use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{
     MTLBarrierScope, MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder,
@@ -15,7 +15,7 @@ use objc2_metal::{
 };
 
 use super::buffer::Guard;
-use super::{Buffer, Device, Event, Pipeline};
+use super::{Buffer, Device, Event, Pipeline, autoreleasepool};
 use crate::{GpuError, Result};
 
 /// Metal's limit on buffer argument slots per kernel.
@@ -132,7 +132,7 @@ impl Device {
     /// [`GpuError::BufferInUse`]; use an
     /// [`ordered_command_buffer`](Self::ordered_command_buffer) for that.
     pub fn command_buffer(&self) -> Result<CommandBuffer> {
-        let raw = autoreleasepool(|_| self.queue().commandBuffer())
+        let raw = autoreleasepool(|| self.queue().commandBuffer())
             .ok_or_else(|| GpuError::CommandBuffer("cannot create a command buffer".into()))?;
         Ok(CommandBuffer {
             device: self.clone(),
@@ -157,7 +157,7 @@ impl Device {
 impl Device {
     /// A new, empty timeline.
     pub fn timeline(&self) -> Result<Timeline> {
-        let fence = autoreleasepool(|_| self.raw().newFence())
+        let fence = autoreleasepool(|| self.raw().newFence())
             .ok_or_else(|| GpuError::CommandBuffer("cannot create a fence".into()))?;
         Ok(Timeline {
             fence,
@@ -174,7 +174,7 @@ impl Device {
     /// Reads wait for the pending writer; writes wait for every pending user (writing a
     /// buffer that earlier work still reads). Other command buffers do not wait.
     pub fn ordered_command_buffer(&self) -> Result<CommandBuffer> {
-        let fence = autoreleasepool(|_| self.raw().newFence())
+        let fence = autoreleasepool(|| self.raw().newFence())
             .ok_or_else(|| GpuError::CommandBuffer("cannot create a fence".into()))?;
         let mut cmd = self.command_buffer()?;
         cmd.own = Some(fence);
@@ -333,7 +333,7 @@ impl CommandBuffer {
         extent: [usize; 3],
         dispatch: impl FnOnce(&ProtocolObject<dyn MTLComputeCommandEncoder>),
     ) -> Result<()> {
-        autoreleasepool(|_| self.encode_now(pipeline, args, extent, dispatch))
+        autoreleasepool(|| self.encode_now(pipeline, args, extent, dispatch))
     }
 
     fn encode_now(
@@ -471,7 +471,7 @@ impl CommandBuffer {
 
     /// Ends encoding, updating the timeline fence after this command buffer's work.
     fn close(&mut self) {
-        autoreleasepool(|_| self.end_encoding());
+        autoreleasepool(|| self.end_encoding());
         self.device.flights().begin();
     }
 
@@ -493,7 +493,7 @@ impl CommandBuffer {
     /// Raises `event` to `value` once the GPU has finished the work encoded so far in this
     /// command buffer ([`Event::wait`] waits for it on the CPU).
     pub fn signal_event(&mut self, event: &Event, value: u64) {
-        autoreleasepool(|_| self.end_encoding());
+        autoreleasepool(|| self.end_encoding());
         self.raw
             .encodeSignalEvent_value(ProtocolObject::from_ref(event.raw()), value);
     }
@@ -501,7 +501,7 @@ impl CommandBuffer {
     /// Makes the work encoded after this call wait on the GPU until `event` reaches `value`
     /// (the CPU raises it with [`Event::signal`]).
     pub fn wait_event(&mut self, event: &Event, value: u64) {
-        autoreleasepool(|_| self.end_encoding());
+        autoreleasepool(|| self.end_encoding());
         self.raw
             .encodeWaitForEvent_value(ProtocolObject::from_ref(event.raw()), value);
         // The next encoder also orders after this buffer's earlier encoders.
@@ -584,7 +584,7 @@ impl CommandBuffer {
                 eprintln!("nuvec-gpu: a command buffer's completion handler panicked");
             }
         });
-        autoreleasepool(|_| {
+        autoreleasepool(|| {
             // SAFETY: the block is valid, and Metal copies it before this call returns. It
             // is called at most once, on any thread: its captures are `Send` (the buffers
             // are only retained or released, and the guards are atomics).
@@ -649,7 +649,7 @@ impl Drop for CommandBuffer {
     /// Abandoned work is never submitted; release the buffers' guards. (Metal objects are
     /// released in an autorelease pool: their deallocation may autorelease others.)
     fn drop(&mut self) {
-        autoreleasepool(|_| {
+        autoreleasepool(|| {
             if let Some(encoder) = self.encoder.take() {
                 encoder.endEncoding();
             }
@@ -844,7 +844,7 @@ impl Pending {
         if let Some(gate) = &self.gate {
             gate.wait();
         }
-        autoreleasepool(|_| {
+        autoreleasepool(|| {
             self.raw.waitUntilCompleted();
             complete(&self.finish, &self.raw);
         });
@@ -899,7 +899,7 @@ impl Deferred {
 
 impl Drop for Deferred {
     fn drop(&mut self) {
-        autoreleasepool(|_| self.raw.commit());
+        autoreleasepool(|| self.raw.commit());
         *self
             .gate
             .committed

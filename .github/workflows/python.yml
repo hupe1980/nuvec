@@ -76,6 +76,7 @@ jobs:
         run: |
           python -m pip install --only-binary=:all: mlx==0.33.0
           python scripts/checks/python_surface.py
+          python scripts/checks/python_behaviour.py --cpu
           python -m pytest -q python/tests/test_ops.py python/tests/test_random.py python/tests/test_port_corpus.py
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

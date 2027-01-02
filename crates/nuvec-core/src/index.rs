@@ -411,12 +411,19 @@ fn basic(a: &Array, r: &Resolved) -> Result<Array> {
 /// The index arrays of `r`'s advanced slots (integers as 0-D arrays), with their input
 /// dimensions, wrapped (negative counts from the end) and clamped into range.
 fn advanced_indices(a: &Array, r: &Resolved) -> Result<Vec<(usize, Array)>> {
-    r.slots
+    let adv: Vec<_> = r
+        .slots
         .iter()
         .filter_map(|s| match s {
             Slot::Adv(d, idx, k) => Some((*d, idx.clone(), *k)),
             _ => None,
         })
+        .collect();
+    // One index array is used as it is: gathers and scatters wrap and clamp.
+    if let [(d, Some(idx), _)] = &adv[..] {
+        return Ok(vec![(*d, idx.clone())]);
+    }
+    adv.into_iter()
         .map(|(d, idx, k)| {
             let n = a.dims()[d] as i64;
             let idx = match idx {
@@ -441,6 +448,9 @@ fn linear_index(v: &Array, adv: &[(usize, Array)]) -> Result<(Array, Shape, usiz
     }
     let sizes: Vec<usize> = adv.iter().map(|&(d, _)| v.dims()[d]).collect();
     let total: usize = sizes.iter().product();
+    if let [(_, idx)] = adv {
+        return Ok((idx.clone(), bshape, total));
+    }
     let mut linear: Option<Array> = None;
     let mut stride = 1usize;
     for ((_, idx), &n) in adv.iter().zip(&sizes).rev() {

@@ -14,7 +14,7 @@ Each replay creates fresh lazy outputs, so you can keep a previous prediction wh
 
 To measure a cache hit, warm up once with the same signature. Time the call alone for graph construction. Include `nuvec::eval(&outputs)?` for completed execution. A host read also includes the cost of transferring results.
 
-On Metal and CUDA, eligible element-wise chains **fuse** into one generated kernel, which can return several outputs. Scalar constants become literals. On Metal, fused `power` can differ in the low bits because it uses fast math. CUDA also [fuses chains outside `compile`](@/docs/gpu.md#does-nuvec-fuse-kernels-on-cuda).
+On Metal and CUDA, eligible element-wise chains **fuse** into one generated kernel, which can return several outputs. Scalar constants become literals. On Metal, fused kernels use fast math, as in MLX: `power` can differ in the low bits, and `remainder` and `arctan2` at infinities and negative zero. CUDA also [fuses chains outside `compile`](@/docs/cuda.md#does-nuvec-fuse-kernels-on-cuda).
 
 ```rust
 use nuvec::compile;
@@ -114,7 +114,7 @@ fn main() -> Result<()> {
 }
 ```
 
-Operations whose parameters hold traced sizes fail the trace with an error naming them: reshapes, slices, broadcasts to a literal shape, random draws, custom Metal kernels and attention. Compile those without the option. As in MLX, Rust code that reads a shape while tracing bakes the first call's value in.
+Means, variances and norms count the elements of each call. An axis of length 1 broadcasts, so it is traced apart from longer ones. A function that reshapes, slices, broadcasts to a literal shape, draws random numbers, or uses a custom Metal kernel or attention is traced once per shape, as without the option. As in MLX, Rust code that reads a shape while tracing bakes the first call's value in.
 
 ## When it helps
 

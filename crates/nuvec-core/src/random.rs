@@ -162,8 +162,9 @@ pub fn gumbel<'a>(shape: impl IntoShape, dtype: DType, key: impl Into<Option<&'a
 }
 
 /// Indices (uint32) drawn from the categorical distributions whose unnormalised log
-/// probabilities run along one `axis` of `logits` (`..`: the flattened array), as MLX: the
-/// argmax of `logits` plus Gumbel noise. The result has `logits`' shape without `axis`.
+/// probabilities run along one `axis` of `logits` (`..`: the flattened array), as MLX: one
+/// distribution inverts its cumulative probabilities at one uniform number per draw, and
+/// several take the argmax of `logits` plus Gumbel noise. The result has `logits`' shape without `axis`.
 ///
 /// ```
 /// use nuvec_core::{array, random};
@@ -188,8 +189,34 @@ pub fn categorical<'a>(
         Location::caller(),
         &ins,
         || match crate::axes::one_axis(spec, logits.ndim())? {
-            Some(axis) => imp::categorical(logits, axis as isize, key),
-            None => imp::categorical(&crate::ops::imp::reshape(logits, &[-1])?, 0, key),
+            Some(axis) => imp::categorical(logits, axis, None, key),
+            None => imp::categorical(&crate::ops::imp::reshape(logits, &[-1])?, 0, None, key),
+        },
+    )
+}
+
+/// [`categorical`] draws of `shape`, which the shape of `logits` without `axis` must
+/// broadcast to: `[1000]` for 1,000 draws from one distribution.
+#[track_caller]
+pub fn categorical_shape<'a>(
+    logits: &Array,
+    axis: impl Axis,
+    shape: impl IntoShape,
+    key: impl Into<Option<&'a Array>>,
+) -> Array {
+    let key = key.into();
+    let (spec, shape) = (axis.axis_spec(), shape.shape_spec());
+    Array::constructor(
+        "categorical",
+        Location::caller(),
+        DType::U32,
+        &shape,
+        |shape| match crate::axes::one_axis(spec, logits.ndim())? {
+            Some(axis) => imp::categorical(logits, axis, Some(shape), key),
+            None => {
+                let flat = crate::ops::imp::reshape(logits, &[-1])?;
+                imp::categorical(&flat, 0, Some(shape), key)
+            }
         },
     )
 }

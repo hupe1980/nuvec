@@ -6,6 +6,63 @@ All notable changes to nuvec are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `SequenceClassifier` in `nuvec::lm` and Python's `nuvec.lm`: BERT and DeBERTa-v3 cross-encoders that rank passages or tell whether a claim follows from a text. It takes a tokenizer's padded arrays and gives raw logits, within 0.0001 of the checkpoints' ONNX exports.
+- `Context::read_bytes` and `verify_bytes`: the most memory that a read or a verification will add, before it runs. `Context::reserve` takes the room first; if memory runs out, the context goes on as before.
+- `nuvec.build_id()` in Python: a hash of the installed code, which changes with a rebuilt extension or an edited file even if the version stays.
+- Adapters everywhere: `--adapter-path` in the `nuvec` command, `adapter_path=` in Python, `adapterPath` in Node.js and `LocalModel::load_adapter` in Rust.
+- `nuvec run` takes `--stop`, `--system-prompt`, `--chat-template-config`, `--kv-bits` and `--device`, reads the prompt from standard input for `-`, and accepts `--flag=value`.
+- `tool_choice="none"` in Python and `toolChoice: "none"` in Node.js.
+- Python: `random.state`, `lm` tokenizers with `eos_token`, `bos_token`, their ids, `chat_template` and `decode(..., skip_special_tokens=True)`, `f"{x:.2f}"` for scalars, and `arange(stop=5)`.
+- `linalg::lu` and `lu_factor` of rectangular matrices.
+- `mx.distributed` in Python over the TCP ring, with MLX's sharded layers, `average_gradients` and `fully_shard`.
+- Complex arrays take the trigonometric and hyperbolic functions and their inverses, `exp`, `log`, `log1p`, `pow`, `sqrt`, `sign`, `logaddexp`, and comparisons, with gradients.
+- `code()` on `FinishReason`, `Readiness` and `Selection`: the names that the command line, Python and Node.js print.
+
+### Changed
+
+- **Breaking:** in Python, the chat template's variables are `template={"enable_thinking": False}` instead of keyword arguments, so a misspelled option is an error.
+- **Breaking:** `nuvec inspect --json`, `nuvec doctor --json` and Python's `lm.inspect` write `ready`, `missing` or `not_built` in lower case, and a finish reason is `eos`, `length` or `stop`.
+- **Breaking:** `inv` and `tri_inv` of a singular matrix are errors when evaluated.
+- `as_strided` is a view without a copy. Strides that leave the array are an error.
+- **Breaking:** in Python, `revision` of `lm.load` and the options of `lm.batch_generate` are keyword-only, as mlx-lm has other arguments in their places.
+- **Breaking:** `Sampler::probabilities` takes the key of XTC's coin.
+- **Breaking:** the hub's `Options` take a `cache_dir` in place of a `Store`.
+- `make_sampler` and the XTC options default to a threshold of 0.1, as mlx-lm's.
+- `nuvec inspect` prints a few plain lines.
+- Seeded `categorical` draws of one distribution follow MLX 0.33, which inverts the cumulative distribution.
+- A shapeless compiled function that reshapes or slices is traced once per shape instead of failing.
+- Indexing with one index array is 2 to 3 times as fast.
+- Attention over heads of 32 features, as in MiniLM, has a fused kernel on Metal.
+- `Context::attach` copies only the segment's rows if there is room for them, not the rows before them.
+- `Context::nbytes` counts the states that `verify` keeps to go back to.
+
+### Fixed
+
+- Shapeless compiled functions with means, variances, norms, Hadamard transforms, `zeros_like` or their gradients used the first call's sizes for every later one, also under `vmap`. So did a `reshape` to the shape the first call already had. Axes of length 1 are now traced apart from longer ones.
+- YaRN and LongRoPE models with norms on queries and keys scale them after the norm, as mlx-lm does, and read `max_position_embeddings` from the top level of their configuration.
+- NumPy operands take the array's dtype, as in MLX: a half-precision model no longer becomes float32 by a `np.float32` factor.
+- `mx.grad` takes Python numbers, comparing an array with an unrelated object gives `False`, and file errors are a `RuntimeError` as well as an `OSError`.
+- A single message passed without its list is an error instead of a nonsense answer.
+- `var` and `std` of complex arrays are real numbers.
+- Arrays print as MLX's: axes longer than 6 are cut, floats have 6 significant digits, and `{a:.3}` in Rust asks for 3. Printing a large array reads only what it shows.
+- Python: an integer that does not fit `int32`, `uint32` or `uint64` is an error instead of another number, `None` in place of an array is a `TypeError`, `jvp` and `vjp` take single arrays, and `meshgrid` gives a tuple.
+- `linalg::pinv` of an empty matrix, and a safetensors file with an axis of 2³¹ or more.
+- An axis given twice is a `ValueError` in Python.
+- `flatten` takes axes beyond the first and the last one as those, as MLX does.
+- `imag` of numbers with an infinite part, and gradients through views between float32 and complex64.
+- `nuvec run` says so if the model was still reasoning when its tokens ran out.
+- `rope` with a negative offset on Metal, `addmm` with `beta=0` and a NaN in `c`, `split` at negative positions, and the singular vectors of empty matrices.
+- Downloads retry after a timeout and give up on a connection that stays silent for a minute.
+- A debug build on Metal no longer aborts when a thread ends that keeps an array in a thread-local, as Python does at exit.
+- After `Context::shrink`, the next token no longer allocates the room of an earlier, longer prompt.
+- `Context::shrink` no longer copies state that a checkpoint keeps, which added memory instead of freeing it.
+
+### Removed
+
+- `DraftPolicy::Adaptive`, `linear_to_dora_layers`, and the `diagnostics` feature with `record_routes`.
+
 ## [0.33.0] - 2027-01-01
 
 ### Changed

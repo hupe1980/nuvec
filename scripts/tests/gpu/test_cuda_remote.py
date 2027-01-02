@@ -436,12 +436,7 @@ class RemoteTests(unittest.TestCase):
         remote.export_sources(self.root)
         self.assertIn(b"  ./Cargo.lock\n", remote.source_checksums(self.root))
         self.assertTrue((self.root / "Cargo.lock").is_file())
-        self.assertTrue((self.root / "scripts/cuda_projection.py").is_file())
-        forecast = self.root / "scripts/forecasting"
-        if not forecast.is_dir():
-            forecast = self.root / "scripts"
-        for name in ("chronos2.py", "measure_process.py"):
-            self.assertTrue((forecast / name).is_file())
+        self.assertTrue((self.root / "scripts/forecasting/chronos2.py").is_file())
         self.assertFalse((self.root / "scripts/cuda_remote.py").exists())
         self.assertFalse((self.root / ".qualification").exists())
         self.assertFalse((self.root / ".env").exists())

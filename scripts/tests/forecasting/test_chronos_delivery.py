@@ -8,7 +8,6 @@ from unittest.mock import patch
 import chronos_forecast as cf
 import numpy as np
 from chronos2 import inputs
-from chronos_patch import prepare
 
 
 class Delivery(unittest.TestCase):
@@ -82,4 +81,4 @@ class Normalization(unittest.TestCase):
         tasks = inputs("baseline")
         tasks[0]["past_covariates"]["temperature"] = np.ones(672, dtype="f")
         with self.assertRaisesRegex(ValueError, "past_temperature"):
-            prepare(tasks)
+            cf.prepare(tasks)

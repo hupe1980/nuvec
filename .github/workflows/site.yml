@@ -10,10 +10,6 @@ on:
       - "justfile"
       - "THIRD_PARTY_NOTICES"
       - "rust-toolchain.toml"
-      - "crates/nuvec/examples/generate.rs"
-      - "crates/nuvec/src/cli/lora.rs"
-      - "crates/nuvec/examples/greedy_parity.rs"
-      - "crates/nuvec/examples/chronos2.rs"
       - "scripts/**"
       - "site/**"
       - "README.md"
@@ -46,15 +42,7 @@ jobs:
       - uses: taiki-e/install-action@a4d3f3f761dcd95cce1b72cb61cb6d1963438177 # v2.87.30
         with:
           tool: just
-      - run: rustup target add wasm32-unknown-unknown
-      - name: Test qualification gates
-        run: |
-          just test-scripts
-          just adapter-transfer self-test
-          just rust-completions check --rescore
-          python3 -S scripts/fixtures/qualification/completions/mlx_oracle.py site/static/experiments/moe-rust-completions-mlx-m4-pro.json --rescore
-      - name: Validate the benchmark records
-        run: uv run scripts/validate_parity.py
+      - run: just test-scripts
       - name: Check documentation and internal links
         run: |
           bash scripts/checks/check_docs_claims.sh

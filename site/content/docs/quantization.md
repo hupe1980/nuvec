@@ -72,7 +72,7 @@ NVFP4 takes an optional float32 global scale, as MLX's `global_scale`: `ops::qua
 
 The GPU chooses kernels by shape and hardware. Few-row products can reuse a weight group across rows. Larger products use tiled matrix multiplication, with split-K when the inner dimension is long and the output small. Batch size can affect rounding. The GPU gives MLX's Metal bits: its tiled half-precision affine products round the dequantized weights to the input type before the float32 sum, so they can differ from the CPU's result by a few units in the last place.
 
-For speculative verification and batches of independent sequences, enable `GenerateOptions::row_exact` or build the product under `nuvec::with_row_exact`. With up to eight rows, each result equals its single-row product bit for bit. Use `BENCH_ROWS=5 just bench-rows affine8` to time a five-row product on your Mac. [Eight-bit measurements](../../experiments/affine8-five-rows-m4-pro.json)
+For speculative verification and batches of independent sequences, enable `GenerateOptions::row_exact` or build the product under `nuvec::with_row_exact`. With up to eight rows, each result equals its single-row product bit for bit. Use `BENCH_ROWS=5 just bench-rows affine8` to time a five-row product on your Mac.
 
 ## Mixture-of-experts products
 

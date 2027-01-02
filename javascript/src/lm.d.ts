@@ -69,9 +69,9 @@ export interface GenerateOptions {
   tools?: object[];
   /**
    * "auto", the default, lets the model decide; "required" makes it call; the name of a tool
-   * makes it call that one. Forced calls fit the tools' schemas.
+   * makes it call that one; "none" withholds the tools. Forced calls fit the tools' schemas.
    */
-  toolChoice?: "auto" | "required" | (string & {});
+  toolChoice?: "auto" | "required" | "none" | (string & {});
   /** Holds calls to the tools' schemas also when the model decides whether to call. Default: false. */
   strict?: boolean;
   /** A JSON schema that the text fits, once generation ends by itself. Reasoning stays free. */
@@ -200,6 +200,8 @@ export function load(source: string | URL, options?: {
    * embeddings then hardly depend on what runs together. Default: false.
    */
   float32?: boolean;
+  /** The directory of a LoRA or DoRA adapter that `nuvec lora` or `mlx_lm.lora` wrote. */
+  adapterPath?: string | URL;
   /** Bytes downloaded so far, of all files. Not called for a directory or a cached model. */
   onProgress?: (progress: { loaded: number; total: number }) => void;
 }): Promise<LanguageModel>;

@@ -421,28 +421,19 @@ fn unary_dtype_rules() {
         Some(&OpErrorKind::UnsupportedDType(DType::Bool))
     );
     assert!(matches!(
-        z.exp().check(),
+        z.erf().check(),
         Err(Error::Op {
-            op: "exp",
+            op: "erf",
             kind: OpErrorKind::UnsupportedDType(_),
             ..
         })
     ));
-    assert!(matches!(
-        z.less(&z).check(),
-        Err(Error::Op {
-            op: "less",
-            kind: OpErrorKind::UnsupportedDType(_),
-            ..
-        })
-    ));
-    assert!(matches!(
-        z.maximum(&z).check(),
-        Err(Error::Op {
-            kind: OpErrorKind::UnsupportedDType(_),
-            ..
-        })
-    ));
+    assert!(!z.less(&z).item::<bool>().unwrap());
+    assert!(
+        ops::array_equal(&z.maximum(&z), &z, false)
+            .item::<bool>()
+            .unwrap()
+    );
     assert_eq!(
         Array::from(-128i8).abs().item::<i8>().unwrap(),
         -128,

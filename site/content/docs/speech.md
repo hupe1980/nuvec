@@ -134,6 +134,7 @@ assert_eq!(parakeet.shape(), [3000, 128]);
 ```python
 import nuvec as nv
 
+samples = nv.zeros((16_000 * 30,))   # 30 s, values in -1..1
 features = nv.speech.LogMel.whisper(128)(samples)   # [..., frames, 128]
 features = nv.speech.LogMel.nemo(guard=1e-5)(samples)   # Parakeet-TDT-0.6B-v3
 ```

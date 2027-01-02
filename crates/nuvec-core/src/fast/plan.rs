@@ -135,7 +135,7 @@ pub(crate) fn vector_head(d: usize, dv: usize) -> bool {
 
 /// Whether the tiled kernel covers these head sizes.
 pub(crate) fn tiled_head(d: usize, dv: usize) -> bool {
-    (d == dv && matches!(d, 64 | 72 | 80 | 96 | 128 | 192 | 256)) || (d, dv) == (96, 64)
+    (d == dv && matches!(d, 32 | 64 | 72 | 80 | 96 | 128 | 192 | 256)) || (d, dv) == (96, 64)
 }
 
 /// Whether the two-pass kernel has a one-key-per-step (`_tk1`) variant for these types.

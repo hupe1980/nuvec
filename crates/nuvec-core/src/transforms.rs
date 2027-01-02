@@ -47,6 +47,54 @@ pub(crate) fn in_reverse() -> bool {
     LIVE.with_borrow(|live| live.iter().any(|f| f.reverse))
 }
 
+thread_local! {
+    static DYNAMIC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether an operation of the running dynamic trace used a size without recording it.
+    static FIXED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f`, whose graph is replayed on other shapes when `on` (MLX's dynamic tracing):
+/// operations record the sizes they use instead of computing with them. Returns also
+/// whether one could not ([`fix_sizes`]).
+pub(crate) fn with_dynamic_shapes<T>(on: bool, f: impl FnOnce() -> T) -> (T, bool) {
+    struct Restore(bool, bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            DYNAMIC.set(self.0);
+            FIXED.set(self.1);
+        }
+    }
+    let _restore = Restore(DYNAMIC.replace(on), FIXED.replace(false));
+    let result = f();
+    (result, FIXED.get())
+}
+
+/// Marks the running trace as valid for the traced shapes only.
+pub(crate) fn fix_sizes() {
+    FIXED.set(true);
+}
+
+/// Whether `a`'s shape can differ on a replay of the running trace: the trace is shapeless
+/// and `a` depends on one of its inputs, or on an example of a `vmap` inside it: placeholders
+/// without a value, which stand on failed leaves.
+pub(crate) fn dynamic_shape(a: &Array) -> bool {
+    if !DYNAMIC.get() {
+        return false;
+    }
+    let mut seen = HashSet::new();
+    let mut stack = vec![a.clone()];
+    while let Some(a) = stack.pop() {
+        if a.is_failed() {
+            return true;
+        }
+        // A detached input (a custom function's) keeps its graph but not its trace.
+        if seen.insert(Arc::as_ptr(&a.node)) {
+            stack.extend(crate::graph::inputs(&a));
+        }
+    }
+    false
+}
+
 /// Whether transform `id` is running on this thread.
 pub(crate) fn is_live(id: TraceId) -> bool {
     id == PLACEHOLDER || LIVE.with_borrow(|live| live.iter().any(|f| f.id == id))
@@ -105,13 +153,12 @@ impl Tracing {
         Tracing { id }
     }
 
-    /// A tracer for `primal`: an identity view (a broadcast to its own shape). It is
+    /// A tracer for `primal`: an identity view (no axis inserted). It is
     /// differentiable, so an enclosing transform differentiates through it.
     fn tracer(&self, primal: &Array) -> Result<Array> {
-        let shape = primal.dims().to_vec();
         let inputs = vec![primal.clone()];
         let trace = Some(inherited(&inputs).map_or(self.id, |outer| outer.min(self.id)));
-        Ok(Array::record(Primitive::Broadcast(shape.into()), inputs, trace)?.swap_remove(0))
+        Ok(Array::record(Primitive::ExpandDims(Default::default()), inputs, trace)?.swap_remove(0))
     }
 }
 
@@ -522,12 +569,10 @@ pub(crate) fn batch(
     let mut size = None;
     for (a, axis) in args.iter().zip(axes) {
         let Some(axis) = *axis else { continue };
-        let n = *a.dims().get(axis).ok_or_else(|| {
-            Error::InvalidArgument(format!(
-                "vmap: axis {axis} out of range for shape {:?}",
-                a.dims()
-            ))
-        })?;
+        let n = *a
+            .dims()
+            .get(axis)
+            .ok_or_else(|| Error::invalid_axis("vmap", axis as i64, a.ndim()))?;
         if size.is_some_and(|s| s != n) {
             return Err(Error::InvalidArgument(format!(
                 "vmap: inconsistent batch sizes {} and {n}",
@@ -539,7 +584,8 @@ pub(crate) fn batch(
     let size = size
         .ok_or_else(|| Error::InvalidArgument("vmap: at least one input must be batched".into()))?;
     let tracing = Tracing::enter();
-    let mut batched: NodeMap<Key, (Array, usize)> = NodeMap::default();
+    // The batched form of each value, with its batch axis (`None`: one for every example).
+    let mut batched: NodeMap<Key, (Array, Option<usize>)> = NodeMap::default();
     let mut sources = NodeSet::default();
     let mut inputs = Vec::with_capacity(args.len());
     for (a, axis) in args.iter().zip(axes) {
@@ -549,7 +595,7 @@ pub(crate) fn batch(
                 shape.remove(axis);
                 let p = placeholder(a, &shape, &tracing)?;
                 sources.insert(Arc::as_ptr(&p.node));
-                batched.insert(key(&p), (a.clone(), axis));
+                batched.insert(key(&p), (a.clone(), Some(axis)));
                 p
             }
             None => a.clone(),
@@ -561,10 +607,16 @@ pub(crate) fn batch(
             .inputs
             .iter()
             .map(|a| match batched.get(&key(a)) {
-                Some((b, axis)) => (b.clone(), Some(*axis)),
+                Some((b, axis)) => (b.clone(), *axis),
                 None => (a.clone(), None),
             })
             .unzip();
+        if let Some(shared) = unbatched(&step.primitive, &arrays, &axes) {
+            for (o, r) in step.outputs().iter().zip(shared?) {
+                batched.insert(key(o), (r, None));
+            }
+            continue;
+        }
         let (results, axis) = step.primitive.vmap(&arrays, &axes)?;
         // A rule's results checked (custom rules are user code): one per output, each
         // with the batch axis.
@@ -579,15 +631,16 @@ pub(crate) fn batch(
             )));
         }
         for (o, r) in outs.iter().zip(results) {
-            batched.insert(key(o), (r, axis));
+            batched.insert(key(o), (r, Some(axis)));
         }
     }
     outputs
         .iter()
         .map(|o| match batched.get(&key(o)) {
-            Some((b, axis)) => crate::batching::move_axis(b, *axis, 0),
+            Some((b, Some(axis))) => crate::batching::move_axis(b, *axis, 0),
             // Independent of every batched input: the same for each example.
-            None => {
+            other => {
+                let o = other.map_or(o, |(b, _)| b);
                 let mut shape = vec![size];
                 shape.extend_from_slice(o.dims());
                 ops::broadcast_to(&ops::expand_dims(o, 0)?, &shape)
@@ -596,15 +649,44 @@ pub(crate) fn batch(
         .collect()
 }
 
+/// The outputs of a step that are the same for every example: a count of elements (over one
+/// example's axes), or an operation on such values.
+fn unbatched(
+    primitive: &Primitive,
+    inputs: &[Array],
+    axes: &[Option<usize>],
+) -> Option<Result<Vec<Array>>> {
+    match (primitive, axes) {
+        (
+            Primitive::NumberOfElements {
+                axes,
+                inverted,
+                dtype,
+            },
+            [Some(batch)],
+        ) => {
+            let axes = axes.iter().map(|&a| a + usize::from(a >= *batch)).collect();
+            let count = Primitive::NumberOfElements {
+                axes,
+                inverted: *inverted,
+                dtype: *dtype,
+            };
+            Some(Array::from_op(count, inputs.to_vec()))
+        }
+        _ if axes.iter().all(Option::is_none) => {
+            Some(Array::from_op(primitive.clone(), inputs.to_vec()))
+        }
+        _ => None,
+    }
+}
+
 /// `axis` (negative counts from the end) checked against `ndim` dimensions.
 fn normalize_axis(axis: isize, ndim: usize) -> Result<usize> {
     let a = if axis < 0 { axis + ndim as isize } else { axis };
     if (0..ndim as isize).contains(&a) {
         Ok(a as usize)
     } else {
-        Err(Error::InvalidArgument(format!(
-            "vmap: axis {axis} out of range for {ndim} dimensions"
-        )))
+        Err(Error::invalid_axis("vmap", axis as i64, ndim))
     }
 }
 
@@ -1174,12 +1256,7 @@ impl<I: Tree, O: Tree, F> Vmap<I, O, F> {
                 per_arg(k)?
                     .map(|axis| normalize_axis(axis as isize, a.ndim()))
                     .transpose()
-                    .map_err(|e| match e {
-                        Error::InvalidArgument(m) => {
-                            Error::InvalidArgument(format!("{m} (argument {:?})", paths[k]))
-                        }
-                        e => e,
-                    })
+                    .map_err(|e| Error::InvalidArgument(format!("{e} (argument {:?})", paths[k])))
             })
             .collect::<Result<Vec<_>>>()?;
         let template: RefCell<Option<O>> = RefCell::new(None);

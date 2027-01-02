@@ -28,6 +28,7 @@ function parse(prompt, {
   options.seed ??= Number(crypto.getRandomValues(new BigUint64Array(1))[0] >> 11n);
   if (stop !== undefined) options.stop = typeof stop === "string" ? [stop] : [...stop];
   if (logitBias) options.logitBias = Object.entries(logitBias).map(([id, bias]) => [Number(id), bias]);
+  if (toolChoice === "none") [tools, toolChoice, strict] = [undefined, "auto", false];
   const calls = strict || toolChoice !== "auto" ? toolChoice : undefined;
   if ([schema, regex, grammar, calls].filter(v => v !== undefined).length > 1) {
     throw new TypeError("Only one of schema, regex, grammar and strict or forced tool calls can apply");
@@ -181,7 +182,9 @@ class Batch extends Answers {
   }
 }
 
-export async function load(source, { revision, device, float32, onProgress } = {}) {
+export async function load(source, { revision, device, float32, adapterPath, onProgress } = {}) {
   const from = path(source, "source"), { loadModel } = binding(unavailable);
-  return new LanguageModel(await loading(report => loadModel(from, revision, device, float32, report), onProgress));
+  const adapter = adapterPath === undefined ? undefined : path(adapterPath, "adapterPath");
+  return new LanguageModel(await loading(
+    report => loadModel(from, revision, device, float32, adapter, report), onProgress));
 }

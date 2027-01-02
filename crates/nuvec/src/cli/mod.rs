@@ -9,10 +9,10 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
-use nuvec::io::json::{Json, quote};
+use nuvec::io::json::{self, Json, quote};
 use nuvec::lm::{
-    GenerateOptions, LocalModel, Output, OutputEvent, Penalties, RenderOptions, Sampler, Session,
-    TextGeneration, chat, hub,
+    FinishReason, GenerateOptions, KvQuant, LocalModel, Output, OutputEvent, Penalties,
+    RenderOptions, Sampler, Session, Stop, TextGeneration, chat, hub,
 };
 use nuvec::{self, Error, Result};
 
@@ -35,9 +35,18 @@ Usage:
   nuvec doctor                      Version, devices and backends
 
 <model> is a Hub id (mlx-community/Qwen3-0.6B-4bit) or a local directory.
+<prompt> can be - to read it from standard input.
 
 Options:
   --max-tokens N   Tokens to generate (default 2048)
+  --stop TEXT      End before this text (repeatable)
+  --system-prompt TEXT
+                   Instructions for the conversation (run)
+  --chat-template-config JSON
+                   Template arguments, such as '{\"enable_thinking\": false}' (run)
+  --adapter-path DIR
+                   A LoRA or DoRA adapter for the model
+  --kv-bits N      Quantize the KV cache (2, 3, 4, 5, 6 or 8 bits)
   --temp X --top-p X --top-k N --min-p X --seed N
                    Sampling (default: greedy)
   --xtc-probability X --xtc-threshold X
@@ -49,6 +58,7 @@ Options:
   --grammar FILE   Output that fits a Lark grammar (llguidance's dialect)
   --language CODE  The spoken language for Whisper, such as de (default: detected)
   --revision REV   Branch, tag or commit for Hub ids (default main)
+  --device NAME    metal, cuda or cpu (default: the fastest there is)
   --json           Machine-readable output
   --               What follows is no option, such as a prompt that starts with a dash
   -h, --help       Show this help
@@ -86,6 +96,12 @@ struct Cli {
     json: bool,
     revision: Option<String>,
     language: Option<String>,
+    device: Option<String>,
+    adapter: Option<String>,
+    system: Option<String>,
+    template: Vec<(String, Json)>,
+    stops: Vec<String>,
+    kv_bits: Option<i32>,
     max_tokens: Option<usize>,
     temp: Option<f32>,
     top_p: Option<f32>,
@@ -134,10 +150,19 @@ impl Cli {
         };
         let mut args = args.into_iter();
         let mut flags = Vec::new();
-        while let Some(arg) = args.next() {
+        while let Some(mut arg) = args.next() {
+            // `--flag=value`, which also passes a value that starts with a dash.
+            let mut inline = None;
+            if arg.starts_with("--")
+                && let Some((flag, value)) = arg.split_once('=')
+            {
+                inline = Some(value.to_owned());
+                arg = flag.to_owned();
+            }
             if arg.starts_with('-') && arg.len() > 1 {
                 flags.push(arg.clone());
             }
+            let mut value = || inline.take().or_else(|| args.next());
             match arg.as_str() {
                 "--" => {
                     flags.pop();
@@ -147,30 +172,42 @@ impl Cli {
                 "-V" | "--version" => cli.command = "version".into(),
                 "--json" => cli.json = true,
                 "--revision" => {
-                    cli.revision = Some(text(&arg, args.next())?);
+                    cli.revision = Some(text(&arg, value())?);
                 }
                 "--language" => {
-                    cli.language = Some(text(&arg, args.next())?);
+                    cli.language = Some(text(&arg, value())?);
                 }
-                "--max-tokens" => cli.max_tokens = Some(number(&arg, args.next())?),
-                "--temp" => cli.temp = Some(number(&arg, args.next())?),
-                "--top-p" => cli.top_p = Some(number(&arg, args.next())?),
-                "--top-k" => cli.top_k = Some(number(&arg, args.next())?),
-                "--min-p" => cli.min_p = Some(number(&arg, args.next())?),
-                "--seed" => cli.seed = Some(number(&arg, args.next())?),
-                "--schema" => cli.schema = Some(text(&arg, args.next())?),
-                "--regex" => cli.regex = Some(text(&arg, args.next())?),
-                "--grammar" => cli.grammar = Some(text(&arg, args.next())?),
-                "--xtc-probability" => cli.xtc_probability = Some(number(&arg, args.next())?),
-                "--xtc-threshold" => cli.xtc_threshold = Some(number(&arg, args.next())?),
+                "--device" => cli.device = Some(text(&arg, value())?),
+                "--adapter-path" => cli.adapter = Some(text(&arg, value())?),
+                "--system-prompt" => cli.system = Some(text(&arg, value())?),
+                "--chat-template-config" => {
+                    let config = text(&arg, value())?;
+                    match json::parse(config.as_bytes()) {
+                        Ok(Json::Object(fields)) => cli.template.extend(fields),
+                        _ => return Err(invalid(format!("{arg} needs a JSON object"))),
+                    }
+                }
+                "--stop" => cli.stops.push(text(&arg, value())?),
+                "--kv-bits" => cli.kv_bits = Some(number(&arg, value())?),
+                "--max-tokens" => cli.max_tokens = Some(number(&arg, value())?),
+                "--temp" | "--temperature" => cli.temp = Some(number(&arg, value())?),
+                "--top-p" => cli.top_p = Some(number(&arg, value())?),
+                "--top-k" => cli.top_k = Some(number(&arg, value())?),
+                "--min-p" => cli.min_p = Some(number(&arg, value())?),
+                "--seed" => cli.seed = Some(number(&arg, value())?),
+                "--schema" => cli.schema = Some(text(&arg, value())?),
+                "--regex" => cli.regex = Some(text(&arg, value())?),
+                "--grammar" => cli.grammar = Some(text(&arg, value())?),
+                "--xtc-probability" => cli.xtc_probability = Some(number(&arg, value())?),
+                "--xtc-threshold" => cli.xtc_threshold = Some(number(&arg, value())?),
                 "--repetition-penalty" => {
-                    cli.repetition_penalty = Some(number(&arg, args.next())?);
+                    cli.repetition_penalty = Some(number(&arg, value())?);
                 }
-                "--presence-penalty" => cli.presence_penalty = Some(number(&arg, args.next())?),
-                "--frequency-penalty" => cli.frequency_penalty = Some(number(&arg, args.next())?),
-                "-p" | "--prompt-tokens" => cli.prompt_tokens = number(&arg, args.next())?,
-                "-g" | "--generation-tokens" => cli.generation_tokens = number(&arg, args.next())?,
-                "-n" | "--num-trials" => cli.trials = number(&arg, args.next())?,
+                "--presence-penalty" => cli.presence_penalty = Some(number(&arg, value())?),
+                "--frequency-penalty" => cli.frequency_penalty = Some(number(&arg, value())?),
+                "-p" | "--prompt-tokens" => cli.prompt_tokens = number(&arg, value())?,
+                "-g" | "--generation-tokens" => cli.generation_tokens = number(&arg, value())?,
+                "-n" | "--num-trials" => cli.trials = number(&arg, value())?,
                 flag if flag.starts_with('-') && flag.len() > 1 => {
                     return Err(invalid(format!(
                         "unknown option {flag}; see `nuvec --help`"
@@ -178,6 +215,10 @@ impl Cli {
                 }
                 _ if cli.command.is_empty() => cli.command = arg,
                 _ => cli.positional.push(arg),
+            }
+            if inline.is_some() {
+                let flag = flags.last().map_or("", String::as_str);
+                return Err(invalid(format!("{flag} takes no value")));
             }
         }
         match flags.iter().find(|f| !cli.takes(f)) {
@@ -195,6 +236,9 @@ impl Cli {
         match flag {
             "-h" | "--help" | "-V" | "--version" | "--json" => true,
             "--revision" => !matches!(command, "doctor"),
+            "--device" => !matches!(command, "doctor" | "pull" | "inspect"),
+            "--system-prompt" | "--chat-template-config" => matches!(command, "run" | "chat"),
+            "--adapter-path" => matches!(command, "run" | "chat" | "generate" | "bench"),
             "--language" => command == "transcribe",
             "-p" | "--prompt-tokens" | "-g" | "--generation-tokens" | "-n" | "--num-trials" => {
                 command == "bench"
@@ -205,6 +249,15 @@ impl Cli {
 
     /// The exit code: 0, or 2 for a checkpoint that `inspect` finds unusable.
     fn run(&self) -> Result<u8> {
+        match &self.device {
+            Some(name) => {
+                nuvec::with_stream(nuvec::Device::from_backend(name)?, || self.dispatch())
+            }
+            None => self.dispatch(),
+        }
+    }
+
+    fn dispatch(&self) -> Result<u8> {
         match self.command.as_str() {
             "" | "help" => {
                 println!("{HELP}");
@@ -345,8 +398,17 @@ impl Cli {
     }
 
     fn load(&self) -> Result<LocalModel> {
-        let dir = self.pull()?;
-        LocalModel::open(dir)
+        // Check the adapter's path first: a wrong one should not cost a download.
+        if let Some(adapter) = &self.adapter
+            && !Path::new(adapter).is_dir()
+        {
+            return Err(invalid(format!("--adapter-path: no directory {adapter:?}")));
+        }
+        let mut model = LocalModel::open(self.pull()?)?;
+        if let Some(adapter) = &self.adapter {
+            model.load_adapter(adapter)?;
+        }
+        Ok(model)
     }
 
     fn generation(&self, model: &LocalModel) -> Result<GenerateOptions> {
@@ -385,6 +447,11 @@ impl Cli {
             sampler,
             penalties,
             seed: self.seed,
+            stop: Stop::strings(model.tokenizer(), &self.stops)?,
+            kv_quant: self.kv_bits.map(|bits| KvQuant {
+                bits,
+                ..KvQuant::default()
+            }),
             constraint: self.constraint(model)?,
             ..defaults
         })
@@ -410,26 +477,34 @@ impl Cli {
         model.constraint(&grammar).map(Some)
     }
 
-    fn prompt_arg(&self) -> Option<String> {
-        (self.positional.len() > 1).then(|| self.positional[1..].join(" "))
+    /// The prompt: the words after the model, or standard input for `-`.
+    fn prompt_arg(&self) -> Result<Option<String>> {
+        match self.positional.get(1..) {
+            None | Some([]) => Ok(None),
+            Some([dash]) if dash == "-" => std::io::read_to_string(std::io::stdin())
+                .map(Some)
+                .map_err(|e| Error::Io(format!("standard input: {e}"))),
+            Some(words) => Ok(Some(words.join(" "))),
+        }
     }
 
     fn generate(&self) -> Result<()> {
         let prompt = self
-            .prompt_arg()
+            .prompt_arg()?
             .ok_or_else(|| invalid("`nuvec generate` needs a prompt"))?;
         let model = self.load()?;
         self.complete(&model, &prompt, None).map(|_| ())
     }
 
     fn chat(&self) -> Result<()> {
+        let prompt = self.prompt_arg()?;
         let model = self.load()?;
-        if let Some(prompt) = self.prompt_arg() {
-            return self
-                .answer(&model, &[chat::message("user", &prompt)], &prompt, None)
-                .map(|_| ());
+        let system = self.system.iter().map(|s| chat::message("system", s));
+        let mut history: Vec<Json> = system.collect();
+        if let Some(prompt) = prompt {
+            history.push(chat::message("user", &prompt));
+            return self.answer(&model, &history, &prompt, None).map(|_| ());
         }
-        let mut history: Vec<Json> = Vec::new();
         let mut session = Session::new();
         let stdin = std::io::stdin();
         let interactive = stdin.is_terminal();
@@ -455,7 +530,7 @@ impl Cli {
                 "" => continue,
                 "/bye" | "/exit" => break,
                 "/clear" => {
-                    history.clear();
+                    history.truncate(usize::from(self.system.is_some()));
                     session = Session::new();
                     continue;
                 }
@@ -479,13 +554,23 @@ impl Cli {
         session: Option<Session>,
     ) -> Result<String> {
         if model.template()?.is_none() {
+            if self.system.is_some() || !self.template.is_empty() {
+                return Err(invalid(
+                    "this checkpoint has no chat template, which --system-prompt and \
+                     --chat-template-config need",
+                ));
+            }
             return self.complete(model, last, session);
         }
         let options = GenerateOptions {
             session,
             ..self.generation(model)?
         };
-        let mut stream = model.stream_chat(messages, RenderOptions::new(), options)?;
+        let render = self
+            .template
+            .iter()
+            .fold(RenderOptions::new(), |r, (k, v)| r.arg(k, v.clone()));
+        let mut stream = model.stream_chat(messages, render, options)?;
         let thoughts = !self.json && std::io::stderr().is_terminal();
         let (mut output, mut thinking) = (Output::default(), false);
         for event in stream.by_ref() {
@@ -499,16 +584,26 @@ impl Cli {
                     if std::mem::take(&mut thinking) {
                         eprintln!("\n");
                     }
-                    self.show(text);
+                    self.show(text)?;
                 }
                 // The command declares no tools, but a model may still call one.
-                OutputEvent::CallStart { name, .. } => self.show(name),
-                OutputEvent::CallArguments { json, .. } => self.show(json),
+                OutputEvent::CallStart { name, .. } => self.show(name)?,
+                OutputEvent::CallArguments { json, .. } => self.show(json)?,
                 _ => {}
             }
             output.push(event);
         }
-        self.summary(&output.text, Some(&output.reasoning), stream.generation());
+        let generation = stream.generation();
+        self.summary(&output.text, Some(&output.reasoning), generation);
+        if output.text.is_empty()
+            && output.calls.is_empty()
+            && matches!(generation.finish_reason(), Some(FinishReason::Length))
+        {
+            eprintln!(
+                "nuvec: the model was still reasoning after {} tokens; raise --max-tokens",
+                generation.generated_tokens()
+            );
+        }
         Ok(output.text)
     }
 
@@ -527,7 +622,7 @@ impl Cli {
         let mut text = String::new();
         for part in generation.by_ref() {
             let part = part?;
-            self.show(&part);
+            self.show(&part)?;
             text.push_str(&part);
         }
         self.summary(&text, None, &generation);
@@ -535,9 +630,9 @@ impl Cli {
     }
 
     /// Print a fragment, unless the output is one JSON record.
-    fn show(&self, part: &str) {
+    fn show(&self, part: &str) -> Result<()> {
         if self.json {
-            return;
+            return Ok(());
         }
         let mut out = std::io::stdout().lock();
         let shown = if out.is_terminal() {
@@ -545,8 +640,9 @@ impl Cli {
         } else {
             part.into()
         };
-        let _ = out.write_all(shown.as_bytes());
-        let _ = out.flush();
+        out.write_all(shown.as_bytes())
+            .and_then(|()| out.flush())
+            .map_err(|e| Error::Io(format!("standard output: {e}")))
     }
 
     /// End the output: one JSON record, or a line of speeds on a terminal.
@@ -557,13 +653,13 @@ impl Cli {
         if self.json {
             let reason = generation
                 .finish_reason()
-                .map_or("unknown".to_owned(), |r| format!("{r:?}").to_lowercase());
+                .map_or("unknown", FinishReason::code);
             let reasoning =
                 reasoning.map_or(String::new(), |r| format!("\"reasoning\":{},", quote(r)));
             println!(
                 "{{\"text\":{},{reasoning}\"prompt_tokens\":{prompt},\"generation_tokens\":{tokens},\"prompt_tps\":{prompt_tps:.3},\"generation_tps\":{gen_tps:.3},\"peak_memory_gb\":{peak:.3},\"finish_reason\":{}}}",
                 quote(text),
-                quote(&reason)
+                quote(reason)
             );
         } else {
             println!();
@@ -584,7 +680,28 @@ impl Cli {
         if self.json {
             println!("{}", report.to_json());
         } else {
-            println!("{report:#?}");
+            let size = |bytes: u64| format!("{:.2} GB", bytes as f64 / 1e9);
+            println!("{}", report.directory.display());
+            let facts = [
+                ("model", Some(report.model.code().to_owned())),
+                ("text", Some(report.text.code().to_owned())),
+                ("family", report.family.clone()),
+                ("quantization", report.quantization.clone()),
+                ("revision", report.revision.clone()),
+                ("weights", Some(size(report.bytes))),
+            ];
+            for (name, value) in facts {
+                if let Some(value) = value {
+                    println!("  {name:<13} {value}");
+                }
+            }
+            for issue in &report.issues {
+                println!("{}: {}: {}", issue.file, issue.status.code(), issue.cause);
+                println!("  {}", issue.action);
+            }
+            for warning in &report.warnings {
+                println!("note: {warning}");
+            }
         }
         let ready = [report.model, report.text] == [nuvec::lm::Readiness::Ready; 2];
         Ok(if ready { 0 } else { 2 })
@@ -600,19 +717,10 @@ impl Cli {
         let options = || GenerateOptions {
             max_tokens: self.generation_tokens,
             ignore_eos: true,
-            // One token per step, as mlx_lm.benchmark: random ids say nothing about drafts.
-            row_exact: true,
             ..Default::default()
         };
-        // Warm-up: compiles kernels.
-        for part in model.stream_ids(
-            &ids[..ids.len().min(16)],
-            GenerateOptions {
-                max_tokens: 4,
-                ignore_eos: true,
-                ..Default::default()
-            },
-        )? {
+        // A whole trial first, as mlx_lm.benchmark: it compiles kernels and fills the cache.
+        for part in model.stream_ids(&ids, options())? {
             part?;
         }
         let (mut prompt_tps, mut gen_tps, mut peak) = (Vec::new(), Vec::new(), 0f64);
@@ -669,7 +777,7 @@ impl Cli {
                         "{{\"backend\":{},\"selected\":{},\"status\":{},\"action\":{}}}",
                         quote(r.backend),
                         r.selected,
-                        quote(&format!("{:?}", r.status)),
+                        quote(r.status.code()),
                         r.action().map_or("null".into(), quote)
                     )
                 })
@@ -698,7 +806,7 @@ impl Cli {
                 "-- "
             };
             let selected = if r.selected { " (default)" } else { "" };
-            println!("{mark}{:<6} {:?}{selected}", r.backend, r.status);
+            println!("{mark}{:<6} {}{selected}", r.backend, r.status.code());
             if let Some(action) = r.action() {
                 println!("       {action}");
             }
@@ -742,7 +850,7 @@ mod tests {
             ("bench", 2048, 128, true)
         );
         let cli = parse(&["run", "m", "hello", "world", "--temp", "0.7"]).unwrap();
-        assert_eq!(cli.prompt_arg().as_deref(), Some("hello world"));
+        assert_eq!(cli.prompt_arg().unwrap().as_deref(), Some("hello world"));
         assert_eq!(cli.temp, Some(0.7));
     }
 
@@ -798,6 +906,35 @@ mod tests {
         let missing = parse(&["inspect", "nuvec-test/not-there", "--json"]).unwrap();
         assert_eq!(missing.run().unwrap(), 2);
         let cli = parse(&["generate", "m", "--temp", "1", "--", "--temp", "-x"]).unwrap();
-        assert_eq!(cli.prompt_arg().as_deref(), Some("--temp -x"));
+        assert_eq!(cli.prompt_arg().unwrap().as_deref(), Some("--temp -x"));
+        let cli = parse(&["run", "m", "--stop=--x", "--stop", "a=b", "--temperature=1"]).unwrap();
+        assert_eq!(
+            (cli.stops, cli.temp),
+            (vec!["--x".into(), "a=b".into()], Some(1.0))
+        );
+        for (args, message) in [
+            (&["run", "m", "--json=1"][..], "--json takes no value"),
+            (
+                &["run", "m", "--chat-template-config", "[]"],
+                "a JSON object",
+            ),
+            (
+                &["generate", "m", "--system-prompt", "x"],
+                "takes no --system-prompt",
+            ),
+        ] {
+            let err = parse(args).unwrap_err().to_string();
+            assert!(err.contains(message), "{err}");
+        }
+        for (args, message) in [
+            (&["run", "m", "--device", "tpu"][..], "device must be"),
+            (
+                &["run", "m", "--adapter-path", "/no/such", "hi"],
+                "/no/such",
+            ),
+        ] {
+            let err = parse(args).unwrap().run().unwrap_err().to_string();
+            assert!(err.contains(message), "{err}");
+        }
     }
 }

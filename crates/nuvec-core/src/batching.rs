@@ -6,7 +6,7 @@
 //! primitive has a rule (a missing one fails to compile), so `vmap` needs no loop fallback.
 
 use crate::array::Array;
-use crate::ops::imp::{broadcast_to, expand_dims, matmul, reshape, transpose};
+use crate::ops::imp::{broadcast_to, expand_dims, expand_dims_at, matmul, reshape, transpose};
 use crate::primitive::Primitive;
 use crate::quantized::{dequantize, quantize, quantized_matmul};
 use crate::{Result, view};
@@ -124,6 +124,23 @@ impl Primitive {
                 let shape: Vec<isize> = prepend(b, shape).iter().map(|&n| n as isize).collect();
                 Ok((vec![reshape(&front(x, axes[0])?, &shape)?], 0))
             }
+            Self::NumberOfElements { .. } => {
+                unreachable!("vmap keeps the count unbatched")
+            }
+            Self::AsStrided {
+                shape,
+                strides,
+                offset,
+            } => {
+                let x = crate::ops::imp::contiguous(&front(x, axes[0])?)?;
+                let each = (x.size() / b.max(1)) as isize;
+                let view = Self::AsStrided {
+                    shape: prepend(b, shape).as_slice().into(),
+                    strides: std::iter::once(each).chain(strides.iter().copied()).collect(),
+                    offset: *offset,
+                };
+                Ok((record(view, vec![x])?, 0))
+            }
             Self::Squeeze(unit) => at_front(Self::Squeeze(unit.iter().map(|a| a + 1).collect())),
             Self::ExpandDims(unit) => {
                 at_front(Self::ExpandDims(unit.iter().map(|a| a + 1).collect()))
@@ -150,12 +167,8 @@ impl Primitive {
             Self::Broadcast(shape) => {
                 let x = front(x, axes[0])?;
                 let missing = shape.len() - (x.ndim() - 1);
-                let aligned: Vec<isize> = std::iter::once(b)
-                    .chain(std::iter::repeat_n(1, missing))
-                    .chain(x.dims()[1..].iter().copied())
-                    .map(|n| n as isize)
-                    .collect();
-                let out = broadcast_to(&reshape(&x, &aligned)?, &prepend(b, shape))?;
+                let aligned = expand_dims_at(&x, (1..=missing).collect())?;
+                let out = broadcast_to(&aligned, &prepend(b, shape))?;
                 Ok((vec![out], 0))
             }
             Self::Reduce { op, axes: reduced } => at_front(Self::Reduce {
@@ -304,7 +317,20 @@ impl Primitive {
         let fronted = inputs
             .iter()
             .zip(axes)
-            .map(|(a, &ax)| front(a, ax))
+            .map(|(a, &ax)| {
+                let recorded = (crate::graph::primitive(a), crate::graph::inputs(a));
+                if let (None, (Some(Self::Broadcast(_)), [source])) =
+                    (ax, (&recorded.0, recorded.1.as_slice()))
+                    // An outer `vmap`'s placeholder is a broadcast of nothing.
+                    && !source.is_failed()
+                {
+                    // The operand before it was broadcast for one example: the broadcast to
+                    // the batch's shape does both.
+                    let missing = a.ndim() - source.ndim();
+                    return expand_dims_at(source, (0..=missing).collect());
+                }
+                front(a, ax)
+            })
             .collect::<Result<Vec<_>>>()?;
         let mut shape = fronted[0].dims().to_vec();
         for a in &fronted[1..] {

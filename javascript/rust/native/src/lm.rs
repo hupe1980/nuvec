@@ -44,12 +44,14 @@ pub fn load_model(
     revision: Option<String>,
     device: Option<String>,
     float32: Option<bool>,
+    adapter: Option<String>,
     progress: Option<OnProgress>,
 ) -> AsyncTask<Load> {
     AsyncTask::new(Load {
         source: Source::new(source, revision, progress),
         device,
         float32: float32 == Some(true),
+        adapter,
     })
 }
 
@@ -57,6 +59,7 @@ pub struct Load {
     source: Source,
     device: Option<String>,
     float32: bool,
+    adapter: Option<String>,
 }
 
 impl Task for Load {
@@ -67,6 +70,9 @@ impl Task for Load {
         let device = choose(self.device.as_deref())?;
         with_stream(device, || {
             let mut model = LocalModel::open(self.source.fetch()?).map_err(error)?;
+            if let Some(dir) = &self.adapter {
+                model.load_adapter(dir).map_err(error)?;
+            }
             if self.float32 {
                 model.model_mut().to_float32().map_err(error)?;
             }
@@ -785,11 +791,9 @@ fn next(generation: &Mutex<Option<Generation>>) -> Result<Option<Chunk>> {
         let generation = now.stream.generation();
         let finish_reason = match (more, generation.finish_reason()) {
             (true, _) => None,
-            (_, Some(FinishReason::Length)) => Some("length"),
-            (_, Some(FinishReason::EndOfSequence)) => Some("eos"),
-            (_, Some(FinishReason::Stop(_))) => Some("stop"),
             (_, Some(FinishReason::Error(e))) => return Err(error(e)),
-            _ => return Err(error("The generation ended without a reason")),
+            (_, Some(reason)) => Some(reason.code()),
+            (_, None) => return Err(error("The generation ended without a reason")),
         };
         let ids = generation.token_ids();
         let chunk = Chunk {

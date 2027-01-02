@@ -87,7 +87,7 @@
         <h3>Run a trained model</h3>
         <p>Load the same four-bit Safetensors classifier in Rust, Python or JavaScript. Check the scores against three known digits.</p>
       </a>
-      <a class="card card-link" href="{{ get_url(path='@/docs/llm.md') }}#command-line">
+      <a class="card card-link" href="{{ get_url(path='@/docs/cli.md') }}">
         <h3>Chat with a local model</h3>
         <p><code>nuvec run mlx-community/Qwen3-0.6B-4bit</code> downloads an MLX checkpoint from the Hugging Face Hub and chats in the terminal.</p>
       </a>
@@ -103,7 +103,7 @@
         <h3>Answer many requests at once</h3>
         <p><code>model.batch()</code> runs the requests of all threads together and reads shared prompts once. Each has its own tools and JSON schema.</p>
       </a>
-      <a class="card card-link" href="{{ get_url(path='@/docs/llm.md') }}#how-do-i-search-my-own-texts">
+      <a class="card card-link" href="{{ get_url(path='@/docs/embeddings.md') }}#how-do-i-search-my-own-texts">
         <h3>Search your own texts</h3>
         <p><code>model.embed(texts)</code> turns texts into vectors, and <code>model.score(prompts, answers)</code> reranks what a search found, in Rust, Python and Node.js.</p>
       </a>

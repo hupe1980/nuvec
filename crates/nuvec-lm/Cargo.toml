@@ -37,9 +37,6 @@ cuda = ["nuvec/cuda"]
 chat = ["dep:minijinja", "dep:minijinja-contrib"]
 # Output that fits a JSON schema, a regular expression, a grammar or a tool (`constrain`).
 constrain = ["chat", "dep:llguidance"]
-# Routing diagnostics (`model::record_routes`); off by default
-# (it adds a check to every mixture-of-experts forward pass).
-diagnostics = []
 
 [dev-dependencies]
 # Multi-process ranks in the tensor-parallel and pipeline tests; process statistics.

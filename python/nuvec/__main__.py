@@ -57,7 +57,7 @@ def _check_model(report: DeviceReport, source: str) -> dict[str, str]:
         return {**fields, "status": "unavailable"}
     stage = "checkpoint"
     try:
-        if lm.inspect(source).text != "Ready":
+        if lm.inspect(source).text != "ready":
             raise ValueError("incomplete checkpoint")
         with _use(report.backend):
             stage = "load"

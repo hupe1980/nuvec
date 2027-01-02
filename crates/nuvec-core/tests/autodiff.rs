@@ -893,6 +893,11 @@ fn pair(c: &[Complex64], y: &[Complex64]) -> f32 {
         .sum()
 }
 
+/// The first input at a fourth of its size around `1.5 + 0.8i`.
+fn off(x: &[Array]) -> Array {
+    &x[0] * 0.25 + Complex64::new(1.5, 0.8)
+}
+
 /// [`check`] for complex inputs (real where `real[k]`), in complex64 precision:
 /// - `vjp_flat(c)` against `∂L/∂x + i·∂L/∂y` (MLX's convention) for `L = Re Σ conj(c)·f(z)`,
 ///   by central differences in the real and the imaginary direction;
@@ -1005,6 +1010,39 @@ fn complex_gradients() {
     ];
     for (name, f) in unary {
         check_complex(name, f, &[&[2, 3]], &[]);
+    }
+    // Away from zeros and branch cuts.
+    let functions: [(&str, F); 21] = [
+        ("c-exp", |x| off(x).exp()),
+        ("c-log", |x| off(x).log()),
+        ("c-log2", |x| off(x).log2()),
+        ("c-log10", |x| off(x).log10()),
+        ("c-log1p", |x| off(x).log1p()),
+        ("c-sqrt", |x| off(x).sqrt()),
+        ("c-rsqrt", |x| off(x).rsqrt()),
+        ("c-sin", |x| off(x).sin()),
+        ("c-cos", |x| off(x).cos()),
+        ("c-tan", |x| off(x).tan()),
+        ("c-sinh", |x| off(x).sinh()),
+        ("c-cosh", |x| off(x).cosh()),
+        ("c-tanh", |x| off(x).tanh()),
+        ("c-arcsin", |x| off(x).arcsin()),
+        ("c-arccos", |x| off(x).arccos()),
+        ("c-arctan", |x| off(x).arctan()),
+        ("c-arcsinh", |x| off(x).arcsinh()),
+        ("c-arccosh", |x| off(x).arccosh()),
+        ("c-arctanh", |x| off(x).arctanh()),
+        ("c-real", |x| x[0].real()),
+        ("c-imag", |x| x[0].imag()),
+    ];
+    for (name, f) in functions {
+        check_complex(name, f, &[&[2, 3]], &[]);
+    }
+    for (name, f) in [
+        ("c-power", (|x| off(x).power(&x[1])) as F),
+        ("c-logaddexp", |x| ops::logaddexp(&x[0], off(&x[1..]))),
+    ] {
+        check_complex(name, f, &[&[2, 3], &[2, 3]], &[]);
     }
     let binary: [(&str, F); 4] = [
         ("c-add", |x| x[0].add(&x[1])),

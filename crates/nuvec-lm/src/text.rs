@@ -38,6 +38,7 @@ impl<'a> From<&'a str> for ToolChoice<'a> {
 pub struct LocalModel {
     model: Model,
     tokenizer: Arc<Tokenizer>,
+    special_tokens: Vec<(String, String)>,
     pub(crate) recipe: Result<crate::embed::Recipe>,
     /// The tokens it reads at most.
     pub(crate) longest: usize,
@@ -86,6 +87,9 @@ impl LocalModel {
             format.tools = named.and_then(ToolFormat::from_name).or(format.tools);
             format
         };
+        let special_tokens = config
+            .as_ref()
+            .map_or_else(|_| Vec::new(), |c| c.special_tokens.clone());
         #[cfg(feature = "chat")]
         let template = config.and_then(|c| {
             if c.templates.is_empty() {
@@ -96,6 +100,7 @@ impl LocalModel {
         });
         Ok(Self {
             model,
+            special_tokens,
             recipe,
             longest,
             #[cfg(feature = "chat")]
@@ -125,9 +130,20 @@ impl LocalModel {
     pub fn model(&self) -> &Model {
         &self.model
     }
-    /// Mutable model access for attaching adapters.
+    /// Attaches the adapter directory that `nuvec lora` or `mlx_lm.lora` wrote.
+    pub fn load_adapter(&mut self, dir: impl AsRef<std::path::Path>) -> Result<()> {
+        crate::lora::load_adapters(dir, &mut self.model)?;
+        nuvec_nn::Module::train(&mut self.model, false);
+        Ok(())
+    }
+    /// Mutable model access.
     pub fn model_mut(&mut self) -> &mut Model {
         &mut self.model
+    }
+    /// The checkpoint's `bos_token`, `eos_token`, `pad_token`, … and its id.
+    pub fn special_token(&self, name: &str) -> Option<(String, u32)> {
+        let (_, token) = self.special_tokens.iter().find(|(n, _)| n == name)?;
+        Some((token.clone(), self.tokenizer.token_id(token)?))
     }
     /// The checkpoint tokenizer, including its stop-token vocabulary.
     pub fn tokenizer(&self) -> &Tokenizer {

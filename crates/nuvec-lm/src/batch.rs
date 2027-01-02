@@ -40,9 +40,11 @@
 //! of what follows. A request that no longer fits even alone finishes with
 //! [`FinishReason::CacheFull`].
 //!
-//! When a batched forward pass fails, each request is run alone; the requests that fail
-//! alone finish with [`FinishReason::Error`] and the others go on (a request may still emit
-//! the token that was in flight before the failing step). A request whose prompt cannot be
+//! When a batched forward pass cannot be built (a constraint or a shape is at fault), each
+//! request is run alone; the requests that fail alone finish with [`FinishReason::Error`]
+//! and the others go on (a request may still emit the token that was in flight before the
+//! failing step). When its evaluation fails, such as a GPU out of memory, the state it was to
+//! write is lost, and the requests in it finish with the error. A request whose prompt cannot be
 //! read, or whose constraint cannot go on, finishes the same way.
 
 use std::collections::VecDeque;
@@ -329,6 +331,8 @@ fn split(batch: Vec<KvCache>, rows: usize) -> Result<Vec<Vec<KvCache>>> {
 #[derive(Debug)]
 struct Kept {
     context: Context,
+    /// The context's bytes, which do not change while it is kept.
+    nbytes: usize,
     quant: Option<KvQuant>,
 }
 
@@ -632,15 +636,14 @@ impl<'a> Batcher<'a> {
     pub fn stats(&self) -> BatcherStats {
         let requests = self.reading.iter().chain(&self.running).map(Request::state);
         let together = self.together.iter().map(|group| group.chunk.context());
-        let contexts = requests
-            .chain(together)
-            .chain(self.kept.iter().map(|k| &k.context));
+        let contexts = requests.chain(together).map(Context::nbytes);
+        let kept = self.kept.iter().map(|k| k.nbytes);
         BatcherStats {
             waiting: self.waiting.len(),
             reading: self.reading.len(),
             running: self.running.len(),
             kept: self.kept.len(),
-            nbytes: contexts.map(Context::nbytes).sum(),
+            nbytes: contexts.chain(kept).sum(),
             memory_limit: self.intake.memory,
             ..self.stats
         }
@@ -660,7 +663,7 @@ impl<'a> Batcher<'a> {
     /// Drops kept state, the least recently used first, until it fits beside `used` bytes;
     /// whether those fit at all.
     fn make_way(&mut self, used: usize) -> bool {
-        let sizes: Vec<usize> = self.kept.iter().map(|k| k.context.nbytes()).collect();
+        let sizes: Vec<usize> = self.kept.iter().map(|k| k.nbytes).collect();
         let mut kept: usize = sizes.iter().sum();
         let drop = sizes.iter().take_while(|&&size| {
             let over = used + kept > self.intake.memory;
@@ -1570,6 +1573,7 @@ impl<'a> Batcher<'a> {
             };
             self.kept.retain(|k| !whole(k));
             self.kept.push(Kept {
+                nbytes: context.nbytes(),
                 context,
                 quant: request.options.kv_quant,
             });
@@ -2078,12 +2082,12 @@ mod tests {
                 },
             )
             .unwrap();
+            let requests = requests.map(|(p, o)| {
+                let row_exact = true;
+                (p, GenerateOptions { row_exact, ..o })
+            });
             for (p, o) in &requests {
-                let o = GenerateOptions {
-                    row_exact: true,
-                    ..o.clone()
-                };
-                batcher.submit(p.clone(), o).unwrap();
+                batcher.submit(p.clone(), o.clone()).unwrap();
             }
             let (tokens, _) = run(&mut batcher, requests.len(), 100, |_, _| {});
             assert_eq!(batcher.batched > 0, batched, "{name} ({n} tokens)");

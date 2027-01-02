@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use nuvec::{Array, DType, Error, Quant, Result};
+use nuvec::{Array, DType, Error, Quant, Result, ops};
 
 use crate::config::PackedFormat;
 
@@ -109,43 +109,33 @@ pub fn convert_packed(
                 )));
             }
         }
-        let words: Vec<u32> = qweight
-            .astype(DType::I32)
-            .to_vec::<i32>()?
-            .into_iter()
-            .map(|w| w as u32)
-            .collect();
-        // The code of input `i`, output `o`.
-        let code = |i: usize, o: usize| -> u32 {
-            match format {
-                PackedFormat::Awq => {
-                    let w = words[i * cols + o / per_word];
-                    (w >> (4 * AWQ_ORDER[o % per_word])) & mask
-                }
-                PackedFormat::Gptq { .. } => {
-                    let w = words[(i / per_word) * cols + o];
-                    (w >> (bits * (i % per_word) as u32)) & mask
-                }
+        // The codes of output `o`, packed along the inputs, lowest bits first.
+        let words = qweight.astype(DType::I32).view(DType::U32);
+        let packed = match format {
+            // Packed along the inputs already, one output per column.
+            PackedFormat::Gptq { .. } => words.t(),
+            // Packed along the outputs: each of a word's 8 nibbles belongs to one output, and
+            // 8 rows of them make that output's word.
+            PackedFormat::Awq => {
+                let n = (inputs / per_word) as i32;
+                let rows = words.reshape([n, per_word as i32, cols as i32]);
+                let places = ops::arange(0, per_word as i32, 1)
+                    .multiply(bits as i32)
+                    .astype(DType::U32)
+                    .reshape([per_word as i32, 1]);
+                let outputs_of = |order: &u32| {
+                    let codes = rows.right_shift(4 * order).bitwise_and(mask);
+                    codes.left_shift(&places).sum(1)
+                };
+                let words: Vec<Array> = AWQ_ORDER.iter().map(outputs_of).collect();
+                ops::stack(&words, -1).reshape([n, outputs as i32]).t()
             }
         };
-        let mut packed = vec![0u32; outputs * inputs / per_word];
-        for o in 0..outputs {
-            let row = &mut packed[o * inputs / per_word..(o + 1) * inputs / per_word];
-            for (i, value) in (0..inputs).map(|i| (i, code(i, o))) {
-                row[i / per_word] |= value << (bits * (i % per_word) as u32);
-            }
-        }
         // Zeros `[groups, outputs]`, as stored (AWQ, GPTQ v2) or stored plus one (GPTQ v1).
-        let zeros: Vec<f32> = match &qzeros {
-            None => vec![(1u32 << (bits - 1)) as f32; groups * outputs],
+        let zeros = match &qzeros {
+            None => ops::full([groups as i32, outputs as i32], (1u32 << (bits - 1)) as f32),
             Some(z) => {
                 let [zr, zc] = dims2(&prefix, z)?;
-                let zw: Vec<u32> = z
-                    .astype(DType::I32)
-                    .to_vec::<i32>()?
-                    .into_iter()
-                    .map(|w| w as u32)
-                    .collect();
                 if zr != groups || zc != outputs.div_ceil(per_word) {
                     return Err(Error::InvalidArgument(format!(
                         "{prefix}: qzeros {:?} for {groups} groups of {outputs} outputs",
@@ -153,22 +143,25 @@ pub fn convert_packed(
                     )));
                 }
                 let offset = u32::from(matches!(format, PackedFormat::Gptq { v1: true }));
-                (0..groups * outputs)
-                    .map(|at| {
-                        let (g, o) = (at / outputs, at % outputs);
-                        let w = zw[g * zc + o / per_word];
-                        let shift = match format {
-                            PackedFormat::Awq => 4 * AWQ_ORDER[o % per_word],
-                            PackedFormat::Gptq { .. } => bits * (o % per_word) as u32,
-                        };
-                        (((w >> shift) & mask) + offset) as f32
-                    })
-                    .collect()
+                let shifts: Vec<u32> = match format {
+                    PackedFormat::Awq => AWQ_ORDER.iter().map(|o| 4 * o).collect(),
+                    PackedFormat::Gptq { .. } => (0..per_word as u32).map(|o| bits * o).collect(),
+                };
+                let codes = z
+                    .astype(DType::I32)
+                    .view(DType::U32)
+                    .expand_dims(-1)
+                    .right_shift(Array::from(shifts))
+                    .bitwise_and(mask)
+                    .reshape([groups as i32, (zc * per_word) as i32]);
+                codes
+                    .i((.., ..outputs as i32))
+                    .add(offset)
+                    .astype(DType::F32)
             }
         };
         let scale_dtype = scales.dtype();
         dtype.get_or_insert(scale_dtype);
-        let zeros = Array::from_slice(&zeros, [groups as i32, outputs as i32]);
         // As mlx-lm: `-zero` in float32 times the scales, in the scales' dtype; both
         // `[out, groups]`.
         let biases = zeros
@@ -177,10 +170,7 @@ pub fn convert_packed(
             .t()
             .astype(scale_dtype);
         let scales = scales.t().contiguous();
-        weights.insert(
-            format!("{prefix}.weight"),
-            Array::from_slice(&packed, [outputs as i32, (inputs / per_word) as i32]),
-        );
+        weights.insert(format!("{prefix}.weight"), packed.contiguous());
         weights.insert(format!("{prefix}.scales"), scales);
         weights.insert(format!("{prefix}.biases"), biases.contiguous());
     }

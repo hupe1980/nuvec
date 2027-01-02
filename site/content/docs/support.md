@@ -1,5 +1,5 @@
 +++
-title = "Support matrix: what runs on CPU, Metal, CUDA and in the browser"
+title = "Support matrix: CPU, Metal, CUDA and browser"
 description = "Which nuvec capabilities work from Rust, Python and JavaScript on CPU, Apple Metal, NVIDIA CUDA and browser WebGPU, each backed by a test."
 weight = 55
 [extra]
@@ -17,18 +17,19 @@ Every cell is backed by at least one test in the repository. The Python wheel in
 | [Compiled functions](@/docs/compile.md) | Yes | Yes | Yes | Yes | — | — |
 | [Custom Metal kernels](@/docs/kernels.md) | — | Yes | — | Yes | — | — |
 | [Quantized products](@/docs/quantization.md) | Yes | Yes | Yes | Yes | — | Affine, 4-bit |
-| [Neural-network layers and training](@/docs/neural-networks.md) | Yes | Yes | Yes | Yes | — | — |
+| [Neural-network layers and training](@/docs/neural-networks.md) | Yes | Yes | Yes | Yes | Dense layers, attention and gradients | — |
 | [Text generation](@/docs/llm.md) | Yes | Yes | Yes | Yes | Yes | Qwen3-0.6B-4bit |
 | [Continuous batching](@/docs/serving.md) | — | Yes | Yes | Yes | Yes | — |
-| [Text embeddings](@/docs/llm.md#how-do-i-search-my-own-texts) | Yes | Yes | Yes | Yes | Yes | — |
-| [Reranking and classification](@/docs/llm.md#how-do-i-rerank-passages) | Yes | Yes | Yes | Yes | Yes | — |
+| [Text embeddings](@/docs/embeddings.md#how-do-i-search-my-own-texts) | Yes | Yes | Yes | Yes | Yes | — |
+| [Reranking and classification](@/docs/embeddings.md#how-do-i-rerank-passages) | Yes | Yes | Yes | Yes | Yes | — |
+| [BERT and DeBERTa cross-encoders](@/docs/embeddings.md#how-do-i-run-a-bert-or-deberta-cross-encoder) | Yes | Yes | Yes | Yes | — | — |
 | [Sharing arrays with NumPy and DLPack](@/docs/python.md#share-arrays-with-pytorch-jax-and-other-libraries) | — | — | — | Yes | — | — |
 | [Fourier transforms](@/docs/arrays.md#fourier-transforms) | Yes | Yes | Spectrograms; others on the CPU | Yes | — | — |
 | [Speech recognition (Parakeet-TDT)](@/docs/speech.md) | Yes | Yes | Yes | Yes | Yes | — |
 | [Speech recognition (Whisper)](@/docs/speech.md) | Yes | Yes | Yes | Yes | Yes | — |
 <!-- support:end -->
 
-With Metal and CUDA, the CPU runs an operation that [has no GPU kernel](@/docs/gpu.md#does-nuvec-support-cuda). WebGPU refuses it before it starts. Model families are listed under [language models](@/docs/llm.md#which-models-are-supported).
+With Metal and CUDA, the CPU runs an operation that [has no GPU kernel](@/docs/cuda.md). WebGPU refuses it before it starts. Model families are listed under [language models](@/docs/llm.md#which-models-are-supported).
 
 ## Which mlx-community models load?
 

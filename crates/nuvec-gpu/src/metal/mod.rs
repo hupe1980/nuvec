@@ -18,7 +18,7 @@ pub use buffer::Buffer;
 pub use command::{Arg, CommandBuffer, Deferred, Pending, Submitted, Timeline};
 pub use event::Event;
 use nuvec_kernels::{MetallibMode, NaxMode};
-use objc2::rc::{Retained, autoreleasepool};
+use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSString;
 use objc2_metal::{
@@ -28,6 +28,22 @@ use objc2_metal::{
 
 use crate::info::{NaxOverride, NaxReason, NaxStatus, nax_status, parse_architecture};
 use crate::{DeviceInfo, GpuError, MemoryStats, Result};
+
+/// Runs `f` in an autorelease pool of its own. Unlike [`objc2::rc::autoreleasepool`], whose
+/// debug builds keep the pools in a thread-local, it works while a thread's locals are
+/// destroyed: an array held in one is then released.
+fn autoreleasepool<T>(f: impl FnOnce() -> T) -> T {
+    struct Pool(*mut std::ffi::c_void);
+    impl Drop for Pool {
+        fn drop(&mut self) {
+            // SAFETY: the innermost pool of this thread: `f` has ended, and it popped its own.
+            unsafe { objc2::ffi::objc_autoreleasePoolPop(self.0) };
+        }
+    }
+    // SAFETY: popped once, on this thread, by the guard. Nothing borrows from the pool.
+    let _pool = Pool(unsafe { objc2::ffi::objc_autoreleasePoolPush() });
+    f()
+}
 
 type Library = Retained<ProtocolObject<dyn MTLLibrary>>;
 
@@ -107,7 +123,7 @@ impl Drop for Inner {
     /// Releases the cached buffers in an autorelease pool (a Metal object's deallocation
     /// may autorelease others, and the last device handle may be dropped on any thread).
     fn drop(&mut self) {
-        autoreleasepool(|_| self.pool.clear_cache());
+        autoreleasepool(|| self.pool.clear_cache());
     }
 }
 
@@ -148,7 +164,7 @@ impl Device {
     /// The system's default Metal device, or `None` if there is none (for example in some
     /// virtual machines).
     pub fn system_default() -> Option<Device> {
-        autoreleasepool(|_| Self::create()).ok().flatten()
+        autoreleasepool(Self::create).ok().flatten()
     }
 
     fn create() -> Result<Option<Device>> {
@@ -228,7 +244,7 @@ impl Device {
     pub fn try_shared() -> std::result::Result<Option<&'static Device>, &'static GpuError> {
         static SHARED: OnceLock<Result<Option<Device>>> = OnceLock::new();
         SHARED
-            .get_or_init(|| autoreleasepool(|_| Self::create()))
+            .get_or_init(|| autoreleasepool(Self::create))
             .as_ref()
             .map(Option::as_ref)
     }
@@ -255,12 +271,12 @@ impl Device {
     /// what is already in use is accepted; the next allocation or mapping then fails. The
     /// default is `min(1.5 × recommended working set, 0.95 × RAM)`, as MLX.
     pub fn set_memory_limit(&self, bytes: usize) -> usize {
-        autoreleasepool(|_| self.inner.pool.set_memory_limit(bytes))
+        autoreleasepool(|| self.inner.pool.set_memory_limit(bytes))
     }
 
     /// Sets the cache limit, trimming the cache to it, and returns the previous one.
     pub fn set_cache_limit(&self, bytes: usize) -> usize {
-        autoreleasepool(|_| self.inner.pool.set_cache_limit(bytes))
+        autoreleasepool(|| self.inner.pool.set_cache_limit(bytes))
     }
 
     /// Sets the wired limit and returns the previous one (MLX's `set_wired_limit`; 0 by
@@ -276,7 +292,7 @@ impl Device {
                 self.inner.info.recommended_working_set
             )));
         }
-        Ok(autoreleasepool(|_| self.inner.pool.set_wired_limit(bytes)))
+        Ok(autoreleasepool(|| self.inner.pool.set_wired_limit(bytes)))
     }
 
     /// Sets the residency sets' per-set cap for later wired buffers (0: one set), as MLX's
@@ -293,7 +309,7 @@ impl Device {
 
     /// Releases every cached buffer.
     pub fn clear_cache(&self) {
-        autoreleasepool(|_| self.inner.pool.clear_cache());
+        autoreleasepool(|| self.inner.pool.clear_cache());
     }
 
     /// Command buffers committed on this device that have not completed yet.
@@ -526,7 +542,7 @@ impl Device {
         if let Some(p) = &*slot {
             return Ok(p.clone());
         }
-        let pipeline = autoreleasepool(|_| compile())?;
+        let pipeline = autoreleasepool(compile)?;
         *slot = Some(pipeline.clone());
         Ok(pipeline)
     }
@@ -535,7 +551,7 @@ impl Device {
     fn library(&self) -> Result<&Libraries> {
         self.inner
             .library
-            .get_or_init(|| autoreleasepool(|_| load_library(&self.inner.device)))
+            .get_or_init(|| autoreleasepool(|| load_library(&self.inner.device)))
             .as_ref()
             .map_err(Clone::clone)
     }
@@ -543,7 +559,7 @@ impl Device {
     fn nax_library(&self) -> Result<&Libraries> {
         self.inner
             .nax_library
-            .get_or_init(|| autoreleasepool(|_| load_nax_library(&self.inner.device)))
+            .get_or_init(|| autoreleasepool(|| load_nax_library(&self.inner.device)))
             .as_ref()
             .map_err(Clone::clone)
     }

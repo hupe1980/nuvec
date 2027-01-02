@@ -48,6 +48,11 @@ for (const device of gpu ? ["cpu", "gpu"] : ["cpu"]) {
   const exact = await load(dir, { device, float32: true });
   assert(near((await exact.score(["ab"], ["a", "b"]))[0], scores[0]));
   exact.dispose();
+  const adapterPath = join(process.argv[2], "../adapters_qwen3");
+  const adapted = await load(dir, { device, adapterPath });
+  assert.deepEqual((await adapted.generate("a", { maxTokens: 1 })).tokens, [77]);
+  adapted.dispose();
+  await assert.rejects(load(dir, { device, adapterPath: dir }), /adapter_config/);
   assert.deepEqual(await model.score([], ["a"]), []);
   await assert.rejects(model.score("ab", ["a"]), /array/);
   await assert.rejects(model.score(["ab"], ["ab"]), /2 tokens/);

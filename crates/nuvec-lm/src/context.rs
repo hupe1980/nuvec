@@ -14,7 +14,7 @@
 //!
 //! [`generate_from`]: crate::generate_from
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
 use nuvec::{Array, Error, Result, eval};
@@ -115,21 +115,101 @@ impl Context {
     }
 
     /// The bytes of the state, with the room for tokens to come and with what only the
-    /// checkpoints hold.
+    /// checkpoints hold or the last [`verify`](Self::verify) keeps.
     pub fn nbytes(&self) -> usize {
         let saved = self
             .checkpoints
             .iter()
             .chain(&self.previous)
             .flat_map(|c| c.layers.iter().flatten());
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = HashSet::new();
         self.cache
             .iter()
             .chain(saved)
             .flat_map(KvCache::state)
+            .chain(self.cache.iter().flat_map(KvCache::kept_steps))
             .filter(|a| seen.insert((nuvec::graph::id(a), nuvec::graph::output_index(a))))
             .map(|a| a.nbytes())
             .sum()
+    }
+
+    /// The most bytes by which [`nbytes`](Self::nbytes) grows when `tokens` more are read,
+    /// `step` at a time: what a program with a memory budget checks first. It counts the state
+    /// that a checkpoint keeps when the context moves on, as [`decode`](Self::decode) does too.
+    ///
+    /// The pass itself needs scratch memory on top, which
+    /// [`peak_memory`](nuvec::memory::peak_memory) measures, and so does a layer that moves to
+    /// larger buffers: for that moment it is there twice.
+    pub fn read_bytes(&self, model: &Model, tokens: usize, step: usize) -> usize {
+        self.added(model, tokens, step, 0)
+    }
+
+    /// [`read_bytes`](Self::read_bytes) for a [`verify`](Self::verify) of `tokens`, which keeps
+    /// the recurrent state after each of them until the context reads on.
+    pub fn verify_bytes(&self, model: &Model, tokens: usize) -> usize {
+        self.added(model, tokens, tokens, tokens + 1)
+    }
+
+    /// The arrays that a checkpoint or the last step's start keeps, by id.
+    fn held(&self) -> HashSet<usize> {
+        self.checkpoints
+            .iter()
+            .chain(&self.previous)
+            .flat_map(|c| c.layers.iter().flatten())
+            .flat_map(KvCache::state)
+            .map(|a| nuvec::graph::id(&a))
+            .collect()
+    }
+
+    fn added(&self, model: &Model, tokens: usize, step: usize, states: usize) -> usize {
+        if tokens == 0 {
+            return 0;
+        }
+        let held = self.held();
+        let quant = |i: usize| self.cache.get(i).and_then(KvCache::quantization);
+        let layers = crate::footprint::by_layer(model, self.len() + tokens + 1, quant);
+        std::iter::zip(&self.cache, layers)
+            .map(|(cache, layer)| {
+                let state = cache.state();
+                let now: usize = state.iter().map(Array::nbytes).sum();
+                let rows = match layer.position {
+                    0 => 0,
+                    _ => cache.most_rows(tokens, step),
+                };
+                let most = rows * layer.position + layer.index + layer.replaced;
+                // Rows of a window are copied only if a checkpoint holds them.
+                let kept =
+                    layer.replaced > 0 || state.iter().any(|a| held.contains(&nuvec::graph::id(a)));
+                most.saturating_sub(now)
+                    + if kept { now.max(layer.replaced) } else { 0 }
+                    + states * layer.replaced
+            })
+            .sum()
+    }
+
+    /// Makes room for `tokens` more, so that reading them allocates no keys and values. If
+    /// memory runs out ([`Error::is_oom`]), the context goes on as before.
+    ///
+    /// Layers with a sliding window and recurrent layers replace their state as they read, so
+    /// there is no room to make: [`read_bytes`](Self::read_bytes) counts them.
+    /// [`clear`](Self::clear), [`shrink`](Self::shrink) and [`rewind`](Self::rewind) to the
+    /// start give the room back.
+    pub fn reserve(&mut self, model: &Model, tokens: usize) -> Result<()> {
+        self.check(model, &[])?;
+        if i32::try_from(self.len().saturating_add(tokens)).is_err() {
+            return Err(invalid(format!("no room for {tokens} more tokens")));
+        }
+        let (dtype, _) = model.kv_layer_bytes();
+        for (i, cache) in self.cache.iter_mut().enumerate() {
+            let before = cache.clone();
+            if cache.reserve(tokens, || model.blank_position(i, dtype))
+                && let Err(e) = eval(&cache.state())
+            {
+                *cache = before;
+                return Err(e);
+            }
+        }
+        Ok(())
     }
 
     /// The bytes its checkpoints hold.
@@ -342,7 +422,9 @@ impl Context {
         Ok(segment)
     }
 
-    /// Puts a segment back behind the tokens it was detached from.
+    /// Puts a segment back behind the tokens it was detached from. Its rows are copied into the
+    /// room that is there ([`reserve`](Self::reserve)), otherwise into larger buffers. A segment
+    /// of other tokens is refused. Another error clears the context.
     pub fn attach(&mut self, segment: &Segment) -> Result<()> {
         let here = self.digest(self.len());
         if self.len() != segment.start
@@ -351,18 +433,31 @@ impl Context {
         {
             return Err(invalid("the segment continues other tokens"));
         }
-        let mut next = self.cache.clone();
-        for (cache, rows) in next.iter_mut().zip(&segment.layers) {
-            match rows {
-                Rows::Nothing => {}
-                Rows::State(state) => *cache = (**state).clone(),
-                Rows::Attention(rows, quant) => {
-                    cache.append_rows(rows, *quant).map_err(invalid)?;
-                }
+        for (cache, rows) in self.cache.iter().zip(&segment.layers) {
+            if let Rows::Attention(rows, quant) = rows {
+                cache.takes(rows, *quant).map_err(invalid)?;
             }
         }
-        eval(&next.iter().flat_map(KvCache::state).collect::<Vec<_>>())?;
-        self.cache = next;
+        self.settle();
+        let mut written = Vec::new();
+        let mut put = || {
+            for (cache, rows) in self.cache.iter_mut().zip(&segment.layers) {
+                match rows {
+                    Rows::Nothing => {}
+                    Rows::State(state) => *cache = (**state).clone(),
+                    Rows::Attention(rows, quant) => match cache.append_rows(rows, *quant) {
+                        true => written.extend(cache.state()),
+                        // One layer at a time: only one is there twice.
+                        false => eval(&cache.state())?,
+                    },
+                }
+            }
+            eval(&written)
+        };
+        if let Err(e) = put() {
+            self.clear();
+            return Err(e);
+        }
         self.tokens.extend(&segment.tokens);
         Ok(())
     }
@@ -371,8 +466,9 @@ impl Context {
     /// others shares with them. For a context that rests: the next token allocates it again.
     pub fn shrink(&mut self) -> Result<()> {
         // One layer at a time: only one is there twice.
+        let held = self.held();
         for cache in &mut self.cache {
-            cache.shrink();
+            cache.shrink(&held);
             eval(&cache.state())?;
         }
         Ok(())

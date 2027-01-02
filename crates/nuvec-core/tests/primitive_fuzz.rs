@@ -286,6 +286,7 @@ fn case(rng: &mut SplitMix64) -> (Primitive, Vec<Array>) {
         UnaryOp::Tanh,
         UnaryOp::Sigmoid,
         UnaryOp::Conjugate,
+        UnaryOp::Imag,
         UnaryOp::ErfInv,
         UnaryOp::Erf,
         UnaryOp::Expm1,

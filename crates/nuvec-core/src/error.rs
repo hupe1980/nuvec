@@ -3,6 +3,7 @@
 use std::fmt;
 use std::panic::Location;
 
+use crate::dtype::Category;
 use crate::{DType, Device};
 
 /// Why an operation failed.
@@ -172,7 +173,13 @@ impl Error {
             Self::InvalidArgument(msg) => Self::Op {
                 op,
                 at: Some(at),
-                kind: OpErrorKind::InvalidArgument(msg),
+                // The name is part of the error already.
+                kind: OpErrorKind::InvalidArgument(
+                    match msg.strip_prefix(op).and_then(|m| m.strip_prefix(": ")) {
+                        Some(rest) => rest.to_owned(),
+                        None => msg,
+                    },
+                ),
             },
             Self::OutOfMemory { bytes, free } => Self::Op {
                 op,
@@ -250,9 +257,20 @@ impl fmt::Display for OpErrorKind {
             Self::SizeMismatch { expected, actual } => {
                 write!(f, "The shape needs {expected} values, got {actual}.")
             }
-            Self::UnsupportedDType(dtype) => write!(f, "Not supported for {dtype}."),
+            Self::UnsupportedDType(dtype) => match dtype.category() {
+                Category::Signed | Category::Unsigned => write!(
+                    f,
+                    "Not supported for {dtype}. Convert it to a floating-point type with astype."
+                ),
+                _ => write!(f, "Not supported for {dtype}."),
+            },
             Self::InvalidAxis { axis, ndim } => {
-                write!(f, "Invalid axis {axis} for array with {ndim} dimensions.")
+                let n = i32::try_from(*ndim).unwrap_or(i32::MAX);
+                if (-n..n).contains(axis) {
+                    write!(f, "Axis {axis} is repeated.")
+                } else {
+                    write!(f, "Invalid axis {axis} for array with {ndim} dimensions.")
+                }
             }
             Self::InvalidShape(shape) => write!(f, "Invalid shape {}.", mlx_shape(shape)),
             Self::ReshapeSize { size, shape } => write!(
@@ -343,7 +361,7 @@ mod tests {
         let again = outer.clone().locate("sum", Location::caller());
         assert_eq!(again, outer);
         // Invalid arguments become op errors; boundary errors stay as they are.
-        let e = Error::InvalidArgument("bad".into()).locate("split", at);
+        let e = Error::InvalidArgument("split: bad".into()).locate("split", at);
         assert_eq!(e.kind(), Some(&OpErrorKind::InvalidArgument("bad".into())));
         let io = Error::Io("x".into()).locate("split", at);
         assert_eq!(io, Error::Io("x".into()));

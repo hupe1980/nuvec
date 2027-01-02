@@ -42,7 +42,7 @@ fn main() -> nuvec::Result<()> {
 }
 ```
 
-A [session](@/docs/llm.md) works with drafts: only the new part of a prompt is read, by the model and by the drafter. Stops, `ignore_eos` and `min_tokens` apply as in `generate` (see [stops](@/docs/llm.md#stops)), and a stop inside an accepted draft ends generation at that token; `generation.finish_reason()` says why it ended.
+A [session](@/docs/llm.md) works with drafts: only the new part of a prompt is read, by the model and by the drafter. Stops, `ignore_eos` and `min_tokens` apply as in `generate` (see [stops](@/docs/llm.md#how-do-i-stop-generation-early)), and a stop inside an accepted draft ends generation at that token; `generation.finish_reason()` says why it ended.
 
 Verification routes products as MLX's, so greedy output can differ from plain greedy decoding's in its low bits (and, at a near tie, in a token), as mlx-lm's can; a verification checks up to 15 draft tokens. With `GenerateOptions { row_exact: true, .. }`, greedy output is the model's own greedy output, **bit for bit**: drafts only decide how many tokens a step produces, never which. Each verified row is then computed as serial decoding computes it (row-exact products, `nuvec::with_row_exact`, and the attention planner's serial rule), on the GPU and on the CPU, with at most 7 draft tokens per verification, at some cost in speed.
 
@@ -70,7 +70,7 @@ On Qwen3.6-35B-A3B 4-bit, three recurrent proposals from its single MTP layer ga
 | Code, 20 input tokens | 89.80 | 108.75 | **119.14** | 93 / 99 | 132 / 177 |
 | Repeated prose, 4,734 input tokens | 85.69 | **95.52** | 90.24 | 84 / 108 | 123 / 198 |
 
-These are medians of three order-rotated runs on a 48 GiB M4 Pro with row-exact verification. Acceptance counts sum the three runs. Decode timing starts after the first token. The code prompt's median peak rose from 18.26 GiB at depth zero to 18.87 GiB at depth three. The long prompt peaked at 19.93 GiB serially and 20.38 GiB with either draft depth. A fixed depth of three applies the same Qwen head recurrently. [Raw timings, token IDs and verified rounds](../../experiments/native-mtp-depth-m4-pro.json)
+These are medians of three order-rotated runs on a 48 GiB M4 Pro with row-exact verification. Acceptance counts sum the three runs. Decode timing starts after the first token. The code prompt's median peak rose from 18.26 GiB at depth zero to 18.87 GiB at depth three. The long prompt peaked at 19.93 GiB serially and 20.38 GiB with either draft depth. A fixed depth of three applies the same Qwen head recurrently.
 
 During Qwen3.5/3.6 verification, Nuvec evaluates the draft block once and restores the gated-delta state at the accepted prefix.
 
@@ -84,18 +84,11 @@ Trees apply to attention-only models (Qwen3, Qwen3-MoE, Llama, gpt-oss, Gemma 4)
 
 - **`DraftPolicy::Auto`** (default): each drafter's measured draft length for the model. DFlash and MTP time plain decoding, chains and draft trees, keep the fastest and probe the others now and then, so speculation that does not pay falls back to plain decoding. Other drafters use a kill switch: when the accepted tokens per verification over the last 16 verifications fall below the drafter's break-even, the next 64 tokens are decoded plainly, then drafting resumes.
 - **`DraftPolicy::Tree(n)`**: a draft tree of up to `n` nodes every step where trees apply, a chain of `n` otherwise, for measurements.
-- **`DraftPolicy::Adaptive(n)`**: up to `n` tokens, pausing 1, 2, 4, … 16 steps after a fully rejected draft (prompt lookup's classic back-off).
 - **`DraftPolicy::Fixed(n)`**: up to `n` tokens every step, for measurements.
 
 ## Choosing an exact draft width
 
-With the Qwen3.5-9B 4-bit target and its DFlash checkpoint in the local Hugging Face cache, run:
-
-```sh
-just bench-exact-verify --out target/exact-verify/report.json
-```
-
-Compare output tokens per second at fixed draft widths of three, five and seven. The benchmark checks each accepted prefix and the next target token against serial greedy generation. On a 48 GB M4 Pro, three exact drafts gave the highest throughput on all three Qwen3.5-9B prompts. [Measurements by prompt and width](../../experiments/exact-verify-m4-pro.json)
+With `row_exact`, three drafts of a DFlash drafter gave the highest throughput for Qwen3.5-9B 4-bit on a 48 GB M4 Pro, ahead of five and seven. Measure your own prompts with `just bench-dflash`.
 
 To inspect decisions in your own generation, call `generation.record_rounds(false)` before consuming tokens and `generation.take_rounds()` to drain completed rounds. Each round includes its output position, proposed IDs, accepted count and next ID. Call `record_rounds(true)` for stage timing, which synchronizes the draft on the device.
 

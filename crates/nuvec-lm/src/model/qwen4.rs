@@ -440,6 +440,11 @@ impl NgramState {
         [&self.tokens, &self.conv].into_iter().flatten()
     }
 
+    /// What a verification keeps to roll back.
+    pub(super) fn steps(&self) -> impl Iterator<Item = &Array> {
+        self.steps.iter().flat_map(|(tokens, conv)| [tokens, conv])
+    }
+
     pub(super) fn forget_steps(&mut self) {
         self.steps = None;
     }

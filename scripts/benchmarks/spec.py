@@ -68,7 +68,7 @@ def main() -> None:
         weights = MTP / f"{mtp}.safetensors" if mtp else None
         cells.append(nuvec(model, ["--draft", "1", "--drafter", "mtp", "--mtp-weights", str(weights)])
                      if weights and weights.is_file() else None)
-        cells.append(nuvec(model, ["--draft", "4", "--drafter", "lookup", "--policy", "adaptive"]))
+        cells.append(nuvec(model, ["--draft", "4", "--drafter", "lookup", "--policy", "fixed"]))
         print(f"| {model.split('/')[-1]} | " + " | ".join("—" if c is None else f"{c:.1f}" for c in cells) + " |",
               flush=True)
 

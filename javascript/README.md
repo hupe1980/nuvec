@@ -11,7 +11,7 @@ Use ES modules with Node.js 24+ or a browser with WebAssembly SIMD. Full guide: 
 | Import | Use it for |
 |---|---|
 | `nuvec` | Arrays, gradients, layers and Safetensors with synchronous CPU reads |
-| `nuvec/lazy` | Browser WebGPU inference that [loads the CPU runtime on demand](#how-do-i-avoid-downloading-the-cpu-runtime-for-webgpu) |
+| `nuvec/lazy` | Browser WebGPU inference that [loads the CPU runtime on demand](https://hupe1980.github.io/nuvec/docs/javascript/#how-do-i-avoid-downloading-the-cpu-runtime-for-webgpu) |
 | `nuvec/lm` | [Text generation](#how-do-i-run-a-language-model-in-nodejs) with any supported model in Node.js, or [four-bit Qwen3](#stream-a-completion-in-the-browser) in a browser WebGPU worker |
 | `nuvec/speech` | [Speech recognition](#how-do-i-transcribe-speech-in-nodejs) with Parakeet or Whisper in Node.js |
 
@@ -39,18 +39,13 @@ const messages = [{ role: "user", content: "Why is the sky blue?" }];
 for await (const { text } of model.stream(messages, { maxTokens: 512 })) process.stdout.write(text);
 ```
 
-`load` takes a directory or a Hugging Face Hub id of any [supported checkpoint](https://hupe1980.github.io/nuvec/docs/llm/#which-models-are-supported) and runs it on Metal, CUDA or the CPU. The GPU is the default if there is one; `{ device: "cpu" }` chooses the CPU. The first load of a Hub id downloads it into the Hugging Face cache; `onProgress: ({ loaded, total }) => …` reports the bytes and `revision` picks a branch, tag or commit.
+`load` takes a directory or a Hugging Face Hub id of any [supported checkpoint](https://hupe1980.github.io/nuvec/docs/llm/#which-models-are-supported) and runs it on Metal, CUDA or the CPU, off the main thread. The [guide](https://hupe1980.github.io/nuvec/docs/javascript/#how-do-i-run-a-language-model-in-node-js) has the options.
 
-- **Prompt:** messages go through the model's chat template, whose variables you set with `{ template: { enable_thinking: false } }`. A string is completed as it is, and a list of token IDs is taken as it is. Messages cannot spell control tokens: `<|im_end|>` in one is read as text.
-- **Result:** `stream` yields each piece of text with its `tokens` and the speeds so far; the last piece has a `finishReason`. `generate` takes the same arguments and resolves to the whole answer.
-- **Tools:** pass JSON schemas as `tools`. Each call arrives whole as a piece's `toolCall`, and `generate` lists them in `toolCalls`. Append the answer's `message` and a `{ role: "tool", content }` per call to continue.
-- **Structured output:** `schema` makes the text JSON that fits a JSON schema, and `regex` or `grammar` (Lark) constrain it likewise. `toolChoice: "required"`, or a tool's name, makes the model call with arguments that fit; `strict: true` holds the calls it makes on its own to their schemas. Reasoning stays free. [Grammars, cost and limits](https://hupe1980.github.io/nuvec/docs/llm/#how-do-i-get-output-that-fits-a-schema)
-- **Conversations:** a session keeps what the model has read, so that each turn runs only its new part. Create one with `const session = await model.session()` and pass it as `{ session }` with the whole conversation. `cachedTokens` counts what was reused, `session.save(file)` writes it, and `model.session(file)` reads it back.
-- **Several requests:** `model.batch()` has the same methods and runs what comes at the same time together; prompts that start alike are read once. `await batch.close()` ends it. [Memory, limits and metrics](https://hupe1980.github.io/nuvec/docs/serving/)
-- **Embeddings:** `await model.embed(texts)` gives one `Float32Array` of length 1 per text, with an embedding checkpoint. [Instructions and limits](https://hupe1980.github.io/nuvec/docs/llm/#how-do-i-search-my-own-texts)
-- **Reranking and classification:** `await model.score(prompts, ["yes", "no"])` gives one `Float32Array` per prompt: how strongly the model expects each answer next. [Prompts and batches](https://hupe1980.github.io/nuvec/docs/llm/#how-do-i-rerank-passages)
-- **Options:** `temperature`, `topP`, `topK`, `minP`, penalties, `logitBias`, `seed` and `stop` mean what they do in mlx-lm. The default is the most likely token. An unknown option is an error.
-- **Stopping:** leave the loop or pass an `AbortSignal` as `signal`. Work runs off the main thread. `model.dispose()` releases the weights after running streams end.
+- `generate` takes the same arguments as `stream` and resolves to the whole answer.
+- `tools` and `schema`, `regex` or `grammar`: tool calls and [output that fits a schema](https://hupe1980.github.io/nuvec/docs/llm/#how-do-i-get-output-that-fits-a-schema).
+- `model.session()`: a conversation that reads only its new part, and can be saved.
+- `model.batch()`: [many requests at once](https://hupe1980.github.io/nuvec/docs/serving/).
+- `model.embed(texts)` and `model.score(prompts, answers)`: [search and reranking](https://hupe1980.github.io/nuvec/docs/embeddings/).
 
 ## Stream a completion in the browser
 
@@ -89,23 +84,6 @@ console.log(text, words[0].start);
 
 The result has the `text`, its `segments`, `words` and `tokens` with `start` and `end` in seconds, and Whisper's `language`. `model.dispose()` releases the weights.
 
-## How do I run a projection off the main thread?
-
-Build the expression, then await the result. `eval()` runs on a CPU worker; `eval({ device: "gpu" })` runs on WebGPU in the browser or on Metal or CUDA in [Node.js](#run-on-metal-or-cuda-in-nodejs). Only the final output returns to JavaScript.
-
-```js
-import * as nv from "nuvec";
-
-const x = nv.array([[1, 2], [3, 4]]);
-const w = nv.array([[2], [1]]);
-const b = nv.array([1]);
-const y = x.matmul(w).add(b);
-
-const result = await y.eval(); // CPU, Float32Array [5, 11]
-```
-
-`evalSync()` blocks the calling thread; keep it for small CPU results.
-
 ## Run a neural network
 
 ```js
@@ -120,29 +98,7 @@ const x = nv.array([[0, 0], [0, 1], [1, 0], [1, 1]]);
 const predictions = await model.forward(x).eval(); // XOR: Float32Array [0, 1, 1, 0]
 ```
 
-Pass `{ device: "gpu" }` to run the whole network on the GPU. `Linear(weight, bias?)` takes weights shaped `[outputs, inputs]`. A GPU graph combines up to 32 stages: matrix products, `Linear`, `LayerNorm`, `RMSNorm`, attention with `AttentionCache`, `rope`, `swiglu`, residual additions, ReLU and GELU. Gradients run on CPU. [Attention, caching and transformer blocks](https://hupe1980.github.io/nuvec/docs/javascript/#how-do-i-run-causal-attention).
-
-### How do I get class probabilities?
-
-```js
-const logits = nv.array([[2, 1], [1, 2]]);
-const probabilities = await logits.softmax().eval(); // ≈ [0.731, 0.269, 0.269, 0.731]
-```
-
-On GPU, softmax ends the graph and takes up to 1,024 columns.
-
-## How do I avoid downloading the CPU runtime for WebGPU?
-
-Import `nuvec/lazy` in the browser. It loads Safetensors, builds models and runs them on WebGPU without downloading the CPU evaluator or autodiff code.
-
-```js
-import * as nv from "nuvec/lazy";
-
-const y = nv.array([[1, 2], [3, 4]]).matmul([[2], [1]]).add([1]);
-console.log(await y.eval({ device: "gpu" })); // Float32Array [5, 11]
-```
-
-`await y.eval()` on CPU loads the runtime when needed. Call `await nv.ready()` before gradients or synchronous reads.
+Pass `{ device: "gpu" }` to run the whole network on the GPU. In a browser, import `nuvec/lazy` to run on WebGPU without downloading the CPU runtime. Gradients run on the CPU. [Attention, caches and transformer blocks](https://hupe1980.github.io/nuvec/docs/javascript-layers/)
 
 ## Load Safetensors weights
 
@@ -152,21 +108,7 @@ const layer = nv.nn.Linear.fromWeights(weights); // or fromWeights(weights, "enc
 const bytes = nv.saveSafetensors(new Map([["weight", layer.weight]]));
 ```
 
-Files hold nonempty F32 tensors (up to 4,096 tensors, 1 MiB header, 64 MiB file). A `Response` streams into the final buffers; a `Uint8Array` loads synchronously. Load weights only from trusted sources.
-
-### Load several packed layers from one file
-
-Save a Rust module of up to 32 `QuantizedLinear` layers with `model.save_weights(path)?` and load them by name:
-
-```js
-const layers = await nv.nn.QuantizedLinear.loadMany(
-  await fetch("/model.safetensors"), { bits: 4, groupSize: 64 }
-);
-const model = new nv.nn.Sequential(layers.get("up"), new nv.nn.GELU(), layers.get("down"));
-const scores = await model.forward(nv.array(new Float32Array(64).fill(1), [1, 64])).eval({ device: "gpu" });
-```
-
-Packed layers run on browser WebGPU or Wasm CPU, with ReLU or GELU between layers and an optional final softmax. Use `nv.nn.QuantizedLinear.fromResponse(response, format)` for a single layer. [File format and digit classifier](https://hupe1980.github.io/nuvec/docs/javascript/#run-a-four-bit-linear-layer).
+Files hold nonempty F32 tensors (up to 4,096 tensors, 1 MiB header, 64 MiB file). A `Response` streams into the final buffers; a `Uint8Array` loads synchronously. Load weights only from trusted sources. [Packed layers and limits](https://hupe1980.github.io/nuvec/docs/javascript/#run-a-four-bit-linear-layer)
 
 ## Run on Metal or CUDA in Node.js
 

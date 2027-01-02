@@ -95,6 +95,13 @@ pub fn svd<T: Real>(
     uv: Option<(&mut [T], &mut [T])>,
     s: &mut [T],
 ) -> Result<(), String> {
+    if m.min(n) == 0 {
+        if let Some((u, vt)) = uv {
+            identity(u, m, 1, T::zero_impl(), T::one_impl());
+            identity(vt, n, 1, T::zero_impl(), T::one_impl());
+        }
+        return Ok(());
+    }
     #[cfg(all(feature = "accelerate", target_vendor = "apple"))]
     return lapack::svd(a, m, n, uv, s);
     #[cfg(not(all(feature = "accelerate", target_vendor = "apple")))]
@@ -241,6 +248,14 @@ fn write_complex(src: MatRef<'_, c32>, out: &mut [f32]) {
     }
 }
 
+/// The `n × n` identity (elements of `width` reals): the singular vectors of an empty matrix.
+fn identity<T: Copy>(out: &mut [T], n: usize, width: usize, zero: T, one: T) {
+    out.fill(zero);
+    for i in 0..n {
+        out[(i * n + i) * width] = one;
+    }
+}
+
 /// [`svd`] of a complex64 matrix: real singular values, and with `uv` the full `U` and
 /// `Vᴴ` (complex).
 pub fn svd_complex(
@@ -250,6 +265,13 @@ pub fn svd_complex(
     uv: Option<(&mut [f32], &mut [f32])>,
     s: &mut [f32],
 ) -> Result<(), String> {
+    if m.min(n) == 0 {
+        if let Some((u, vt)) = uv {
+            identity(u, m, 2, 0.0, 1.0);
+            identity(vt, n, 2, 0.0, 1.0);
+        }
+        return Ok(());
+    }
     threads(m.max(n));
     let a = complex_view(a, m, n);
     match uv {
@@ -332,14 +354,14 @@ pub fn eig_complex(
     Ok(())
 }
 
-/// The partial-pivoting LU factorisation of a square matrix: `lu` holds `L` (unit lower,
+/// The partial-pivoting LU factorisation of an `m × n` matrix: `lu` holds `L` (unit lower,
 /// below the diagonal) and `U` of `P A`, and `rows[k]` is the row of `A` at row `k` of
 /// `P A`.
-pub fn lu<T: Real>(a: &[T], n: usize, lu: &mut [T], rows: &mut [usize]) {
+pub fn lu<T: Real>(a: &[T], m: usize, n: usize, lu: &mut [T], rows: &mut [usize]) {
     #[cfg(all(feature = "accelerate", target_vendor = "apple"))]
     {
-        let mut pivots = vec![0usize; n];
-        lapack::lu(a, n, lu, &mut pivots);
+        let mut pivots = vec![0usize; m.min(n)];
+        lapack::lu(a, m, n, lu, &mut pivots);
         // The row order from the swaps.
         for (i, r) in rows.iter_mut().enumerate() {
             *r = i;
@@ -349,15 +371,15 @@ pub fn lu<T: Real>(a: &[T], n: usize, lu: &mut [T], rows: &mut [usize]) {
         }
     }
     #[cfg(not(all(feature = "accelerate", target_vendor = "apple")))]
-    lu_faer(a, n, lu, rows)
+    lu_faer(a, m, n, lu, rows)
 }
 
 #[cfg_attr(all(feature = "accelerate", target_vendor = "apple"), allow(dead_code))]
-fn lu_faer<T: Real>(a: &[T], n: usize, lu: &mut [T], rows: &mut [usize]) {
-    threads(n);
-    let f = view(a, n, n).partial_piv_lu();
+fn lu_faer<T: Real>(a: &[T], m: usize, n: usize, lu: &mut [T], rows: &mut [usize]) {
+    threads(m.max(n));
+    let f = view(a, m, n).partial_piv_lu();
     let (l, u) = (f.L(), f.U());
-    for i in 0..n {
+    for i in 0..m {
         for j in 0..n {
             lu[i * n + j] = if j < i { l[(i, j)] } else { u[(i, j)] };
         }
@@ -411,44 +433,53 @@ fn cholesky_faer<T: Real>(a: &[T], n: usize, upper: bool, out: &mut [T]) -> Resu
     Ok(())
 }
 
-/// `A⁻¹` by partial-pivoting LU (a singular matrix gives non-finite values, as LAPACK's).
-pub fn inv<T: Real>(a: &[T], n: usize, out: &mut [T]) {
+/// `A⁻¹` by partial-pivoting LU; an exactly singular matrix is an error.
+pub fn inv<T: Real>(a: &[T], n: usize, out: &mut [T]) -> Result<(), String> {
     out.copy_from_slice(a);
-    inv_in_place(out, n);
+    inv_in_place(out, n)
 }
 
 /// [`inv`] in place.
-pub fn inv_in_place<T: Real>(a: &mut [T], n: usize) {
+pub fn inv_in_place<T: Real>(a: &mut [T], n: usize) -> Result<(), String> {
     #[cfg(all(feature = "accelerate", target_vendor = "apple"))]
-    lapack::inv_in_place(a, n);
+    return lapack::inv_in_place(a, n);
     #[cfg(not(all(feature = "accelerate", target_vendor = "apple")))]
     {
         let src = a.to_vec();
-        inv_faer(&src, n, a);
+        inv_faer(&src, n, a)
     }
 }
 
 #[cfg_attr(all(feature = "accelerate", target_vendor = "apple"), allow(dead_code))]
-fn inv_faer<T: Real>(a: &[T], n: usize, out: &mut [T]) {
+fn inv_faer<T: Real>(a: &[T], n: usize, out: &mut [T]) -> Result<(), String> {
     threads(n);
-    let x = view(a, n, n).partial_piv_lu().inverse();
-    write(x.as_ref(), out);
+    let f = view(a, n, n).partial_piv_lu();
+    if (0..n).any(|i| f.U()[(i, i)] == T::zero_impl()) {
+        return Err("the matrix is singular".into());
+    }
+    write(f.inverse().as_ref(), out);
+    Ok(())
 }
 
-/// The inverse of the lower (or `upper`) triangle of `a`.
-pub fn tri_inv<T: Real>(a: &[T], n: usize, upper: bool, out: &mut [T]) {
+/// The inverse of the lower (or `upper`) triangle of `a`; a zero on the diagonal is an
+/// error.
+pub fn tri_inv<T: Real>(a: &[T], n: usize, upper: bool, out: &mut [T]) -> Result<(), String> {
     out.copy_from_slice(a);
-    tri_inv_in_place(out, n, upper);
+    tri_inv_in_place(out, n, upper)
 }
 
 /// [`tri_inv`] in place.
-pub fn tri_inv_in_place<T: Real>(a: &mut [T], n: usize, upper: bool) {
+pub fn tri_inv_in_place<T: Real>(a: &mut [T], n: usize, upper: bool) -> Result<(), String> {
     #[cfg(all(feature = "accelerate", target_vendor = "apple"))]
-    lapack::tri_inv_in_place(a, n, upper);
+    return lapack::tri_inv_in_place(a, n, upper);
     #[cfg(not(all(feature = "accelerate", target_vendor = "apple")))]
     {
+        if (0..n).any(|i| a[i * n + i] == T::zero_impl()) {
+            return Err("the triangular matrix is singular".into());
+        }
         let src = a.to_vec();
         tri_inv_faer(&src, n, upper, a);
+        Ok(())
     }
 }
 
@@ -773,10 +804,10 @@ mod tests {
         close(&matmul(&us, &vt, 3, 3, 3), &A);
         assert!(s[0] >= s[1] && s[1] >= s[2]);
         let (mut f, mut rows) = (vec![0.0; 9], vec![0; 3]);
-        lu(&A, 3, &mut f, &mut rows);
+        lu(&A, 3, 3, &mut f, &mut rows);
         assert_eq!(rows, [2, 0, 1]);
         let mut x = vec![0.0; 9];
-        inv(&A, 3, &mut x);
+        inv(&A, 3, &mut x).unwrap();
         close(
             &matmul(&A, &x, 3, 3, 3),
             &[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],

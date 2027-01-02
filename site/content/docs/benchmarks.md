@@ -120,15 +120,14 @@ Run these from a checkout. Set `MODEL_DIR` to a local model directory.
 
 | Question | Command |
 |---|---|
-| Is a model as fast as with mlx-lm? | `nuvec bench MODEL -p 2048 -g 128` against `mlx_lm.benchmark --model MODEL -p 2048 -g 128` |
+| Is a model as fast as with mlx-lm? | `just bench-peer MODEL -p 2048 -g 128` |
 | How long do loading, the first token and each later token take? | `cargo run --release -p nuvec --example bench -- --model "$MODEL_DIR" --text "Hello" --max-tokens 64 --ignore-eos` |
 | Where does the first token's time go? | `cargo run --release -p nuvec --example ttft_parts -- --model "$MODEL_DIR" --ids-file ids.txt` against `scripts/benchmarks/ttft_parts.py` |
 | Does compiling an Adam step help? | `just bench-compile --adam` |
 | Does compiling a gradient help? | `python3 python/benchmarks/run_gradient_cost.py --help` |
 | How fast are products and quantized products? | `just bench-gemm` and `just bench-quant` |
 | How do four-bit weights compare with dense ones? | `python scripts/benchmarks/packed.py cpu --short-batches`, or `metal`, `cuda`, `mlx-cpu`, `mlx-metal` |
-| How much memory does training need? | `just training-capacity --budget 6GiB --out target/capacity.json` |
-| How long does a forecast take? | `python scripts/forecasting/chronos_patch.py cpu /path/to/model.safetensors --block` ([guide](@/docs/forecasting.md)) |
+| How long does a forecast take? | `uv run scripts/forecasting/chronos2.py` ([guide](@/docs/forecasting.md)) |
 
 Compare output tokens before speed: two runs that generate different text do different work. The first call includes compilation, so report it on its own.
 
@@ -136,8 +135,4 @@ Compare output tokens before speed: two runs that generate different text do dif
 
 Start the timer before the call and stop when the result is in host memory. `cache.attend()` and `nv.withDevice` calls resolve then. Report the first call separately, then the median and the 95th percentile of warm calls. For cancellation, time from `abort()` to the rejection.
 
-A trace shows where the time goes: on WebGPU, the wait in `mapAsync()` includes GPU work that is not finished. Expect one read per result. The [classifier comparison](https://github.com/hupe1980/nuvec/tree/main/site/demo#compare-completed-predictions) alternates two builds and reports the gap between the two orders. A difference smaller than that gap is noise.
-
-## Which runs are published?
-
-The [benchmark archive](../../benchmarks/index.json) holds matched runs with the hardware, the commit and the model revisions. [Releasing](https://github.com/hupe1980/nuvec/blob/main/RELEASING.md#reference-measurements) describes how they are made. `just qualify-mlx` checks numerical agreement with MLX separately ([testing](@/docs/testing.md)).
+A trace shows where the time goes: on WebGPU, the wait in `mapAsync()` includes GPU work that is not finished. Expect one read per result.

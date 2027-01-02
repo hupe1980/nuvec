@@ -124,12 +124,17 @@ CACHED_PROMPT = "The history of the lighthouse begins with the fires that sailor
 def cached(repos: list[str]) -> None:
     import os
 
-    from bench_parity import snapshot, weight_bytes
+    from huggingface_hub import snapshot_download
+    from huggingface_hub.errors import LocalEntryNotFoundError
     from mlx_lm import load
 
     for repo in repos:
-        checkpoint = snapshot(repo)
-        if checkpoint is None or not (weights := weight_bytes(checkpoint)):
+        try:
+            checkpoint = Path(snapshot_download(repo, local_files_only=True))
+        except LocalEntryNotFoundError:
+            checkpoint = None
+        weights = sum(p.stat().st_size for p in checkpoint.glob("*.safetensors")) if checkpoint else 0
+        if not weights:
             print(f"skipped (not cached): {repo}")
             continue
         # One model at a time, and only one that fits: its weights at most half the
@@ -171,7 +176,7 @@ def main() -> None:
         "o200k": o200k_splits, "spm": spm_tokenizers, "mtp": mtp_heads,
         "ssm": ssm, "prompt_cache": prompt_caches, "kv_quant": kv_quant,
         "hybrids": hybrids, "lfm2_moe": lfm2_moe_models, "families": families,
-        "heads": wide_heads,
+        "heads": wide_heads, "ropes": scaled_ropes, "draws": draws,
     }
     parser = argparse.ArgumentParser(description="Record reference fixtures with mlx-lm.",
                                      allow_abbrev=False)
@@ -946,6 +951,46 @@ def wide_heads() -> None:
                    if family is not gemma3_text or "lm_head" not in k}
         mx.eval(weights)
         record(model, OUT / name, cfg, model.sanitize(weights))
+
+
+def scaled_ropes() -> None:
+    """Scaled positions the kernels' shortcuts must not lose: YaRN after query and key norms in
+    bfloat16 (its factor is applied after the norms, which would cancel it), and LongRoPE,
+    whose factor depends on the model's own maximum length."""
+    yarn = {"rope_type": "yarn", "factor": 4.0, "original_max_position_embeddings": 8}
+    long = {"type": "longrope", "original_max_position_embeddings": 512,
+            "short_factor": [1.0] * 8, "long_factor": [1.0 + i / 4 for i in range(8)]}
+    for family, name, dtype, cfg in (
+        (qwen3, "qwen3_yarn_bf16", mx.bfloat16,
+         dict(CASES["qwen3_f32"][1], rope_scaling=yarn)),
+        (llama, "llama_longrope_f32", mx.float32,
+         dict(BASE, model_type="llama", rope_theta=10000.0, tie_word_embeddings=False,
+              max_position_embeddings=1024, rope_scaling=long)),
+    ):
+        mx.random.seed(20270102)
+        model = family.Model(family.ModelArgs.from_dict(json.loads(json.dumps(cfg))))
+        model.update(tree_map_random(model.parameters()))
+        model.set_dtype(dtype)
+        weights = dict(tree_flatten(model.parameters()))
+        mx.eval(weights)
+        record(model, OUT / name, cfg, weights)
+
+
+def draws() -> None:
+    """Tokens mlx-lm's sampler draws after `mx.random.seed(7)` from one row of
+    log-probabilities, per dtype: 64 successive calls at temperature 0.8 (`draws.safetensors`)."""
+    from mlx_lm.sample_utils import make_sampler
+
+    mx.random.seed(3)
+    logits = mx.random.normal((1, 1000)) * 2.0
+    out = {}
+    for name, dtype in (("f32", mx.float32), ("bf16", mx.bfloat16)):
+        x = logits.astype(dtype)
+        out[f"{name}_logprobs"] = x = x - mx.logsumexp(x, keepdims=True)
+        mx.random.seed(7)
+        sample = make_sampler(temp=0.8)
+        out[f"{name}_tokens"] = mx.concatenate([sample(x) for _ in range(64)])
+    mx.save_safetensors(str(OUT / "draws.safetensors"), out)
 
 
 def families() -> None:

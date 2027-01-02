@@ -15,7 +15,7 @@ test-scripts target='test_*.py':
         suite="$suite/$pattern"
         pattern='test_*.py'
     fi
-    PYTHONPATH=scripts:scripts/training:scripts/forecasting:scripts/benchmarks uv run --python 3.13 --with-requirements scripts/tests/requirements.txt python -m unittest discover -t . -s "$suite" -p "$pattern"
+    PYTHONPATH=scripts:scripts/training:scripts/forecasting uv run --python 3.13 --with-requirements scripts/tests/requirements.txt python -m unittest discover -t . -s "$suite" -p "$pattern"
 
 fmt:
     cargo fmt --all
@@ -25,6 +25,8 @@ fmt-check:
 
 lint:
     cargo clippy --workspace --all-targets --all-features -- -D warnings
+    # As the Node.js add-on builds it.
+    cargo clippy -p nuvec-lm --no-default-features --features metal -- -D warnings
 
 doc:
     RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features
@@ -196,9 +198,10 @@ bench-distributed:
 bench-spec:
     uv run scripts/benchmarks/spec.py
 
-# Text generation (prefill and decode) with a cached model: nuvec-lm vs mlx-lm.
-bench-lm model="mlx-community/Qwen3-8B-4bit" tokens="256":
-    uv run scripts/benchmarks/lm.py {{model}} {{tokens}}
+# nuvec against mlx-lm on cached models: prompt and decode speed, peak memory (a Markdown table).
+[positional-arguments]
+bench-peer *args:
+    python3 scripts/benchmarks/peer.py "$@"
 
 # Sampled speculative decoding against plain sampling: a chi-square test over 20,000 seeded
 # runs per drafter (greedy-continuation drafts and the MTP head; a few minutes).
@@ -210,79 +213,12 @@ spec-chi-square:
 test-large:
     cargo test --release -p nuvec-core --test large -- --ignored --nocapture
 
-# Parity record: nuvec-lm vs mlx-lm and vs the previous release (exit 4 on a confirmed
-# regression). `--tier smoke` ~10 min, quick (default) ~45 min, `--tier full` hours.
-[positional-arguments]
-bench-parity *args:
-    uv run --python 3.13 scripts/bench_parity.py "$@"
-
-# Collect a focused Qwen replay or verify it offline without loading model weights.
-[positional-arguments]
-hybrid-decode *args:
-    #!/bin/sh
-    if [ "$#" -eq 0 ]; then set -- --help; fi
-    if [ "$1" = collect ]; then
-        exec uv run --python 3.13 scripts/hybrid_decode.py "$@"
-    fi
-    exec python3 -S scripts/hybrid_decode.py "$@"
-
 # Greedy tokens against mlx-lm's on a cached checkpoint: mlx-lm's reference
 # (`scripts/greedy_reference.py`), then `examples/greedy_parity` (identical prompts, or the
 # first differing step with both engines' margins).
 parity-tokens model="mlx-community/Qwen3-8B-4bit" tokens="256":
     uv run --python 3.13 scripts/greedy_reference.py {{model}} --tokens {{tokens}} --out target/parity/$(basename {{model}}).json
     cargo run --release -q -p nuvec --example greedy_parity -- --model {{model}} --reference target/parity/$(basename {{model}}).json
-
-# Validates the committed benchmark records (default: everything under site/static/benchmarks).
-[positional-arguments]
-bench-validate *paths:
-    uv run scripts/validate_parity.py "$@"
-
-# Compares two parity records: fails if a nuvec / mlx-lm ratio fell by more than 2%.
-bench-compare base candidate:
-    uv run scripts/validate_parity.py --compare {{base}} {{candidate}}
-
-# Measure a fixed adapter workload at a byte budget, or look up a saved report.
-[positional-arguments]
-training-capacity *args:
-    #!/bin/sh
-    for arg in "$@"; do
-        case "$arg" in
-            --select|--select=*|-h|--help) exec python3 scripts/training/bench_lora.py --capacity "$@" ;;
-        esac
-    done
-    exec uv run --python 3.13 scripts/training/bench_lora.py --capacity "$@"
-
-# Inspect the published held-out adapter comparison offline, or collect a fresh one.
-[positional-arguments]
-adapter-quality *args:
-    #!/bin/sh
-    if [ "$#" -eq 0 ]; then
-        set -- check site/static/experiments/moe-heldout-adapter-m4-pro.json
-    fi
-    if [ "$1" = collect ]; then
-        for arg in "$@"; do
-            case "$arg" in -h|--help) exec python3 -S scripts/training/heldout_adapter.py "$@" ;; esac
-        done
-        exec uv run --python 3.13 scripts/training/heldout_adapter.py "$@"
-    fi
-    exec python3 -S scripts/training/heldout_adapter.py "$@"
-
-# Run public scorer controls, plan a paired study or check frozen answers.
-[positional-arguments]
-adapter-transfer *args:
-    #!/bin/sh
-    if [ "$#" -eq 0 ]; then set -- --help; fi
-    exec python3 -S scripts/training/adapter_transfer.py "$@"
-
-# Inspect the measured Rust completions, rescore them, or run the paired trial.
-[positional-arguments]
-rust-completions *args:
-    #!/bin/sh
-    if [ "$#" -eq 0 ]; then
-        set -- check
-    fi
-    exec python3 -S scripts/training/rust_completion_quality.py "$@"
 
 # Checkpoint loading (2 GiB safetensors, warm page cache): nuvec vs MLX.
 bench-load:
@@ -539,16 +475,6 @@ ci:
     python3 scripts/checks/oracle_pins.py
     NUVEC_REQUIRE_GPU=1 just fmt-check lint test doc miri deny metallib-check metal-check nax-check internal-paths layering api-hygiene no-hand-visits notices docs-rs docs-claims doc-snippets portable-check support-matrix
 
-# Compare the current MLX reference with nuvec on a physical Apple GPU.
-[positional-arguments]
-qualify-mlx *args:
-    #!/bin/sh
-    exec uv run --python 3.13 scripts/qualify_mlx.py "$@"
-
-# Compare exact DFlash widths using the same prompts, tokens and checkpoint revisions.
-bench-exact-verify *args:
-    python3 scripts/bench_exact_verify.py {{args}}
-
 # Build the Python wheel, check annotations and test the installed package.
 python:
     scripts/python-check.sh
@@ -562,6 +488,7 @@ python-stubs:
 # Compare the Python API with MLX's (names and signatures) and time calls against MLX.
 python-parity:
     uv run --python 3.11 --with 'mlx==0.33.0' --with ./python python scripts/checks/python_surface.py
+    uv run --python 3.11 --with 'mlx==0.33.0' --with ./python python scripts/checks/python_behaviour.py
     uv run --python 3.11 --with 'mlx==0.33.0' --with ./python python scripts/benchmarks/python_calls.py
 
 # RunPod CUDA qualification (paid). Sync uses the current commit.
